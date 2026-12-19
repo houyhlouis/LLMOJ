@@ -515,3 +515,40 @@ test('small and empty team files keep a single bounded POST request and reserve 
     assert.equal(fixture.calls.filter(call => call.action === 'prepareFileUploadPart').length, 0);
   }
 });
+
+test("an interrupted archive resumes at the first missing part and applies the inspected digest", async () => {
+  const calls = [], transfers = [];
+  const session = { uuid: "local-session", size: 8, partSize: 3, partCount: 3 };
+  const h = load("pages/problem/files/testDataArchive.ts", {
+    "@/api": { createPostApi: (route, options) => async body => {
+      calls.push({ route, options, body });
+      const action = route.split("/").at(-1);
+      const responses = { prepare: { uploadSession: session }, part: { signedUploadRequest: {} },
+        complete: {}, status: { state: "uploading", uploadedParts: [1,3] },
+        inspectTestDataZip: { plan: { id: "plan", report: { digest: "reviewed" } } }, applyTestDataZip: {}, discardTestDataZip: {} };
+      return { response: responses[action] };
+    } },
+    "@/utils/callApiWithFileUpload": { callApiWithFileUpload: async opts => {
+      assert((await opts.prepareUploadApi()).response.signedUploadRequest);
+      transfers.push(await opts.file.text());
+      return opts.api();
+    } }
+  });
+  const file = new File(["abcdefgh"], "test.zip");
+  await h.uploadTestDataArchive({ problemId: 13, file });
+  assert.deepEqual(transfers, ["abc", "def", "gh"]);
+  assert.equal(calls[0].options.proofOfWorkAction, "add_problem_file");
+  calls.length = transfers.length = 0;
+  const uuid = await h.uploadTestDataArchive({ problemId: 13, file, previous: session });
+  assert.deepEqual(transfers, ["def"]);
+  assert.deepEqual(calls.map(c => c.route.split("/").at(-1)), ["status", "part", "complete"]);
+  assert.equal(calls[1].body.part, 2);
+  const plan = await h.inspectTestDataZip(13, uuid, true);
+  await h.applyTestDataZip(13, plan, [{ input: "test.in", output: "test.ans" }]);
+  await h.discardTestDataZip(13, plan.id);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.slice(-3).map(c => c.body))), [
+    { problemId: 13, uploadSessionId: uuid, replaceExisting: true },
+    { problemId: 13, planId: plan.id, digest: "reviewed", choices: [{ input: "test.in", output: "test.ans" }] },
+    { problemId: 13, planId: plan.id }
+  ]);
+});

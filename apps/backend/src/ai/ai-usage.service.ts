@@ -88,6 +88,7 @@ export class AiUsageService {
       ownerId,
       jobId,
       checkActive,
+      recoverStageUsage: async id => (await this.stageTotals(ownerId, jobId, id)).get(id),
       purpose: () => (jobId ? undefined : "configuration"),
       record: (record, reservationId) => this.record(ownerId, jobId, record, reservationId),
       loadResponse: async requestHash => {
@@ -308,21 +309,38 @@ export class AiUsageService {
   }
 
   /** Durable identities prove logical generations; old unbound transport rows are labelled separately. */
-  async stageTotals(ownerId: number, jobId: string) {
-    const rows: Array<{ stageId: string; requests: string; responsePolls: string; failedRequests: string }> =
-      await this.db.query(
-        `SELECT stageId, COUNT(*) AS requests, SUM(operation = 'responses.poll') AS responsePolls,
-          SUM(success = 0) AS failedRequests FROM ai_usage
-          WHERE ownerId = ? AND jobId = ? AND stageId IS NOT NULL GROUP BY stageId`,
-        [ownerId, jobId]
-      );
+  async stageTotals(ownerId: number, jobId: string, stageId?: string) {
+    const rows: Array<{
+      stageId: string;
+      requests: string;
+      responsePolls: string;
+      failedRequests: string;
+      generations: string;
+      searches: string;
+      inputTokens: string | null;
+      cachedTokens: string | null;
+      outputTokens: string | null;
+    }> = await this.db.query(
+      `SELECT stageId, COUNT(*) AS requests, SUM(operation = 'responses.poll') AS responsePolls,
+          SUM(success = 0) AS failedRequests, SUM(operation = 'generate') AS generations,
+          SUM(target = 'search' AND operation IN ('tools/call', 'search')) AS searches,
+          SUM(inputTokens) AS inputTokens, SUM(cachedTokens) AS cachedTokens, SUM(outputTokens) AS outputTokens FROM ai_usage
+          WHERE ownerId = ? AND jobId = ? AND stageId IS NOT NULL ${stageId ? "AND stageId = ?" : ""} GROUP BY stageId`,
+      stageId ? [ownerId, jobId, stageId] : [ownerId, jobId]
+    );
     return new Map(
       rows.map(row => [
         row.stageId,
         {
           requests: Number(row.requests),
           responsePolls: Number(row.responsePolls),
-          failedRequests: Number(row.failedRequests)
+          failedRequests: Number(row.failedRequests),
+          generations: Number(row.generations),
+          searches: Number(row.searches),
+          polls: Number(row.responsePolls),
+          input: row.inputTokens == null ? null : Number(row.inputTokens),
+          cachedInput: row.cachedTokens == null ? null : Number(row.cachedTokens),
+          output: row.outputTokens == null ? null : Number(row.outputTokens)
         }
       ])
     );

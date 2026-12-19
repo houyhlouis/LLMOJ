@@ -50,14 +50,16 @@ export function redactDiagnostic(value: unknown, depth = 0, field = ""): unknown
       )
     )
       output[key] =
-        (key === "input" || key === "output") &&
-        child &&
-        typeof child === "object" &&
-        typeof child.sha256 === "string" &&
-        /^[a-f0-9]{64}$/.test(child.sha256) &&
-        typeof child.size === "number"
-          ? { sha256: child.sha256, size: child.size }
-          : { omitted: "private_content" };
+        ["tokens", "reportedTokens"].includes(field) && (child == null || typeof child === "number")
+          ? child
+          : (key === "input" || key === "output") &&
+              child &&
+              typeof child === "object" &&
+              typeof child.sha256 === "string" &&
+              /^[a-f0-9]{64}$/.test(child.sha256) &&
+              typeof child.size === "number"
+            ? { sha256: child.sha256, size: child.size }
+            : { omitted: "private_content" };
     else output[key] = redactDiagnostic(child, depth + 1, key);
   }
   if (Object.keys(value).length > 100) output.omittedFields = Object.keys(value).length - 100;

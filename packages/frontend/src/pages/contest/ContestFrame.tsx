@@ -31,7 +31,7 @@ export default observer(function ContestFrame({
         </Header.Subheader>
       </Header>
       <VirtualRunBanner run={detail.virtualParticipation?.run} />
-      <Menu pointing secondary stackable>
+      <Menu pointing secondary className={style.contestMenu}>
         <Menu.Item as={Link} href={base} active={tab === "overview"}>
           {tr("概览", "Overview")}
         </Menu.Item>
@@ -47,6 +47,16 @@ export default observer(function ContestFrame({
         {!virtualRunActive(detail) && (
           <Menu.Item as={Link} href={`${base}/hacks`} active={tab === "hacks"}>
             Hack
+          </Menu.Item>
+        )}
+        {detail.clarifications && (
+          <Menu.Item as={Link} href={`${base}/clarifications`} active={tab === "clarifications"}>
+            {tr("提问", "Questions")}
+            {detail.clarifications.unread > 0 && (
+              <Label size="mini" color="red">
+                {detail.clarifications.unread}
+              </Label>
+            )}
           </Menu.Item>
         )}
         {appState.currentUser && (

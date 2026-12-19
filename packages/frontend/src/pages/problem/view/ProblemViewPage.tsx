@@ -11,7 +11,6 @@ import {
   Statistic,
   Menu,
   Divider,
-  Segment,
   Popup,
   Button,
   Form,
@@ -43,7 +42,8 @@ import {
   useConfirmNavigation
 } from "@/utils/hooks";
 import toast from "@/utils/toast";
-import copyToClipboard from "@/utils/copyToClipboard";
+import SampleView from "@/components/SampleView";
+import { submissionReplyUnknown } from "@/utils/submissionReply";
 import { isValidDisplayId } from "@/utils/validators";
 import PermissionManager from "@/components/LazyPermissionManager";
 import { sortTags } from "../problemTag";
@@ -62,6 +62,8 @@ import { actsAsButton, keyboardMenu } from "@/utils/keyboard";
 import { problemSetPreferences } from "../problem-set/problemSetPreferences";
 import ProblemSolutions from "./ProblemSolutions";
 import { saveBlob } from "@/utils/downloadFile";
+import { exportProblemPackage } from "../package/problemPackage";
+import { ProblemActionError } from "../files/testDataArchive";
 
 export function useProblemViewMarkdownContentPatcher(problemId: number): MarkdownContentPatcher {
   const _ = useLocalizer();
@@ -186,20 +188,6 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
     setShowTags(!showTags);
   }
   // End toggle tags
-
-  // Begin copy sample
-  const [lastCopiedSample, setLastCopiedSample] = useState<{ id: number; type: "input" | "output" }>({
-    id: null,
-    type: null
-  });
-  async function onCopySampleClick(id: number, type: "input" | "output", data: string) {
-    if (await copyToClipboard(data)) {
-      setLastCopiedSample({ id, type });
-    } else {
-      toast.error(_(".sample.failed_to_copy"));
-    }
-  }
-  // End copy sample
 
   // Begin set display ID
   const [setDisplayIdInputValue, setSetDisplayIdInputValue] = useState((props.problem.meta.displayId || "").toString());
@@ -362,6 +350,21 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
   // End delete
 
   // Begin download statement
+  const [exportPackagePending, onExportPackage] = useAsyncCallbackPending(async () => {
+    try {
+      const info = await exportProblemPackage(props.problem.meta.id);
+      if (info.omissions.length)
+        toast.info(
+          appState.locale === "zh_CN"
+            ? `题目包未包含 ${info.omissions.length} 项内容，清单在包内。`
+            : `${info.omissions.length} items were left out of the package; the package lists them.`
+        );
+    } catch (e) {
+      toast.error(
+        e instanceof ProblemActionError ? (e.response?.requestError ? e.response.requestError(_) : e.code) : String(e)
+      );
+    }
+  });
   const [downloadStatementPending, onDownloadStatement] = useAsyncCallbackPending(async () => {
     const { requestError, response } = await api.problem.downloadProblemStatement({
       problemId: props.problem.meta.id,
@@ -390,9 +393,9 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
   }
 
   function closeSubmitView() {
-    // Restore scroll top if we're not on a mobile view
+    // The statement is shown again at the place it was left, on every screen
     window.requestAnimationFrame(() => {
-      scrollElement.scrollTop = isMobile ? 0 : refScrollTopBackup.current;
+      scrollElement.scrollTop = refScrollTopBackup.current;
       // Back where the submit view was opened, for the keyboard
       document.querySelector<HTMLElement>("[data-problem-action=submit]")?.focus({ preventScroll: true });
     });
@@ -413,7 +416,7 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
     if (submitPending) return;
     setSubmitPending(true);
 
-    const { uploadCancelled, uploadError, requestError, response } = await callApiWithFileUpload({
+    const { uploadCancelled, uploadError, requestError, requestErrorStatus, response } = await callApiWithFileUpload({
       api: (request: ApiTypes.SubmitRequestDto) => api.submission.submit(request, captcha),
       prepareUploadApi: (request, file) =>
         api.submission.prepareFileUpload({
@@ -433,6 +436,8 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
       return;
     }
     if (uploadError) toast.error(_(".upload_error", { error: String(uploadError) }));
+    // No reply: the submission may have been received, so this is not a rejection
+    else if (submissionReplyUnknown({ requestError, requestErrorStatus })) toast.error(_(".submit.reply_unknown"));
     else if (requestError) toast.error(requestError(_));
     else if (response.error) {
       toast.error(_(`.error.${response.error}`));
@@ -634,76 +639,11 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
                       </>
                     ) : (
                       <>
-                        <Grid columns="equal">
-                          <Grid.Row>
-                            <Grid.Column className={style.sample + " " + style.sampleInput}>
-                              <Header size="small" className={style.sampleHeader}>
-                                {_(".sample.input")}
-                                <Label
-                                  {...actsAsButton}
-                                  size="small"
-                                  as="a"
-                                  pointing="below"
-                                  className={style.copySample}
-                                  onClick={e =>
-                                    onCopySampleClick(
-                                      section.sampleId,
-                                      "input",
-                                      props.problem.samples[section.sampleId].inputData
-                                    )
-                                  }
-                                >
-                                  {lastCopiedSample.id === section.sampleId && lastCopiedSample.type === "input"
-                                    ? _(".sample.copied")
-                                    : _(".sample.copy")}
-                                </Label>
-                              </Header>
-                              <Segment className={style.sampleDataSegment}>
-                                <EmojiRenderer>
-                                  <pre className={style.sampleDataPre}>
-                                    <code>{props.problem.samples[section.sampleId].inputData}</code>
-                                  </pre>
-                                </EmojiRenderer>
-                              </Segment>
-                            </Grid.Column>
-                            <Grid.Column
-                              className={
-                                style.sample +
-                                " " +
-                                style.sampleOutput +
-                                (props.problem.samples[section.sampleId].outputData === "" ? " " + style.empty : "")
-                              }
-                            >
-                              <Header size="small" className={style.sampleHeader}>
-                                {_(".sample.output")}
-                                <Label
-                                  {...actsAsButton}
-                                  size="small"
-                                  as="a"
-                                  pointing="below"
-                                  className={style.copySample}
-                                  onClick={e =>
-                                    onCopySampleClick(
-                                      section.sampleId,
-                                      "output",
-                                      props.problem.samples[section.sampleId].outputData
-                                    )
-                                  }
-                                >
-                                  {lastCopiedSample.id === section.sampleId && lastCopiedSample.type === "output"
-                                    ? _(".sample.copied")
-                                    : _(".sample.copy")}
-                                </Label>
-                              </Header>
-                              <Segment className={style.sampleDataSegment}>
-                                <EmojiRenderer>
-                                  <pre className={style.sampleDataPre}>
-                                    <code>{props.problem.samples[section.sampleId].outputData}</code>
-                                  </pre>
-                                </EmojiRenderer>
-                              </Segment>
-                            </Grid.Column>
-                          </Grid.Row>
+                        <SampleView
+                          input={props.problem.samples[section.sampleId].inputData}
+                          output={props.problem.samples[section.sampleId].outputData}
+                        />
+                        <Grid>
                           <Grid.Row className={style.sampleExplanation}>
                             <Grid.Column>
                               <MarkdownContent content={section.text} patcher={problemViewMarkdownContentPatcher} />
@@ -838,6 +778,13 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
                 as={Link}
                 href={getProblemUrl(props.problem.meta, { subRoute: "files" })}
               />
+              {props.problem.permissionOfCurrentUser.includes("Modify") && (
+                <Menu.Item {...actsAsButton} onClick={onExportPackage}>
+                  <Icon name="archive" />
+                  {appState.locale === "zh_CN" ? "导出题目包" : "Export package"}
+                  <Loader size="tiny" active={exportPackagePending} />
+                </Menu.Item>
+              )}
               <Menu.Item {...actsAsButton} onClick={onDownloadStatement} title={_(".action.download_statement_title")}>
                 <Icon name="download" />
                 {_(".action.download_statement")}

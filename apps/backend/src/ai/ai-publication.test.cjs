@@ -45,6 +45,7 @@ async function fixture(work, initial = originalJudgeInfo()) {
   const state = {
     active: structuredClone(initial),
     files: new Map(),
+    staged: new Map(),
     events: [],
     writes: [],
     attempts: 0,
@@ -105,6 +106,9 @@ async function fixture(work, initial = originalJudgeInfo()) {
       updateProblemJudgeInfo: async (_problem, info) => {
         const errors = await state.beforeActivate(info);
         if (errors) return errors;
+        if (JSON.stringify(state.active) === JSON.stringify(info)) return null;
+        for (const [name,data] of state.staged) state.files.set(name,data);
+        state.staged.clear();
         state.active = structuredClone(info);
         state.activations++;
         state.events.push("activate");
@@ -129,6 +133,7 @@ async function fixture(work, initial = originalJudgeInfo()) {
   service.checkpoint = async () => {};
   service.runSandbox = async (_job, request) => {
     state.attempts++;
+    state.staged.clear();
     fs.mkdirSync(directory, { recursive: true });
     const files = [];
     // Every run independently generates a different, valid identity-task dataset.
@@ -156,7 +161,7 @@ async function fixture(work, initial = originalJudgeInfo()) {
   service.putFile = async (_problem, name, data) => {
     assertActiveConsistent();
     await state.beforeWrite(name);
-    state.files.set(name, Buffer.isBuffer(data) ? data.toString() : fs.readFileSync(data, "utf8"));
+    state.staged.set(name, Buffer.isBuffer(data) ? data.toString() : fs.readFileSync(data, "utf8"));
     state.events.push(name);
     state.writes.push({ attempt: state.attempts, name });
     assertActiveConsistent();
@@ -269,6 +274,7 @@ test("an immutable recipe source upload failure or cancellation never activates 
       await assert.rejects(run(), scenario === "failure" ? /UPLOAD_GENERATED_FILE_FAILED/ : /JOB_CANCELLED/);
       assert.equal(state.activations, 0);
       assert.deepEqual(state.active, original);
+      assert([...state.files.keys()].every(name => !name.startsWith("ai-managed-")));
     });
 });
 
@@ -377,7 +383,8 @@ test("recovery after an activation with a missing job checkpoint never overwrite
     state.beforeWrite = async name => {
       if (name.endsWith("-1.out")) throw uploadFailure();
     };
-    await assert.rejects(retry("INTERNAL_ERROR"), /UPLOAD_GENERATED_FILE_FAILED/);
+    await retry("INTERNAL_ERROR");
+    assert.equal(state.attempts, 1, "a lost commit reply reuses the sealed attempt");
     assert.equal(state.activations, 1);
     assert.deepEqual(state.active, committed);
     assert(activePairs().every(pair => pair.input === "1\n" && pair.output === "1\n"));
@@ -394,6 +401,7 @@ for (const cancelAfter of ["-1.in", "data.yaml"]) {
       await assert.rejects(run(), /JOB_CANCELLED/);
       assert.equal(state.activations, 0);
       assert.deepEqual(state.active, original);
+      assert([...state.files.keys()].every(name => !name.startsWith("ai-managed-")));
       assert.equal(state.files.get("old-checker.cpp"), "original checker");
     });
   });
@@ -569,6 +577,7 @@ for (const scenario of [
       assert.equal(state.writes.length, 0, "failed quality proof must prevent every putFile call");
       assert.equal(state.activations, 0);
       assert.deepEqual(state.active, original);
+      assert([...state.files.keys()].every(name => !name.startsWith("ai-managed-")));
       // The step cleans nothing up itself: the job releases its runs (see ai-execution.service.ts)
       assert.deepEqual(state.events, []);
       assert.equal(fs.existsSync(generatedDirectory), true);

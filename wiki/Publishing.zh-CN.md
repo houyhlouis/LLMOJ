@@ -56,22 +56,14 @@ python3 deploy/export-wiki.py --compare ~/llmoj-wiki
 
 参见 GitHub 关于[本地编辑 Wiki](https://docs.github.com/en/communities/documenting-your-project-with-wikis/adding-or-editing-wiki-pages) 和[用 GitHub Desktop 克隆](https://docs.github.com/en/desktop/adding-and-cloning-repositories/cloning-and-forking-repositories-from-github-desktop)的说明。
 
-## 创建版本标签
+## 发布改动时的检查
 
-创建标签之前，请在全新的 Ubuntu 服务器上测试两个安装器（`install.sh` 和 `install.zh-CN.sh`）：`all` 和 `web` 模式、自定义端口、默认和自定义 Docker 源、第一个管理员以及远程评测机。还要检查：
+LLMOJ 不创建发布版本，也不使用版本标签。安装器和升级程序都使用 `main`，因此推送到 `main` 的内容就是用户安装的内容（用 `--ref 完整提交SHA` 可以选择其他提交）。
 
-1. 要打标签的提交已通过 CI：**Code**（它还会对解压后的源码包进行构建、类型检查和代码检查，并检查文档中写的协议版本与代码一致）、两种架构的 **Native**，以及 **Dependencies**。
+推送涉及安装器的改动之前，请在全新的 Ubuntu 服务器上测试两个安装器（`install.sh` 和 `install.zh-CN.sh`）：`all` 和 `web` 模式、自定义端口、默认和自定义 Docker 源、第一个管理员以及远程评测机。推送之后，请检查：
+
+1. 该提交已通过 CI：**Code**（它还会对解压后的源码包进行构建、类型检查和代码检查，并检查文档中写的协议版本与代码一致）、两种架构的 **Native**，以及改动了软件包清单、锁文件或依赖审计时的 **Dependencies**。只改动 Markdown 文档的推送会跳过 **Native**；需要时请手动运行 `ci.yml`（见[测试](../README-DEVELOPMENT.zh-CN.md#测试)）。
 2. 已发布的 Wiki 一致：`python3 deploy/export-wiki.py --compare ~/llmoj-wiki` 的退出码为 0（不是 0 时请先发布页面）。
-3. 在发布说明中记下两个版本：源码提交（`git rev-parse HEAD`）和 Wiki 提交（`git -C ~/llmoj-wiki rev-parse HEAD`）。
-
-然后：
-
-```bash
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-版本号只是示例。安装某个版本时，下载地址和 `--ref` 都应使用该标签。
 
 ## 从源码包创建新仓库
 

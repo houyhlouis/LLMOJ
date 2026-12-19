@@ -5,6 +5,9 @@ import type { JudgeUploadTarget } from "@libreoj/judge-protocol";
 import { JudgeTaskProgress } from "./judge-task-progress.interface";
 import { JudgeTaskExtraInfo, JudgeTask } from "./judge-queue.service";
 
+/** An immutable judging input is missing. Retrying preparation cannot supply a substitute. */
+export class MissingJudgeDataError extends Error {}
+
 /**
  * Passed with a task's final progress. The service calls `confirm` inside the transaction that stores the result,
  * so the result and the job's completion commit together.
@@ -23,9 +26,15 @@ export interface JudgeTaskCompletion {
 export interface JudgeTaskService<TaskProgress extends JudgeTaskProgress, ExtraInfo extends JudgeTaskExtraInfo> {
   /**
    * @param completion Present only with the task's final progress.
+   * @param progressManager For interim AI progress, holds the reporting assignment's lease row through the write.
    * @return `false` if the task isn't active any more (e.g. canceled or rejudged).
    */
-  onTaskProgress(taskId: string, progress: TaskProgress, completion?: JudgeTaskCompletion): Promise<boolean>;
+  onTaskProgress(
+    taskId: string,
+    progress: TaskProgress,
+    completion?: JudgeTaskCompletion,
+    progressManager?: EntityManager
+  ): Promise<boolean>;
 
   /**
    * Returns `null` if the task is no longer active. Other errors are retried later.

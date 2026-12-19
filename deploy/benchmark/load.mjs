@@ -4,7 +4,7 @@ import { isIP } from "node:net";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import { summarizeMetrics } from "./metrics.mjs";
+import { summarizeEndpoints } from "./metrics.mjs";
 import { benchmarkProblemTitle } from "./seed.mjs";
 
 const help = [
@@ -211,7 +211,7 @@ function transportError(error) {
   return new Error(error.name === "TimeoutError" || error.name === "AbortError" ? "TIMEOUT" : "NETWORK_ERROR");
 }
 
-function apiClient(options, fetchImpl) {
+export function apiClient(options, fetchImpl) {
   return async (route, params, { method = "POST", token, proof } = {}) => {
     const url = new URL("api/" + route, options.url);
     const headers = { "Content-Type": "application/json" };
@@ -247,9 +247,8 @@ function apiClient(options, fetchImpl) {
 }
 
 // Use the same challenge and password endpoints as the frontend. Sign-in is outside the measured window.
-async function login(api, credentials, timeoutMs) {
-  if (!credentials?.username || !credentials.password) throw new Error("Missing seed login in manifest");
-  const { id, randomData, difficulty, expiresAt } = await api("proofOfWork/issueChallenge", { action: "login" });
+export async function actionProof(api, action, timeoutMs, token) {
+  const { id, randomData, difficulty, expiresAt } = await api("proofOfWork/issueChallenge", { action }, { token });
   if (
     !id ||
     typeof randomData !== "string" ||
@@ -258,7 +257,7 @@ async function login(api, credentials, timeoutMs) {
     difficulty > 8 ||
     !Number.isFinite(expiresAt)
   )
-    throw new Error("Invalid login proof-of-work challenge");
+    throw new Error("Invalid proof-of-work challenge");
   const prefix = "0".repeat(difficulty),
     deadline = Math.min(expiresAt, Date.now() + timeoutMs);
   for (let nonce = 0; Date.now() < deadline; nonce++) {
@@ -266,19 +265,19 @@ async function login(api, credentials, timeoutMs) {
       .update(randomData + nonce)
       .digest("hex");
     if (!response.startsWith(prefix)) continue;
-    const result = await api(
-      "auth/login",
-      { username: credentials.username, password: credentials.password },
-      {
-        proof: { id, nonce, response }
-      }
-    );
-    if (typeof result.token !== "string" || !result.token || result.token.startsWith("cookie:")) {
-      throw new Error("Benchmark login did not return a bearer session");
-    }
-    return result.token;
+    return { id, nonce, response };
   }
-  throw new Error("Login proof-of-work expired or exceeded --timeout-ms");
+  throw new Error("Proof-of-work expired or exceeded --timeout-ms");
+}
+
+export async function login(api, credentials, timeoutMs) {
+  if (!credentials?.username || !credentials.password) throw new Error("Missing seed login in manifest");
+  const proof = await actionProof(api, "login", timeoutMs);
+  const result = await api("auth/login", { username: credentials.username, password: credentials.password }, { proof });
+  if (typeof result.token !== "string" || !result.token || result.token.startsWith("cookie:")) {
+    throw new Error("Benchmark login did not return a bearer session");
+  }
+  return result.token;
 }
 
 function record(groups, key, ms, error) {
@@ -353,7 +352,7 @@ export async function runLoad(
   options,
   manifest,
   profile,
-  { fetchImpl = fetch, now = () => performance.now(), pause = sleep } = {}
+  { fetchImpl = fetch, now = () => performance.now(), pause = sleep, duringWindow } = {}
 ) {
   if (
     manifest.version !== 1 ||
@@ -372,6 +371,10 @@ export async function runLoad(
     metricsUrl: options.metricsUrl && httpUrl(options.metricsUrl, false, options.yesThisIsDisposable)
   };
   const seed = number(options.seed ?? manifest.seed, "workload seed", 0, 0xffffffff, true);
+  const endpoints = (options.metricsUrls ?? (options.metricsUrl ? [options.metricsUrl] : []))
+    .map(url => httpUrl(url, false, options.yesThisIsDisposable));
+  if (new Set(endpoints).size !== endpoints.length) throw new Error("Duplicate worker metrics URL");
+  const collect = () => Promise.all(endpoints.map(url => scrape(url, options.timeoutMs, fetchImpl)));
   const random = randomGenerator(seed);
   const api = apiClient(options, fetchImpl);
   // Verify a public fixture before sending credentials. Each seed issues a distinct password for the owner.
@@ -409,15 +412,15 @@ export async function runLoad(
     let signedInViews = 0,
       before,
       metricsError;
-    if (options.metricsUrl) {
+    if (endpoints.length) {
       try {
-        before = await scrape(options.metricsUrl, options.timeoutMs, fetchImpl);
+        before = await collect();
       } catch (error) {
         metricsError = "Before scrape failed: " + error.message;
       }
     }
     const startedAt = new Date().toISOString();
-    const arrival = await schedule(
+    const visitsDone = schedule(
       options.rate,
       options.seconds,
       async () => {
@@ -453,11 +456,17 @@ export async function runLoad(
       now,
       pause
     );
+    // Optional release comparison traffic shares the verified seed owner's
+    // session. Always drain both workloads before the last scrape and logout.
+    const [web, judge] = await Promise.allSettled([visitsDone, Promise.resolve().then(() => duringWindow?.(api, token))]);
+    if (web.status === "rejected") throw web.reason;
+    if (judge.status === "rejected") throw judge.reason;
+    const arrival = web.value;
     let metrics = null;
-    if (options.metricsUrl) {
+    if (endpoints.length) {
       try {
-        const after = await scrape(options.metricsUrl, options.timeoutMs, fetchImpl);
-        if (!metricsError) metrics = summarizeMetrics(before, after, [...routes.keys()]);
+        const after = await collect();
+        if (!metricsError) metrics = summarizeEndpoints(before, after, [...routes.keys()]);
       } catch (error) {
         metricsError ??= "After scrape or comparison failed: " + error.message;
       }
@@ -490,6 +499,7 @@ export async function runLoad(
       completedRequestsPerSecond: requests.count / arrival.elapsedSecondsIncludingDrain,
       pages: measuredPages,
       requests,
+      ...(duringWindow ? { judging: judge.value } : {}),
       metrics
     };
     return report;

@@ -58,7 +58,7 @@ let JudgeMachinePage: React.FC<JudgeMachinePageProps> = props => {
   const navigation = useNavigationChecked();
 
   useEffect(() => {
-    appState.enterNewPage(_(".title"), null, false);
+    appState.enterNewPage(_(".title"), null);
   }, [appState.locale]);
 
   function getCpu(judgeClient: ApiTypes.JudgeClientInfoDto) {
@@ -368,117 +368,121 @@ let JudgeMachinePage: React.FC<JudgeMachinePageProps> = props => {
           </Header>
         </Segment>
       ) : (
-        <Table>
-          <Table.Header>
-            <Table.Row>
-              <Table.HeaderCell className={style.nowrap}>{_(".status")}</Table.HeaderCell>
-              <Table.HeaderCell className={style.nowrap}>{_(".name")}</Table.HeaderCell>
-              <Table.HeaderCell>{_(".cpu")}</Table.HeaderCell>
-              <Table.HeaderCell>{_(".memory")}</Table.HeaderCell>
-              <Table.HeaderCell className={style.nowrap}>{_(".kernel")}</Table.HeaderCell>
-              <Table.HeaderCell className={style.nowrap}>{_(".capacity")}</Table.HeaderCell>
-              <Table.HeaderCell className={style.nowrap} title={_(".running_tasks_notes")}>
-                {_(".running_tasks")}
-              </Table.HeaderCell>
-              {props.hasManagePermission && (
-                <Table.HeaderCell textAlign="center" className={style.columnOperations}>
-                  {_(".operations")}
+        <div className={style.tableScroll} tabIndex={0} role="region" aria-label={_(".title")}>
+          <Table>
+            <Table.Header>
+              <Table.Row>
+                <Table.HeaderCell className={style.nowrap}>{_(".status")}</Table.HeaderCell>
+                <Table.HeaderCell className={style.nowrap}>{_(".name")}</Table.HeaderCell>
+                <Table.HeaderCell>{_(".cpu")}</Table.HeaderCell>
+                <Table.HeaderCell>{_(".memory")}</Table.HeaderCell>
+                <Table.HeaderCell className={style.nowrap}>{_(".kernel")}</Table.HeaderCell>
+                <Table.HeaderCell className={style.nowrap}>{_(".capacity")}</Table.HeaderCell>
+                <Table.HeaderCell className={style.nowrap} title={_(".running_tasks_notes")}>
+                  {_(".running_tasks")}
                 </Table.HeaderCell>
-              )}
-            </Table.Row>
-          </Table.Header>
-          <Table.Body>
-            {props.judgeClients.map(judgeClient => (
-              <Table.Row key={judgeClient.id}>
-                <Table.Cell className={style.nowrap}>
-                  <div className={style.status}>
-                    <Label className={style.onlineStatus} circular color={getStatus(judgeClient).color} empty />
-                    {getStatus(judgeClient).text}
-                  </div>
-                </Table.Cell>
-                <EmojiRenderer>
-                  <Table.Cell className={style.nowrap}>{judgeClient.name}</Table.Cell>
-                </EmojiRenderer>
-                <Table.Cell>{getCpu(judgeClient)}</Table.Cell>
-                <Table.Cell>{getMemory(judgeClient)}</Table.Cell>
-                <Table.Cell className={style.nowrap}>{getKernel(judgeClient)}</Table.Cell>
-                <Table.Cell className={style.nowrap}>{getCapacity(judgeClient)}</Table.Cell>
-                <Table.Cell>{judgeClient.runningTasks}</Table.Cell>
                 {props.hasManagePermission && (
-                  <Table.Cell textAlign="center" className={style.columnOperations}>
-                    <Popup
-                      open={shownKey?.id === judgeClient.id}
-                      onOpen={() => onShowKey(judgeClient.id)}
-                      onClose={() => setShownKey(null)}
-                      trigger={<Icon {...actsAsButton} aria-label={_(".key")} name="key" title={_(".key")} />}
-                      content={<code>{shownKey?.key}</code>}
-                      on="click"
-                      position="left center"
-                    />
-                    <Popup
-                      open={resetPopupOpened === judgeClient.id}
-                      onOpen={() => setResetPopupOpened(judgeClient.id)}
-                      onClose={() => setResetPopupOpened(null)}
-                      trigger={
-                        <Icon {...actsAsButton} aria-label={_(".reset_key")} name="refresh" title={_(".reset_key")} />
-                      }
-                      content={
-                        <>
-                          <p className={style.confirmNotes}>{_(".reset_key_notes")}</p>
-                          <Button
-                            negative
-                            content={_(".confirm_reset_key")}
-                            onClick={() => onResetKey(judgeClient.id)}
-                          />
-                        </>
-                      }
-                      on="click"
-                      position="left center"
-                    />
-                    <Popup
-                      open={drainPopupOpened === judgeClient.id}
-                      onOpen={() => setDrainPopupOpened(judgeClient.id)}
-                      onClose={() => setDrainPopupOpened(null)}
-                      trigger={
-                        judgeClient.draining ? (
-                          <Icon name="play circle outline" title={_(".resume")} />
-                        ) : (
-                          <Icon name="pause circle outline" title={_(".drain")} />
-                        )
-                      }
-                      content={
-                        <>
-                          <p className={style.confirmNotes}>
-                            {judgeClient.draining ? _(".resume_notes") : _(".drain_notes")}
-                          </p>
-                          <Button
-                            primary={judgeClient.draining}
-                            loading={drainPending}
-                            content={judgeClient.draining ? _(".confirm_resume") : _(".confirm_drain")}
-                            onClick={() => onSetDraining(judgeClient.id, !judgeClient.draining)}
-                          />
-                        </>
-                      }
-                      on="click"
-                      position="left center"
-                    />
-                    <Popup
-                      open={deletePopupOpened === judgeClient.id}
-                      onOpen={() => setDeletePopupOpened(judgeClient.id)}
-                      onClose={() => setDeletePopupOpened(null)}
-                      trigger={<Icon {...actsAsButton} aria-label={_(".delete")} name="delete" title={_(".delete")} />}
-                      content={
-                        <Button negative content={_(".confirm_delete")} onClick={() => onDelete(judgeClient.id)} />
-                      }
-                      on="click"
-                      position="left center"
-                    />
-                  </Table.Cell>
+                  <Table.HeaderCell textAlign="center" className={style.columnOperations}>
+                    {_(".operations")}
+                  </Table.HeaderCell>
                 )}
               </Table.Row>
-            ))}
-          </Table.Body>
-        </Table>
+            </Table.Header>
+            <Table.Body>
+              {props.judgeClients.map(judgeClient => (
+                <Table.Row key={judgeClient.id}>
+                  <Table.Cell className={style.nowrap}>
+                    <div className={style.status}>
+                      <Label className={style.onlineStatus} circular color={getStatus(judgeClient).color} empty />
+                      {getStatus(judgeClient).text}
+                    </div>
+                  </Table.Cell>
+                  <EmojiRenderer>
+                    <Table.Cell className={style.nowrap}>{judgeClient.name}</Table.Cell>
+                  </EmojiRenderer>
+                  <Table.Cell>{getCpu(judgeClient)}</Table.Cell>
+                  <Table.Cell>{getMemory(judgeClient)}</Table.Cell>
+                  <Table.Cell className={style.nowrap}>{getKernel(judgeClient)}</Table.Cell>
+                  <Table.Cell className={style.nowrap}>{getCapacity(judgeClient)}</Table.Cell>
+                  <Table.Cell>{judgeClient.runningTasks}</Table.Cell>
+                  {props.hasManagePermission && (
+                    <Table.Cell textAlign="center" className={style.columnOperations}>
+                      <Popup
+                        open={shownKey?.id === judgeClient.id}
+                        onOpen={() => onShowKey(judgeClient.id)}
+                        onClose={() => setShownKey(null)}
+                        trigger={<Icon {...actsAsButton} aria-label={_(".key")} name="key" title={_(".key")} />}
+                        content={<code>{shownKey?.key}</code>}
+                        on="click"
+                        position="left center"
+                      />
+                      <Popup
+                        open={resetPopupOpened === judgeClient.id}
+                        onOpen={() => setResetPopupOpened(judgeClient.id)}
+                        onClose={() => setResetPopupOpened(null)}
+                        trigger={
+                          <Icon {...actsAsButton} aria-label={_(".reset_key")} name="refresh" title={_(".reset_key")} />
+                        }
+                        content={
+                          <>
+                            <p className={style.confirmNotes}>{_(".reset_key_notes")}</p>
+                            <Button
+                              negative
+                              content={_(".confirm_reset_key")}
+                              onClick={() => onResetKey(judgeClient.id)}
+                            />
+                          </>
+                        }
+                        on="click"
+                        position="left center"
+                      />
+                      <Popup
+                        open={drainPopupOpened === judgeClient.id}
+                        onOpen={() => setDrainPopupOpened(judgeClient.id)}
+                        onClose={() => setDrainPopupOpened(null)}
+                        trigger={
+                          judgeClient.draining ? (
+                            <Icon name="play circle outline" title={_(".resume")} />
+                          ) : (
+                            <Icon name="pause circle outline" title={_(".drain")} />
+                          )
+                        }
+                        content={
+                          <>
+                            <p className={style.confirmNotes}>
+                              {judgeClient.draining ? _(".resume_notes") : _(".drain_notes")}
+                            </p>
+                            <Button
+                              primary={judgeClient.draining}
+                              loading={drainPending}
+                              content={judgeClient.draining ? _(".confirm_resume") : _(".confirm_drain")}
+                              onClick={() => onSetDraining(judgeClient.id, !judgeClient.draining)}
+                            />
+                          </>
+                        }
+                        on="click"
+                        position="left center"
+                      />
+                      <Popup
+                        open={deletePopupOpened === judgeClient.id}
+                        onOpen={() => setDeletePopupOpened(judgeClient.id)}
+                        onClose={() => setDeletePopupOpened(null)}
+                        trigger={
+                          <Icon {...actsAsButton} aria-label={_(".delete")} name="delete" title={_(".delete")} />
+                        }
+                        content={
+                          <Button negative content={_(".confirm_delete")} onClick={() => onDelete(judgeClient.id)} />
+                        }
+                        on="click"
+                        position="left center"
+                      />
+                    </Table.Cell>
+                  )}
+                </Table.Row>
+              ))}
+            </Table.Body>
+          </Table>
+        </div>
       )}
       {props.hasManagePermission && <JudgeQueuePanel judgeClients={props.judgeClients} />}
     </>

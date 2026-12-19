@@ -5,15 +5,27 @@ import { useNavigationChecked, useLocalizer, Link } from "@/utils/hooks";
 import { appState } from "@/appState";
 import { CodeLanguage, normalizeContestLanguages } from "@/interfaces/CodeLanguage";
 import ContestFrame from "./ContestFrame";
+import { ContestRejudgePanel } from "./ContestRejudgePanel";
 import { callContest, tr, problemLetter, languageChoices } from "./api";
 import style from "./ContestPages.module.less";
 import { ruleChoices, ruleDescription } from "./contest-rules";
 
+/** An instant as a datetime-local input shows it, with its seconds: contest times keep whole seconds. */
 const dateInput = (value: string) => {
   const d = new Date(value);
-  return new Date(+d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  return new Date(+d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
 };
-function ContestEditPage({ detail }: { detail?: any }) {
+/** The next whole minute `offsetMs` from now, for a new contest's default times */
+const nextMinute = (offsetMs: number) =>
+  dateInput(new Date(Math.ceil((Date.now() + offsetMs) / 60000) * 60000).toISOString());
+/**
+ * The time to send for a time input: the stored instant, unchanged, when the input still shows what it was opened with
+ * (so saving another field never moves a contest, not even by the part of a second the input doesn't show); the input's
+ * instant otherwise.
+ */
+const timeToSend = (input: string, stored: string | undefined) =>
+  stored && input === dateInput(stored) ? stored : new Date(input).toISOString();
+export function ContestEditPage({ detail }: { detail?: any }) {
   const navigation = useNavigationChecked();
   const localizeLanguage = useLocalizer("code_language");
   useEffect(() => {
@@ -34,8 +46,8 @@ function ContestEditPage({ detail }: { detail?: any }) {
           description: "",
           rule: "noi",
           ruleOptions: {},
-          startTime: dateInput(new Date(Date.now() + 3600000).toISOString()),
-          endTime: dateInput(new Date(Date.now() + 14400000).toISOString()),
+          startTime: nextMinute(3600000),
+          endTime: nextMinute(14400000),
           adminIds: [],
           languages: normalizeContestLanguages(Object.values(CodeLanguage)),
           isPublic: false,
@@ -77,8 +89,8 @@ function ContestEditPage({ detail }: { detail?: any }) {
         id: detail?.contest.id,
         data: {
           ...data,
-          startTime: new Date(data.startTime).toISOString(),
-          endTime: new Date(data.endTime).toISOString(),
+          startTime: timeToSend(data.startTime, detail?.contest.startTime),
+          endTime: timeToSend(data.endTime, detail?.contest.endTime),
           adminIds: adminIds
             .split(/[,，\s]+/)
             .filter(Boolean)
@@ -164,13 +176,15 @@ function ContestEditPage({ detail }: { detail?: any }) {
           />
           <Form.Input
             type="datetime-local"
-            label={tr("开始时间（本地时区）", "Start time (local timezone)")}
+            step={1}
+            label={tr("开始时间（本地时区，精确到秒）", "Start time (local timezone, to the second)")}
             value={data.startTime}
             onChange={(_, v) => change("startTime", v.value)}
           />
           <Form.Input
             type="datetime-local"
-            label={tr("结束时间（本地时区）", "End time (local timezone)")}
+            step={1}
+            label={tr("结束时间（本地时区，精确到秒）", "End time (local timezone, to the second)")}
             value={data.endTime}
             onChange={(_, v) => change("endTime", v.value)}
           />
@@ -217,15 +231,21 @@ function ContestEditPage({ detail }: { detail?: any }) {
         <Form.Group widths="equal">
           <Form.Input
             type="datetime-local"
+            step={1}
             label={tr("Hack 开始时间（可选）", "Hack start time (optional)")}
             value={data.ruleOptions.hackStartTime ? dateInput(data.ruleOptions.hackStartTime) : ""}
-            onChange={(_, v) => changeOption("hackStartTime", v.value ? new Date(v.value).toISOString() : undefined)}
+            onChange={(_, v) =>
+              changeOption("hackStartTime", v.value ? timeToSend(v.value, data.ruleOptions.hackStartTime) : undefined)
+            }
           />
           <Form.Input
             type="datetime-local"
+            step={1}
             label={tr("Hack 结束时间（可选）", "Hack end time (optional)")}
             value={data.ruleOptions.hackEndTime ? dateInput(data.ruleOptions.hackEndTime) : ""}
-            onChange={(_, v) => changeOption("hackEndTime", v.value ? new Date(v.value).toISOString() : undefined)}
+            onChange={(_, v) =>
+              changeOption("hackEndTime", v.value ? timeToSend(v.value, data.ruleOptions.hackEndTime) : undefined)
+            }
           />
         </Form.Group>
         <p className={style.description}>
@@ -351,17 +371,8 @@ function ContestEditPage({ detail }: { detail?: any }) {
             </Button>
           </Form>
           <Divider />
-          <Button
-            onClick={async () => {
-              try {
-                await callContest("rejudge", { id: detail.contest.id });
-              } catch (e) {
-                setError(e.message);
-              }
-            }}
-          >
-            {tr("重测本场比赛提交", "Rejudge contest submissions")}
-          </Button>
+          <ContestRejudgePanel contestId={detail.contest.id} problems={problems} />
+          <Divider />
           <Button negative onClick={() => setDeleteConfirm(true)}>
             {tr("删除比赛", "Delete contest")}
           </Button>

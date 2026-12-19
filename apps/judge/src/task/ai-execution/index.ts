@@ -86,15 +86,20 @@ async function uploadEvidence(
  * the files they generated to where the server says. The server then checks and publishes them.
  */
 export default async function onAiExecution(task: Task<AiExecutionExtraInfo, AiExecutionProgress>) {
-  const work = safelyJoinPath(config.dataStore, "ai-work", task.taskId);
-  const samples = path.join(work, "samples");
-  const output = path.join(work, "output");
-  const evidence = path.join(work, "evidence");
+  let work: string;
+  let evidence: string;
   try {
     const { request, sampleFiles = [] } = task.extraInfo;
     validate(request);
     if (request.operation === "cleanup") throw new Error("Unsupported AI runner operation");
-    await fs.promises.rm(work, { recursive: true, force: true });
+    // A reconnect can reassign this task while the interrupted handler is still unwinding.
+    // Each invocation cleans up only its own files, even when both have the same task ID.
+    const root = safelyJoinPath(config.dataStore, "ai-work");
+    await fs.promises.mkdir(root, { recursive: true, mode: 0o700 });
+    work = await fs.promises.mkdtemp(safelyJoinPath(root, `${task.taskId}-`));
+    const samples = path.join(work, "samples");
+    const output = path.join(work, "output");
+    evidence = path.join(work, "evidence");
     await fs.promises.mkdir(samples, { recursive: true, mode: 0o700 });
     await fs.promises.mkdir(output, { mode: 0o700 });
 
@@ -102,14 +107,30 @@ export default async function onAiExecution(task: Task<AiExecutionExtraInfo, AiE
     const stored = new Map(sampleFiles.map(file => [file.name, file.uuid]));
     const names = [...new Set((request.sampleFiles || []).flatMap(sample => [sample.inputFile, sample.outputFile]))];
     if (names.some(name => !stored.has(name))) throw new Error("A sample file of the request wasn't sent");
-    await ensureFiles(
-      names.map(name => stored.get(name)),
-      task.fileHashes
-    );
-    for (const name of names) {
+    const hashes = { ...task.fileHashes };
+    if (request.sampleSnapshot) {
+      for (const name of names) {
+        const uuid = stored.get(name);
+        const expected = request.sampleSnapshot.hashes[name];
+        if (!expected || (hashes[uuid] && hashes[uuid] !== expected)) throw new Error("Sample digest mismatch");
+        hashes[uuid] = expected;
+      }
+    }
+    const resolveSampleFiles = async () => {
       rpc.ensureNotCanceled(task.taskId);
-      // eslint-disable-next-line no-await-in-loop -- One at a time
-      await fs.promises.copyFile(getFile(stored.get(name)), path.join(samples, name));
+      await ensureFiles(
+        names.map(name => stored.get(name)),
+        request.sampleSnapshot ? hashes : task.fileHashes
+      );
+      return new Map(names.map(name => [name, getFile(stored.get(name))]));
+    };
+    if (!request.sampleSnapshot) {
+      const sources = await resolveSampleFiles();
+      for (const [name, file] of sources) {
+        rpc.ensureNotCanceled(task.taskId);
+        // eslint-disable-next-line no-await-in-loop -- One at a time
+        await fs.promises.copyFile(file, path.join(samples, name));
+      }
     }
 
     // A replay's kept files, each checked against its size and SHA-256
@@ -155,7 +176,13 @@ export default async function onAiExecution(task: Task<AiExecutionExtraInfo, AiE
       },
       // The task's cancellation stops the program running at that moment (review Part III, H09)
       { isCanceled: () => rpc.isCanceled(task.taskId), onCancel: callback => rpc.onCancel(task.taskId, callback) },
-      { sampleDirectory: samples, outputRoot: output, evidenceDirectory: evidence, attemptId: task.taskId },
+      {
+        sampleDirectory: samples,
+        ...(request.sampleSnapshot ? { resolveSampleFiles, snapshotRoot: config.dataStore } : {}),
+        outputRoot: output,
+        evidenceDirectory: evidence,
+        attemptId: task.taskId
+      },
       task.taskId
     );
     if (!complete) throw new Error("The AI runner finished without a result");
@@ -217,6 +244,6 @@ export default async function onAiExecution(task: Task<AiExecutionExtraInfo, AiE
       ...(failure ? { failure } : {})
     });
   } finally {
-    await fs.promises.rm(work, { recursive: true, force: true });
+    if (work) await fs.promises.rm(work, { recursive: true, force: true });
   }
 }

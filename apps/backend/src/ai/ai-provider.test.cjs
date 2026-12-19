@@ -129,8 +129,8 @@ before(async () => {
         body.method === "initialize"
           ? { protocolVersion: "2025-03-26" }
           : body.method === "tools/list"
-          ? { tools: [{ name: "tavily-search", inputSchema: { properties: { query: {}, max_results: {} } } }] }
-          : { content: [{ type: "text", text: "search-result" }] };
+            ? { tools: [{ name: "tavily-search", inputSchema: { properties: { query: {}, max_results: {} } } }] }
+            : { content: [{ type: "text", text: "search-result" }] };
       res.setHeader("Mcp-Session-Id", "test-session");
       if (body.method === "tools/call") {
         res.setHeader("Content-Type", "text/event-stream");
@@ -316,18 +316,28 @@ test("restarted pipeline skips committed steps and reruns only pending actions",
   assert.equal(edits.length, 4);
 });
 test("cancelled jobs and revoked privileges stop before mutation", async () => {
+  const job = { id: "job", ownerId: 1, status: "cancelled" };
+  let writes = 0;
   const svc = aiServices(
-    { getRepository: () => ({ findOneBy: async () => ({ id: 1 }) }) },
+    { getRepository: () => ({ findOneBy: async ({ id }) => ({ id }) }) },
     {},
-    { findOneBy: async () => ({ status: "cancelled" }) },
+    {
+      findOne: async ({ where, select }) =>
+        where.id === job.id ? Object.fromEntries(Object.keys(select).map(key => [key, job[key]])) : null,
+      update: async () => {
+        writes++;
+        return { affected: 1 };
+      }
+    },
     { userHasPrivilege: async () => false },
     {},
     {},
     {}
   );
-  await assert.rejects(svc.assertJob({ id: "job", ownerId: 1 }), /JOB_CANCELLED/);
-  svc.jobs.findOneBy = async () => ({ status: "running" });
-  await assert.rejects(svc.assertJob({ id: "job", ownerId: 1 }), /PERMISSION_DENIED/);
+  await assert.rejects(svc.progress(job, "metadata", 10), /JOB_CANCELLED/);
+  job.status = "running";
+  await assert.rejects(svc.progress(job, "metadata", 10), /PERMISSION_DENIED/);
+  assert.equal(writes, 0);
 });
 test("completed tutorial checkpoint makes a retry side-effect free", async () => {
   const svc = aiServices(
@@ -388,6 +398,9 @@ test("testdata publishes a uniquely named SPJ before switching and preserves old
         {},
         { userHasPrivilege: async () => true, permissionDecision: async () => true },
         {
+          // The publisher rechecks Modify on the problem before it switches the data (ProblemAccess contract)
+          userHasPermission: async () => true,
+          getProblemFiles: async () => [],
           updateProblemJudgeInfo: async (_problem, value) => {
             judgeInfo = value;
             events.push("switch-config");
@@ -505,6 +518,9 @@ test("testdata requires proof for every generated input and sample before publis
         {},
         { userHasPrivilege: async () => true, permissionDecision: async () => true },
         {
+          // The publisher rechecks Modify on the problem before it switches the data (ProblemAccess contract)
+          userHasPermission: async () => true,
+          getProblemFiles: async () => [],
           updateProblemJudgeInfo: async (_problem, judgeInfo) => {
             switches++;
             activatedJudgeInfo = structuredClone(judgeInfo);
@@ -525,7 +541,11 @@ test("testdata requires proof for every generated input and sample before publis
         assert.equal(payload.validatorCode, "int main(){return 0;}");
         assert.equal(payload.cases.length, 5);
         assert.deepEqual(payload.samples, [{ input: "1\n", output: "1\n" }]);
-        return { directory, files: filenames, validation: validation && { ...validation, quality: qualityReceipt(payload) } };
+        return {
+          directory,
+          files: filenames,
+          validation: validation && { ...validation, quality: qualityReceipt(payload) }
+        };
       };
       svc.cleanupSandbox = async jobId => {
         assert.equal(jobId, id);
@@ -555,21 +575,41 @@ test("testdata requires proof for every generated input and sample before publis
         assert.equal(switches, 1);
         const prefix = activatedJudgeInfo.subtasks[0].testcases[0].inputFile.replace(/1\.in$/, "");
         assert.match(prefix, /^ai-managed-[0-9a-f-]{36}-$/);
-        const originalArtifacts = [...filenames.map(filename => prefix + filename), "make.cpp", "std.cpp", "validator.cpp", "data.yaml"];
+        const originalArtifacts = [
+          ...filenames.map(filename => prefix + filename),
+          "make.cpp",
+          "std.cpp",
+          "validator.cpp",
+          "data.yaml"
+        ];
         const immutableSelfEvalSources = ["make.cpp", "std.cpp", "validator.cpp"].map(filename => prefix + filename);
         // The original ten case files and four review artifacts remain unchanged;
         // the extra three files are immutable copies from that same generation.
         assert.equal(originalArtifacts.length, 14);
-        assert.deepEqual(published.filter(filename => !immutableSelfEvalSources.includes(filename)).sort(), originalArtifacts.sort());
-        assert.deepEqual(published.filter(filename => immutableSelfEvalSources.includes(filename)).sort(), immutableSelfEvalSources.sort());
+        assert.deepEqual(
+          published.filter(filename => !immutableSelfEvalSources.includes(filename)).sort(),
+          originalArtifacts.sort()
+        );
+        assert.deepEqual(
+          published.filter(filename => immutableSelfEvalSources.includes(filename)).sort(),
+          immutableSelfEvalSources.sort()
+        );
         for (const filename of filenames) assert.equal(publishedBytes.get(prefix + filename).toString(), "1\n");
         const recipe = activatedJudgeInfo.selfEval;
         assert.deepEqual(recipe.subtaskIds, [1]);
-        for (const [role, stateKey, filename] of [["generator", "makeCode", "make.cpp"], ["standard", "stdCode", "std.cpp"], ["validator", "validatorCode", "validator.cpp"]]) {
+        for (const [role, stateKey, filename] of [
+          ["generator", "makeCode", "make.cpp"],
+          ["standard", "stdCode", "std.cpp"],
+          ["validator", "validatorCode", "validator.cpp"]
+        ]) {
           assert.equal(recipe[role + "File"], prefix + filename, "Self Eval must bind to the active formal generation");
           assert.equal(recipe[role + "Sha256"], crypto.createHash("sha256").update(job.state[stateKey]).digest("hex"));
           assert.equal(publishedBytes.get(recipe[role + "File"]).toString(), job.state[stateKey]);
-          assert.equal(publishedBytes.get(filename).toString(), job.state[stateKey], "downloadable review source still matches its immutable copy");
+          assert.equal(
+            publishedBytes.get(filename).toString(),
+            job.state[stateKey],
+            "downloadable review source still matches its immutable copy"
+          );
         }
         const { boundariesPassed, boundaryDigest, ...sampleValidation } = job.state.generated.sampleValidation;
         assert.equal(boundariesPassed, 3);
@@ -728,9 +768,18 @@ test("a retry keeps the programs of a failed run; writing them again is the owne
   // Writing every program again, from the same plan, when the owner chooses it after the job stopped for them
   const stopped = {
     ...state,
-    repair: { version: 1, automatic: 3, infrastructure: 0, revisions: [], review: { reason: "REPAIR_LIMIT", roles: [], kind: "compile_error" } }
+    repair: {
+      version: 1,
+      automatic: 3,
+      infrastructure: 0,
+      revisions: [],
+      review: { reason: "REPAIR_LIMIT", roles: [], kind: "compile_error" }
+    }
   };
-  const result = svc.retryState({ status: "failed", state: stopped, error: "SANDBOX_GENERATION_FAILED: checker failed sample" }, "regenerate");
+  const result = svc.retryState(
+    { status: "failed", state: stopped, error: "SANDBOX_GENERATION_FAILED: checker failed sample" },
+    "regenerate"
+  );
   for (const field of ["makeCode", "stdCode", "checkerCode", "validatorCode"]) assert.equal(result[field], undefined);
   assert.deepEqual(result.completed, ["import", "tutorial"]);
   assert.equal(result.discussionId, 7);
@@ -739,7 +788,8 @@ test("a retry keeps the programs of a failed run; writing them again is the owne
   assert.equal(state.makeCode, "bad make");
   // A plan the problem no longer matches: everything written from it goes
   const changed = svc.retryState({ status: "failed", state, error: "PROBLEM_CHANGED_DURING_AI" });
-  for (const field of ["plan", "makeCode", "stdCode", "checkerCode", "validatorCode"]) assert.equal(changed[field], undefined);
+  for (const field of ["plan", "makeCode", "stdCode", "checkerCode", "validatorCode"])
+    assert.equal(changed[field], undefined);
   // Only the checker, when only the checker was invalid
   const partial = svc.retryState({ status: "failed", state, error: "PARTIAL_SCORE_CHECKER_NOT_ALLOWED" });
   assert.equal(partial.checkerCode, undefined);
@@ -866,7 +916,15 @@ test("HTTP save with the real controller and DTO accepts stale 1M settings on th
   svc.onModuleDestroy = () => {};
   svc.key = require("node:crypto").randomBytes(32);
   class FixtureModule {}
-  Module({ controllers: [AiController], providers: [{ provide: AiService, useValue: svc }, { provide: require("./ai-job-view.service.ts").AiJobViewService, useValue: {} }] })(FixtureModule);
+  Module({
+    controllers: [AiController],
+    providers: [
+      { provide: AiService, useValue: svc },
+      { provide: require("./ai-job-view.service.ts").AiJobViewService, useValue: {} },
+      // Required by the controller; these tests don't call the candidate routes
+      { provide: require("./ai-testdata-manifest.service.ts").AiTestdataManifestService, useValue: {} }
+    ]
+  })(FixtureModule);
   const app = await NestFactory.create(FixtureModule, { logger: false });
   app.setGlobalPrefix("api");
   app.useGlobalPipes(new ValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true }));
@@ -1110,35 +1168,69 @@ test("source verification matches full evidence URLs and known problem aliases w
 test("source resolution verifies aliases and performs a targeted search before independent semantic confirmation", async () => {
   const official = "https://codeforces.com/contest/4/problem/B";
   const proposed = "https://codeforces.com/problemset/problem/4/B";
-  const core = "Find an integer study schedule whose total equals the requested time and each day stays within its allowed interval.";
+  const core =
+    "Find an integer study schedule whose total equals the requested time and each day stays within its allowed interval.";
   const bounds = "1 <= days <= 30";
   for (const targeted of [false, true]) {
-    const searches = [], prompts = [], updates = [], stages = [];
-    let permissionChecks = 0, snapshotChecks = 0;
+    const searches = [],
+      prompts = [],
+      updates = [],
+      stages = [];
+    let permissionChecks = 0,
+      snapshotChecks = 0;
     const svc = aiServices(
-      { getRepository: () => ({ update: async (id, value) => updates.push({ id, value }) }) }, {}, {}, {}, {}, {}, {}
+      { getRepository: () => ({ update: async (id, value) => updates.push({ id, value }) }) },
+      {},
+      {},
+      {},
+      {},
+      {},
+      {}
     );
     svc.references = async (_job, _config, query) => {
       searches.push(query);
-      return JSON.stringify([{ url: targeted && !query.includes(proposed) ? "https://example.org/discussion" : official,
-        content: `${core} ${bounds}.` }]);
+      return JSON.stringify([
+        {
+          url: targeted && !query.includes(proposed) ? "https://example.org/discussion" : official,
+          content: `${core} ${bounds}.`
+        }
+      ]);
     };
     svc.model = async (_config, prompt) => {
       prompts.push(prompt);
-      if (prompt.startsWith("Identify candidate original")) return { candidates: [{ url: proposed, title: "Before an Exam" }], queries: [] };
+      if (prompt.startsWith("Identify candidate original"))
+        return { candidates: [{ url: proposed, title: "Before an Exam" }], queries: [] };
       assert.match(prompt, /^Independently verify/);
-      return { sameProblem: true, pageType: "problem", originalTitle: "Before an Exam", contradictions: [],
-        matches: [{ aspect: "core", quote: core }, { aspect: "constraints", quote: bounds }], reason: "Task and full constraints agree." };
+      return {
+        sameProblem: true,
+        pageType: "problem",
+        originalTitle: "Before an Exam",
+        contradictions: [],
+        matches: [
+          { aspect: "core", quote: core },
+          { aspect: "constraints", quote: bounds }
+        ],
+        reason: "Task and full constraints agree."
+      };
     };
-    svc.assertJob = async () => { permissionChecks++; return { id: 1 }; };
+    svc.assertJob = async () => {
+      permissionChecks++;
+      return { id: 1 };
+    };
     svc.checkpoint = async (_job, stage) => stages.push(stage);
-    svc.assertSnapshot = async () => { snapshotChecks++; return { id: 1 }; };
-    const job = { action: "source", progress: 10, state: {} };
-    const problem = {id: 12, originalProblem: ""}, snapshot = {
-      statements: [{ title: "Before an Exam", contentSections: [{ text: "Find a bounded integer study schedule." }] }]
+    svc.assertSnapshot = async () => {
+      snapshotChecks++;
+      return { id: 1 };
     };
-    require("./ai-commit.fixture.cjs").commitFixture(svc, job, problem, snapshot, async (id, value) => updates.push({id, value}));
-    await svc.edit(job, {id: 1}, problem, {search: {apiKey: "fixture-search-secret"}}, snapshot, "source");
+    const job = { action: "source", progress: 10, state: {} };
+    const problem = { id: 12, originalProblem: "" },
+      snapshot = {
+        statements: [{ title: "Before an Exam", contentSections: [{ text: "Find a bounded integer study schedule." }] }]
+      };
+    require("./ai-commit.fixture.cjs").commitFixture(svc, job, problem, snapshot, async (id, value) =>
+      updates.push({ id, value })
+    );
+    await svc.edit(job, { id: 1 }, problem, { search: { apiKey: "fixture-search-secret" } }, snapshot, "source");
     assert.equal(searches.length, 3);
     assert.equal(searches.filter(query => query.includes(proposed)).length, 1);
     assert.equal(prompts.length, 2);
@@ -1147,17 +1239,22 @@ test("source resolution verifies aliases and performs a targeted search before i
     assert(stages.includes("source.verifying"));
     assert.equal(job.state.sourceVerification, "grounded_semantic_match");
     assert.equal(job.state.sourceSearch.status, "verified");
-    assert.deepEqual(updates, [{ id: 12, value: { originalProblem: official, originalProblemTitle: "Before an Exam" } }]);
+    assert.deepEqual(updates, [
+      { id: 12, value: { originalProblem: official, originalProblemTitle: "Before an Exam" } }
+    ]);
   }
 });
 
 test("a proposed original URL remains rejected when targeted search cannot verify the exact page", async () => {
   const searches = [];
-  let writes = 0, verificationCalls = 0;
+  let writes = 0,
+    verificationCalls = 0;
   const svc = aiServices({ getRepository: () => ({ update: async () => writes++ }) }, {}, {}, {}, {}, {}, {});
   svc.references = async (_job, _config, query) => {
     searches.push(query);
-    return JSON.stringify([{ url: "https://example.org/problem/123-extra", content: "An unrelated problem with a different exact URL." }]);
+    return JSON.stringify([
+      { url: "https://example.org/problem/123-extra", content: "An unrelated problem with a different exact URL." }
+    ]);
   };
   svc.model = async (_config, prompt) => {
     if (prompt.startsWith("Independently verify")) verificationCalls++;
@@ -1167,9 +1264,16 @@ test("a proposed original URL remains rejected when targeted search cannot verif
   svc.checkpoint = async () => {};
   svc.assertSnapshot = async () => assert.fail("unverified source must never reach the metadata write boundary");
   const job = { action: "source", progress: 10, state: {} };
-  await svc.edit(job, { id: 1 }, { id: 12, originalProblem: "" }, { search: { apiKey: "fixture" } }, {
-    statements: [{ title: "Fixture", contentSections: [] }]
-  }, "source");
+  await svc.edit(
+    job,
+    { id: 1 },
+    { id: 12, originalProblem: "" },
+    { search: { apiKey: "fixture" } },
+    {
+      statements: [{ title: "Fixture", contentSections: [] }]
+    },
+    "source"
+  );
   assert.equal(job.state.sourceSearch.status, "not_found");
   assert(job.state.warnings.includes("SOURCE_NOT_FOUND"));
   assert(job.state.sourceSearchTrace.rejected.some(item => item.reason === "candidate_not_in_search_evidence"));
@@ -1269,24 +1373,39 @@ test("source validation preserves unknown page fragments and rejects oversized e
 
 test("a matching URL alone cannot confirm a targeted original problem", async () => {
   for (const confirmation of [
-    { sameProblem: false }, { sameProblem: "true" }, null,
+    { sameProblem: false },
+    { sameProblem: "true" },
+    null,
     { sameProblem: true, pageType: "problem", contradictions: [], matches: [] }
   ]) {
-    let searches = 0, verifications = 0, writes = 0;
+    let searches = 0,
+      verifications = 0,
+      writes = 0;
     const official = "https://codeforces.com/contest/4/problem/B";
     const svc = aiServices({ getRepository: () => ({ update: async () => writes++ }) }, {}, {}, {}, {}, {}, {});
-    svc.references = async () => JSON.stringify([{ url: ++searches <= 2 ? "https://example.org/discussion" : official }]);
+    svc.references = async () =>
+      JSON.stringify([{ url: ++searches <= 2 ? "https://example.org/discussion" : official }]);
     svc.model = async (_config, prompt) => {
-      if (prompt.startsWith("Independently verify")) { verifications++; return confirmation; }
+      if (prompt.startsWith("Independently verify")) {
+        verifications++;
+        return confirmation;
+      }
       return { candidates: [{ url: official, title: "Fixture" }], queries: [] };
     };
     svc.assertJob = async () => ({ id: 1 });
     svc.checkpoint = async () => {};
     svc.assertSnapshot = async () => assert.fail("URL-only evidence must not reach publication");
     const job = { action: "source", progress: 10, state: {} };
-    await svc.edit(job, { id: 1 }, { id: 12, originalProblem: "" }, { search: { apiKey: "fixture" } }, {
-      statements: [{ title: "Fixture", contentSections: [{ text: "Find a bounded integer study schedule." }] }]
-    }, "source");
+    await svc.edit(
+      job,
+      { id: 1 },
+      { id: 12, originalProblem: "" },
+      { search: { apiKey: "fixture" } },
+      {
+        statements: [{ title: "Fixture", contentSections: [{ text: "Find a bounded integer study schedule." }] }]
+      },
+      "source"
+    );
     assert.equal(job.state.sourceSearch.status, "not_found");
     assert.equal(job.state.sourceVerification, "insufficient_or_conflicting_evidence");
     assert.equal(verifications, 1);
@@ -1297,17 +1416,32 @@ test("a matching URL alone cannot confirm a targeted original problem", async ()
 
 test("invalid source model output produces a predictable not-found state and no writes", async () => {
   for (const response of [null, undefined, [], {}, { candidates: null }, { candidates: [null, { url: 42 }] }]) {
-    let writes = 0, searches = 0, modelCalls = 0;
+    let writes = 0,
+      searches = 0,
+      modelCalls = 0;
     const svc = aiServices({ getRepository: () => ({ update: async () => writes++ }) }, {}, {}, {}, {}, {}, {});
-    svc.references = async () => { searches++; return "[]"; };
-    svc.model = async () => { modelCalls++; return response; };
+    svc.references = async () => {
+      searches++;
+      return "[]";
+    };
+    svc.model = async () => {
+      modelCalls++;
+      return response;
+    };
     svc.assertJob = async () => ({ id: 1 });
     svc.checkpoint = async () => {};
     svc.assertSnapshot = async () => assert.fail("invalid model output must not reach publication");
     const job = { action: "source", progress: 10, state: {} };
-    await svc.edit(job, { id: 1 }, { id: 12, originalProblem: "" }, { search: { apiKey: "fixture" } }, {
-      statements: [{ title: "Fixture", contentSections: [] }]
-    }, "source");
+    await svc.edit(
+      job,
+      { id: 1 },
+      { id: 12, originalProblem: "" },
+      { search: { apiKey: "fixture" } },
+      {
+        statements: [{ title: "Fixture", contentSections: [] }]
+      },
+      "source"
+    );
     assert.equal(job.state.sourceSearch.status, "not_found");
     assert.equal(job.state.sourceVerification, "no_search_results");
     assert(job.state.warnings.includes("SOURCE_NOT_FOUND"));

@@ -27,7 +27,7 @@ The requirements above are what LLMOJ is meant to run on. This table records wha
 | A website-only installation (`--role web`) | Not recorded on its own | | |
 | Restoring a backup onto a server | Not recorded. [`verify-backup.sh`](Operations-Configuration.md#verifying-a-backup), which restores a backup into temporary servers to check it, ran on the arm64 machine above. | | |
 
-Continuous integration builds and tests every change on GitHub's runners: the test suites on Ubuntu amd64 (`ubuntu-latest`), the native sandbox on amd64 and on arm64 (`ubuntu-24.04-arm`), and each architecture's sandbox image on an Ubuntu 24.04 runner of that architecture. CI doesn't run the installer, upgrades or restores.
+Continuous integration builds and tests changes on GitHub's runners: **Code** runs the six portable and service-backed test groups on Ubuntu amd64 (`ubuntu-latest`), **Native** builds and runs the seven-suite sandbox, built-in checker and launcher plan (`node deploy/test/run-tests.mjs --ci native`) on both amd64 (`ubuntu-latest`) and arm64 (`ubuntu-24.04-arm`) on every change except recognized documentation-only diffs (and always on manual dispatch), uploading the per-group JSON reports as `test-evidence-code`, `test-evidence-native-amd64` and `test-evidence-native-arm64`, and **RootFS** builds each architecture's sandbox image on an Ubuntu 24.04 runner of that architecture when its inputs change. CI doesn't run the installer, upgrades or restores.
 
 ## Installing
 
@@ -38,7 +38,7 @@ sudo bash /tmp/llmoj-install.sh --repository houyhlouis/LLMOJ
 
 If curl is missing, install it first with `sudo apt-get update && sudo apt-get install -y curl ca-certificates`. For messages in Chinese, use `install.zh-CN.sh` instead.
 
-The script downloads the chosen commit of the repository and records which repository and commit were installed. It doesn't sign in to GitHub. For a private repository, download the source yourself and run `sudo bash deploy/install.sh` in it.
+The script downloads the chosen commit of the repository and writes `config/install-complete.json` once when installation finishes (`rootfsId` is recorded on `--role all` and `null` on `--role web`; standalone remote judges don't run the installer and have no `config/install-complete.json`). Upgrades and rollbacks never rewrite that file; to read the server's currently active verified commit on either an `all` or a `web` site, run `sudo /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/active-revision.mjs --prefix /opt/LLMOJ --json`, as described in [Remote judges](Remote-Judge.md). It doesn't sign in to GitHub. For a private repository, download the source yourself and run `sudo bash deploy/install.sh` in it.
 
 The installer asks for:
 
@@ -55,7 +55,7 @@ The installer asks for:
 | `--repository OWNER/REPO` | The public repository to install from (required by the download script) |
 | `--ref BRANCH_OR_TAG_OR_COMMIT` | What to install; `main` by default (download script only) |
 | `--prefix PATH` | Installation directory, `/opt/LLMOJ` by default: an absolute path without spaces or special characters. One installation per server. |
-| `--role all\|web` | `all` (default) for the full site, `web` for a site without judging or local AI workers |
+| `--role all\|web` | `all` (default) for the full site, `web` for a site without judging or local AI workers. Remote judges connected to either role must check out the verified commit reported by `deploy/active-revision.mjs` on the web server (see [Remote judges](Remote-Judge.md)). |
 | `--port NUMBER` | HTTP port, `80` by default. 2002, 2020, 13306, 16379, 19000 and 19001 are used internally. |
 | `--listen ADDRESS` | `0.0.0.0` (default, every address) or `127.0.0.1` (only this server, for use behind a [proxy](HTTPS.md)) |
 | `--public-url ORIGIN` | The address people use, such as `https://oj.example.com`, without a path. Guessed from the server's IP address and port by default. It doesn't set up HTTPS by itself. |
@@ -107,6 +107,14 @@ sudo systemctl stop libreoj.target
 sudo systemctl disable libreoj.target
 sudo journalctl -u libreoj-backend -u libreoj-judge -u libreoj-nginx -n 100 --no-pager
 ```
+
+To verify the local judge and sandbox on a full (`--role all`) installation without creating accounts or writing to live problems or object storage, run the 68-case native verdict corpus (`--json` writes machine-readable JSON; website-only `--role web` servers have no local judge or sandbox image, so run this on the remote judge hosts instead):
+
+```bash
+sudo bash /opt/LLMOJ/deploy/qualify.sh --prefix /opt/LLMOJ
+```
+
+`qualify.sh` runs `apps/judge/qualify.mjs` in an isolated delegated systemd unit (`libreoj-judge-qualification`, 15-minute ceiling) against 64 portable expectations (all six custom checker protocols `testlib`, `domjudge`, `hustoj`, `qduoj`, `lemon` and `legacy`, all five built-in checkers `integers`, `floats`, `tokens`, `lines` and `binary`, `Sum`/`GroupMin`/`GroupMul` and unrounded partial-credit dependencies, every supported language, interactive, `run-twice` and C++ `grader` communication, submit-answer tasks, and resource/compile/runtime/file errors) plus 4 x86 32-bit (`-m32`) cases (32-bit builds on `amd64`, and architecture handling on `arm64`). It requires a verified active revision, reports `rootfsId` (the sandbox image recipe ID) separately from `rootfsSha256` (the verified SHA-256 of `runtime/sandbox-archives/rootfs-<rootfsId>.tar.gz`, or `null` if that archive is absent), and exits with `0` when all 68 expectations match, `1` on a mismatch or unverified runtime, or `2` on invalid flags.
 
 To change settings later, see the [configuration overview](Configuration.md); services, ports, mail and storage are in [Operations](Operations-Configuration.md). To install a newer version, use the [upgrader](Upgrade.md), not the installer.
 

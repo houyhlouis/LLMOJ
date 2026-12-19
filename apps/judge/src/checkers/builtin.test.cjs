@@ -35,7 +35,14 @@ function load(file) {
 }
 
 const builtin = load(path.join(SOURCE, "checkers/builtin.ts"));
-const programBuilt = fs.existsSync(builtin.BUILTIN_CHECKER_PROGRAM);
+function testWithChecker(name, check) {
+  const built = fs.existsSync(builtin.BUILTIN_CHECKER_PROGRAM);
+  const skip = !built && process.env.LLMOJ_REQUIRE_NATIVE !== "1" && "built-in checker executable is absent (pnpm build:native)";
+  test(`required native: ${name}`, { skip }, async () => {
+    assert.ok(built, `Missing required checker executable: ${builtin.BUILTIN_CHECKER_PROGRAM}`);
+    await check();
+  });
+}
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llmoj-builtin-checker-"));
 process.on("exit", () => fs.rmSync(directory, { recursive: true, force: true }));
 const write = (name, content) => {
@@ -127,8 +134,9 @@ test("a checker that can't be started rejects, and nothing is signalled", async 
   assert.deepEqual(signalled, []);
 });
 
-test("without descriptors to spare, a check rejects, and nothing is signalled or left open", () => {
+test("optional (prlimit): a check without descriptors rejects and cleans up", t => {
   // A judge that ran out of descriptors (EMFILE) when starting a checker: run it with a small descriptor limit
+  const report = path.join(directory, "prlimit.json");
   const script = `
     const childProcess = require("child_process");
     const signalled = [];
@@ -146,7 +154,7 @@ test("without descriptors to spare, a check rejects, and nothing is signalled or
     fs.closeSync(filler.pop());
     const done = outcome => {
       for (const fd of filler) fs.closeSync(fd);
-      console.log(JSON.stringify({ ...outcome, signalled, leaked: fs.readdirSync("/proc/self/fd").length - descriptors }));
+      fs.writeFileSync(${JSON.stringify(report)}, JSON.stringify({ ...outcome, signalled, leaked: fs.readdirSync("/proc/self/fd").length - descriptors }));
     };
     builtin.runCheckerProcess("/bin/true", [], [file, file], { time: 1000, message: 100 }).then(
       () => done({ started: true }),
@@ -155,7 +163,7 @@ test("without descriptors to spare, a check rejects, and nothing is signalled or
     }
   `;
   const prlimit = ["/usr/bin/prlimit", "/bin/prlimit"].find(candidate => fs.existsSync(candidate));
-  if (!prlimit) return;
+  if (!prlimit) return t.skip("requires prlimit to lower the descriptor limit");
   const result = childProcess.spawnSync(
     prlimit,
     [
@@ -167,10 +175,12 @@ test("without descriptors to spare, a check rejects, and nothing is signalled or
     const loaded = new Map();
     ${script}`
     ],
-    { cwd: __dirname, encoding: "utf8" }
+    { cwd: __dirname, stdio: ["ignore", "ignore", "inherit"] }
   );
-  const outcome = JSON.parse(result.stdout.trim().split("\n").pop());
-  assert.equal(outcome.code, "EMFILE", result.stderr);
+  assert.ifError(result.error);
+  assert.equal(result.status, 0);
+  const outcome = JSON.parse(fs.readFileSync(report, "utf8"));
+  assert.equal(outcome.code, "EMFILE");
   assert.deepEqual(outcome.signalled, []);
   assert(outcome.leaked <= 0, `leaked ${outcome.leaked} descriptors`);
 });
@@ -185,7 +195,7 @@ test("checker arguments", () => {
   assert.throws(() => builtin.builtinCheckerArguments({ type: "custom" }));
 });
 
-test("the checker program judges as testlib reports", { skip: !programBuilt && "native code not built" }, async () => {
+testWithChecker("the checker program judges as testlib reports", async () => {
   const answer = write("answer", "1 2 3\n");
   const check = (output, checker) => builtin.runBuiltinChecker(write("output", output), answer, checker);
   assert.deepEqual(await check("1 2 3", { type: "integers" }), {
@@ -207,9 +217,8 @@ test("the checker program judges as testlib reports", { skip: !programBuilt && "
   assert.match(linked.checkerMessage, /expected 3 elements but found 0/);
 });
 
-test(
+testWithChecker(
   "checks leave no descriptors or processes behind",
-  { skip: !programBuilt && "native code not built" },
   async () => {
     const output = write("output", "1 2 3\n");
     const answer = write("answer", "1 2 3\n");

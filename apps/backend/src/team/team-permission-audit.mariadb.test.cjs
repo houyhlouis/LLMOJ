@@ -16,6 +16,7 @@ const { ContestEntity } = require("../contest/contest.entity.ts"), { ContestServ
 const { SubmissionEntity } = require("../submission/submission.entity.ts"), { SubmissionService } = require("../submission/submission.service.ts"), { SubmissionAccessService, SubmissionPermissionType } = require("../submission/submission-access.service.ts");
 const { GroupEntity } = require("../group/group.entity.ts"), { GroupService } = require("../group/group.service.ts");
 const { UserPermissionRuleEntity } = require("../access/user-permission-rule.entity.ts");
+const { UserEntity } = require("../user/user.entity.ts");
 const { UserPrivilegeEntity } = require("../user/user-privilege.entity.ts");
 test("team direct links, list counts, archival, disqualified work and removal respect the same ACL (real MariaDB)", {
   skip: !process.env.LLMOJ_TEAM_AUDIT_DB_CONFIG && "needs LLMOJ_TEAM_AUDIT_DB_CONFIG", timeout: 60000
@@ -23,6 +24,7 @@ test("team direct links, list counts, archival, disqualified work and removal re
   const cfg = require("js-yaml").load(fs.readFileSync(process.env.LLMOJ_TEAM_AUDIT_DB_CONFIG, "utf8")).services.database;
   const prefix = "qa_team_audit_" + crypto.randomBytes(8).toString("hex") + "_", n = { type: Number }, str = { type: String }, flag = { type: Boolean }, json = { type: "json" };
   const defs = [
+    [UserEntity, "user", { id: { ...n, primary: true }, isAdmin: flag }],
     [UserPermissionRuleEntity, "permission_rule", { userId: { ...n, primary: true }, permission: { ...str, primary: true }, allowed: flag }],
     [UserPrivilegeEntity, "privilege", { userId: { ...n, primary: true }, privilegeType: { ...str, primary: true } }],
     [TeamEntity, "team", { id: { ...n, primary: true }, ownerId: n, archived: flag, permissionGroupId: n }],
@@ -201,6 +203,7 @@ test("team direct links, list counts, archival, disqualified work and removal re
       await db.getRepository(TeamMemberEntity).save({ id: member.id, teamId: 10, userId: member.id, status: "member", permissions: [], groupId: null });
     });
     await t.test("problem HTTP save callbacks recheck team access inside the actual statement and judge transactions", async () => {
+      await db.getRepository(UserEntity).save(editor);
       await db.getRepository(ProblemEntity).save({ id: 3, ownerId: 2, isPublic: false, displayId: null, difficulty: 1, locales: ["zh_CN"], type: "Traditional" });
       await db.getRepository(TeamResourceEntity).save(resource(5, "problem", 3));
       await db.getRepository(ProblemJudgeInfoEntity).save({ problemId: 3, judgeInfo: { timeLimit: 1 }, submittable: true });
@@ -223,16 +226,19 @@ test("team direct links, list counts, archival, disqualified work and removal re
         async () => db.getRepository(TeamMemberEntity).delete({ teamId: 10, userId: 4 }),
         async () => db.getRepository(TeamResourceEntity).update({ kind: "problem", resourceId: 3 }, { archived: true })
       ]) {
-        for (const method of ["updateProblemStatement", "updateProblemJudgeInfo"]) {
+        for (const [method, endpoint] of [["updateProblemStatement", "updateStatement"], ["saveProblemJudgeInfo", "updateProblemJudgeInfo"]]) {
           await restore(); const original = problems[method];
-          problems[method] = async (...args) => { await revoke(); return original.apply(problems, args); };
+          let revoked = false;
+          problems[method] = async (...args) => { await revoke(); revoked = true; return original.apply(problems, args); };
           try {
             const request = method === "updateProblemStatement"
               ? { problemId: 3, problemTagIds: [], samples: [], localizedContents: [{ locale: "zh_CN", title: "changed", contentSections: [] }] }
               : { problemId: 3, judgeInfo: { timeLimit: 999 }, submittable: false };
-            const endpoint = method === "updateProblemStatement" ? "updateStatement" : method;
             await assert.rejects(controller[endpoint](editor, request), error => error.getStatus?.() === 403);
-            assert.deepEqual((await db.getRepository(ProblemJudgeInfoEntity).findOneBy({ problemId: 3 })).judgeInfo, { timeLimit: 1 });
+            assert(revoked, "access changed between HTTP precheck and transaction authorization");
+            const stored = await db.getRepository(ProblemJudgeInfoEntity).findOneBy({ problemId: 3 });
+            assert.deepEqual(stored.judgeInfo, { timeLimit: 1 });
+            assert.equal(stored.submittable, true);
           } finally { problems[method] = original; }
         }
         await restore(); const stale = await problems.findProblemById(3);
@@ -248,6 +254,9 @@ test("team direct links, list counts, archival, disqualified work and removal re
         assert.equal((await problems.findProblemById(3)).type, "Traditional");
       }
       await restore();
+      const saved = await controller.updateProblemJudgeInfo(editor, { problemId: 3, judgeInfo: { timeLimit: 2 }, submittable: true });
+      assert.equal(typeof saved.judgeInfoRevision, "string");
+      assert.deepEqual((await db.getRepository(ProblemJudgeInfoEntity).findOneBy({ problemId: 3 })).judgeInfo, { timeLimit: 2 });
     });
     await t.test("global team managers and explicit team bans apply equally to direct reads and SQL counts", async () => {
       const outsider = { id: 20, isAdmin: false };

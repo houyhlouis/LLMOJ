@@ -3,6 +3,13 @@ import { ApiOperation, ApiBearerAuth, ApiTags } from "@nestjs/swagger";
 
 import { SubmissionStatus } from "@libreoj/judge-protocol";
 
+import { ProblemArchivePlanService } from "./problem-archive-plan.service";
+import {
+  ApplyTestDataZipDto,
+  InspectTestDataZipDto,
+  TestDataZipPlanDto,
+  ValidateJudgeDataDto
+} from "./dto/judge-data-plan.dto";
 import { ProblemArchiveService } from "./problem-archive.service";
 import { ImportTestDataZipRequestDto, ImportTestDataZipResponseDto } from "./dto/import-test-data-zip.dto";
 
@@ -124,7 +131,8 @@ export class ProblemController {
     private readonly auditService: AuditService,
     private readonly discussionService: DiscussionService,
     private readonly problemDataVersions: ProblemDataVersionService,
-    private readonly testDataRetention: TestDataRetentionService
+    private readonly testDataRetention: TestDataRetentionService,
+    private readonly archivePlans: ProblemArchivePlanService
   ) {}
 
   @Post("queryProblemSet")
@@ -475,18 +483,22 @@ export class ProblemController {
       promises.push(this.problemService.getProblemSamples(problem).then(samples => (result.samples = samples)));
     }
 
+    if (
+      request.testData &&
+      !(await this.userPrivilegeService.permissionDecision(currentUser, UserPrivilegeType.ReadProblemData, true))
+    )
+      return { error: GetProblemResponseError.PERMISSION_DENIED };
     if (request.judgeInfo) {
-      promises.push(
-        (request.judgeInfoToBePreprocessed
-          ? this.problemService.getProblemPreprocessedJudgeInfo(problem)
-          : this.problemService.getProblemJudgeInfo(problem)
-        ).then(tuple => ([result.judgeInfo, result.submittable] = tuple))
+      const settings = await this.problemService.getProblemJudgeSettings(
+        problem.id,
+        request.judgeInfoToBePreprocessed,
+        request.testData
       );
-    }
-
-    if (request.testData) {
-      if (!(await this.userPrivilegeService.permissionDecision(currentUser, UserPrivilegeType.ReadProblemData, true)))
-        return { error: GetProblemResponseError.PERMISSION_DENIED };
+      if (!settings) return { error: GetProblemResponseError.NO_SUCH_PROBLEM };
+      const { type, ...fields } = settings;
+      result.meta.type = type;
+      Object.assign(result, fields);
+    } else if (request.testData) {
       promises.push(
         this.problemFiles
           .listProblemFiles(problem, ProblemFileType.TestData, true)
@@ -756,6 +768,30 @@ export class ProblemController {
     return await this.problemArchiveService.importTestDataZip(user, request);
   }
 
+  @Post("validateJudgeData")
+  @ApiBearerAuth()
+  async validateJudgeData(@CurrentUser() user: UserEntity, @Body() request: ValidateJudgeDataDto) {
+    return await this.archivePlans.validate(user, request);
+  }
+
+  @Post("inspectTestDataZip")
+  @ApiBearerAuth()
+  async inspectTestDataZip(@CurrentUser() user: UserEntity, @Body() request: InspectTestDataZipDto) {
+    return await this.archivePlans.inspect(user, request);
+  }
+
+  @Post("applyTestDataZip")
+  @ApiBearerAuth()
+  async applyTestDataZip(@CurrentUser() user: UserEntity, @Body() request: ApplyTestDataZipDto) {
+    return await this.archivePlans.apply(user, request);
+  }
+
+  @Post("discardTestDataZip")
+  @ApiBearerAuth()
+  async discardTestDataZip(@CurrentUser() user: UserEntity, @Body() request: TestDataZipPlanDto) {
+    return await this.archivePlans.discard(user, request);
+  }
+
   @Post("addProblemFile")
   @ApiBearerAuth()
   @ApiOperation({
@@ -1015,36 +1051,45 @@ export class ProblemController {
 
     const old = await this.problemService.getProblemJudgeInfo(problem);
 
-    const judgeInfoError = await this.problemService.updateProblemJudgeInfo(
+    const result = await this.problemService.saveProblemJudgeInfo(
       problem,
       request.judgeInfo,
       request.submittable,
-      hasPrivilege,
       async (manager, currentProblem) => {
+        const actor =
+          currentUser &&
+          (await manager.findOne(UserEntity, {
+            where: { id: currentUser.id },
+            lock: { mode: "pessimistic_read" }
+          }));
+        if (!actor) throw new ForbiddenException();
+        const manage = await this.userPrivilegeService.userHasPrivilege(
+          actor,
+          UserPrivilegeType.ManageProblem,
+          manager
+        );
         if (
           !(await this.problemAccess.userHasPermission(
-            currentUser,
+            actor,
             currentProblem,
             ProblemPermissionType.Modify,
-            undefined,
+            manage,
             manager
           ))
         )
           throw new ForbiddenException();
-      }
+        return manage;
+      },
+      request.expectedRevision
     );
-    if (judgeInfoError)
-      return {
-        error: UpdateProblemJudgeInfoResponseError.INVALID_JUDGE_INFO,
-        judgeInfoError
-      };
+    if (result.error) return result;
 
     await this.auditService.log("problem.update_judge_info", AuditLogObjectType.Problem, problem.id, {
       old,
       new: [request.judgeInfo, request.submittable]
     });
 
-    return {};
+    return result;
   }
 
   @Post("getAllProblemTags")

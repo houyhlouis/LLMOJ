@@ -3,7 +3,9 @@ import {
   JUDGE_PROTOCOL_VERSION,
   AI_QUALITY_POLICY_VERSION,
   AI_RECEIPT_VERSION,
+  AiProgressWindow,
   JudgeClientCapabilities,
+  JudgeTaskType,
   JudgeUploadRequest,
   JudgeUploadTarget
 } from "@libreoj/judge-protocol";
@@ -174,6 +176,18 @@ export class RPC {
     }
   }
 
+  /** Judge-only qualification. Give the sandbox and answer extractor a live task without connecting to a site. */
+  async runOfflineSubmission(task: Task<unknown, unknown>) {
+    if (this.socket || task.type !== "Submission" || !task.taskId || this.pendingTaskCancelCallback.has(task.taskId))
+      throw new Error("Expected a new submission on an offline judge");
+    this.pendingTaskCancelCallback.set(task.taskId, new Set());
+    try {
+      await taskHandler(task);
+    } finally {
+      this.pendingTaskCancelCallback.delete(task.taskId);
+    }
+  }
+
   async requestFiles(fileUuids: string[]) {
     winston.info(`Requesting for ${fileUuids.length} files from server`);
 
@@ -229,33 +243,39 @@ export class RPC {
         ])
       );
 
-      // Resolved when the server has processed the last progress sent (if it acknowledges progress)
-      let lastProgressProcessed: Promise<void> = Promise.resolve();
-
-      // Debounce the onProgress function so we won't send progress too fast to the server, but send it at least
-      // every second while it keeps changing
+      const sendProgress = (progress: unknown): Promise<boolean> => {
+        winston.verbose(`[Thread ${threadId}] Reporting progress for task ${taskInfo}`);
+        const message = { taskMeta: { taskId: task.taskId, type: task.type }, progress };
+        if (!this.serverCapabilities.progressAck) {
+          this.socket.emit("progress", message);
+          return Promise.resolve(true);
+        }
+        return new Promise<boolean>(resolve => {
+          this.socket.emit("progress", message, (accepted: boolean) => resolve(accepted !== false));
+        });
+      };
+      let lastProgressProcessed = Promise.resolve(true);
       const reportProgress = lodashDebounce(
         (progress: unknown) => {
-          winston.verbose(`[Thread ${threadId}] Reporting progress for task ${taskInfo}`);
-          const message = {
-            taskMeta: {
-              taskId: task.taskId,
-              type: task.type
-            },
-            progress
-          };
-          if (this.serverCapabilities.progressAck)
-            lastProgressProcessed = new Promise<void>(resolve => {
-              this.socket.emit("progress", message, () => resolve());
-            });
-          else this.socket.emit("progress", message);
+          lastProgressProcessed = sendProgress(progress);
         },
         100,
         { maxWait: 1000 }
       );
+      const counters =
+        task.type === JudgeTaskType.AiExecution
+          ? new AiProgressWindow(value => sendProgress({ finished: false, ...value }))
+          : null;
+      if (counters) this.onCancel(task.taskId, () => counters.cancel());
       task.reportProgressRaw = (progress: unknown) => {
         if (canceled) throw new CanceledError();
-        reportProgress(progress);
+        if (!counters) reportProgress(progress);
+        else if ((progress as { finished?: boolean })?.finished === true) {
+          // Do not wait for an interim ACK to enqueue the result. Only the
+          // result's own ACK releases the consumer thread.
+          counters.finishSending();
+          lastProgressProcessed = sendProgress(progress);
+        } else counters.push(progress);
       };
 
       try {
@@ -269,6 +289,7 @@ export class RPC {
       // The last progress is the task's result. Send it now rather than after the debounce delay, and make sure
       // the server has stored it before acknowledging the task: an acknowledged task is never judged again.
       // If the server doesn't confirm in time, we restart and the server puts the unacknowledged task back.
+      counters?.cancel();
       reportProgress.flush();
       await this.withTimeout(lastProgressProcessed, Math.max(config.rpcTimeout, FINAL_PROGRESS_ACK_TIMEOUT));
 

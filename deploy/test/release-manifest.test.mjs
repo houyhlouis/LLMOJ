@@ -6,7 +6,10 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { installSource, writeManifest } from '../release-manifest.mjs';
+import { installSource, treeDigest, writeManifest } from '../release-manifest.mjs';
+
+import { activeRevision } from '../active-revision.mjs';
+import { releaseManifestBinding } from '../../apps/backend/src/health/release-provenance.ts';
 
 const repository = fileURLToPath(new URL('../..', import.meta.url));
 const present = fs.existsSync(path.join(repository, '.git'));
@@ -97,4 +100,58 @@ test('the GitHub installer binds its resolved commit and archive to the extracte
   assert.throws(() => { put(target, 'input.js', 'changed'); installSource(source, target); }, /differs from build input/);
   put(source, 'input.js', 'changed');
   assert.throws(() => installSource(source, target), /changed after extraction/);
+});
+
+
+test('the active web revision follows A, B and rollback; local edits and stale running builds stay unknown', async t => {
+  const root = temporary(t);
+  build(root, 'program A');
+  put(root, 'config/backend.yaml', 'server: { hostname: "127.0.0.1", port: 2002 }');
+  put(root, 'config/install-complete.json', JSON.stringify({ sourceCommit: '0'.repeat(40) }));
+  fs.symlinkSync(path.join(repository, 'apps/backend/node_modules'), path.join(root, 'apps/backend/node_modules'), 'dir');
+  let live;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, 'http://127.0.0.1:2002/api/health/identity');
+    assert.equal(options.redirect, 'error');
+    return Response.json(live);
+  });
+  function release(id, role) {
+    put(root, 'source.ts', 'source ' + id);
+    build(root, 'program ' + id);
+    const page = 'version ' + id;
+    put(root, 'public/index.html', page);
+    put(root, 'public/offline-manifest.json', JSON.stringify({ files: [{ path: 'index.html', size: page.length, sha256: sha(page) }] }));
+    const manifest = writeManifest(root, role, { kind: 'checkout', commit: id.repeat(40), treeSha256: treeDigest(root) });
+    live = { backend: { sha256: manifest.artifacts.backend, releaseBindingSha256: releaseManifestBinding(manifest) },
+      frontend: { sha256: manifest.artifacts.frontend } };
+    return manifest;
+  }
+  assert.equal((await activeRevision(root)).reason, 'no_manifest');
+  const a = release('a', 'web');
+  const liveA = live;
+  assert.deepEqual(await activeRevision(root), { status: 'verified', reason: null, commit: a.source.commit,
+    treeSha256: a.source.treeSha256, backendSha256: a.artifacts.backend, judgeProgramSha256: null });
+  const b = release('b', 'web');
+  assert.equal((await activeRevision(root)).commit, b.source.commit);
+  const liveB = live;
+  release('a', 'web');
+  fs.writeFileSync(path.join(root, manifestPath), JSON.stringify(a));
+  live = liveA;
+  assert.equal((await activeRevision(root)).commit, a.source.commit);
+  assert.equal((await activeRevision(root, () => liveB)).reason, 'running_release_mismatch');
+  assert.equal((await activeRevision(root, () => ({ ...live, backend: { sha256: live.backend.sha256 } }))).reason,
+    'unverifiable_running_backend');
+  put(root, 'public/index.html', 'version x');
+  assert.equal((await activeRevision(root)).reason, 'manifest_mismatch');
+  put(root, 'public/index.html', 'version a');
+  put(root, 'source.ts', 'local change');
+  assert.equal((await activeRevision(root)).reason, 'locally_modified');
+  put(root, 'source.ts', 'source a');
+  build(root, 'locally changed binary');
+  assert.equal((await activeRevision(root)).reason, 'manifest_mismatch');
+  put(root, 'apps/judge/index.mjs', 'judge a');
+  const all = release('c', 'all');
+  assert.equal((await activeRevision(root)).judgeProgramSha256, all.artifacts.judgeProgram);
+  fs.writeFileSync(path.join(root, manifestPath), '{}');
+  assert.equal((await activeRevision(root)).reason, 'invalid_manifest');
 });

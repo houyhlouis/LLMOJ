@@ -22,6 +22,7 @@ import style from "./AppLayout.module.less";
 
 import GlobalProgressBar from "@/components/GlobalProgressBar";
 import ReauthenticationHost from "@/components/ReauthenticationDialog";
+import SignOutNotice from "@/components/SignOutNotice";
 import SiteFooterBranding from "@/components/SiteFooterBranding";
 
 import { Locale } from "@/interfaces/Locale";
@@ -42,6 +43,7 @@ import { detailPreviewCloseMessage, detailPreviewFocusMessage, embeddedDetailMod
 import { actsAsButton, installKeyboardMenus, keyboardMenu } from "@/utils/keyboard";
 import { announce, initAnnouncer } from "@/utils/announce";
 import { signOutDrafts } from "@/utils/contestDrafts";
+import { keepSignOutNotice } from "@/utils/signOutNotice";
 
 export type NavButtonName =
   | "home"
@@ -172,13 +174,18 @@ let AppLayout: React.FC<React.PropsWithChildren> = props => {
   });
 
   async function onLogoutClick() {
-    const { requestError, response } = await api.auth.logout();
-    if (requestError) {
+    const { requestError, requestErrorCode, response } = await api.auth.logout();
+    // The server ended the cookie but could neither confirm the logout nor record a retry: this device signs out anyway
+    const unconfirmed = requestErrorCode === "SESSION_REVOCATION_UNAVAILABLE";
+    if (requestError && !unconfirmed) {
       toast.error(requestError(_));
     } else {
       // What this browser kept for the account goes with the session (shared computers). The pages' draft writers
       // stop first, here and in other tabs, so that a save still waiting can't bring a deleted draft back.
       signOutDrafts();
+      // The session ended in this browser; whether it also did on the server may not be known yet
+      if (unconfirmed) keepSignOutNotice("unconfirmed");
+      else if (response?.outcome === "pending") keepSignOutNotice();
       appState.token = null;
       appState.logout = true;
       location.reload();
@@ -394,7 +401,7 @@ let AppLayout: React.FC<React.PropsWithChildren> = props => {
   );
 
   const userDropdown = (icon = true) => (
-    <Menu.Menu position="right">
+    <Menu.Menu position="right" className={style.accountItems}>
       <Dropdown
         simple
         item
@@ -420,7 +427,7 @@ let AppLayout: React.FC<React.PropsWithChildren> = props => {
   );
 
   const topBarItemsForNarrowScreen = (
-    <Menu.Menu position="right">
+    <Menu.Menu position="right" className={style.accountItems}>
       {appState.currentUser && userDropdown(false)}
       <Ref innerRef={refMenuButton}>
         <Menu.Item
@@ -435,6 +442,13 @@ let AppLayout: React.FC<React.PropsWithChildren> = props => {
   );
 
   const wide = useScreenWidthWithin(1280, Infinity);
+
+  // Widening past the drawer's breakpoint (an external display, a tablet turned) removes the drawer, and with it the
+  // scroll lock it puts on the page
+  useEffect(() => {
+    if (wide && sidebarOpen) setSidebarOpen(false);
+  }, [wide, sidebarOpen]);
+  useEffect(() => () => document.documentElement.classList.remove(style.sidebarOpen), []);
 
   const sidebarOpenStatusClassName = sidebarOpen ? " " + style.sidebarOpen : "";
 
@@ -463,6 +477,7 @@ let AppLayout: React.FC<React.PropsWithChildren> = props => {
       )}
       <Ref innerRef={refMain}>
         <Container as="main" id={style.mainUiContainer} tabIndex={-1} aria-busy={!!loadingRoute}>
+          <SignOutNotice />
           {appState.sessionEnded && !appState.token && (
             <Message warning role="status" onDismiss={() => (appState.sessionEnded = false)}>
               {_(".session_ended.message")}{" "}

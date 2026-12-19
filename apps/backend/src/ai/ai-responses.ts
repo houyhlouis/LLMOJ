@@ -33,6 +33,7 @@ export async function recoverableResponse(
       purpose?: string;
       stageId?: string;
       accountBinding?: string;
+      model?: string;
       requestAttempt: number;
     }
   ) => Promise<ProviderResponse>,
@@ -43,9 +44,11 @@ export async function recoverableResponse(
   const dispatch = currentModelDispatch();
   const stageId = dispatch?.stageId ?? context?.stageId?.();
   // Include a one-way key binding so credential rotation cannot reuse another account's handle.
-  const requestHash = createHash("sha256")
-    .update(JSON.stringify({ baseUrl: config.baseUrl, key: config.apiKey, body }))
-    .digest("hex");
+  const requestHash =
+    dispatch?.operationKey ||
+    createHash("sha256")
+      .update(JSON.stringify({ baseUrl: config.baseUrl, key: config.apiKey, body }))
+      .digest("hex");
   let checkpoint = await context?.loadResponse?.(requestHash);
   if (dispatch?.requiredGenerationId && checkpoint?.generationId !== dispatch.requiredGenerationId)
     throw new AiError(
@@ -71,6 +74,8 @@ export async function recoverableResponse(
       fresh = claim.created;
     } else await context?.saveResponse?.(requestHash, checkpoint);
   }
+  if (dispatch?.operationKey && checkpoint.bindingHash !== providerBindingHash(config))
+    throw new AiError("RESPONSE_PROVIDER_BINDING_CHANGED");
   if (dispatch) {
     // Recovery always uses the original identity, including an honestly unlinked legacy handle.
     dispatch.stageId = checkpoint.stageId;
@@ -96,6 +101,7 @@ export async function recoverableResponse(
       : (saved.requestAttempts || 0) + 1;
     await context?.saveResponse?.(requestHash, { ...saved });
     return await request(suffix, payload, operation, {
+      ...(dispatch?.operationKey ? { model: dispatch.model } : {}),
       generationId: saved.generationId,
       purpose: saved.generationId ? saved.purpose : null,
       stageId: saved.stageId ?? null,
@@ -148,8 +154,16 @@ export async function recoverableResponse(
       unavailableSince = 0;
       attempts = 0;
     } catch (error) {
-      if (error instanceof AiError && error.code === "PROVIDER_HTTP_ERROR" && /:\s*(404|410)$/.test(error.message))
+      if (error instanceof AiError && error.code === "PROVIDER_HTTP_ERROR" && /:\s*(404|410)$/.test(error.message)) {
+        // The original bound provider has positively retired this handle. A deliberate retry can now rotate it.
+        if (dispatch?.operationKey) {
+          saved.lifecycle = "terminal";
+          saved.terminalStatus = "expired";
+          // eslint-disable-next-line no-await-in-loop -- Persist confirmed expiry before returning it to the owner.
+          await context?.saveResponse?.(requestHash, { ...saved });
+        }
         throw new AiError("RESPONSE_RECOVERY_EXPIRED");
+      }
       const transient =
         error instanceof AiError &&
         (["PROVIDER_NETWORK_ERROR", "PROVIDER_TIMEOUT"].includes(error.code) ||

@@ -4,6 +4,26 @@
   white-space: pre-wrap;
 }
 
+.ambiguous {
+  .ambiguousForAll {
+    margin-top: 10px;
+
+    :global(.ui.button) {
+      margin-bottom: 4px;
+    }
+  }
+
+  .ambiguousFile {
+    word-break: break-all;
+  }
+}
+
+.ambiguousFiles {
+  margin: 5px 0 0;
+  padding-left: 20px;
+  word-break: break-all;
+}
+
 .subtaskTitleTestcasesCount {
   margin-left: auto;
   opacity: 0.5;

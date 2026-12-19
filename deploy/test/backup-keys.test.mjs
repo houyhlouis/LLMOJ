@@ -71,16 +71,29 @@ test('values the backend encrypted are recognized with their key only', async ()
 test('the command prints counts only', () => {
   const key = randomBytes(32);
   const value = encryptAiConfiguration(key, { apiKey: 'sk-printed-never' });
-  const result = spawnSync(process.execPath, [path.join(root, 'deploy/backup-keys.mjs')], {
-    input: JSON.stringify({ aiKey: keyFile('cli.key', key), twoFactorKey: path.join(directory, 'none'), ai: [value], twoFactor: [] }),
-    encoding: 'utf8'
-  });
+  // Exercise the real stdin/stdout CLI with regular descriptors. A blocked synchronous
+  // stdin pipe can otherwise strand the child waiting for EOF on restricted CI hosts.
+  function run(input) {
+    const request = path.join(directory, 'request.json');
+    const output = path.join(directory, 'stdout.json'), diagnostic = path.join(directory, 'stderr.json');
+    fs.writeFileSync(request, input, { mode: 0o600 });
+    const stdio = [fs.openSync(request, 'r'), fs.openSync(output, 'w', 0o600), fs.openSync(diagnostic, 'w', 0o600)];
+    try {
+      const result = spawnSync(process.execPath, [path.join(root, 'deploy/backup-keys.mjs')], { stdio, timeout: 10000 });
+      if (result.error) throw result.error;
+      return { status: result.status, stdout: fs.readFileSync(output, 'utf8'), stderr: fs.readFileSync(diagnostic, 'utf8') };
+    } finally {
+      for (const fd of stdio) fs.closeSync(fd);
+    }
+  }
+  const result = run(JSON.stringify({ aiKey: keyFile('cli.key', key),
+    twoFactorKey: path.join(directory, 'none'), ai: [value], twoFactor: [] }));
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), {
     ai: { key: 'ok', checked: 1, failed: 0 }, twoFactor: { key: 'missing', checked: 0, failed: 0 }
   });
   assert(!result.stdout.includes(value) && !result.stdout.includes(key.toString('base64')));
-  const invalid = spawnSync(process.execPath, [path.join(root, 'deploy/backup-keys.mjs')], { input: 'not json', encoding: 'utf8' });
+  const invalid = run('not json');
   assert.equal(invalid.status, 1);
   assert.equal(invalid.stdout, '');
 });

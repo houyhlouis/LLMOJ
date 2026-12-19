@@ -22,9 +22,11 @@
 | `UV_THREADPOOL_SIZE` | 评测机线程池，至少为评测槽数的两倍加二；由评测配置设置。见[评测配置](Judge-Configuration.zh-CN.md) |
 | `TMPDIR` | 后端为 `<root>/data/tmp`；`libreoj` 必须能写入 |
 | `PATH` | 服务优先使用安装目录自带的 Node.js（`<root>/runtime/node/bin`），可能与 shell 中的不同 |
+| `LLMOJ_CONTEST_REJUDGE_CANDIDATES` | 设为 `1` 时开启[待确认的比赛重测](Contest-Rules.zh-CN.md#待确认的比赛重测)（影子评测、成绩与名次变化预览、发布、放弃和撤回）；默认 `0` 仅保留原有的直接持久化比赛重测。多后端工作进程请保持设置一致 |
+| `LLMOJ_CONTEST_CLARIFICATIONS` | 设为 `1` 时开启内置的[比赛提问与公告](Contest-Rules.zh-CN.md#提问与公告)；默认 `0` 在 `contest/detail` 中省略 `clarifications` 并以 `CLARIFICATIONS_DISABLED` 拒绝相关接口。多后端工作进程请保持设置一致 |
 | `LIBREOJ_MIGRATION_CONFIG_FILE` | 让后端执行从旧版 LibreOJ 的一次性迁移，而不是提供网站服务；见[下文](#从旧版-libreoj-迁移) |
 
-AI 相关变量 `HYHOJ_AI_STATE_DIR`、`HYHOJ_AI_GENERATED_DIR`、`HYHOJ_AI_SAMPLE_INPUTS_DIR`、`HYHOJ_AI_RUNNER_SOCKET`、`HYHOJ_ARCHIVE_WORK_DIRECTORY` 和 `HYHOJ_AI_PRIVATE_HOSTS` 见 [AI 环境](AI-Environment.zh-CN.md)。
+AI 目录变量（`HYHOJ_AI_STATE_DIR`、`HYHOJ_AI_GENERATED_DIR`、`HYHOJ_AI_SAMPLE_INPUTS_DIR`、`HYHOJ_AI_RUNNER_SOCKET`、`HYHOJ_ARCHIVE_WORK_DIRECTORY`、`HYHOJ_AI_PRIVATE_HOSTS`）、AI 测试数据发布与审核开关（`LLMOJ_AI_TESTDATA_MANIFEST`，默认 `1`；`LLMOJ_AI_CANDIDATE_PREVIEW`，默认 `0`；`LLMOJ_AI_REMOTE_PROMOTION`，默认 `0`）以及单任务 AI 工作流开关（`LLMOJ_AI_DISPATCH_IDENTITY`、`LLMOJ_AI_PROJECT_PROMPTS`、`LLMOJ_AI_TUTORIAL_SCORING`、`LLMOJ_AI_COMPACT_CALIBRATION`、`LLMOJ_AI_CALIBRATION_SHORTLIST`、`LLMOJ_AI_BOUNDED_SOURCE_REVIEWS`、`LLMOJ_AI_SOURCE_REVIEW_BYTES`、`LLMOJ_AI_DEPENDENCY_RECEIPTS`、`LLMOJ_AI_SHARED_QUALIFICATION`、`LLMOJ_AI_EXECUTION`）见 [AI 环境](AI-Environment.zh-CN.md)。
 
 在 **网站管理** 中选择的注册模式保存在数据库中，而不是环境变量中；见[注册审核](Registration-Approval.zh-CN.md)。
 
@@ -94,9 +96,11 @@ AI 相关变量 `HYHOJ_AI_STATE_DIR`、`HYHOJ_AI_GENERATED_DIR`、`HYHOJ_AI_SAMP
 | `deploy/rebuild-statistics.sh` | 比较提交数和通过数与实际提交，加 `--apply` 时修正；`--prefix`。见[安装后运维](Operations-Configuration.zh-CN.md#提交数与通过数) |
 | `deploy/sandbox/self-test.sh` | 用已安装的评测机评测几份固定程序以检查沙箱：`--prefix`、`--only cpp,java,…`。评测机有变化时升级器会运行它 |
 | `deploy/sandbox/verify-installed.mjs` | 对安装（`--root`，默认 `/opt/LLMOJ`）运行真实的沙箱检查 |
-| `deploy/backup.sh` | 备份站点（`--prefix`），见[安装后运维](Operations-Configuration.zh-CN.md#备份) |
-| `deploy/verify-backup.sh`、`deploy/verify-backup.zh-CN.sh` | 检查备份能否恢复，不影响网站：`BACKUP`、`--prefix`、`--work-dir`（默认 `/var/tmp`）、`--keep`。见[安装后运维](Operations-Configuration.zh-CN.md#检查备份) |
+| `deploy/backup.sh` | 备份站点（`--prefix`、`--encrypt-to KEY.asc`、`--copy-to 目标`、`--keep N`），保持原本已停止、被屏蔽或备份期间停止的服务不自动拉起；见[安装后运维](Operations-Configuration.zh-CN.md#备份) |
+| `deploy/verify-backup.sh`、`deploy/verify-backup.zh-CN.sh` | 检查 `.tar.gz` 或 `.tar.gz.gpg` 备份能否恢复，不影响网站：`BACKUP`、`--prefix`、`--work-dir`（默认 `/var/tmp`）、`--keep`、`--no-contents`、`--strict`、`--json`（默认在 `complete` 或 `partial` 时退出码为 `0`，加 `--strict` 时仅 `complete` 为 `0`；`failed` 或 `--strict` 下的 `partial` 为 `1`；无法执行为 `2`；被中断为 `130`）。见[安装后运维](Operations-Configuration.zh-CN.md#检查备份) |
 | `deploy/doctor.sh`、`deploy/doctor.zh-CN.sh` | 只读检查安装的健康状况：`--prefix`、`--json`。见[安装后运维](Operations-Configuration.zh-CN.md#运行-doctor) |
+| `deploy/active-revision.mjs` | 核验并输出网站服务器（`all` 或 `web`）当前实际生效的已部署版本：`--prefix DIRECTORY`、`--json`（`status` 为 `"verified"` 时退出码 `0`，`"unknown"` 时 `1`，参数有误时 `2`）。见[升级](Upgrade.zh-CN.md#发布清单)和[远程评测机](Remote-Judge.zh-CN.md) |
+| `deploy/judge-inventory.sh` | 只读数据库清查题目计分配置、旧式/缺失的数据版本绑定、自定义校验器 `JudgementFailed` 结果及 Hack 目标：`--prefix DIR`、`--json`（`deploy/judge-inventory.mjs` 还接受 `--root DIR` 和 `--config FILE`；无问题时退出码 `0`，发现问题时 `1`，无法执行时 `2`）。见[运维手册](Runbook.zh-CN.md#评测) |
 | `deploy/bootstrap-admin.mjs` | 创建第一个管理员：`--root`、`--config`、`--email`（默认 `admin@localhost.invalid`）、`--show-credentials`。它不能用来重置密码 |
 | `deploy/bootstrap-services.mjs` | 由安装器使用：`--root` 和 `--phase storage\|judge\|verify-judge` 分别创建存储桶、注册本机评测机或检查其连接 |
 | `deploy/initialize-mariadb.py` | 由安装器用于创建数据库（`--root`），见[安装](Installation.zh-CN.md#mariadb-初始化失败与安全重试) |
@@ -104,7 +108,9 @@ AI 相关变量 `HYHOJ_AI_STATE_DIR`、`HYHOJ_AI_GENERATED_DIR`、`HYHOJ_AI_SAMP
 | `deploy/build-frontend-offline.mjs` | 构建并发布前端：`--build`、`--assets-only`，见[前端配置](Frontend-Configuration.zh-CN.md) |
 | `deploy/docker-support.py` | 检查 Docker 下载源（`--source`、`--mirrors`），加 `--configure` 时把镜像源写入 Docker 配置，但不重启 Docker |
 | `deploy/sandbox/build.sh` | 构建沙箱镜像：`plan`（默认）、`build` 或 `stage ARCHIVE` |
-| `deploy/export-wiki.py` | 导出 Wiki：`--repository OWNER/REPO --output DIR`，见[发布](Publishing.zh-CN.md) |
+| `deploy/qualify.sh`、`deploy/qualify.mjs` | 在隔离的委派 systemd 单元中对 `all` 安装的真实评测机和沙箱运行 68 个原生判题语料用例（64 个跨架构通用加 4 个 x86 32 位专用），不写入正式题库或对象存储：`--prefix DIRECTORY`（默认 `/opt/LLMOJ`）、`--json`（`qualify.mjs` 还支持 `--ci`；全部通过退出码 `0`，结果不符或版本/运行环境未验证退出码 `1`，参数错误 `2`）。见[安装](Installation.zh-CN.md#安装之后) |
+| `deploy/rehearse-site.mjs` | 在可丢弃的本机回环 `hyhoj_test_*` 测试栈（`HYHOJ_TEST_CONFIG`、`HYHOJ_TEST_STATE`、`HYHOJ_TEST_BASE`）上执行恢复前后的冒烟校验：`--before FILE`、`--after FILE`、`--remote`。切勿对生产站点运行 |
+| `deploy/export-wiki.py` | 导出 Wiki：`--repository OWNER/REPO --output DIR`，或与本地 Wiki 检出比对（`--compare DIR`）；见[发布](Publishing.zh-CN.md) |
 | `deploy/prepare-github.py` | 用 Git 跟踪的文件生成源码压缩包（`--archive PATH`）；不会覆盖已有的压缩包 |
 
 来源：[configure-local.py](https://github.com/houyhlouis/LLMOJ/blob/main/deploy/configure-local.py)、[configure-judge.py](https://github.com/houyhlouis/LLMOJ/blob/main/deploy/configure-judge.py)、[install.sh](https://github.com/houyhlouis/LLMOJ/blob/main/deploy/install.sh)、[main.ts](https://github.com/houyhlouis/LLMOJ/blob/main/apps/backend/src/main.ts)、[migration-config.schema.ts](https://github.com/houyhlouis/LLMOJ/blob/main/apps/backend/src/migration/migration-config.schema.ts)、[评测机 config.ts](https://github.com/houyhlouis/LLMOJ/blob/main/apps/judge/src/config.ts)。

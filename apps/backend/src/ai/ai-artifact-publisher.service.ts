@@ -13,7 +13,7 @@ import { automaticAllocationSnapshot } from "./ai-allocation-review";
 
 import { AiJobEntity } from "./ai.entity";
 import { AiError } from "./ai.types";
-import { declaredAiPublicHeaderNames } from "./ai-protocol";
+import { publicHeaderSources } from "./ai-testdata-plan";
 
 import { AiJobCoordinator } from "./ai-job-coordinator.service";
 
@@ -186,32 +186,14 @@ export class AiArtifactPublisher {
     };
     await authorize();
     const existing = await this.problemFiles.getProblemFiles(problem, ProblemFileType.AdditionalFile);
-    const declared = new Set([
-      ...(job.state.protocolPublicHeaderNames || []),
-      ...declaredAiPublicHeaderNames(snapshot.statements),
-      ...existing.map(file => file.filename)
-    ]);
-    const selected = Object.entries<string>(sources).filter(
-      ([name]) => declared.has(name) && /\.(?:h|hpp)$/.test(name)
-    );
+    const selected = publicHeaderSources(sources, job.state.protocolPublicHeaderNames || [], snapshot, existing);
     if (!selected.length) return;
-    if (
-      selected.length > 16 ||
-      selected.some(
-        ([name, source]) =>
-          !/^[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:h|hpp)$/.test(name) ||
-          name.includes("..") ||
-          typeof source !== "string" ||
-          Buffer.byteLength(source) > 256 * 1024
-      )
-    )
-      throw new AiError("INVALID_AI_PROTOCOL");
     const root = process.env.HYHOJ_AI_SAMPLE_INPUTS_DIR || "/opt/LLMOJ/data/ai-sample-inputs";
     await fs.mkdir(root, { recursive: true, mode: 0o700 });
     const directory = await fs.mkdtemp(path.join(root, ".public-headers-"));
     try {
       const pending: Array<{ filename: string; path: string; size: number; expectedSha256: string }> = [];
-      for (const [filename, source] of selected) {
+      for (const { filename, data: source } of selected) {
         const old = existing.find(file => file.filename.toLowerCase() === filename.toLowerCase());
         if (old) {
           // Never silently replace a public API. Case-only clashes are also ambiguous to downloaders.

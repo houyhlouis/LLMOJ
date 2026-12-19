@@ -15,12 +15,40 @@
 | `HYHOJ_AI_SAMPLE_INPUTS_DIR` | 后端和评测机 | `/opt/LLMOJ/data/ai-sample-inputs` | 交给 AI 任务的私有样例和输入文件。两个服务必须使用同一个目录 |
 | `HYHOJ_AI_RUNNER_SOCKET` | 后端 | `/opt/LLMOJ/data/judge/ai-runner.sock` | 本机 AI 任务的 socket。必须与本机 `judge.yaml` 中的 `aiRunnerSocket` 一致 |
 | `LLMOJ_AI_EXECUTION` | 后端 | 自动 | AI 任务在哪里运行程序：`local`（本机 AI 任务的 socket）或 `judges`（评测队列，由声明质量策略 2 和回执版本 1 的判题协议 9 评测机运行；见[分布式评测](Distributed-Judging.zh-CN.md#ai)）。未设置时，socket 存在则为 `local`，否则为 `judges`。评测机生成的文件在发布前先下载到后端的 `TMPDIR`（`data/tmp`），每个任务最多 8 GiB |
-| `HYHOJ_ARCHIVE_WORK_DIRECTORY` | 后端 | `/opt/LLMOJ/data/backend-archives` | 压缩包的临时空间，包括检查中的 AI ZIP 附件 |
+| `HYHOJ_ARCHIVE_WORK_DIRECTORY` | 后端 | `/opt/LLMOJ/data/backend-archives` | 压缩包的临时空间，包括检查中的 AI ZIP 附件、题目测试数据 ZIP 和题目包 |
 | `HYHOJ_AI_PRIVATE_HOSTS` | 后端 | 无 | 在[站点管理中批准的地址](AI.zh-CN.md#账号可以使用哪些地址)之外，为所有账号批准的主机，用逗号或空格分隔，可带端口，例如 `llm.lan, 10.0.0.5:8000, [fd00::5]:8080`。建议使用站点管理：无需重启，并能看到谁在使用哪些地址 |
 
 这些都是绝对的文件系统路径，不是 URL。设置它们不会移动已有数据，也不会修改另一个服务的配置；`HYHOJ_ROOT` 在运行时不会改变它们。
 
 模型和搜索请求由后端发出；本机评测机负责编译和运行生成的程序。只有 `all` 模式有本机 AI 任务：远程评测机会关闭它，`web` 站点则没有，而是把 AI 运行任务交给远程评测机。见[分布式评测](Distributed-Judging.zh-CN.md)。
+
+## 工作流开关
+
+以下可选的后端环境变量控制 AI 提示词裁剪、分派指标与试点执行路径（布尔开关中 `1` 为开启，`0` 为关闭）。它们在新任务入队时读取并快照写入 `job.input.features`，因此修改后需要重启 `libreoj-backend`，且不会改变已排队或正在运行的任务。多进程或多实例部署请保持所有后端工作进程设置一致；回滚到较早版本前，请先让启用了试点开关的任务完成。
+
+| 变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `LLMOJ_AI_DISPATCH_IDENTITY` | `1`（开启） | 为每次逻辑模型操作记录不可变的分派标识，将后台响应断线恢复绑定到原服务商/账号/模型，并在任务上记录分角色 `metrics`。`LLMOJ_AI_DEPENDENCY_RECEIPTS` 和 `LLMOJ_AI_SHARED_QUALIFICATION` 依赖此项开启 |
+| `LLMOJ_AI_PROJECT_PROMPTS` | `1`（开启） | 按角色裁剪提示词，并在各阶段间复用规范化的任务契约摘要 |
+| `LLMOJ_AI_TUTORIAL_SCORING` | `1`（开启） | 将当前实际生效的子任务计分事实传入题解生成与修正，并在发布前校验中英文题解是否矛盾 |
+| `LLMOJ_AI_COMPACT_CALIBRATION` | `1`（开启） | 使用紧凑的全锚点 Codeforces 难度校准表 |
+| `LLMOJ_AI_CALIBRATION_SHORTLIST` | `0`（关闭） | 按分数段检索候选短名单进行难度校准的试验开关（与 `LLMOJ_AI_COMPACT_CALIBRATION` 相互独立） |
+| `LLMOJ_AI_BOUNDED_SOURCE_REVIEWS` | `1`（开启） | 在固定 UTF-8 字节预算内对原题核对片段排序去重，并记录否定判定的证据摘要 |
+| `LLMOJ_AI_SOURCE_REVIEW_BYTES` | `49152` | 单次原题核对（含系统指令）的 UTF-8 字节预算（`8192`～`131072`，超出范围时回退为 `49152`） |
+| `LLMOJ_AI_DEPENDENCY_RECEIPTS` | `0`（关闭） | 仅重生成标程（`std`）时通过可核验的依赖凭据复用兼容的独立质量验证程序（需要 `LLMOJ_AI_DISPATCH_IDENTITY=1`） |
+| `LLMOJ_AI_SHARED_QUALIFICATION` | `0`（关闭） | 在兼容运行器上对传统题内置校验器任务试点单次共享预检所有错误与过慢候选程序，并对超时/超内存证据做二次确认（需要 `LLMOJ_AI_DISPATCH_IDENTITY=1`；生产开启前请先在隔离硬件与真实服务商上验证） |
+
+### 测试数据发布与审核开关
+
+与上面在入队时快照的单任务工作流开关不同，以下两个后端变量实时控制全站 AI 测试数据清单的暂存、安装与候选审核行为。多工作进程部署请保持配置一致，修改后需重启 `libreoj-backend`：
+
+| 变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `LLMOJ_AI_TESTDATA_MANIFEST` | `1`（开启） | 开启私有暂存的 AI 测试数据清单（`ai_testdata_manifest`）、候选审核接口以及每 10 分钟一次的清单清理。设为 `0` 时以 `AI_MANIFEST_DISABLED` 拒绝新的 AI 测试数据任务、关闭候选审核接口并冻结暂存对象，已安装的题目正式数据不受影响 |
+| `LLMOJ_AI_CANDIDATE_PREVIEW` | `0`（关闭） | 单任务选项 **生成的测试数据** 选择 **按站点设置**（省略 `candidatePreview`）时的站点默认值：`0` 为通过验证后直接启用，`1` 为默认等待任务所有者审核并运行私有影子分数对比（见 [AI](AI.zh-CN.md#审核生成的测试数据)） |
+| `LLMOJ_AI_REMOTE_PROMOTION` | `0`（关闭） | 可选开启将远程评测机生成的测试点直接服务端复制晋升为私有清单对象（`1` 开启；`0` 或未设置保持后端下载后再重新上传）。依赖 `LLMOJ_AI_TESTDATA_MANIFEST=1`；见下文 |
+
+**开启与关闭 `LLMOJ_AI_REMOTE_PROMOTION`。** 在经由评测队列运行 AI 程序的站点上（`--role web` 或 `LLMOJ_AI_EXECUTION=judges`），设置 `LLMOJ_AI_REMOTE_PROMOTION=1` 后，后端会把远程评测机上传到临时目标且符合条件的测试点文件，通过对象存储的服务端条件复制直接晋升到预留的私有清单 UUID 中，并读回核验每个封存目标对象的大小和 SHA-256，同时照常执行权限、题目基线、整套配额以及历史版本 UUID 引用检查（保证已绑定旧版本的提交和 Hack 字节不变）。开启前请先升级判题协议包、配套远程评测机和后端，保持 `LLMOJ_AI_TESTDATA_MANIFEST=1`，在所有后端工作进程上一致设置 `LLMOJ_AI_REMOTE_PROMOTION=1` 并重启 `libreoj-backend`。如需关闭，在所有后端工作进程上将 `LLMOJ_AI_REMOTE_PROMOTION` 设回 `0`（或移除该变量）并重启 `libreoj-backend`：收集流程会立即回退为常规的下载再上传路径，此前已封存的清单和已锁定的数据版本在两种模式下都照常可用。若要降级程序二进制到更早版本，请先排空活动准入、预留、上传、AI 运行尝试和待审核候选。
 
 ## 目录、密钥与 socket
 
@@ -85,13 +113,15 @@ sudo systemctl is-active libreoj-backend.service
 | 断线恢复 | 每 2 秒轮询一次，出错后逐步放慢到 10 秒；每次轮询 30 秒；连续 120 秒无法连接，或请求开始 30 分钟后放弃 |
 | 任务 | 全站同时运行 8 个；每位用户运行中和排队中最多 100 个；每位用户同时运行 1～8 个（默认 3 个）；每道题同时一个。本机 AI 任务接受 8 个请求，同时运行 3 个流程，并共用评测槽 |
 | AI 任务 socket | 请求最大 16 MiB；后端最多缓存 1048576 个字符的回复；最多 32 个连接，30 秒内没有请求即关闭 |
-| AI 任务输出与磁盘 | 每个输出文件 16 MiB，每个样例输入 256 MiB，总计 8 GiB；生成时需要 2 GiB 空闲磁盘空间 |
+| AI 任务输出与磁盘 | 每个输出文件 16 MiB，每个样例输入 256 MiB（最多 1,000 对样例、总计 8 GiB；单次运行尝试内准备一份不可变的已校验样例快照供候选验证与正式生成复用，运行中受读取租约保护，闲置满 1 天后由每 10 分钟一次的清理回收）；生成时需要 2 GiB 空闲磁盘空间 |
+| 生成进度写库 | 可被替代的中间计数更新在 250 毫秒窗口内合并（最多 1 个活动写入加最多 32 个阶段的最新计数）；阶段切换及最终完成或失败立即刷写 |
 | 测试数据检查 | 至少 64 组小数据（AI 任务接受 64～1000 组）、一个另外的解法（接受 1～3 个）、1～4 个挑战程序，以及最多 16 次额外的反例构造（接受 32 次） |
 | 辅助程序 | 小数据生成器和 oracle 每次运行 5 秒、512 MiB；另一个解法和挑战程序使用题目自己的限制 |
 | 等待 AI 任务 | 随数据组数和检查数量增加，总计最多 4 小时。这不是生成的程序可以运行的时长 |
 | 临时结果 | 保留 24 小时，每小时清理一次。已发布的题目数据另外保存 |
 | 预算占用记录 | 保留 48 小时后删除；只在最近 24 小时内计入 |
 | 修复失败的程序 | 每个任务在整个生命周期内最多自动修复 3 次、总共修复 8 次；评测环境故障后最多用同样的程序重新运行 2 次，直到你重试 |
+| 重试与重放预留 | 30 分钟 SQL 租约（`ai_job_action`，以数据库时间为准）；每个任务、每个账号同时最多 1 个活动重放（`AI_REPLAY_BUSY`），且与重试、测试点数量确认和题解修正互斥（`AI_JOB_BUSY`） |
 
 浏览器读取文件还受操作系统限制：以 Snap 安装的 Firefox 无法读取 root 拥有的测试文件，而由桌面用户拥有的副本可以读取。请使用这样的副本；不要关闭 AppArmor 或浏览器的沙箱。
 
@@ -103,6 +133,9 @@ sudo systemctl is-active libreoj-backend.service
 | --- | --- |
 | `HYHOJ_AI_TEST_DB_CONFIG` | 供 `ai-*.mariadb.test.cjs` 使用的、包含 `services.database` 的 YAML 文件；这些测试使用真实数据库和临时表。请指向可丢弃的数据库。不设置时跳过。其中的 ZIP 用例要求临时目录（`TMPDIR`）至少有 2 GiB 可用空间 |
 | `LLMOJ_AI_BUDGET_TEST_DB_CONFIG` | 供 `ai-budget.mariadb.test.cjs` 使用的、包含 `services.database` 的 YAML 文件，需要一个空的可丢弃数据库 |
+| `LLMOJ_AI_JOB_ACTION_TEST_DB_CONFIG` | 供 `ai-job-action.mariadb.test.cjs` 使用的、包含 `services.database` 的 YAML 文件，需要一个空的可丢弃数据库（例如 `llmoj_test_ai_job_action`） |
+| `LLMOJ_AI_SCHEDULER_TEST_DB_CONFIG` | 供 `ai-scheduler.mariadb.test.cjs` 和 `deploy/benchmark/polled-reads.mjs --mariadb` 使用的、包含 `services.database` 的 YAML 文件，需要一个空的可丢弃数据库（例如 `llmoj_test_ai_scheduler`） |
+| `LLMOJ_AI_MANIFEST_TEST_DB_CONFIG` | 供 `ai-manifest.mariadb.test.cjs` 使用的、包含 `services.database` 的 YAML 文件，需要一个空的可丢弃数据库（例如 `llmoj_test_ai_manifest`） |
 | `HYHOJ_AI_TEST_RESULTS` | 部分数据库测试可选的 JSON 结果文件；其所在目录必须已存在 |
 | `HYHOJ_TEST_CONFIG` | 集成测试使用的后端 YAML：数据库名必须以 `hyhoj_test_` 开头，主机必须是本机回环地址，Redis 必须是本机上专用的非零数据库（不能是 16379 端口） |
 | `HYHOJ_TEST_STATE` | 包含集成测试夹具 `users` 和 `tokens` 的 JSON 文件；请勿公开 |

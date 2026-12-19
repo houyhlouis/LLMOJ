@@ -38,6 +38,10 @@ export const importTestDataZip = createPostApi<
   ApiTypes.ImportTestDataZipResponseDto,
   { proofOfWorkAction: "add_problem_file" }
 >("problem/importTestDataZip", { proofOfWorkAction: "add_problem_file" });
+export const validateJudgeData = createPostApi<ApiTypes.ValidateJudgeDataDto, void>("problem/validateJudgeData", {});
+export const inspectTestDataZip = createPostApi<ApiTypes.InspectTestDataZipDto, void>("problem/inspectTestDataZip", {});
+export const applyTestDataZip = createPostApi<ApiTypes.ApplyTestDataZipDto, void>("problem/applyTestDataZip", {});
+export const discardTestDataZip = createPostApi<ApiTypes.TestDataZipPlanDto, void>("problem/discardTestDataZip", {});
 export const addProblemFile = createPostApi<ApiTypes.AddProblemFileRequestDto, ApiTypes.AddProblemFileResponseDto>(
   "problem/addProblemFile",
   {}
@@ -98,3 +102,15 @@ export const changeProblemType = createPostApi<
   ApiTypes.ChangeProblemTypeRequestDto,
   ApiTypes.ChangeProblemTypeResponseDto
 >("problem/changeProblemType", {});
+export const prepare = createPostApi<ApiTypes.PrepareArchiveDto, void, { proofOfWorkAction: "add_problem_file" }>(
+  "problem/archiveUpload/prepare",
+  { proofOfWorkAction: "add_problem_file" }
+);
+export const part = createPostApi<ApiTypes.ArchivePartDto, void>("problem/archiveUpload/part", {});
+export const status = createPostApi<ApiTypes.ArchiveSessionDto, void>("problem/archiveUpload/status", {});
+export const complete = createPostApi<ApiTypes.ArchiveSessionDto, void>("problem/archiveUpload/complete", {});
+export const cancel = createPostApi<ApiTypes.ArchiveSessionDto, void>("problem/archiveUpload/cancel", {});
+export const export_ = createPostApi<ApiTypes.ExportPackageDto, void>("problem/exportPackage", {});
+export const inspect = createPostApi<ApiTypes.InspectPackageDto, void>("problem/inspectPackage", {});
+export const import_ = createPostApi<ApiTypes.ImportPackageDto, void>("problem/importPackage", {});
+export const discard = createPostApi<ApiTypes.PackagePlanDto, void>("problem/discardPackage", {});

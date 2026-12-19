@@ -598,33 +598,58 @@ class Doctor:
             return
         host = str(metrics.get('hostname') or '127.0.0.1')
         host = '127.0.0.1' if host in ('0.0.0.0', '::', '') else host
-        status, body = self.host.http(f'http://{host}:{int(metrics["basePort"])}/metrics')
-        if status != 200:
-            r.add(WARN, 'metrics', say('The backend\'s metrics can\'t be read; queues aren\'t checked', '无法读取后端指标；未检查队列'))
+        if ':' in host and not host.startswith('['):
+            host = f'[{host}]'
+        base_port = int(metrics['basePort'])
+
+        def scrape(port):
+            status, body = self.host.http(f'http://{host}:{port}/metrics')
+            return parse_metrics(body.decode(errors='replace')) if status == 200 else None
+
+        def known(*values):
+            return all(isinstance(v, float) and math.isfinite(v) for v in values)
+
+        def clients(reading):
+            states = (reading or {}).get('libreoj_judge_clients', {})
+            return states.get((('state', 'accepting'),)), states.get((('state', 'draining'),))
+
+        m = scrape(base_port)
+        slots = (self.config.get('server') or {}).get('clusters')
+        if slots is not None:
+            accepting = draining = 0
+            unknown = []
+            # Workers retain their slot (and port) across restarts. Queue-wide readings come only from the primary.
+            for slot in range(1, (slots or os.cpu_count() or 1) + 1):
+                worker = scrape(base_port + slot) or {}
+                measured = worker.get('libreoj_backend_scrape_time_seconds', {}).get((('slot', str(slot)),))
+                ready, paused = clients(worker)
+                if not known(measured, ready, paused) or abs(self.host.now() - measured) > 30:
+                    unknown.append(str(slot))
+                else:
+                    accepting += ready
+                    draining += paused
+            if unknown:
+                missing = ', '.join(unknown)
+                r.add(WARN, 'judges', say(f'Judge connections unknown on worker slots {missing}; answering workers report '
+                                          f'{int(accepting)} accepting and {int(draining)} draining',
+                                          f'工作进程槽位 {missing} 的评测机连接数未知；有响应的进程报告 '
+                                          f'{int(accepting)} 台接收提交、{int(draining)} 台正在排空'))
+            else:
+                self.connected_judges(accepting, draining)
+        if m is None:
+            r.add(WARN, 'metrics', say("The backend's metrics can't be read; queues aren't checked", '无法读取后端指标；未检查队列'))
             return
-        m = parse_metrics(body.decode(errors='replace'))
 
         def value(name, **labels):
             return m.get(name, {}).get(tuple(sorted(labels.items())))
 
-        def known(*values):
-            return all(isinstance(v, float) and not math.isnan(v) for v in values)
-
         if 'libreoj_judge_oldest_queued_job_seconds' not in m:
             r.add(INFO, 'metrics', say('This backend reports no queue details (an older version)', '此后端不报告队列详情（旧版本）'))
             return
-        accepting, draining = value('libreoj_judge_clients', state='accepting'), value('libreoj_judge_clients', state='draining')
-        if known(accepting, draining):
-            if accepting + draining == 0:
-                r.add(FAIL if self.role == 'all' else WARN, 'judges',
-                      say('No judge machine is connected: submissions wait until one connects',
-                          '没有已连接的评测机：提交会一直等待，直到有评测机连接'))
-            elif accepting == 0:
-                r.add(WARN, 'judges', say(f'All {int(draining)} connected judge machines are draining: no new submissions are judged',
-                                          f'已连接的 {int(draining)} 台评测机均在排空：不会评测新的提交'))
-            else:
-                r.add(OK, 'judges', say(f'{int(accepting)} judge machines take submissions', f'{int(accepting)} 台评测机正在接收提交')
-                      + (say(f', {int(draining)} draining', f'，{int(draining)} 台正在排空') if draining else ''))
+        if slots is None:
+            accepting, draining = clients(m)
+            if known(accepting, draining):
+                self.connected_judges(accepting, draining)
         queued, oldest = value('libreoj_judge_jobs', state='Queued'), value('libreoj_judge_oldest_queued_job_seconds')
         if not known(queued, oldest):
             r.add(WARN, 'queue', say('The judge queue couldn\'t be read (see the backend log)', '无法读取评测队列（见后端日志）'))
@@ -677,6 +702,19 @@ class Doctor:
             r.add(WARN, 'ai', say(f'The AI job scheduler had {int(errors)} errors since the backend started (see its log)',
                                   f'后端启动以来 AI 任务调度出错 {int(errors)} 次（见后端日志）'))
 
+    def connected_judges(self, accepting, draining):
+        r = self.report
+        if accepting + draining == 0:
+            r.add(FAIL if self.role == 'all' else WARN, 'judges',
+                  say('No judge machine is connected: submissions wait until one connects',
+                      '没有已连接的评测机：提交会一直等待，直到有评测机连接'))
+        elif accepting == 0:
+            r.add(WARN, 'judges', say(f'All {int(draining)} connected judge machines are draining: no new submissions are judged',
+                                      f'已连接的 {int(draining)} 台评测机均在排空：不会评测新的提交'))
+        else:
+            r.add(OK, 'judges', say(f'{int(accepting)} judge machines take submissions', f'{int(accepting)} 台评测机正在接收提交')
+                  + (say(f', {int(draining)} draining', f'，{int(draining)} 台正在排空') if draining else ''))
+
     def machine(self):
         r = self.report
         r.start(say('This server', '本服务器'))
@@ -717,6 +755,21 @@ class Doctor:
             r.add(WARN, 'time', say('The clock isn\'t synchronized: authenticator codes and session times may be wrong',
                                     '系统时间未同步：验证器代码和会话时间可能出错'))
 
+    def backup_archives(self):
+        # backup.sh records the UTC creation instant in the name. Copies may have a different mtime.
+        directory = self.root/'backups'
+        return sorted((*directory.glob('*.tar.gz'), *directory.glob('*.tar.gz.gpg')),
+                      key=lambda p: (self.backup_time(p), p.name))
+
+    def backup_time(self, path):
+        stamp = re.fullmatch(r'libreoj-(\d{8}T\d{6}Z)\.tar\.gz(?:\.gpg)?', path.name)
+        if stamp:
+            try:
+                return datetime.datetime.strptime(stamp[1], '%Y%m%dT%H%M%SZ').replace(tzinfo=datetime.timezone.utc).timestamp()
+            except ValueError:
+                pass
+        return self.host.lstat(path).st_mtime
+
     def permissions(self):
         r = self.report
         r.start(say('Files and permissions', '文件与权限'))
@@ -730,7 +783,7 @@ class Doctor:
             ('data/minio', 'libreoj', 'libreoj', 0o750), ('data/redis', 'redis', 'redis', 0o750),
             *([('config/judge.yaml', 'root', 'root', 0o600)] if self.role == 'all' else []),
         ]
-        backups = sorted(glob.glob(str(self.root/'backups/libreoj-*.tar.gz')))
+        backups = self.backup_archives()
         expected += [(os.path.relpath(path, self.root), 'root', 'root', 0o600) for path in backups[-10:]]
         problems = 0
         for relative, user, group, mode in expected:
@@ -764,13 +817,17 @@ class Doctor:
     def backups(self):
         r = self.report
         r.start(say('Backups', '备份'))
-        backups = sorted(glob.glob(str(self.root/'backups/libreoj-*.tar.gz')))
+        backups = self.backup_archives()
         if not backups:
             r.add(WARN, 'backup', say(f'No backup was made with deploy/backup.sh (sudo bash {self.root}/deploy/backup.sh)',
                                       f'没有用 deploy/backup.sh 做过备份（sudo bash {self.root}/deploy/backup.sh）'))
         else:
-            latest = Path(backups[-1])
-            age = self.host.now() - self.host.lstat(latest).st_mtime
+            latest = backups[-1]
+            encrypted = sum(path.suffix == '.gpg' for path in backups)
+            plain = len(backups) - encrypted
+            r.add(INFO, 'backup-inventory', say(f'{encrypted} encrypted and {plain} plaintext backups',
+                                                f'{encrypted} 份加密备份，{plain} 份明文备份'))
+            age = self.host.now() - self.backup_time(latest)
             checksum = Path(str(latest)+'.sha256')
             try:
                 self.host.lstat(checksum)
@@ -780,8 +837,8 @@ class Doctor:
             level = WARN if age > 7 * 86400 or not summed else OK
             r.add(level, 'backup', say(f'The latest backup is {duration_text(age)} old: {latest.name}', f'最新备份已有 {duration_text(age)}：{latest.name}')
                   + ('' if summed else say(' (its .sha256 checksum is missing)', '（缺少 .sha256 校验文件）')))
-            r.add(INFO, 'verify', say(f'To check it can be restored: sudo bash {self.root}/deploy/verify-backup.sh {latest}',
-                                      f'检查它能否恢复：sudo bash {self.root}/deploy/verify-backup.sh {latest}'))
+            r.add(INFO, 'verify', say(f'To check it can be restored: sudo bash {self.root}/deploy/verify-backup.sh --strict {latest}',
+                                      f'检查它能否恢复：sudo bash {self.root}/deploy/verify-backup.sh --strict {latest}'))
         upgrades = sorted(glob.glob(str(self.root/'backups/upgrade/*/')))
         if upgrades:
             result = self.host.run(['du', '-s', '--block-size=1', *upgrades], timeout=120)

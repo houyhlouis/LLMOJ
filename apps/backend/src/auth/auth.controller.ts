@@ -6,7 +6,7 @@ import { Response } from "express";
 import { AuthEmailVerificationCodeService, EmailVerificationCodeType } from "./auth-email-verification-code.service";
 
 import { AuthSessionService } from "./auth-session.service";
-import { sessionMarker } from "./session-cookie";
+import { bearerSessionKey, cookieSessionAllowed, cookieSessionKey, sessionMarker } from "./session-cookie";
 
 import { AuthIpLocationService } from "./auth-ip-location.service";
 
@@ -26,6 +26,7 @@ import { AuthService } from "./auth.service";
 
 import {
   LoginRequestDto,
+  LogoutResponseDto,
   RegisterRequestDto,
   LoginResponseDto,
   LoginResponseError,
@@ -57,6 +58,8 @@ import { appGitRepoInfo } from "../main";
 import { ConfigService } from "../config/config.service";
 import { RegistrationSettingsService } from "../settings/registration-settings.service";
 import { UserService } from "../user/user.service";
+import { logger } from "../logger";
+import { requestContext } from "../common/request-context";
 import { CurrentUser } from "../common/user.decorator";
 import { UserEntity } from "../user/user.entity";
 import { MailService, MailTemplate } from "../mail/mail.service";
@@ -235,19 +238,18 @@ export class AuthController {
   @ApiOperation({
     summary: "Logout the current session."
   })
-  async logout(
-    @CurrentUser() currentUser: UserEntity,
-    @Req() req: RequestWithSession
-  ): Promise<Record<string, unknown>> {
-    const sessionKey = req?.session?.sessionKey;
-    if (sessionKey) {
-      await this.authSessionService.endSession(sessionKey);
-    }
+  async logout(@Req() req: RequestWithSession): Promise<LogoutResponseDto> {
+    // This route must accept logout even when the normal session lookup is unavailable.
+    const key = bearerSessionKey(req) || (cookieSessionAllowed(req) ? cookieSessionKey(req) : null);
     this.authSessionService.forgetSessionCookie(req);
-
-    if (currentUser) await this.auditService.log("auth.logout");
-
-    return {};
+    const { outcome, userId } = await this.authSessionService.endSession(key);
+    if (userId && outcome !== "not_signed_in")
+      await requestContext.run(req, () =>
+        this.auditService
+          .log(userId, outcome === "pending" ? "auth.logout.pending" : "auth.logout")
+          .catch(() => logger.warn(`Session audit store unavailable for ${outcome} logout of user ${userId}`))
+      );
+    return outcome === "pending" ? { outcome, error: "SESSION_REVOCATION_PENDING" } : { outcome };
   }
 
   @Post("moveSessionToCookie")

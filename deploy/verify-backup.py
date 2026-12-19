@@ -10,6 +10,7 @@ deleted. Nothing secret is printed.
 """
 import argparse
 import datetime
+from dataclasses import asdict, dataclass, field
 import hashlib
 import hmac
 import http.client
@@ -28,6 +29,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from typing import Literal
 
 OK, INFO, WARN, FAIL = 'ok', 'info', 'warn', 'fail'
 GIB = 1024 ** 3
@@ -51,6 +53,44 @@ def size_text(value):
 
 class Refused(Exception):
     """The backup failed a check that the following checks depend on."""
+
+
+class CannotRun(Exception):
+    """The host cannot perform the verification."""
+
+
+@dataclass
+class ObjectCoverage:
+    seen: int | None = None
+    hashed: int = 0
+    hashless: int | None = None
+
+    def report(self):
+        return {**asdict(self), 'unchecked': None if self.seen is None else self.seen - self.hashed}
+
+
+@dataclass
+class KeyCoverage:
+    total: int | None = None
+    checked: int = 0
+    failed: int = 0
+
+
+@dataclass
+class VerificationResult:
+    status: Literal['complete', 'partial', 'failed'] = 'failed'
+    objects: ObjectCoverage = field(default_factory=ObjectCoverage)
+    keys: dict[str, KeyCoverage] = field(default_factory=lambda: {'ai': KeyCoverage(), 'twoFactor': KeyCoverage()})
+    cannot_run: bool = False
+
+    def exit_code(self, strict):
+        if self.cannot_run:
+            return 2
+        return int(self.status == 'failed' or (strict and self.status == 'partial'))
+
+    def report(self, checks):
+        return {'status': self.status, 'objects': self.objects.report(), 'keys': {k: asdict(v) for k, v in self.keys.items()},
+                'checks': [{'level': level, 'message': message} for level, message in checks]}
 
 
 def free_port():
@@ -105,7 +145,7 @@ class Storage:
 
 class Verifier:
     def __init__(self, backup, prefix, work_dir, keep=False, mysql_user='mysql', out=print, contents=True,
-                 storage_user='nobody'):
+                 storage_user='nobody', strict=False):
         self.backup = Path(backup)
         self.prefix = Path(prefix)
         self.work_dir = Path(work_dir)
@@ -113,6 +153,8 @@ class Verifier:
         self.mysql_user = mysql_user
         self.storage_user = storage_user
         self.check_contents = contents
+        self.strict = strict
+        self.result = VerificationResult()
         self.out = out
         self.items = []
         self.directory = None
@@ -131,7 +173,7 @@ class Verifier:
 
     def checksum(self):
         if not self.backup.is_file():
-            raise Refused(say(f'{self.backup} isn\'t a file', f'{self.backup} 不是文件'))
+            raise CannotRun(say(f'{self.backup} isn\'t a file', f'{self.backup} 不是文件'))
         summed = Path(str(self.backup) + '.sha256')
         digest = hashlib.sha256()
         with self.backup.open('rb') as stream:
@@ -176,7 +218,7 @@ class Verifier:
         """An encrypted backup (.gpg) is decrypted into the private directory, with the keyring's private key."""
         gpg = shutil.which('gpg')
         if not gpg:
-            raise Refused(say('The backup is encrypted, and gpg isn\'t installed here', '备份已加密，但本机未安装 gpg'))
+            raise CannotRun(say('The backup is encrypted, and gpg isn\'t installed here', '备份已加密，但本机未安装 gpg'))
         decrypted = self.directory/'.archive.tar.gz'
         result = subprocess.run([gpg, '--batch', '--quiet', '--yes', '--decrypt', '--output', str(decrypted), str(self.backup)],
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=3600)
@@ -244,7 +286,7 @@ class Verifier:
     def start_database(self):
         mariadbd = shutil.which('mariadbd') or '/usr/sbin/mariadbd'
         if not os.access(mariadbd, os.X_OK):
-            raise Refused(say('MariaDB (mariadbd) isn\'t installed on this machine', '本机未安装 MariaDB（mariadbd）'))
+            raise CannotRun(say('MariaDB (mariadbd) isn\'t installed on this machine', '本机未安装 MariaDB（mariadbd）'))
         account = pwd.getpwnam(self.mysql_user)
         datadir = self.directory/'data/mariadb'
         run = self.directory/'mariadb-run'
@@ -318,6 +360,7 @@ class Verifier:
     def objects(self):
         bucket = self.directory/'data/minio'/self.bucket
         uuids = [row[0] for row in self.rows('SELECT uuid FROM `file`')]
+        self.result.objects.seen = len(uuids)
         if not bucket.is_dir():
             if uuids:
                 self.add(FAIL, say(f'The backup has no stored files, but the database lists {len(uuids)}',
@@ -382,25 +425,33 @@ class Verifier:
         return say('MinIO can\'t start on the copy of the storage', '无法在存储副本上启动 MinIO')
 
     def contents(self):
+        coverage = self.result.objects
+        if coverage.seen == 0:
+            coverage.hashless = 0
+            return
+        if not self.rows("SHOW COLUMNS FROM `file` LIKE 'sha256'"):
+            coverage.hashless = coverage.seen
+            self.add(INFO, say('This backup records no content hashes (it was made before they were); the files\' contents weren\'t compared',
+                               '此备份没有记录内容哈希（在开始记录之前生成）；未比较文件内容'))
+            return
+        coverage.hashless = int(self.rows('SELECT COUNT(*) FROM `file` WHERE sha256 IS NULL')[0][0])
+        if coverage.hashless:
+            self.add(INFO, say(f'{coverage.hashless} files have no recorded content hash yet; their contents weren\'t compared',
+                               f'{coverage.hashless} 个文件尚未记录内容哈希；未比较其内容'))
         if not self.check_contents:
             self.add(INFO, say('The files\' contents weren\'t read (--no-contents)', '未读取文件内容（--no-contents）'))
             return
         if not (self.directory/'data/minio'/self.bucket).is_dir():
             return
-        if not self.rows("SHOW COLUMNS FROM `file` LIKE 'sha256'"):
-            self.add(INFO, say('This backup records no content hashes (it was made before they were); the files\' contents weren\'t compared',
-                               '此备份没有记录内容哈希（在开始记录之前生成）；未比较文件内容'))
-            return
         # A file already reported missing isn't reported again
         rows = [row for row in self.rows('SELECT uuid, sha256, size FROM `file` WHERE sha256 IS NOT NULL')
-                if row[0] not in getattr(self, 'missing_files', set())]
-        unrecorded = int(self.rows('SELECT COUNT(*) FROM `file` WHERE sha256 IS NULL')[0][0])
-        if unrecorded:
-            self.add(INFO, say(f'{unrecorded} files have no recorded content hash yet (the backend computes them); their contents weren\'t compared',
-                               f'{unrecorded} 个文件尚未记录内容哈希（后端会计算）；未比较其内容'))
+                if row[0] not in self.missing_files]
         if not rows:
             return
-        problem = self.start_storage()
+        try:
+            problem = self.start_storage()
+        except (OSError, KeyError):
+            problem = say('MinIO could not be launched', '无法启动 MinIO')
         if problem:
             self.add(WARN, problem + say(': the files\' contents weren\'t read', '：未读取文件内容'))
             return
@@ -411,8 +462,10 @@ class Verifier:
             result = self.storage.digest(self.bucket, uuid)
             if result is None:
                 unreadable.append(uuid)
-            elif result != (recorded, int(size)):
-                different.append(uuid)
+            else:
+                coverage.hashed += 1
+                if result != (recorded, int(size)):
+                    different.append(uuid)
         if unreadable:
             self.add(FAIL, say(f'{len(unreadable)} files can\'t be read from the copy of the storage, e.g. {", ".join(unreadable[:3])}',
                                f'{len(unreadable)} 个文件无法从存储副本读取，例如 {", ".join(unreadable[:3])}'))
@@ -436,39 +489,62 @@ class Verifier:
     # 5. Keys
 
     def keys(self):
-        ai = [row[0] for row in self.rows('SELECT encrypted FROM ai_configuration LIMIT 20')] if 'ai_configuration' in self.table_names else []
-        two_factor = ([{'userId': int(row[0]), 'value': row[1]} for row in
-                       self.rows('SELECT userId, totpSecret FROM user_two_factor WHERE totpSecret IS NOT NULL LIMIT 20')]
-                      if 'user_two_factor' in self.table_names else [])
         node = self.prefix/'runtime/node/bin/node'
         node = str(node) if os.access(node, os.X_OK) else shutil.which('node')
         helper = Path(__file__).resolve().parent/'backup-keys.mjs'
-        if not node or not helper.is_file():
-            self.add(WARN, say('Node.js isn\'t available: the keys weren\'t checked', '没有 Node.js：未检查密钥'))
-            return
-        request = {'aiKey': str(self.directory/'data/ai/master.key'), 'twoFactorKey': str(self.directory/'data/ai/two-factor.key'),
-                   'ai': ai, 'twoFactor': two_factor}
-        result = subprocess.run([node, str(helper)], input=json.dumps(request), capture_output=True, text=True, timeout=120)
-        try:
-            checked = json.loads(result.stdout)
-        except ValueError:
-            self.add(FAIL, say('The keys couldn\'t be checked', '无法检查密钥'))
-            return
-        for name, label, file in (('ai', say('saved AI settings', '保存的 AI 设置'), 'master.key'),
-                                  ('twoFactor', say('authenticator secrets', '验证器密钥'), 'two-factor.key')):
-            outcome = checked[name]
-            if not outcome['checked']:
+        key_files = {'aiKey': str(self.directory/'data/ai/master.key'),
+                     'twoFactorKey': str(self.directory/'data/ai/two-factor.key')}
+        for name, table, column, label, file in (
+            ('ai', 'ai_configuration', 'encrypted', say('saved AI settings', '保存的 AI 设置'), 'master.key'),
+            ('twoFactor', 'user_two_factor', 'totpSecret', say('authenticator secrets', '验证器密钥'), 'two-factor.key')
+        ):
+            coverage = self.result.keys[name]
+            selection = f'FROM {table} WHERE {column} IS NOT NULL'
+            coverage.total = int(self.rows(f'SELECT COUNT(*) {selection}')[0][0]) if table in self.table_names else 0
+            if not coverage.total:
                 self.add(INFO, say(f'No {label} to decrypt', f'没有需要解密的{label}'))
-            elif outcome['key'] != 'ok':
-                self.add(FAIL, say(f'data/ai/{file} is {outcome["key"]}: the {label} in this backup can\'t be decrypted',
-                                   f'data/ai/{file} {"缺失" if outcome["key"] == "missing" else "无效"}：此备份中的{label}无法解密'))
-            elif outcome['failed']:
-                self.add(FAIL, say(f'data/ai/{file} doesn\'t decrypt {outcome["failed"]} of {outcome["checked"]} {label}: '
-                                   'it belongs to another database', f'data/ai/{file} 无法解密 {outcome["checked"]} 项{label}中的 '
-                                   f'{outcome["failed"]} 项：它属于另一个数据库'))
+                continue
+            if not node or not helper.is_file():
+                self.add(WARN, say(f'The Node.js key checker is unavailable: {label} were not checked',
+                                   f'无法使用 Node.js 密钥检查工具：未检查{label}'))
+                continue
+            # The private snapshot is static. Strict verification visits every row in bounded batches.
+            limit = coverage.total if self.strict else min(20, coverage.total)
+            after = None
+            key_status = 'ok'
+            while coverage.checked < limit:
+                size = min(100, limit - coverage.checked)
+                where = '' if after is None else f' AND userId > {after}'
+                rows = self.rows(f'SELECT userId, {column} {selection}{where} ORDER BY userId LIMIT {size}')
+                if len(rows) != size:
+                    raise Refused(say('The key-check row count changed', '密钥检查的记录数发生变化'))
+                after = int(rows[-1][0])
+                values = [row[1] for row in rows] if name == 'ai' else [
+                    {'userId': int(row[0]), 'value': row[1]} for row in rows]
+                result = subprocess.run([node, str(helper)], input=json.dumps({**key_files, name: values}),
+                                        capture_output=True, text=True, timeout=120)
+                try:
+                    outcome = json.loads(result.stdout)[name]
+                    if (result.returncode or outcome['checked'] != size or outcome['key'] not in ('ok', 'invalid', 'missing')
+                            or not isinstance(outcome['failed'], int) or not 0 <= outcome['failed'] <= size):
+                        raise ValueError
+                except (TypeError, KeyError, ValueError):
+                    raise Refused(say('The keys could not be checked', '无法检查密钥'))
+                coverage.checked += size
+                coverage.failed += outcome['failed']
+                key_status = outcome['key']
+                if key_status != 'ok':
+                    break
+            if key_status != 'ok':
+                self.add(FAIL, say(f'data/ai/{file} is {key_status}: the {label} in this backup cannot be decrypted',
+                                   f'data/ai/{file} {"缺失" if key_status == "missing" else "无效"}：此备份中的{label}无法解密'))
+            elif coverage.failed:
+                self.add(FAIL, say(f"data/ai/{file} doesn't decrypt {coverage.failed} of {coverage.checked} {label}: "
+                                   'it belongs to another database', f'data/ai/{file} 无法解密 {coverage.checked} 项{label}中的 '
+                                   f'{coverage.failed} 项：它属于另一个数据库'))
             else:
-                self.add(OK, say(f'data/ai/{file} decrypts the {label} ({outcome["checked"]} checked)',
-                                 f'data/ai/{file} 能解密{label}（检查了 {outcome["checked"]} 项）'))
+                self.add(OK, say(f'data/ai/{file} decrypts the {label} ({coverage.checked} checked)',
+                                 f'data/ai/{file} 能解密{label}（检查了 {coverage.checked} 项）'))
 
     def stop_database(self):
         if not self.server or self.server.poll() is not None:
@@ -490,7 +566,7 @@ class Verifier:
             else:
                 shutil.rmtree(self.directory)
 
-    def run(self):
+    def run(self) -> VerificationResult:
         self.out(say(f'Checking {self.backup}', f'检查 {self.backup}'))
         try:
             for step in (self.checksum, self.unpack, self.configuration, self.start_database, self.tables, self.objects,
@@ -498,13 +574,39 @@ class Verifier:
                 step()
         except Refused as refusal:
             self.add(FAIL, str(refusal))
+        except (TypeError, ValueError, IndexError, AttributeError) as error:
+            self.add(FAIL, say(f'The backup contains invalid metadata ({type(error).__name__})',
+                               f'备份包含无效的元数据（{type(error).__name__}）'))
+        except (CannotRun, OSError, ImportError, KeyError, subprocess.TimeoutExpired) as error:
+            self.result.cannot_run = True
+            self.add(FAIL, str(error) if isinstance(error, CannotRun) else
+                     say(f'The verifier could not run a required step ({type(error).__name__})',
+                         f'无法运行必需的验证步骤（{type(error).__name__}）'))
         finally:
-            self.cleanup()
+            try:
+                self.cleanup()
+            except (OSError, subprocess.TimeoutExpired) as error:
+                self.result.cannot_run = True
+                self.add(FAIL, say(f'The temporary verification environment could not be removed ({type(error).__name__})',
+                                   f'无法清理临时验证环境（{type(error).__name__}）'))
+        result = self.result
+        objects = result.objects.report()
         failures = self.failures()
-        self.out('\n' + (say(f'The backup can\'t be restored as it is: {failures} problems', f'此备份无法直接恢复：{failures} 个问题')
-                         if failures else say('The backup can be restored: database, files and keys are complete',
-                                              '此备份可以恢复：数据库、文件和密钥完整')))
-        return 1 if failures else 0
+        if failures:
+            result.status = 'failed'
+            self.out(say(f"The backup can't be restored as it is: {failures} problems", f'此备份无法直接恢复：{failures} 个问题'))
+        elif (any(level == WARN for level, _ in self.items) or objects['unchecked'] != 0
+              or any(key.checked != key.total for key in result.keys.values())):
+            result.status = 'partial'
+            self.out(say('Backup verification is partial', '备份仅通过部分验证'))
+        else:
+            result.status = 'complete'
+            self.out(say('The backup can be restored: database, files and keys are complete', '此备份可以恢复：数据库、文件和密钥完整'))
+        counts = ' '.join(f'{k}={v if v is not None else "?"}' for k, v in objects.items())
+        keys = ', '.join(f'{name}={k.checked}/{k.total if k.total is not None else "?"} ({k.failed} failed)'
+                         for name, k in result.keys.items())
+        self.out(f'{result.status} | {counts} | {keys}')
+        return result
 
 
 def main(argv=None):
@@ -520,19 +622,30 @@ def main(argv=None):
     parser.add_argument('--keep', action='store_true', help=say('keep the unpacked copy for inspection', '保留解开的副本以便检查'))
     parser.add_argument('--no-contents', action='store_true', help=say('don\'t read the stored files to compare their contents',
                                                                        '不读取存储的文件来比较其内容'))
+    parser.add_argument('--strict', action='store_true', help=say('require complete object and key coverage',
+                                                                   '要求完整的对象和密钥验证覆盖率'))
+    parser.add_argument('--json', action='store_true', help=say('print the verification result as JSON', '以 JSON 输出验证结果'))
     args = parser.parse_args(argv)
+    verifier = Verifier(args.backup, args.prefix, args.work_dir, keep=args.keep, contents=not args.no_contents,
+                        strict=args.strict, out=(lambda _: None) if args.json else print)
     if os.geteuid() != 0:
-        print(say('Run as root: the backup is private, and the temporary database runs as the mysql user.',
-                  '请以 root 运行：备份是私有的，临时数据库以 mysql 用户运行。'), file=sys.stderr)
+        message = say('Run as root: the backup is private, and the temporary database runs as the mysql user.',
+                      '请以 root 运行：备份是私有的，临时数据库以 mysql 用户运行。')
+        if args.json:
+            print(json.dumps(verifier.result.report([(FAIL, message)])))
+        else:
+            print(message, file=sys.stderr)
         return 2
     os.umask(0o077)
-    verifier = Verifier(args.backup, args.prefix, args.work_dir, keep=args.keep, contents=not args.no_contents)
 
     def interrupted(signum, frame):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupted)
     try:
-        return verifier.run()
+        result = verifier.run()
+        if args.json:
+            print(json.dumps(result.report(verifier.items), ensure_ascii=False))
+        return result.exit_code(args.strict)
     except KeyboardInterrupt:
         verifier.cleanup()
         return 130

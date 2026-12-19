@@ -34,6 +34,26 @@ export const submission = createPostApi<ApiTypes.ContestRequestDto, void>("conte
 export const ranklist = createPostApi<ApiTypes.ContestRequestDto, void>("contest/ranklist", {});
 export const export_ = createPostApi<ApiTypes.ContestRequestDto, void>("contest/export", {});
 export const rejudge = createPostApi<ApiTypes.ContestRequestDto, void>("contest/rejudge", {});
+export const startRejudge = createPostApi<ApiTypes.StartRejudgeDto, void>("contest/startRejudge", {});
+export const rejudgeBatches = createPostApi<ApiTypes.RejudgeContestDto, void>("contest/rejudgeBatches", {});
+export const rejudgeBatch = createPostApi<ApiTypes.RejudgePageDto, void>("contest/rejudgeBatch", {});
+export const resumeRejudge = createPostApi<ApiTypes.RejudgeBatchDto, void>("contest/resumeRejudge", {});
+export const cancelRejudge = createPostApi<ApiTypes.RejudgeBatchDto, void>("contest/cancelRejudge", {});
+export const rejudgeCandidate = createPostApi<ApiTypes.RejudgeCandidatePageDto, void>("contest/rejudgeCandidate", {});
+export const applyRejudge = createPostApi<ApiTypes.ApplyRejudgeDto, void>("contest/applyRejudge", {});
+export const discardRejudge = createPostApi<ApiTypes.RejudgeBatchDto, void>("contest/discardRejudge", {});
+export const revertRejudge = createPostApi<ApiTypes.RejudgeBatchDto, void>("contest/revertRejudge", {});
+export const clarifications = createPostApi<ApiTypes.ListClarificationsDto, void>("contest/clarifications", {});
+export const ask = createPostApi<ApiTypes.AskClarificationDto, void>("contest/ask", {});
+export const answerClarification = createPostApi<ApiTypes.AnswerClarificationDto, void>(
+  "contest/answerClarification",
+  {}
+);
+export const announce = createPostApi<ApiTypes.AnnounceDto, void>("contest/announce", {});
+export const setClarificationHidden = createPostApi<ApiTypes.SetClarificationHiddenDto, void>(
+  "contest/setClarificationHidden",
+  {}
+);
 export const summary = createPostApi<ApiTypes.ContestRequestDto, void>("contest/summary", {});
 export const saveSummary = createPostApi<ApiTypes.ContestRequestDto, void>("contest/saveSummary", {});
 export const summaries = createPostApi<ApiTypes.ContestRequestDto, void>("contest/summaries", {});

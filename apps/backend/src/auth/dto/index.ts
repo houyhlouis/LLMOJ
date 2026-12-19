@@ -25,3 +25,5 @@ export * from "./revoke-user-session-response.dto";
 export * from "./registration-review.dto";
 
 export * from "./move-session-to-cookie-response.dto";
+
+export * from "./logout-response.dto";

@@ -11,9 +11,11 @@ import {
   aiAbiProbe,
   taskCapabilityGaps,
   type AiTaskContract,
+  type AiSampleSnapshot,
   AI_EXECUTION_PROTOCOL_VERSION,
   AI_QUALITY_POLICY_VERSION,
   AI_RECEIPT_VERSION,
+  AiProgressWindow,
   aiContractDigest,
   aiReplayRequestError,
   parseAiExecutionProfiles,
@@ -33,7 +35,14 @@ import Queue from "promise-queue";
 
 import { SandboxResult, SandboxStatus } from "simple-sandbox";
 
-import { AiReceipts } from "./aiReceipts";
+import { AI_RECEIPTS, AiReceipts } from "./aiReceipts";
+import {
+  acquireSampleSnapshot,
+  checkSnapshot,
+  discardSampleSnapshots,
+  pruneSampleSnapshots,
+  sampleBytes
+} from "./aiSamples";
 import { protocolDiagnostics, ProtocolTransition } from "./aiProtocolDiagnostics";
 
 import { runBuiltinChecker } from "./checkers/builtin";
@@ -84,6 +93,8 @@ export interface Request {
   operation?: "generate" | "cleanup" | "validate-reference" | "replay" | "capabilities" | "qualify";
   taskContract?: AiTaskContract;
   qualification?: "candidate";
+  sharedQualification?: 1;
+  buildDependencies?: string;
   boundaryCases?: { subtask: number; seed: number; family: string }[];
   requiredQualityPolicy?: number;
   requiredReceiptVersion?: number;
@@ -108,6 +119,7 @@ export interface Request {
   cases: { subtask: number; seed: number }[];
   samples?: { input: string; output: string }[];
   sampleFiles?: { inputFile: string; outputFile: string }[];
+  sampleSnapshot?: AiSampleSnapshot;
   timeLimitMs?: number;
   stdTimeLimitMs?: number;
   stdMemoryLimitMiB?: number;
@@ -140,7 +152,7 @@ export type Emit = (event: Record<string, unknown>) => void;
 
 /** One physical attempt, under the complete current contract, for every execution operation. */
 function executionRecord(
-  details: Pick<CurrentAiExecutionRecord, "runtime" | "startedAt" | "reuse" | "receipts">
+  details: Pick<CurrentAiExecutionRecord, "runtime" | "startedAt" | "reuse" | "receipts" | "work">
 ): CurrentAiExecutionRecord {
   return {
     ...details,
@@ -156,6 +168,9 @@ function executionRecord(
 export interface GenerationLayout {
   // The directory of the request's sample files
   sampleDirectory: string;
+  // Remote tasks resolve their UUIDs only on a miss, into the judge's verified download store.
+  resolveSampleFiles?: () => Promise<Map<string, string>>;
+  snapshotRoot?: string;
   // Opens a sample file when the judge can't read the directory itself (the backend's, for the local runner)
   openSample?: (name: string) => Promise<number>;
   // Each job's output directory is made in it
@@ -188,10 +203,15 @@ async function shareWithBackend(filename: string, layout: GenerationLayout) {
 }
 
 /** A sample file: opened by path, or a descriptor the launcher opened. */
-async function openSampleFile(layout: GenerationLayout, source: fs.promises.FileHandle, name: string) {
+async function openSampleFile(
+  layout: GenerationLayout,
+  source: fs.promises.FileHandle,
+  name: string,
+  cached?: Map<string, string>
+) {
   if (!layout.openSample) {
     const file = await fs.promises.open(
-      `/proc/self/fd/${source.fd}/${name}`,
+      cached ? cached.get(name) : `/proc/self/fd/${source.fd}/${name}`,
       fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
     );
     return {
@@ -212,6 +232,27 @@ async function openSampleFile(layout: GenerationLayout, source: fs.promises.File
         fs.close(fd, () => resolve());
       })
   };
+}
+
+// Local names include a private prefix so even a legacy launcher can open the right claim's
+// files. Only canonical names and their bytes participate in completed-result recovery.
+function snapshotFiles(request: Request) {
+  const prefix = `s-${request.sampleSnapshot.id}-`;
+  const inputs = new Map<string, string>();
+  const canonical = (file: string) => {
+    const name = file.startsWith(prefix) ? file.slice(prefix.length) : file;
+    inputs.set(name, file);
+    return name;
+  };
+  const pairs = (request.sampleFiles || []).map(({ inputFile, outputFile }) => ({
+    inputFile: canonical(inputFile),
+    outputFile: canonical(outputFile)
+  }));
+  checkSnapshot(
+    request.sampleSnapshot,
+    pairs.flatMap(pair => [pair.inputFile, pair.outputFile])
+  );
+  return { inputs, pairs };
 }
 
 function referenceError(message: string, candidateFailure: boolean, qualityVerdict?: QualityVerdict): Error {
@@ -317,6 +358,16 @@ export function validate(request: Request) {
     throw new Error("Interactor source is required");
   if (request.problemType === "Communication" && !request.managerCode && !replaying)
     throw new Error("Communication manager source is required");
+  if (
+    request.sharedQualification !== undefined &&
+    (request.sharedQualification !== 1 ||
+      request.problemType !== "Traditional" ||
+      request.checkerCode ||
+      (request.taskContract && request.taskContract.mode !== "batch") ||
+      replaying ||
+      validating)
+  )
+    throw new Error("Unsupported shared qualification request");
   if (request.graderCode && request.problemType !== "Communication") throw new Error("A grader requires Communication");
   const validName = (name: string) => typeof name === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(name);
   if (
@@ -365,6 +416,7 @@ export function validate(request: Request) {
   )
     throw new Error("Invalid reference checker");
   if (replaying) {
+    if (request.sampleSnapshot != null) throw new Error("Invalid replay snapshot");
     validateReplay(request, protocol);
     return;
   }
@@ -456,6 +508,7 @@ export function validate(request: Request) {
     )
       throw new Error("Invalid sample filename");
   }
+  if (request.sampleSnapshot != null) snapshotFiles(request);
   if (request.profiles != null) {
     const profiles = parseAiExecutionProfiles(request.profiles);
     if (!profiles) throw new Error("Invalid execution profiles");
@@ -538,27 +591,31 @@ async function compileSource(
       role: name
     });
   const key = builds
-    ? buildKey({
-        source,
-        options,
-        testlib: profile.testlib,
-        extraSources: profile.extraSources
-          ? {
-              ...request.extraSourceFiles,
-              ...(name === "std" && request.graderCode && request.taskContract
-                ? { "__abi.cpp": aiAbiProbe(request.taskContract.interface) }
-                : {})
-            }
-          : null,
-        grader: name === "std" ? request.graderCode || null : null,
-        runtime: await runtimeIdentity()
-      })
+    ? buildKey(
+        {
+          source,
+          options,
+          testlib: profile.testlib,
+          extraSources: profile.extraSources
+            ? {
+                ...request.extraSourceFiles,
+                ...(name === "std" && request.graderCode && request.taskContract
+                  ? { "__abi.cpp": aiAbiProbe(request.taskContract.interface) }
+                  : {})
+              }
+            : null,
+          grader: name === "std" ? request.graderCode || null : null,
+          runtime: await runtimeIdentity()
+        },
+        builds.verified ? { role: name, profile, contract: AI_EXECUTION_PROTOCOL_VERSION } : undefined
+      )
     : null;
   const kept = key ? await builds.take(key) : null;
   if (kept) {
     await installProgram(binaryDirectory, name, kept);
     return key;
   }
+  if (builds) builds.fresh++;
   await runTaskQueued({ memory: COMPILE_RESERVATION, ai: true }, async taskDirectory => {
     const sourceDirectory = path.join(taskDirectory, "source");
     const buildDirectory = path.join(taskDirectory, "build");
@@ -933,9 +990,12 @@ export async function generate(
     throw new Error("AI_CAPABILITY_UNSUPPORTED");
   // Snapshot backend-owned inputs through O_NOFOLLOW into the judge's own storage before using them.
   // The descriptor-based source path pins the UUID directory even if its owner renames it.
-  let snapshot: string;
-  const sampleHashes: string[] = [];
-  let totalSampleBytes = 0;
+  const binding = request.sampleSnapshot;
+  const canonical = binding ? snapshotFiles(request) : null;
+  if (canonical) request = { ...request, sampleSnapshot: undefined, sampleFiles: canonical.pairs };
+  let lease: Awaited<ReturnType<typeof acquireSampleSnapshot>>;
+  let temporary: string;
+  let discardSamples = false;
   let phase = "queued";
   const emit: Emit = event => {
     if (event.type === "progress") phase = String(event.phase);
@@ -948,65 +1008,93 @@ export async function generate(
     request.operation === "replay"
       ? Object.values(request.replay.files)
       : (request.sampleFiles || []).flatMap(sample => [sample.inputFile, sample.outputFile]);
-  try {
-    if (sampleNames.length) {
-      snapshot = await fs.promises.mkdtemp(path.join(layout.outputRoot, ".samples-"));
-      const source = layout.openSample
+  const create = async (snapshot: string) => {
+    const sampleHashes: string[] = [];
+    let totalSampleBytes = 0;
+    const cached = await layout.resolveSampleFiles?.();
+    const source =
+      layout.openSample || cached
         ? null
         : await fs.promises.open(
             layout.sampleDirectory,
             fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW
           );
-      try {
-        const names = new Set(sampleNames);
-        for (const name of names) {
-          checkCanceled();
-          const input = await openSampleFile(layout, source, name);
-          try {
-            const stat = await input.stat();
-            if (!stat.isFile() || stat.size > MAX_SAMPLE_FILE || stat.size < 0)
-              throw new Error("Invalid sample file or sample exceeds 256 MiB");
-            totalSampleBytes += stat.size;
-            if (totalSampleBytes > MAX_TOTAL) throw new Error("Samples exceed 8 GiB");
-            const space = await (
-              fs.promises as unknown as { statfs: (filename: string) => Promise<{ bavail: number; bsize: number }> }
-            ).statfs(layout.outputRoot);
-            if (space.bavail * space.bsize < DISK_RESERVE + stat.size)
-              throw new Error("Insufficient space for sample validation");
-            const hash = crypto.createHash("sha256");
-            let received = 0;
-            await pipeline(
-              input.createReadStream(),
-              new Transform({
-                transform(chunk: Buffer, encoding, callback) {
-                  received += chunk.length;
-                  if (received > stat.size) return callback(new Error("Sample changed while reading"));
-                  hash.update(chunk);
-                  return callback(null, chunk);
-                }
-              }),
-              fs.createWriteStream(path.join(snapshot, name), { flags: "wx", mode: 0o600 })
-            );
-            if (received !== stat.size) throw new Error("Sample changed while reading");
-            sampleHashes.push(`${name}:${hash.digest("hex")}`);
-          } finally {
-            await input.close();
-          }
+    try {
+      const names = new Set(sampleNames);
+      for (const name of names) {
+        checkCanceled();
+        const input = await openSampleFile(layout, source, canonical?.inputs.get(name) || name, cached);
+        try {
+          const stat = await input.stat();
+          if (!stat.isFile()) throw new Error("Invalid sample file");
+          totalSampleBytes = sampleBytes(totalSampleBytes, stat.size);
+          const space = await (
+            fs.promises as unknown as { statfs: (filename: string) => Promise<{ bavail: number; bsize: number }> }
+          ).statfs(snapshot);
+          if (space.bavail * space.bsize < DISK_RESERVE + stat.size)
+            throw new Error("Insufficient space for sample validation");
+          const hash = crypto.createHash("sha256");
+          let received = 0;
+          await pipeline(
+            input.createReadStream(),
+            new Transform({
+              transform(chunk: Buffer, encoding, callback) {
+                received += chunk.length;
+                if (received > stat.size) return callback(new Error("Sample changed while reading"));
+                hash.update(chunk);
+                return callback(null, chunk);
+              }
+            }),
+            fs.createWriteStream(path.join(snapshot, name), { flags: "wx", mode: 0o400 })
+          );
+          if (received !== stat.size) throw new Error("Sample changed while reading");
+          sampleHashes.push(`${name}:${hash.digest("hex")}`);
+        } finally {
+          await input.close();
         }
-      } finally {
-        await source?.close();
       }
+    } finally {
+      await source?.close();
     }
-    if (request.operation === "replay") return await replayFailure(request, emit, checkCanceled, snapshot, layout);
-    return await generateWithSamples(request, emit, checkCanceled, snapshot, sampleHashes, layout);
+    return sampleHashes;
+  };
+  try {
+    // Reference outputs and replay material always belong to one operation. A failure can still pin
+    // them as evidence before its lease ends, without writing into the shared input directory.
+    if (sampleNames.length) temporary = await fs.promises.mkdtemp(path.join(layout.outputRoot, ".samples-"));
+    if (binding)
+      lease = await acquireSampleSnapshot(
+        layout.snapshotRoot || layout.outputRoot,
+        request.jobId,
+        binding,
+        create,
+        checkCanceled
+      );
+    const hashes = lease?.hashes || (temporary ? await create(temporary) : []);
+    if (request.operation === "replay") return await replayFailure(request, emit, checkCanceled, temporary, layout);
+    const result = await generateWithSamples(
+      request,
+      emit,
+      checkCanceled,
+      lease?.directory || temporary,
+      hashes,
+      layout,
+      temporary
+    );
+    discardSamples = !request.operation || request.operation === "generate";
+    return result;
   } catch (error) {
+    discardSamples = error instanceof CanceledError;
     // Before the sample snapshot is removed: a failure's evidence may be in it. A replay's failures are its result.
     if (error && typeof error === "object" && request.operation !== "replay")
       error.failure = await keepRunFailure(request, error, phase, layout, measures);
     throw error;
   } finally {
     runMeasures.delete(request);
-    if (snapshot) await fs.promises.rm(snapshot, { recursive: true, force: true });
+    await Promise.all([
+      lease?.release(discardSamples),
+      temporary && fs.promises.rm(temporary, { recursive: true, force: true })
+    ]);
   }
 }
 
@@ -1145,27 +1233,50 @@ async function generateWithSamples(
   checkCanceled: () => void,
   snapshot: string,
   sampleHashes: string[],
-  layout: GenerationLayout
+  layout: GenerationLayout,
+  operationFiles: string
 ) {
   checkCanceled();
   const validating = request.operation === "validate-reference";
   const protocol = request.problemType === "Interaction" || request.problemType === "Communication";
-  const directory = validating
-    ? await fs.promises.mkdtemp(path.join(layout.outputRoot, ".reference-"))
-    : path.join(layout.outputRoot, request.jobId);
+  const sharedPreflight = request.sharedQualification === 1 && request.operation === "qualify";
   // Version the validation contract as well as hashing all supplied source bytes. Version 6 results record how they
   // were made (see AiExecutionRecord): a result from before isn't reused.
   const hash = crypto
     .createHash("sha256")
     .update(JSON.stringify({ version: 6, request, sampleHashes }))
     .digest("hex");
+  const verifiedCheckpoints = !!request.buildDependencies || request.sharedQualification === 1;
+  const runtime = await runtimeIdentity();
+  // Keep one completed preflight in the job's private receipt store. It survives a worker restart
+  // independently of the final artifacts, which may already be awaiting publication.
+  const sharedPath = path.join(config.dataStore, AI_RECEIPTS, request.jobId.toLowerCase(), "shared-preflight.json");
+  if (sharedPreflight) {
+    const saved = await readRegular(sharedPath, 256 * 1024)
+      .then(bytes => JSON.parse(bytes.toString("utf8")))
+      .catch(() => null);
+    if (saved?.result && saved.digest === aiContractDigest({ hash, runtime, result: saved.result })) {
+      checkCanceled();
+      emit({ ...saved.result, reused: true });
+      return;
+    }
+  }
+  const directory =
+    validating || sharedPreflight
+      ? await fs.promises.mkdtemp(path.join(layout.outputRoot, ".reference-"))
+      : path.join(layout.outputRoot, request.jobId);
   const resultPath = path.join(directory, "result.json");
   // Only root can create output directories; no backend-controlled pathname or symlink is followed.
   try {
     // The result of this very request, kept until the backend cleans the job up: it was made once, and is collected
     // again (e.g. after the backend restarted before it published the test data)
-    const previous = validating ? null : JSON.parse((await readRegular(resultPath)).toString("utf8"));
-    if (previous?.requestHash === hash) {
+    const previous =
+      validating || sharedPreflight ? null : JSON.parse((await readRegular(resultPath)).toString("utf8"));
+    if (
+      previous?.requestHash === hash &&
+      (!verifiedCheckpoints ||
+        (previous.execution?.runtime && aiContractDigest(previous.execution.runtime) === aiContractDigest(runtime)))
+    ) {
       emit({ ...previous, reused: true });
       return;
     }
@@ -1173,9 +1284,8 @@ async function generateWithSamples(
     if (error.code !== "ENOENT") throw error;
   }
   const startedAt = new Date().toISOString();
-  const runtime = await runtimeIdentity();
   // The job's builds, and the inputs its generators made in an earlier run, by generator (see aiCheckpoint.ts)
-  const builds = new JobBuilds(request.jobId);
+  const builds = new JobBuilds(request.jobId, verifiedCheckpoints);
   const inputs = new Map<string, GeneratorInputs>();
   const buildKeys = new Map<string, string>();
   const receipts = new AiReceipts(config.dataStore, request.jobId);
@@ -1260,9 +1370,11 @@ async function generateWithSamples(
     totalBytes += replacementBytes - replacedBytes;
   }
   // A generator's input for a case: the one an interrupted attempt of this operation generated, or a new one
+  let freshSeeds = 0;
   async function generated(name: string, subtask: number, caseIndex: number) {
     const kept = await inputs.get(name)?.take(name, subtask, caseIndex);
     if (kept) return kept;
+    freshSeeds++;
     const input = await execute(binaryDirectory, name, request, Buffer.from(`${subtask} ${caseIndex}\n`), [
       String(subtask),
       String(caseIndex)
@@ -1273,8 +1385,15 @@ async function generateWithSamples(
   // A generator's build: the inputs it made are kept by it, for an operation the backend keeps track of
   const generator = (name: string, key: string | null) => {
     if (key) buildKeys.set(name, key);
-    if (key && request.operationKey && !validating && ["make", "quality-small-make"].includes(name))
-      inputs.set(name, new GeneratorInputs(request.jobId, key, runtime));
+    if (key && request.operationKey && !validating && ["make", "quality-small-make"].includes(name)) {
+      let cohort: "job" | "shared-preflight" | "shared-final" = "job";
+      if (request.sharedQualification === 1)
+        cohort = request.operation === "qualify" ? "shared-preflight" : "shared-final";
+      inputs.set(
+        name,
+        new GeneratorInputs(request.jobId, key, runtime, undefined, builds.verified ? cohort : undefined)
+      );
+    }
   };
   try {
     for (const [name, source] of [
@@ -1391,6 +1510,7 @@ async function generateWithSamples(
           },
           checkCanceled,
           progress: (phase, completed, total) => emit({ type: "progress", phase, completed, total }),
+          confirmResource: request.sharedQualification === 1,
           customChecker: !!request.checkerCode
         })
       : null;
@@ -1442,7 +1562,7 @@ async function generateWithSamples(
       const sampleNumber = samplesPassed + 1;
       const input = { path: path.join(snapshot, sample.inputFile) };
       const expected = { path: path.join(snapshot, sample.outputFile) };
-      const actual = { path: path.join(snapshot, `.actual-${sampleNumber}`) };
+      const actual = { path: path.join(operationFiles, `.actual-${sampleNumber}`) };
       // The sample files stay in the snapshot until the failure is kept
       await within(
         {
@@ -1510,25 +1630,44 @@ async function generateWithSamples(
         total: request.protocolSamples.length
       });
     }
-    if (quality) await quality.runDifferential();
+    const baselines = sharedPreflight ? new Set(quality.baselines.map(item => item.id)) : new Set<string>();
+    const hasRemaining = !sharedPreflight || baselines.size < request.quality.challenges.length;
+    if (quality && hasRemaining) await quality.runDifferential(baselines);
     if (request.operation === "qualify") {
       const execution = executionRecord({
         runtime,
+        receipts: receipts.counts,
         startedAt,
+        work: { freshBuilds: builds.fresh, freshSeeds },
         reuse: { builds: builds.reused, inputs: [...inputs.values()].reduce((n, input) => n + input.reused, 0) }
       });
-      emit({
+      const result = {
         type: "complete",
         files: [],
         execution,
         validation: { profiles: aiContractDigest(request.profiles), samplesPassed, sampleInputsPassed },
         qualification: {
           baselines: quality.baselines,
-          fuzzPassed: request.quality.fuzzCases.length,
+          ...(sharedPreflight ? { sharedQualification: 1, cohort: aiContractDigest(request.quality.fuzzCases) } : {}),
+          fuzzPassed: hasRemaining ? request.quality.fuzzCases.length : 0,
           candidates: request.quality.challenges.map(candidate => candidate.id)
         }
-      });
+      };
+      checkCanceled();
+      if (sharedPreflight) {
+        await fs.promises.mkdir(path.dirname(sharedPath), { recursive: true, mode: 0o700 });
+        const temporary = `${sharedPath}.${crypto.randomUUID()}`;
+        try {
+          const digest = aiContractDigest({ hash, runtime, result });
+          await fs.promises.writeFile(temporary, JSON.stringify({ digest, result }), { mode: 0o400, flag: "wx" });
+          checkCanceled();
+          await fs.promises.rename(temporary, sharedPath);
+        } finally {
+          await fs.promises.rm(temporary, { force: true });
+        }
+      }
       await fs.promises.rm(directory, { recursive: true, force: true });
+      emit(result);
       return;
     }
     freshQualification = true;
@@ -1689,6 +1828,7 @@ async function generateWithSamples(
       runtime,
       startedAt,
       receipts: receipts.counts,
+      work: { freshBuilds: builds.fresh, freshSeeds },
       reuse: { builds: builds.reused, inputs: [...inputs.values()].reduce((sum, kept) => sum + kept.reused, 0) }
     });
     const result = {
@@ -1747,7 +1887,7 @@ async function replayFailure(
   const { replay } = request;
   const startedAt = new Date().toISOString();
   const runtime = await runtimeIdentity();
-  const builds = new JobBuilds(request.jobId);
+  const builds = new JobBuilds(request.jobId, !!request.buildDependencies || request.sharedQualification === 1);
   // Compared and validated with the checker and validator it sends
   const run: Request = { ...request, checkerCode: replay.programs.checker, validatorCode: replay.programs.validator };
   const file = (name?: string) => (name ? { path: path.join(snapshot, name) } : undefined);
@@ -1762,6 +1902,7 @@ async function replayFailure(
         // Compiled anew each time, never taken from the builds
         const fresh = path.join(directory, `bin-${attempt}`);
         await fs.promises.mkdir(fresh, { mode: 0o755 });
+        builds.fresh++;
         await compileSource(replay.programs[replay.role], replay.role, fresh, run);
         return;
       }
@@ -1848,6 +1989,7 @@ async function replayFailure(
     const execution = executionRecord({
       runtime,
       startedAt,
+      work: { freshBuilds: builds.fresh, freshSeeds: replay.check === "generate" ? runs.length : 0 },
       reuse: { builds: builds.reused, inputs: 0 }
     });
     emit({
@@ -1977,9 +2119,31 @@ async function pruneAbandonedOutputs() {
 
 // Deletes old builds, inputs and workspaces of AI runs, also on a judge without the local runner
 function pruneCheckpoints() {
-  pruneAiCheckpoints(active).catch(error =>
-    winston.warn(`Could not clean up what AI runs kept: ${String(error?.message || error)}`)
+  Promise.all([
+    pruneAiCheckpoints(active),
+    pruneSampleSnapshots(config.dataStore),
+    config.aiRunnerSocket && config.aiGeneratedDirectory && pruneSampleSnapshots(config.aiGeneratedDirectory)
+  ]).catch(error => winston.warn(`Could not clean up what AI runs kept: ${String(error?.message || error)}`));
+}
+
+/** Buffer only interim frames. Socket writes preserve ordering even when their callbacks lag behind. */
+export function localRunnerEmitter(socket: net.Socket): Emit {
+  const counters = new AiProgressWindow(
+    counter =>
+      new Promise<boolean>(resolve => {
+        if (socket.destroyed) resolve(false);
+        else socket.write(`${JSON.stringify({ type: "progress", ...counter })}\n`, error => resolve(!error));
+      })
   );
+  socket.once("close", () => counters.cancel());
+  return event => {
+    if (socket.destroyed) return;
+    if (event.type === "progress") counters.push(event);
+    else {
+      if (event.type === "complete" || event.type === "error") counters.finishSending();
+      socket.write(`${JSON.stringify(event)}\n`);
+    }
+  };
 }
 
 export async function startAiRunner() {
@@ -2004,9 +2168,7 @@ export async function startAiRunner() {
     socket.on("error", () => {
       /* The destroyed socket cancels the active pipeline. */
     });
-    const emit: Emit = event => {
-      if (!socket.destroyed) socket.write(`${JSON.stringify(event)}\n`);
-    };
+    const emit = localRunnerEmitter(socket);
     emit({
       type: "capabilities",
       protocolVersion: AI_EXECUTION_PROTOCOL_VERSION,
@@ -2047,6 +2209,7 @@ export async function startAiRunner() {
             });
             // And the job's builds and inputs
             await discardJob(request.jobId);
+            await discardSampleSnapshots(request.jobId);
             emit({ type: "complete", cleaned: true });
           } else
             // The backend closes the connection to cancel the run

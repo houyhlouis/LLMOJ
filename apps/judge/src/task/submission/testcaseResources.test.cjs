@@ -234,3 +234,137 @@ test("a Communication task larger than the whole memory budget waits, then takes
   }
   assert.equal(scheduler.status.freeMemory, 400);
 });
+
+// The stored settings go through the Traditional handler, common scorer and public submission error mapping.
+// Supply cached testcase verdicts so each allocation runs without a compiler or native sandbox.
+async function scoreCachedSubmission(allocations, cachedVerdicts) {
+  const file = { ensureFiles() {}, getFileHash: id => id, FileContentError: class extends Error {} };
+  const common = load("./common.ts", { ".": protocol, "../../taskQueue": {}, winston: { verbose() {} } });
+  const judgeInfoModule = load("./traditional/judgeInfo.ts", {
+    "../common": common, "../../../file": file, "../../../utils": {}
+  });
+  class Compiled {
+    success = true;
+    compileTaskHash = "contestant";
+    async dereference() {}
+  }
+  const traditional = load("./traditional/index.ts", {
+    "./judgeInfo": judgeInfoModule, "..": protocol, "../common": common,
+    "../../../compile": { compile: async () => new Compiled(), CompileResultSuccess: Compiled },
+    "../../../file": file, "simple-sandbox": {}, "../../../sandbox": {}, "../../../config": {},
+    "../../../languages": {}, "../../../utils": {}, "../../../fsNative": {}, "../../../checkers/custom": {}
+  });
+  const { default: onSubmission } = load("./index.ts", {
+    "./traditional": {
+      ...traditional,
+      runTask(task) {
+        const lookup = task.events.testcaseWillEnqueue;
+        task.events.testcaseWillEnqueue = async (i, j, programs) =>
+          (await lookup(i, j, programs)) ?? cachedVerdicts[i][j];
+        return traditional.runTask(task);
+      }
+    },
+    "./interaction": {}, "./communication": {}, "./submit-answer": {}, "./submissionFile": {},
+    "../../file": file, winston: { error() {} }
+  });
+
+  const testData = {};
+  const subtasks = allocations.map(({ points, testcasePoints, dependencies, scoringType = "Sum", allOrNothing, automaticPairingError }, i) => ({
+    points, scoringType, dependencies, allOrNothing, automaticPairingError,
+    testcases: testcasePoints.map((casePoints, j) => {
+      const inputFile = `${i}-${j}.in`, outputFile = `${i}-${j}.ans`;
+      testData[inputFile] = inputFile;
+      testData[outputFile] = outputFile;
+      return { points: casePoints, inputFile, outputFile };
+    })
+  }));
+  let finished;
+  await onSubmission({
+    taskId: "cached-scoring",
+    extraInfo: {
+      problemType: "Traditional", submissionContent: { language: "cpp", code: "" }, testData,
+      judgeInfo: { subtasks, checker: { type: "binary" }, timeLimit: 1000, memoryLimit: 256 }
+    },
+    reportProgressRaw(progress) {
+      if (progress.progressType === protocol.SubmissionProgressType.Finished) finished = progress;
+    }
+  });
+  return finished;
+}
+
+const accepted = { status: "Accepted", score: 100 };
+for (const [allocation, points, casePoints] of [["subtask", 80, 100], ["Sum testcase", 100, 80]]) {
+  test(`an 80-point ${allocation} yields an actionable ConfigurationError before executing any case`, async () => {
+    const result = await scoreCachedSubmission([{ points, testcasePoints: [casePoints] }], [[accepted]]);
+    assert.deepEqual({
+      cases: Object.values(result.testcaseResult ?? {}), status: result.status, score: result.score,
+      message: result.systemMessage?.split("\n")[0]
+    }, {
+      cases: [], status: "ConfigurationError", score: 0,
+      message: `${allocation === "subtask" ? "Subtasks" : "Subtask 1 testcases"}: allocated points total 80, expected 100.`
+    });
+  });
+}
+
+test("a 50-point subtask scoring 0.2% runs its fully correct dependent", async () => {
+  const result = await scoreCachedSubmission([
+    { points: 50, testcasePoints: [50, 50] },
+    { points: 50, testcasePoints: [100], dependencies: [0] }
+  ], [[{ status: "WrongAnswer", score: 0 }, { status: "PartiallyCorrect", score: 0.4 }], [accepted]]);
+  assert.deepEqual({
+    status: result.status, score: result.score, subtaskScores: result.subtasks.map(subtask => subtask.score),
+    dependentRan: !!result.subtasks[1].testcases[0].testcaseHash
+  }, { status: "WrongAnswer", score: 50, subtaskScores: [0.1, 50], dependentRan: true });
+});
+
+test("a perfect submission on an explicit 100-point allocation is accepted (control)", async () => {
+  const result = await scoreCachedSubmission([{ points: 100, testcasePoints: [100] }], [[accepted]]);
+  assert.deepEqual([result.status, result.score], ["Accepted", 100]);
+});
+
+test("the judge reports stored automatic pairing conflicts without running a subset", async () => {
+  const result = await scoreCachedSubmission([{testcasePoints: [], automaticPairingError: {file: "x.in", candidates: ["x.ans","x.out"]}}], []);
+  assert.deepEqual([result.status, result.systemMessage, result.testcaseResult], [
+    "ConfigurationError", "Ambiguous testcase file x.in: x.ans, x.out.", undefined
+  ]);
+});
+
+for (const scoringType of ["GroupMin", "GroupMul"]) {
+  test(`${scoringType} retains 0.2% through the next case and dependency chain`, async () => {
+    const [small, large] = [0.2, 99.8].map(score => ({status:"PartiallyCorrect",score}));
+    const result = await scoreCachedSubmission([
+      {points: 10, scoringType, testcasePoints: [undefined, undefined]},
+      {points: 10, scoringType, testcasePoints: [undefined], dependencies:[0]},
+      {points: 80, scoringType, testcasePoints: [undefined], dependencies:[1]}
+    ], [[small,large],[small],[large]]);
+    assert.ok(Math.abs(result.subtasks[0].score - (scoringType === "GroupMin" ? 0.02 : 0.01996)) < 1e-9);
+    assert.deepEqual([result.status,result.score], ["PartiallyCorrect",80]);
+    assert.ok(result.subtasks.every(subtask => subtask.testcases.every(testcase => testcase.testcaseHash)));
+  });
+}
+
+test("contest all-or-nothing requires every result to be Accepted/100 and skips after a real zero", async () => {
+  const allocation = [{scoringType:"GroupMin",allOrNothing:true,testcasePoints:[undefined, undefined]}];
+  const lost = await scoreCachedSubmission(allocation, [[{status:"PartiallyCorrect", score:99.8}, accepted]]);
+  assert.deepEqual([lost.status, lost.score, !!lost.subtasks[0].testcases[1].testcaseHash], ["PartiallyCorrect",0,false]);
+  const full = await scoreCachedSubmission(allocation, [[accepted, accepted]]);
+  assert.deepEqual([full.status, full.score], ["Accepted",100]);
+});
+
+test("valid unrounded integer configurations match the previous scorer's golden verdicts", async () => {
+  for (const [scoringType, scores, expected] of [
+    ["Sum",[50,100,0],50], ["GroupMin",[75,50,100],50], ["GroupMul",[50,80,75],30],
+    ["Sum",[100,100,100],100], ["GroupMin",[100,100,100],100], ["GroupMul",[100,100,100],100]
+  ]) {
+    const result = await scoreCachedSubmission([{scoringType,testcasePoints:scores.map(() => undefined)}],
+      [scores.map(score => ({status:score === 100 ? "Accepted" : "PartiallyCorrect", score}))]);
+    assert.deepEqual([result.status,result.score], [expected === 100 ? "Accepted" : "PartiallyCorrect",expected]);
+  }
+});
+
+test("legacy min and product groups still score independently of unused testcase weights", async () => {
+  for (const scoringType of ["GroupMin", "GroupMul"]) {
+    const result = await scoreCachedSubmission([{scoringType, points:100, testcasePoints:[30]}], [[accepted]]);
+    assert.deepEqual([result.status,result.score], ["Accepted",100]);
+  }
+});

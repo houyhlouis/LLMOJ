@@ -21,7 +21,7 @@ const { AiJobEntity } = require("./ai.entity.ts");
 const { UserEntity } = require("../user/user.entity.ts");
 const { TeamResourceEntity } = require("../team/team.entity.ts");
 const { ProblemService } = require("../problem/problem.service.ts");
-const { bareProblemServices } = require("../problem/problem-test-services.cjs");
+const { bareProblemServices, beforeJudgeSettingsTransaction } = require("../problem/problem-test-services.cjs");
 const { ProblemEntity } = require("../problem/problem.entity.ts");
 const { ProblemJudgeInfoEntity } = require("../problem/problem-judge-info.entity.ts");
 const { ProblemSampleEntity } = require("../problem/problem-sample.entity.ts");
@@ -133,12 +133,11 @@ test("AI final publication is atomic against cancel, lease loss and human edits 
       f.service.putFile = async () => {};
       f.service.cleanupSandbox = async () => {};
       f.service.execute = () => f.service.testdata(f.job, f.user, f.problem, {}, f.snapshot, 0, 100);
-      f.problems.getProblemFiles = async () => {
+      beforeJudgeSettingsTransaction(f.problems, async () => {
         if (mode === "cancel") await f.service.cancel(f.user, f.job.id);
         else await db.getRepository(ProblemJudgeInfoEntity).update({ problemId: f.problem.id },
           { judgeInfo: { ...original(), memoryLimit: 777 } });
-        return [];
-      };
+      });
       try {
         await f.service.runJob(f.job);
         const stored = await db.getRepository(AiJobEntity).findOneBy({ id: f.job.id });
@@ -152,19 +151,18 @@ test("AI final publication is atomic against cancel, lease loss and human edits 
         fs.rmSync(root, { recursive: true, force: true });
       }
     });
-    await t.test("cancel returns during file validation, then publication cannot activate", async () => {
+    await t.test("cancel returns before locked file validation and publication cannot activate", async () => {
       const f = await fixture(); let cancelled = false;
-      f.problems.getProblemFiles = async () => { await f.service.cancel(f.user, f.job.id); cancelled = true; return []; };
+      beforeJudgeSettingsTransaction(f.problems, async () => { await f.service.cancel(f.user, f.job.id); cancelled = true; });
       await assert.rejects(f.publish(), /JOB_CANCELLED/);
       assert(cancelled); assert.deepEqual(await f.read(), original());
       assert.equal((await db.getRepository(AiJobEntity).findOneBy({ id: f.job.id })).status, "cancelled");
     });
-    await t.test("a human memory-limit edit committed during validation survives the old AI snapshot", async () => {
+    await t.test("a human memory-limit edit committed before locked validation survives the old AI snapshot", async () => {
       const f = await fixture();
-      f.problems.getProblemFiles = async () => {
+      beforeJudgeSettingsTransaction(f.problems, async () => {
         await db.getRepository(ProblemJudgeInfoEntity).update({ problemId: f.problem.id }, { judgeInfo: { ...original(), memoryLimit: 777 } });
-        return [];
-      };
+      });
       await assert.rejects(f.publish(), /PROBLEM_CHANGED_DURING_AI/);
       assert.equal((await f.read()).memoryLimit, 777); assert.equal((await f.read()).subtasks.length, 0);
     });
@@ -172,27 +170,25 @@ test("AI final publication is atomic against cancel, lease loss and human edits 
       const f = await fixture();
       await db.getRepository(ProblemJudgeInfoEntity).update({ problemId: f.problem.id }, { submittable: true });
       f.snapshot.submittable = true;
-      f.problems.getProblemFiles = async () => {
+      beforeJudgeSettingsTransaction(f.problems, async () => {
         await db.getRepository(ProblemJudgeInfoEntity).update({ problemId: f.problem.id }, { submittable: false });
-        return [];
-      };
+      });
       await assert.rejects(f.publish(), /PROBLEM_CHANGED_DURING_AI/);
       assert.deepEqual(await f.read(), original());
       assert.equal((await db.getRepository(ProblemJudgeInfoEntity).findOneBy({ problemId: f.problem.id })).submittable, false);
     });
-    await t.test("a human statement edit committed during validation invalidates the complete snapshot", async () => {
+    await t.test("a human statement edit committed before locked validation invalidates the complete snapshot", async () => {
       const f = await fixture();
-      f.problems.getProblemFiles = async () => {
+      beforeJudgeSettingsTransaction(f.problems, async () => {
         await f.problems.updateProblemStatement(f.problem, { localizedContents: [
           { locale: "zh_CN", title: "Human title", contentSections: [] } ], samples: [] }, []);
-        return [];
-      };
+      });
       await assert.rejects(f.publish(), /PROBLEM_CHANGED_DURING_AI/); assert.deepEqual(await f.read(), original());
       assert.equal((await f.problems.getProblemAllLocalizedContents(f.problem))[0].title, "Human title");
     });
     await t.test("a replaced worker lease cannot activate a prepared generation", async () => {
       const f = await fixture();
-      f.problems.getProblemFiles = async () => { await db.getRepository(AiJobEntity).update({ id: f.job.id }, { runToken: crypto.randomUUID() }); return []; };
+      beforeJudgeSettingsTransaction(f.problems, async () => { await db.getRepository(AiJobEntity).update({ id: f.job.id }, { runToken: crypto.randomUUID() }); });
       await assert.rejects(f.publish(), /JOB_LEASE_LOST/); assert.deepEqual(await f.read(), original());
     });
     await t.test("an unchanged running job can activate all generated testcases", async () => {

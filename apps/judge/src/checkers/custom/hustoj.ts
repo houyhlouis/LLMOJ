@@ -1,4 +1,4 @@
-import { SandboxStatus } from "simple-sandbox";
+import { checkerExit } from "./process-exit";
 
 import { CustomChecker } from ".";
 
@@ -12,18 +12,14 @@ export const checker: CustomChecker = {
     workingDirectory,
     runSandboxForCustomChecker
   ) {
-    const sandboxResult = await runSandboxForCustomChecker(null, null, null, [
-      inputFile.inside,
-      answerFile.inside,
-      outputFile.inside
-    ]);
+    const exit = await checkerExit(
+      runSandboxForCustomChecker(null, null, null, [inputFile.inside, answerFile.inside, outputFile.inside])
+    );
 
-    if (sandboxResult.status !== SandboxStatus.OK) {
-      return `Custom checker encountered a ${SandboxStatus[sandboxResult.status]}`;
-    }
+    if (typeof exit === "string") return exit;
 
     return {
-      score: sandboxResult.code === 0 ? 100 : 0
+      score: exit === 0 ? 100 : 0
     };
   }
 };

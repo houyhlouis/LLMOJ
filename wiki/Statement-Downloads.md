@@ -37,7 +37,7 @@ Contest title.zip
 - **Attachments**: what the contest problem page lists (the contest's attachments, and a communication problem's public headers for participants), when you have the privilege to download attachments. An attachment named like a sample gets ` (2)`.
 
 Nothing else goes in: no test data, checkers, interactors, graders or other judge-only files, and no
-scoreboard, submissions or statistics. Before a contest starts, only its managers can download its problems.
+scoreboard, submissions or statistics. Before a contest starts, only its managers can download its problems. To export or import a complete problem together with its test data and judge settings, see [Problem authoring](Problem-Authoring.md#7-export-or-import-a-problem-package).
 
 ### Images in the PDF
 

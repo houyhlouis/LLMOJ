@@ -2,6 +2,7 @@ import fs from "fs";
 import crypto from "crypto";
 import { join, normalize } from "path";
 import { Readable } from "stream";
+import { pipeline } from "stream/promises";
 
 import axios from "axios";
 import AgentKeepAlive from "agentkeepalive";
@@ -191,7 +192,7 @@ export const download = (() => {
   const httpAgent = new AgentKeepAlive(agentOptions);
   const httpsAgent = new AgentKeepAlive.HttpsAgent(agentOptions);
 
-  return async (originalUrlString: string, destination: string, description: string) => {
+  return async (originalUrlString: string, destination: string, description: string, hashContent = false) => {
     const url = storageUrl(originalUrlString);
     for (let retry = config.downloadRetry - 1; retry >= 0; retry--) {
       const fileStream: fs.WriteStream = fs.createWriteStream(destination);
@@ -206,24 +207,17 @@ export const download = (() => {
           httpsAgent
         });
 
-        const timeoutTimer = setTimeout(() => {
-          abortController.abort();
-        }, config.downloadTimeout);
+        const timeoutTimer = setTimeout(() => abortController.abort(), config.downloadTimeout);
+        // Verify newly downloaded objects before publishing them. Start a new hash for every transfer attempt.
+        const hash = hashContent ? crypto.createHash("sha256") : null;
+        try {
+          if (hash) response.data.on("data", (chunk: Buffer) => hash.update(chunk));
+          await pipeline(response.data, fileStream, { signal: abortController.signal });
+        } finally {
+          clearTimeout(timeoutTimer);
+        }
 
-        response.data.pipe(fileStream);
-
-        await new Promise<void>((resolve, reject) => {
-          const finish = (callback: () => void) => {
-            clearTimeout(timeoutTimer);
-            callback();
-          };
-
-          fileStream.on("finish", () => finish(resolve));
-          fileStream.on("error", () => finish(reject));
-        });
-
-        // Download success!
-        break;
+        return hash?.digest("hex");
       } catch (e) {
         if (retry !== 0) continue;
 
@@ -248,5 +242,6 @@ export const download = (() => {
         fileStream.close();
       }
     }
+    throw new Error(`No download attempts configured for ${description}`);
   };
 })();

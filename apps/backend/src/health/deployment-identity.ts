@@ -1,23 +1,11 @@
-import fs from "fs";
 import path from "path";
 
 import { AI_EXECUTION_PROTOCOL_VERSION, AI_QUALITY_POLICY_VERSION, AI_RECEIPT_VERSION } from "@libreoj/judge-protocol";
 
 import { artifactIdentity, frontendBuildIdentity as offlineManifest } from "./artifact-identity";
-import { releaseManifest, unknownProvenance, verifyArtifact } from "./release-provenance";
+import { readReleaseManifest, releaseManifestBinding, unknownProvenance, verifyArtifact } from "./release-provenance";
 
 export { artifactIdentity } from "./artifact-identity";
-
-function readRelease(root: string) {
-  const file = path.join(root, "deploy/release-manifest.json");
-  try {
-    const stat = fs.lstatSync(file);
-    if (!stat.isFile() || stat.size > 4096) return null;
-    return releaseManifest(JSON.parse(fs.readFileSync(file, "utf8")));
-  } catch {
-    return null;
-  }
-}
 
 export type WorkerProvenance = {
   status: "server_release" | "unknown";
@@ -27,10 +15,11 @@ export type WorkerProvenance = {
 
 /** Capture the manifest and loaded backend together. A running process never borrows the next release's identity. */
 export function captureDeployment(root: string, backendDirectory: string) {
-  const manifest = readRelease(root);
+  const { manifest } = readReleaseManifest(root);
   const backend = artifactIdentity(backendDirectory);
   const provenance = verifyArtifact(backend.sha256, manifest?.artifacts.backend, manifest?.source);
   return {
+    releaseBindingSha256: provenance.status === "verified" ? releaseManifestBinding(manifest) : null,
     backend: { ...backend, basis: "loaded_program_artifacts", capturedAt: new Date().toISOString(), provenance },
     frontend(directory: string) {
       const frontend = offlineManifest(directory);
@@ -57,6 +46,7 @@ export const workerProvenance = release.worker;
 export const frontendBuildIdentity = () => offlineManifest(process.env.HYHOJ_PUBLIC_DIR || path.join(root, "public"));
 export const deploymentBuildIdentity = Object.freeze({
   backend: release.backend,
+  releaseBindingSha256: release.releaseBindingSha256,
   get frontend() {
     return release.frontend(process.env.HYHOJ_PUBLIC_DIR || path.join(root, "public"));
   },

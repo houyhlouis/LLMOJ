@@ -77,7 +77,25 @@ return {
     server_error_with_id:
       "Server error. Please try again later. If it keeps happening, give the administrator this error ID: {id}",
     reauthentication_required: "Confirm your password to make this change.",
-    unknown: "Request error: {text}"
+    unknown: "Request error: {text}",
+    code: {
+      DATA_VERSION_UNAVAILABLE: "The problem's judging data is temporarily unavailable. Please try again in a moment.",
+      HACK_TARGET_DATA_UNAVAILABLE:
+        "The judging data of the challenged submission is no longer available, so this challenge can't be reproduced. Choose another reference or ask a manager to restore the data.",
+      SESSION_STORE_UNAVAILABLE:
+        "The server can't check your session right now. You're still signed in; please try again in a moment.",
+      SESSION_REVOCATION_UNAVAILABLE: "The server couldn't confirm that your session ended."
+    }
+  },
+  sign_out_unconfirmed: {
+    header: "You're signed out on this device",
+    message:
+      "The server couldn't confirm that it ended your session, and couldn't record it to retry. Sign in later and end the session in Edit profile → Security."
+  },
+  sign_out_pending: {
+    header: "You're signed out on this device",
+    message:
+      "The server couldn't confirm that it ended your session. It will keep trying. To check, sign in later and look at your sessions in Edit profile → Security."
   },
   session_ended: {
     message: "Your session has ended, so you're now signed out. Sign in again to continue.",

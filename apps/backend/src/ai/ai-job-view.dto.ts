@@ -1,4 +1,4 @@
-import { ApiProperty } from "@nestjs/swagger";
+import { ApiProperty, ApiSchema } from "@nestjs/swagger";
 
 import { BuildProvenanceDto, WorkerProvenanceDto } from "../health/build-provenance.dto";
 
@@ -75,6 +75,8 @@ export class AiJobSummaryDto {
 
   relevantAction: AiRelevantActionDto;
 
+  @ApiProperty({ format: "date-time" }) createdAt: string;
+
   updatedAt: string;
 
   revision: number;
@@ -118,6 +120,16 @@ export class AiStageAttemptDto {
   status?: string;
 
   model?: string;
+
+  requestedModel?: string;
+
+  action?: string;
+
+  purpose?: string;
+
+  promptVersion?: number;
+
+  renderedDigest?: string;
 
   policy?: string;
 
@@ -241,7 +253,59 @@ export class AiProviderRequestFailureDto {
 
   createdAt: string;
 }
+const metricsSchema = { description: "Measured AI import work.", additionalProperties: false };
+const measured = { type: Number, nullable: true };
+@ApiSchema(metricsSchema)
+class AiWorkCountsDto {
+  @ApiProperty() fresh: number;
+  @ApiProperty() reused: number;
+}
+@ApiSchema(metricsSchema)
+class AiMetricTokensDto {
+  @ApiProperty(measured) input: number;
+  @ApiProperty(measured) cachedInput: number;
+  @ApiProperty(measured) output: number;
+}
+@ApiSchema(metricsSchema)
+class AiRoleMetricsDto {
+  @ApiProperty() role: string;
+  @ApiProperty() purpose: string;
+  @ApiProperty({ type: String, nullable: true }) model: string;
+  @ApiProperty() generations: number;
+  @ApiProperty() searches: number;
+  @ApiProperty() polls: number;
+  @ApiProperty() retries: number;
+  @ApiProperty() resumptions: number;
+  @ApiProperty({
+    type: "object",
+    nullable: true,
+    additionalProperties: false,
+    properties: { input: { type: "number" }, cachedInput: { type: "number" }, output: { type: "number" } },
+    required: ["input", "cachedInput", "output"]
+  })
+  tokens: AiMetricTokensDto;
+  @ApiProperty({ type: AiMetricTokensDto }) reportedTokens: AiMetricTokensDto;
+}
+@ApiSchema(metricsSchema)
+class AiPhaseMetricsDto {
+  @ApiProperty(measured) providerMs: number;
+  @ApiProperty(measured) queueWaitMs: number;
+  @ApiProperty({ type: AiWorkCountsDto }) compilations: AiWorkCountsDto;
+  @ApiProperty({ type: AiWorkCountsDto }) seedRuns: AiWorkCountsDto;
+  @ApiProperty(measured) objectBytes: number;
+  @ApiProperty(measured) firstDraftMs: number;
+  @ApiProperty(measured) activationMs: number;
+  @ApiProperty() unmeasuredRuns: number;
+}
+@ApiSchema(metricsSchema)
+export class AiJobMetricsDto {
+  @ApiProperty({ type: [AiRoleMetricsDto] }) roles: AiRoleMetricsDto[];
+  @ApiProperty({ type: AiPhaseMetricsDto }) phases: AiPhaseMetricsDto;
+  @ApiProperty({ type: String, nullable: true }) priceTableVersion: string;
+}
 export class AiJobDetailResponseDto extends AiViewResponseDto {
+  @ApiProperty({ nullable: true, required: false, type: AiJobMetricsDto }) metrics?: AiJobMetricsDto;
+
   @ApiProperty({ nullable: true, required: false }) errorCode?: string;
 
   requestFailures?: AiProviderRequestFailureDto[];
@@ -366,4 +430,43 @@ export class AiDiagnosticExportResponseDto extends AiViewResponseDto {
   @ApiProperty({ type: Object, required: false }) repairs?: Record<string, unknown>;
 
   @ApiProperty({ type: Object, required: false }) ioProfile?: Record<string, unknown>;
+}
+
+class AiGenerationRangeDto {
+  min: number;
+  max: number;
+}
+
+class AiImportPhaseDto {
+  action: string;
+  purpose: string;
+  model?: string;
+  optional: boolean;
+}
+
+class AiImportSourcesDto {
+  @ApiProperty({ enum: ["photo", "markdown", "text"] }) kind: string;
+  attachment: boolean;
+}
+
+export class AiImportPreflightResponseDto extends AiViewResponseDto {
+  phases?: AiImportPhaseDto[];
+  sources?: AiImportSourcesDto;
+  @ApiProperty({ enum: ["required", "optional", "off"], required: false }) searchPolicy?: string;
+  expectedCases?: number;
+  estimatedGenerations?: AiGenerationRangeDto;
+}
+
+class AiRetryStepDto {
+  step: string;
+}
+
+class AiRepeatedStepDto extends AiRetryStepDto {
+  reason: string;
+}
+
+export class AiRetryPreviewResponseDto extends AiViewResponseDto {
+  repeats?: AiRepeatedStepDto[];
+  reuses?: AiRetryStepDto[];
+  newGenerations?: AiGenerationRangeDto;
 }

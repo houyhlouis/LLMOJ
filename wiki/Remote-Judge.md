@@ -11,7 +11,19 @@ You need:
 
 ## 1. Download the same version as the site
 
-The judge must run the same version as the site. Find it as `sourceCommit` in the site's `config/install-complete.json`, or use the same release tag on both. Then:
+The judge must run the exact verified commit that the site is running now. First, on the **web server** (this works on both `--role all` and `--role web` installations), print its active verified revision:
+
+```bash
+sudo /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/active-revision.mjs --prefix /opt/LLMOJ --json
+```
+
+Proceed only when the command exits `0` with `"status": "verified"`, and copy its 40-character `"commit"`.
+
+- **Don't read `sourceCommit` from `config/install-complete.json`:** that file exists only on full (`all`) and web-only (`web`, with `rootfsId: null`) web servers — never on standalone remote judges — and records only the initial installation, never upgrades or rollbacks.
+- **Don't rely on protocol version numbers alone:** judge protocol 9, quality policy 2 and receipt version 1 check wire compatibility, not that the site and the judge were built from the same source commit.
+- **If `status` is `"unknown"`** (exit code `1`), fix the web server first: `no_manifest` means the site predates `deploy/release-manifest.json`; `unverifiable_running_backend` means the running backend predates startup release binding (finish upgrading and restarting the web server); `unverifiable_source` means the site was upgraded from a local folder without a recorded commit; `locally_modified`, `manifest_mismatch` or `running_release_mismatch` means deployed files on disk or the running backend no longer match the verified manifest.
+
+Then, on the **remote judge**, clone the repository, check out that exact 40-character commit (`WEB_SERVER_VERIFIED_COMMIT`), and confirm `git rev-parse HEAD` matches it:
 
 ```bash
 sudo apt-get update
@@ -19,7 +31,8 @@ sudo apt-get install -y ca-certificates curl git xz-utils build-essential cmake 
   libfmt-dev python3 python3-yaml util-linux pkg-config
 sudo git clone https://github.com/houyhlouis/LLMOJ.git /opt/LLMOJ
 cd /opt/LLMOJ
-sudo git checkout WEB_SERVER_COMMIT_OR_TAG
+sudo git checkout WEB_SERVER_VERIFIED_COMMIT
+test "$(git -C /opt/LLMOJ rev-parse HEAD)" = "WEB_SERVER_VERIFIED_COMMIT"
 # Source archives include testlib; initialize only if testlib.h is absent:
 if [ ! -f apps/judge/vendor/testlib/testlib.h ]; then
   sudo git submodule update --init --recursive
@@ -148,11 +161,11 @@ To stop the judge: `sudo systemctl stop libreoj-judge.target`. To stop it starti
 
 ## Updating a remote judge
 
-Upgrading the site doesn't update remote judges: update and restart each remote judge separately after upgrading the site:
+Upgrading or rolling back the site doesn't update remote judges: update and restart each remote judge separately after every site upgrade or rollback:
 1. On the site's **Judge Machine** page, [drain](Distributed-Judging.md#draining-keys-and-capabilities) it and wait until it shows **Drained**. Then stop it: `sudo systemctl stop libreoj-judge.target`.
-2. In `/opt/LLMOJ`, check out the site's version as in [step 1](#1-download-the-same-version-as-the-site). Remove the native build directories, so that the add-ons are configured again with the new build tools: `sudo rm -rf apps/judge/build packages/simple-sandbox/build`. Then install and build as in [step 2](#2-install-nodejs-and-pnpm-and-build-the-judge); `pnpm install` installs the dependencies the new version locks.
+2. Run `sudo /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/active-revision.mjs --prefix /opt/LLMOJ --json` on the web server, confirm `"status": "verified"`, then fetch and check out that exact 40-character `"commit"` in `/opt/LLMOJ` on the remote judge (`sudo git -C /opt/LLMOJ fetch origin && sudo git -C /opt/LLMOJ checkout WEB_SERVER_VERIFIED_COMMIT`) and verify `git -C /opt/LLMOJ rev-parse HEAD` matches it, as in [step 1](#1-download-the-same-version-as-the-site). Remove the native build directories, so that the add-ons are configured again with the new build tools: `sudo rm -rf apps/judge/build packages/simple-sandbox/build`. Then install and build as in [step 2](#2-install-nodejs-and-pnpm-and-build-the-judge); `pnpm install` installs the dependencies the new version locks.
 3. Run `configure-judge.py` again with the same variables as in [step 4](#4-save-the-key-and-write-the-configuration). It keeps the configuration, and creates the judge's account if it's missing. Versions from before the sandbox launcher ran the whole judge as root and had no account.
 4. Make the files readable and check the sandbox as in [step 5](#5-install-the-service-and-check-the-sandbox) (`chmod`, then the sandbox check), and run `sudo bash /opt/LLMOJ/deploy/sandbox/self-test.sh`.
 5. Start it with `sudo systemctl start libreoj-judge.target`, and **Resume** it on the **Judge Machine** page.
 
-On the **Judge Machine** page (under **Capacity** → **Release**, visible to site administrators, as well as in **Deployment identity** and diagnostic downloads), a judge's **Release** shows **This server's release** (with the commit when the site has one) only if its announced judge program digest equals this server's verified release (which requires an `all` site with a verified `deploy/release-manifest.json`; on a `web`-only site, an unverified site build, a different judge build, or an older judge without a digest, it shows **Not this server's verified release; its source isn't known**). This display shows only what each judge announces now, not what build ran an earlier submission or AI job. An AI-capable remote judge that isn't this server's release can fail AI jobs at candidate preflight (`testdata.candidate-preflight`); see the [Runbook](Runbook.md#ai).
+On the **Judge Machine** page (under **Capacity** → **Release**, visible to site administrators, as well as in **Deployment identity** and diagnostic downloads), a judge's **Release** shows **This server's release** (with the commit when the site has one) only if its announced judge program digest equals this server's verified release (which requires an `all` site with a verified `deploy/release-manifest.json`; on a `web`-only site, which builds no local judge program digest, an unverified site build, a different judge build, or an older judge without a digest, it shows **Not this server's verified release; its source isn't known**). On both `all` and `web` sites, verify commit parity directly by comparing `deploy/active-revision.mjs --prefix /opt/LLMOJ --json` on the web server with `git -C /opt/LLMOJ rev-parse HEAD` on each remote judge. This display shows only what each judge announces now, not what build ran an earlier submission or AI job. An AI-capable remote judge that isn't this server's release can fail AI jobs at candidate preflight (`testdata.candidate-preflight`); see the [Runbook](Runbook.md#ai).

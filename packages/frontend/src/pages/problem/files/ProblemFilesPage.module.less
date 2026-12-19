@@ -101,9 +101,11 @@ th .fileTableCheckbox {
 
 .fileTableFooterInfo {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  gap: 8px 0;
   padding-left: 6px !important;
-  white-space: pre;
+  white-space: pre-wrap;
 }
 
 .tableFooterButton {
@@ -111,8 +113,32 @@ th .fileTableCheckbox {
   white-space: nowrap;
 }
 
+// On a narrow screen a long name takes several lines: it can't be pointed at to be read whole
+@media only screen and (max-width: 767px) {
+  .fileTableColumnFilename .filename {
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+}
+
 @media only screen and (max-width: 425px) {
   .fileTable td > :global(.ui.progress) {
     width: calc(100% + @columnWidthOperations); // No file size column
   }
+}
+
+// What an upload is doing, with the things that can be done about it (cancel, retry, why it failed)
+.uploadStatus {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4em 0.6em;
+}
+
+.uploadError {
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+  text-align: left;
+  color: var(--theme-negative-foreground, inherit);
 }

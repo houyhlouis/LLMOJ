@@ -75,7 +75,22 @@ return {
     504: "连接服务器超时，请稍后重试。",
     server_error_with_id: "服务器错误，请稍后重试。如果一直出现，请把错误编号告诉管理员：{id}",
     reauthentication_required: "请先确认密码再进行此更改。",
-    unknown: "请求出错：{text}"
+    unknown: "请求出错：{text}",
+    code: {
+      DATA_VERSION_UNAVAILABLE: "题目的评测数据暂时不可用，请稍后重试。",
+      HACK_TARGET_DATA_UNAVAILABLE:
+        "被 Hack 的提交所用的评测数据已不存在，无法重现这次 Hack。请选择其他参考提交，或请管理员恢复数据。",
+      SESSION_STORE_UNAVAILABLE: "服务器暂时无法检查你的登录状态。你仍处于登录状态，请稍后重试。",
+      SESSION_REVOCATION_UNAVAILABLE: "服务器无法确认你的会话已经结束。"
+    }
+  },
+  sign_out_unconfirmed: {
+    header: "你已在此设备上退出登录",
+    message: "服务器无法确认该会话已结束，也没能记下稍后重试。请稍后登录，在“编辑资料 → 安全”中结束该会话。"
+  },
+  sign_out_pending: {
+    header: "你已在此设备上退出登录",
+    message: "服务器暂时无法确认该会话已结束，会继续重试。你可以稍后登录，在“编辑资料 → 安全”中查看会话。"
   },
   session_ended: {
     message: "登录会话已结束，你已退出登录。请重新登录后继续。",

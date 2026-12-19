@@ -37,6 +37,8 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 
 **响应或后端日志中出现 `LOCK_LEASE_LOST`**：某项操作失去了保护它的 Redis 锁（Redis 无法连接、变慢、重启或淘汰了锁，或后端进程暂停超过了锁的 5 秒租期）。每个响应都带有请求编号，请在后端日志中搜索该编号查看原因。检查 Redis 的连通性和延迟、是否发生键淘汰、服务器的内存压力或交换空间（swap）使用情况，以及后端是否暂停或过载。Redis 无法连接时，需要锁的操作会立即失败而不会等待：锁命令的超时时间为 2.5 秒，且不会排队等待重连。
 
+**待确认的退出登录（`auth.logout.pending` 或 `SESSION_REVOCATION_UNAVAILABLE`）**：`POST /api/auth/logout` 无法在 Redis 中确认删除会话时，后端会把该设备的吊销记录写入 `session_revocation` 表，并在审计日志中记为 `auth.logout.pending`（Redis 已确认删除时记为 `auth.logout`；若数据库审计写入失败，则退回后端本机日志且不记录任何凭据值）。此后每次校验已签名会话（包括 WebSocket 订阅）都会检查 `session_revocation`，一旦会话查询本身失败即按失败关闭返回 HTTP `503`（`SESSION_STORE_UNAVAILABLE`）。如果 Redis 和 `session_revocation` 都无法记录退出操作，接口返回 HTTP `503`（`SESSION_REVOCATION_UNAVAILABLE`），浏览器会保留本地令牌以便用户重试。后台任务每 30 秒对最多 100 条最早的 `session_revocation` 记录幂等重试 Redis 删除，并在 Redis 确认会话已不存在后删除对应记录。
+
 ## 数据库与对象存储
 
 **“MariaDB 未在其套接字上响应”**：`sudo systemctl status libreoj-mariadb` 和 `sudo journalctl -u libreoj-mariadb`。通常是磁盘已满。
@@ -48,6 +50,8 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 **“数据库与当前版本的定义有 N 处不同”**：后端仍可运行，但某列的定义不同或缺少索引，因此有些页面可能更慢，或约束更少。后端启动时会在日志中列出最先发现的差异。如果是升级留下的，请附上该日志报告。
 
 ## 评测
+
+**“工作进程槽位 …… 的评测机连接数未知；有响应的进程报告 X 台接收提交、Y 台正在排空”**：`config/backend.yaml` 启用了 `server.clusters`，但有一个或多个工作进程的指标端口（`metrics.basePort + 槽位`）无法读取、返回指标不完整，或 `libreoj_backend_scrape_time_seconds{slot}` 时间戳已超过 30 秒。请检查 `basePort + 1` 到 `basePort + N` 未被其他程序占用、`metrics.allowedIps` 包含 `127.0.0.1`，并查看 `sudo journalctl -u libreoj-backend` 中是否有工作进程反复重启或阻塞。
 
 **“已连接的 N 台评测机均在排空”**：不会评测新提交。在 **评测机状态** 页面，对处理完毕的评测机点击播放图标（**恢复**）。
 
@@ -62,6 +66,8 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 **“过去一天有 N 个评测任务失败”**：在 **评测机状态** 页面的 **评测队列** 中查看每个任务的原因。任务在中断 5 次（例如导致评测机崩溃的提交）或准备失败 10 次（例如缺少测试数据）后失败，其提交显示 **System Error**。修正原因后重测。
 
 **“沙箱镜像与 config/judge.yaml 不一致”**、**“评测无法限制……”**或**“N 个评测工作目录未挂载”**：评测机安装后的设置发生了变化。[修改评测槽数量](Judge-Configuration.zh-CN.md#修改评测槽数量)（即使改为当前数量）会重新设置其工作目录和服务；然后运行 `sudo bash /opt/LLMOJ/deploy/sandbox/self-test.sh`。
+
+**清查旧题目设置、数据版本绑定、自定义校验器与 Hack（`deploy/judge-inventory.sh`）**：升级较早的站点后，或看到 `DATA_VERSION_UNAVAILABLE`、自定义校验器意外出现 `JudgementFailed` 时，可运行 `sudo bash /opt/LLMOJ/deploy/judge-inventory.sh --prefix /opt/LLMOJ`（加 `--json` 输出 JSON）。它在单个以 `ROLLBACK` 结束的 `REPEATABLE READ` 只读事务中检查数据库——不改动任何成绩或队列，也不输出源代码、文件内容、会话或用户身份——并报告 `configurations`（子任务分值分配错误、空分组，或 `subtasks: null` 下存在歧义的数据文件）、`legacyNullPins` 与 `danglingPins`、`checkerFailures`（`domjudge`、`qduoj` 或 `hustoj` 校验器上的 `JudgementFailed` 记录）、`hackTargets`（缺少目标提交、数据版本或保留文件、参考提交非 Accepted，或运行中 Hack 的目标指纹已过期）、排好序的 `affectedProblemIds` 以及 `notDeterminableFromDatabase`。全部计数为 0 时退出码为 `0`，发现问题时为 `1`，无法执行时输出 `JUDGE_INVENTORY_UNAVAILABLE` 并以 `2` 退出。可根据 `affectedProblemIds` 修正评测设置并按需重测受影响的题目。
 
 ## 统计数据
 
@@ -83,8 +89,8 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 **用户收到“内网或本机 API 地址需要站点管理员在‘站点管理’中批准后才能使用”**或**“本站只允许使用站点管理员批准的 API 地址”**：在 **站点管理** → **AI 地址** → **使用中的地址** 中检查该地址，如果确实需要使用就批准它（[账号可以使用哪些地址](AI.zh-CN.md#账号可以使用哪些地址)）。
 
 **AI 任务在 `testdata.candidate-preflight` 步骤以 `INVALID_SANDBOX_RESPONSE: The runner didn't report how it made its result` 失败**（任务页面对 `INVALID_SANDBOX_RESPONSE` 显示 **“沙箱响应或数据验证结果不完整。”**）：在预检记录修复之前构建的运行器返回结果时缺少关于结果如何生成的完整记录，后端因此正确地拒绝了该结果。这类运行器仍然声明相同的执行协议、质量规则和结果凭据版本（`9` / `2` / `1`），因此仍会接收 AI 任务：仅凭版本号无法区分旧运行器和已修复的运行器，而且构建产物摘要不是源码提交。
-1. 核查后端以及每一台可执行 AI 任务的本机和远程运行器：查看 AI 配置页面底部的 **部署版本**（后端的摘要和来源——`源码 <提交>` 或 `源码树 <treeSha256>` **（已验证）**、**与其发布清单不符** 或 **来源未知**——以及每台评测机的 **版本** 及其是否标为 **（与本站发布版本相同）** 或 **来源未知**），以及 **评测机状态** 页面 **容量** 下的 **发布版本** 一行（**与本站发布版本相同** 或 **不是本站已验证的发布版本，来源未知**）。记录各自的摘要和来源，不要从代码检出目录推断实际运行的版本。
-2. 更新并重启每一台未显示为 **（与本站发布版本相同）** / **与本站发布版本相同** 的运行器（远程评测机见[更新远程评测机](Remote-Judge.zh-CN.md#更新远程评测机)），或在更新完成前先移出服务。保持严格校验开启，没有任何检查需要放宽。
+1. 核查后端以及每一台可执行 AI 任务的本机和远程运行器：在网站服务器上（`all` 或 `web`）运行 `sudo /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/active-revision.mjs --prefix /opt/LLMOJ --json`，确认以退出码 `0` 返回 `"status": "verified"`，并将其中 40 位的 `"commit"` 与每台远程评测机上的 `git -C /opt/LLMOJ rev-parse HEAD` 比对（不要读取只记录初始安装、且远程评测机上不存在的 `config/install-complete.json`；早于启动 `releaseBindingSha256` 的旧版运行中后端在升级并重启前会返回 `"status": "unknown"` 和 `"reason": "unverifiable_running_backend"`）。同时查看 AI 配置页面底部的 **部署版本**（后端的摘要和来源——`源码 <提交>` 或 `源码树 <treeSha256>` **（已验证）**、**与其发布清单不符** 或 **来源未知**——以及每台评测机的 **版本** 及其是否标为 **（与本站发布版本相同）** 或 **来源未知**），以及 **评测机状态** 页面 **容量** 下的 **发布版本** 一行（**与本站发布版本相同** 或 **不是本站已验证的发布版本，来源未知**；`web` 仅网站服务器没有本机评测程序摘要，界面中远程评测机始终显示后者，必须通过 `active-revision.mjs` 与 `git rev-parse HEAD` 核对）。记录各自的摘要和来源，不要仅凭代码检出目录推断实际运行的版本。
+2. 更新并重启每一台提交或产物摘要与网站服务器已验证发布版本不一致的运行器（远程评测机见[更新远程评测机](Remote-Judge.zh-CN.md#更新远程评测机)），或在更新完成前先移出服务。保持严格校验开启，没有任何检查需要放宽。
 3. 使用任务的常规 **重试**（在任务页或 **我的 AI 任务** 中点击 **从失败步骤重试**；备选重试方式列表为空并不会禁用它）。它会保留任务的源码和程序产物，清除已生成的测试数据和质量验证结果，并重新预检现有候选程序。更换运行器后可能会重新编译程序，后续步骤也可能再次调用模型服务。
 4. 观察新一次尝试：它应在已核明、已更新的运行器上通过 `testdata.candidate-preflight`。
 5. 分别记录两项结果：`testdata.candidate-preflight` 是否通过（确认该缺陷已在部署环境中修复），以及任务的最终结果。只有任务最终完成才代表该任务本身恢复；后续出现其他不同的失败是需要单独排查的新问题，并不意味着旧缺陷复现。请在任务页面点击 **导出诊断信息** 保留证据。
@@ -99,9 +105,10 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 
 ## 备份
 
-**“没有用 deploy/backup.sh 做过备份”**或最近一次备份已经很旧：运行 `sudo bash /opt/LLMOJ/deploy/backup.sh`，并定期执行（[备份](Operations-Configuration.zh-CN.md#备份)中有每晚定时任务的示例）。
+**“没有用 deploy/backup.sh 做过备份”**或最近一次备份已经很旧：doctor 会同时检查 `backups/` 中的加密备份（`*.tar.gz.gpg`）和明文备份（`*.tar.gz`），按 `libreoj-<UTC 时间>.tar.gz[.gpg]` 文件名中的 UTC 时间排序（改名或导入的副本退回修改时间）。运行 `sudo bash /opt/LLMOJ/deploy/backup.sh`，并定期执行（[备份](Operations-Configuration.zh-CN.md#备份)中有每晚定时任务的示例）。
 
-**`verify-backup.sh` 失败**
+**`verify-backup.sh` 报告 `partial`（加 `--strict` 时退出码为 `1`）或 `failed`**
+- **`--strict` 下为 `partial`**：未发现损坏，但验证覆盖不完整——例如缺少 `.sha256`、传入了 `--no-contents`、旧文件尚未计算内容哈希（`objects.hashless > 0`），或执行检查的机器缺少 MinIO / Node.js 密钥检查工具。请在具备 `mariadbd`、`runtime/minio` 和 `runtime/node/bin/node` 的主机上运行 `verify-backup.zh-CN.sh --strict --json`，并等待后台补齐旧文件哈希后再制作新备份。
 - **“与其 .sha256 校验值不符”**：副本已损坏或不完整。请重新复制，或使用其他备份。
 - **“无法解密”**：在进行检查的机器上导入该备份加密所用的私钥。
 - **“存储中缺少文件”**或**“与记录的内容哈希不符”**：做备份时网站的存储已经损坏，或副本损坏。请用一个新备份检查网站自身的存储；从包含这些文件的较早备份中恢复缺少的文件。
@@ -120,9 +127,9 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 - 评测机（状态、协议、架构、容量、声明的评测程序摘要与来源）和评测队列；
 - 响应请求的那个后端进程最近的意外错误：请求编号、时间、路由和错误类别；
 - AI 暂停状态、限额，以及最近失败的 AI 任务的状态；
-- 如果你指定了编号，还包括这些提交和 AI 任务的元数据。
+- 如果你指定了编号，还包括这些提交和 AI 任务的元数据（AI 任务含脱敏后的分角色用量 `metrics`；若因诊断包体积上限裁剪则标记 `metricsOmitted: true`）。
 
-在每个构建产物摘要旁边，诊断信息（诊断包、**评测机状态**、AI 页面的**部署版本**以及**导出诊断信息**下载，导出版本 2 / `exportVersion: 2`）只在构建时通过 `deploy/release-manifest.json` 核验过的情况下才显示构建来源（见[升级](Upgrade.zh-CN.md#发布清单)）。产物摘要绝不会被当作提交显示：
+在每个构建产物摘要旁边，诊断信息（诊断包、**评测机状态**、AI 页面的**部署版本**以及**导出诊断信息**下载，导出版本 2 / `exportVersion: 2`）只在构建时通过 `deploy/release-manifest.json` 核验过的情况下才显示构建来源（见[升级](Upgrade.zh-CN.md#发布清单)；在网站服务器终端上，`sudo /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/active-revision.mjs --prefix /opt/LLMOJ --json` 会同时核对发布清单、源码树、构建产物、前端已发布文件以及运行中后端启动时的 `releaseBindingSha256`）。产物摘要绝不会被当作提交显示：
 
 - `verified`：源码提交，或在从可信本地源码升级时为源码树的 SHA-256；
 - `mismatch`：磁盘上的文件与构建时记录的不一致；

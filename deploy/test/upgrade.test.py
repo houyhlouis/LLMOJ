@@ -160,6 +160,28 @@ class BuildingUpgrade(u.Upgrade):
     schema = FixtureUpgrade.schema
 
 
+def pairing_upgrade_inputs(root, source):
+    """An installed community release and a target that adds only pairing source and its package export."""
+    repository = MODULE.parents[1]
+    for tree in (root, source):
+        for name in ('deploy/community-runtime-contract.json', *u.COMMUNITY_RUNTIME_PATHS):
+            destination = tree/name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(repository/name, destination)
+        package = tree/'packages/judge-protocol'
+        manifest = {'name': '@libreoj/judge-protocol', 'exports': {'.': './dist/index.js'}}
+        if tree == source:
+            manifest['exports']['./testcase-pairing'] = {
+                'types': './dist/testcase-pairing.d.ts', 'default': './dist/testcase-pairing.js'}
+            (package/'src/testcase-pairing.ts').write_text('export const fixture = true')
+        (package/'package.json').write_text(json.dumps(manifest))
+    # The installer records the exact deployed tree. The reviewed paths may have advanced since the frozen transition.
+    record = root/'config/install-complete.json'
+    state = json.loads(record.read_text())
+    state['treeSha256'] = u.tree_digest(root)
+    record.write_text(json.dumps(state))
+
+
 @unittest.skipUnless(os.geteuid()==0, 'Run with sudo; ownership checks use root-owned temporary fixtures')
 class UpgradeTests(unittest.TestCase):
     def setUp(self):
@@ -420,6 +442,32 @@ class UpgradeTests(unittest.TestCase):
         # Only the deployed projects' direct dependencies are listed, without peer suffixes
         self.assertEqual(summary['directChanges'],['apps/backend: tool 1.0.0 -> 2.0.0'])
         self.assertEqual((summary['buildScripts'],summary['buildScriptsChanged']),(['bcrypt','esbuild'],True))
+    def test_lockfile_only_update_rolls_back_after_failed_start_with_judge_still_stopped(self):
+        self.dependency_fixture()
+        shutil.copyfile(self.root/'pnpm-workspace.yaml', self.source/'pnpm-workspace.yaml')
+        self.host.states['libreoj-judge.service'] = False
+        before = self.host.states.copy()
+        config = u.snapshot(self.root/'config')
+        lock = u.digest(self.root/'pnpm-lock.yaml')
+        self.prepare()
+        self.assertEqual(self.up.dependency_changes, ['pnpm-lock.yaml'])
+        self.assertEqual(self.up.native_rebuild, sorted(u.NATIVE_PACKAGES))
+        self.assertEqual(sum('--frozen-lockfile' in c for c in self.host.calls), 1)
+        self.host.fail_start = 'libreoj-nginx.service'
+        with self.assertRaisesRegex(u.UpgradeError, 'synthetic start failure'):
+            self.up.activate()
+        self.assertTrue((self.root/'node_modules/new-dependency').exists())
+        self.assertNotEqual(u.digest(self.root/'pnpm-lock.yaml'), lock)
+        self.up.rollback()
+        self.assertEqual(self.up.manifest['status'], 'rolled-back')
+        self.assertEqual(before, self.host.states)
+        self.assertFalse(any(c == ('service', 'start', 'libreoj-judge.service') for c in self.host.calls))
+        self.assertEqual(config, u.snapshot(self.root/'config'))
+        self.assertEqual(u.digest(self.root/'pnpm-lock.yaml'), lock)
+        self.assertTrue((self.root/'node_modules/old-dependency').exists())
+        self.assertEqual((self.root/'apps/backend/dist/main.js').read_text(), 'old backend')
+        self.assertFalse(self.up.guard.exists())
+
     def test_dependency_change_installs_the_lockfile_into_the_stage_and_switches_the_dependencies(self):
         self.dependency_fixture(); self.prepare()
         install=[c for c in self.host.calls if 'install' in c and '--frozen-lockfile' in c]
@@ -564,6 +612,18 @@ class UpgradeTests(unittest.TestCase):
         (self.source/'packages/bootstrap-core/src').mkdir(parents=True)
         (self.source/'packages/bootstrap-core/src/index.ts').write_text('changed bootstrap code')
         with self.assertRaisesRegex(u.UpgradeError,'frozen runtime contract'): self.up.compatibility(self.source)
+    def test_pairing_source_rebuilds_protocol_backend_and_frontend_without_install(self):
+        pairing_upgrade_inputs(self.root, self.source)
+        self.up.preflight()
+        self.up.compatibility(self.source)
+        self.assertEqual(self.up.runtime_changes,['packages/judge-protocol/src/testcase-pairing.ts'])
+        self.assertEqual((self.up.dependency_changes,self.up.native_rebuild),([],[]))
+        text,error=self.run_main('--apply','--drained')
+        self.assertIsNone(error,text)
+        for project in ('judge-protocol','backend','frontend'):
+            self.assertTrue(any('@libreoj/'+project in call and call[-2:]==('run','build') for call in self.host.calls),project)
+        self.assertFalse(any('--frozen-lockfile' in call for call in self.host.calls))
+
     def test_rollback_manifest_may_name_the_dependencies_but_no_other_persistent_entry(self):
         for name in ('node_modules','public'):
             u.validate_manifest({'guardBefore':False,'entries':[{'name':name,'hadOld':True,'oldMoved':True,'newMoved':True}]})
@@ -1036,6 +1096,129 @@ class SchemaActivationFixture(u.Upgrade):
     def run(self):
         with patch.object(u.shutil, 'disk_usage', return_value=shutil._ntuple_diskusage(32*u.GIB, 8*u.GIB, 24*u.GIB)):
             self.activate()
+
+
+class RecoverableWorkDowngradeTests(unittest.TestCase):
+    def test_open_work_refuses_old_readers_until_drained(self):
+        active = {}
+        conditions = {
+            'session_revocation': '1=1',
+            'ai_job_action': 'expiresAt > CURRENT_TIMESTAMP(3)',
+            'contest_rejudge_batch': "state='running'",
+            'contest_rejudge_item': "status='dispatched'",
+            'problem_archive_plan': 'receipt IS NULL AND expiresAt > CURRENT_TIMESTAMP(3)',
+            'problem_archive_upload': '1=1',
+            'ai_testdata_manifest': "state IN ('staging','sealed','pending') OR invalidate=1",
+            'ai_candidate_score': 'active=1',
+            'contest_rejudge_candidate': "i.status IN ('queued','failed','dispatched')",
+        }
+        def sql(query, database=None):
+            if 'information_schema.TABLES' in query:
+                return str(int(any(f"TABLE_NAME='{name}'" in query for name in conditions)))
+            # This fixture is an ordinary (positive-ID) D3 upload, outside the package scope.
+            if 'problemId=0' in query:
+                return '0'
+            for name, condition in conditions.items():
+                if f'FROM `{name}`' in query:
+                    self.assertIn(condition, query)
+                    return str(active.get(name, 0))
+            return '0'
+        with tempfile.TemporaryDirectory() as tmp:
+            up = object.__new__(u.Upgrade)
+            up.root, up.backup = Path(tmp)/'site', Path(tmp)/'backup'
+            up.role, up.manifest, up.sql = 'web', {}, sql
+            for table in conditions:
+                active[table] = 1
+                with self.subTest(table=table), self.assertRaisesRegex(u.UpgradeError, 'Rollback refused'):
+                    up.assert_safe_downgrade()
+                active[table] = 0
+            up.assert_safe_downgrade()
+
+
+    def test_package_scope_and_versioned_capabilities(self):
+        live = {'table': None}
+        def sql(query, database=None):
+            if 'information_schema.TABLES' in query:
+                return str(int(f"TABLE_NAME='{live['table']}'" in query))
+            return str(int(f"FROM `{live['table']}`" in query and 'problemId=0' in query))
+        with tempfile.TemporaryDirectory() as tmp:
+            up = object.__new__(u.Upgrade)
+            up.root, up.backup = Path(tmp)/'site', Path(tmp)/'backup'
+            up.role, up.manifest, up.sql = 'web', {}, sql
+            backend = up.root/'apps/backend/dist'
+            cap = backend/'database/backend-capabilities.json'
+            cap.parent.mkdir(parents=True)
+            # A legacy release with D3 support still cannot claim a user-scoped package upload.
+            for service in ['problem-archive-plan', 'problem-archive-upload']:
+                file = backend/'problem'/(service+'.service.js')
+                file.parent.mkdir(exist_ok=True)
+                file.touch()
+            for table in ['problem_archive_upload', 'problem_archive_plan']:
+                live['table'] = table
+                with self.assertRaisesRegex(u.UpgradeError, 'finish or cancel package'):
+                    up.assert_safe_downgrade()
+            cap.write_text('{"version":1,"features":{"nativeProblemPackage":1}}')
+            up.assert_safe_downgrade()
+            for malformed in ['{', 'null', '{"version":2,"features":{}}', '{"version":1,"features":{"nativeProblemPackage":true}}']:
+                cap.write_text(malformed)
+                with self.assertRaisesRegex(u.UpgradeError, 'unrecognized backend'):
+                    up.assert_safe_downgrade()
+
+
+class ProtocolPairingManifestTests(unittest.TestCase):
+    def test_pairing_plan_and_build_with_the_installed_runtime(self):
+        # Exercise the planner and its actual build commands on unprivileged files. UpgradeTests also runs the CLI
+        # through privileged preflight, staging and activation on root-owned fixtures.
+        with tempfile.TemporaryDirectory() as tmp:
+            root, source = Path(tmp)/'installed', Path(tmp)/'target'
+            (root/'config').mkdir(parents=True)
+            (root/'config/install-complete.json').write_text('{}')
+            repository = MODULE.parents[1]
+            for name in ('package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'deploy/install.sh',
+                         'deploy/upgrade-schema.mjs', 'deploy/build-frontend-offline.mjs', 'deploy/upgrade-registration.mjs',
+                         'apps/backend/src/database/database.providers.ts', 'apps/backend/src/auth/registration-review.entity.ts',
+                         'apps/backend/src/auth/registration-application.entity.ts'):
+                for tree in (root, source):
+                    destination = tree/name
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(repository/name, destination)
+            pairing_upgrade_inputs(root, source)
+            (source/'public').mkdir()
+            plan = object.__new__(u.Upgrade)
+            plan.root, plan.stage = root, source
+            plan.node_version = 'v'+(repository/'.node-version').read_text().strip().removeprefix('v')
+            plan.node, plan.pnpm, plan.site_name = 'node', 'pnpm', 'fixture'
+            self.assertTrue(plan.deployed_by_upgrade())
+            for role in ('all', 'web'):
+                with self.subTest(role=role):
+                    plan.role, plan.progress, plan.host = role, u.Progress(), FakeHost(root, Path(tmp), role=role)
+                    plan.backup = Path(tmp)/role
+                    plan.backup.mkdir()
+                    plan.compatibility(source)
+                    self.assertEqual(plan.runtime_changes, ['packages/judge-protocol/src/testcase-pairing.ts'])
+                    self.assertEqual((plan.dependency_changes, plan.native_rebuild), ([], []))
+                    plan.build()
+                    builds = [call[call.index('--filter')+1] for call in plan.host.calls
+                              if '--filter' in call and call[-2:] == ('run', 'build')]
+                    self.assertEqual(builds, ['@libreoj/judge-protocol', '@libreoj/backend', '@libreoj/frontend'])
+                    self.assertFalse(any('--frozen-lockfile' in call for call in plan.host.calls))
+
+    def test_only_the_reviewed_pairing_alias_is_build_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'package.json'
+            exports={'.':'./dist/index.js'}
+            manifest={'exports':exports,'dependencies':{}}
+            def fingerprint():
+                path.write_text(json.dumps(manifest))
+                return u.compatibility_digest('packages/judge-protocol/package.json', path)
+            before=fingerprint()
+            exports['./testcase-pairing']={'types':'./dist/testcase-pairing.d.ts','default':'./dist/testcase-pairing.js'}
+            self.assertEqual(fingerprint(),before)
+            manifest['dependencies']['new-package']='1.0.0'
+            self.assertNotEqual(fingerprint(),before)
+            del manifest['dependencies']['new-package']
+            exports['./testcase-pairing']['default']='./another.js'
+            self.assertNotEqual(fingerprint(),before)
 
 
 class SchemaAuditComparisonTests(unittest.TestCase):

@@ -360,6 +360,12 @@ function schedulerFixture(jobs, limits) {
     );
   service.db = {
     createQueryRunner: () => ({
+      manager: {
+        update: async (_entity, where, patch) => {
+          assert.match(where.status._getSql("status"), /IS_USED_LOCK/);
+          return service.jobs.update({ ...where, status: where.status.objectLiteralParameters.workerStatus }, patch);
+        }
+      },
       connect: async () => {},
       query: async sql => {
         if (sql.includes("GET_LOCK")) return [{ acquired: 1 }];
@@ -376,10 +382,12 @@ function schedulerFixture(jobs, limits) {
   service.jobs = {
     update: async (where, patch) => {
       const matched = jobs.filter(row => matches(row, typeof where === "string" ? { id: where } : where));
-      matched.forEach(row => Object.assign(row, patch));
+      matched.forEach(row => Object.assign(row, patch, typeof patch.attempt === "function" ? { attempt: (row.attempt || 0) + 1 } : {}));
       return { affected: matched.length };
     },
-    find: async ({ where }) => jobs.filter(row => matches(row, where)),
+    find: async ({ where, select }) => jobs.filter(row => matches(row, where)).map(row =>
+      Object.fromEntries(Object.keys(select).map(key => [key, row[key]]))),
+    findOne: async ({ where }) => jobs.find(row => matches(row, where)),
     findOneBy: async where => jobs.find(row => matches(row, where))
   };
   service.assertJob = async () => ({ id: 1 });
@@ -568,11 +576,15 @@ test("explicit semantic retry retires old provider lookup keys while preserving 
     service.requirePrivilege = async () => {};
     service.jobs = { findOneBy: async () => job };
     service.work = async () => {};
+    const actions = { delete: async () => {}, findOneBy: async () => null, insert: async () => {} };
     service.db = {
-      transaction: async work =>
+      getRepository: () => actions,
+      transaction: async (_isolation, work) =>
         work({
-          findOne: async () => ({ id: 1 }),
-          getRepository: () => ({ countBy: async () => 0, update: async () => ({ affected: 1 }) }),
+          query: async () => [{ seconds: Date.now() / 1000 }],
+          findOne: async entity => entity.name === "AiJobEntity" ? job : { id: 1 },
+          getRepository: entity => entity.name === "AiJobActionEntity" ? actions :
+            { countBy: async () => 0, update: async () => ({ affected: 1 }) },
           update: async (_entity, where, changes) => {
             assert.match(changes.requestHash(), /SHA2/);
             deleted.push(where);
@@ -719,7 +731,9 @@ test("scheduler advisory locks use one parameterized database-specific name for 
   const fixture = schedulerFixture([], {});
   const queries = [];
   fixture.service.db.options = { database: "qa'unsafe-db" };
+  const { manager } = fixture.service.db.createQueryRunner();
   fixture.service.db.createQueryRunner = () => ({
+    manager,
     connect: async () => {},
     query: async (sql, args) => {
       queries.push({ sql, args });

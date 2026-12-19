@@ -86,7 +86,7 @@ const AuditView: React.FC<AuditViewProps> = props => {
   const navigation = useNavigationChecked();
 
   useEffect(() => {
-    appState.enterNewPage(`${_(`.title`)} - ${props.response.meta.username}`, null, false);
+    appState.enterNewPage(`${_(`.title`)} - ${props.response.meta.username}`, null);
   }, [appState.locale, props.response]);
 
   const [actionQuery, setActionQuery] = useState(props.query.actionQuery);

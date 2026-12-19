@@ -84,7 +84,7 @@ const server = http.createServer(async (req, res) => {
     else if (prompt.startsWith("Classify the algorithms"))
       output = { tags: [{ id: null, zh_CN: "数学", en_US: "Mathematics" }] };
     else if (prompt.startsWith("Estimate Codeforces"))
-      output = { difficulty: 800, rationale: "一次加法 / One addition." };
+      output = { difficulty: 800 };
     else if (prompt.startsWith("Write an original"))
       output = { zh_CN: "读入两数并相加，时间复杂度 $O(1)$。", en_US: "Read and add the two integers in $O(1)$ time." };
     else if (prompt.startsWith("Design a test-data plan"))

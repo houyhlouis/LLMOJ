@@ -8,6 +8,8 @@ import { DataSource, In } from "typeorm";
 import { boundedDiagnosticExport, diagnosticJobIdentity, diagnosticPlanCandidate } from "./ai-diagnostic-export";
 import { AiUsageEntity } from "./ai-usage.entity";
 
+import { diagnosticMetrics } from "./ai-job-metrics";
+import { mergeStageUsage, type AiStageAttempt } from "./ai-workflow-state";
 import { AiJobEntity } from "./ai.entity";
 import { serializeAiJobs } from "./ai-job-serialization";
 import { AiEvidenceService } from "./ai-evidence.service";
@@ -99,8 +101,9 @@ export class AiJobViewService {
       .addSelect("COALESCE(SUM(job.revision), 0)", "revisions")
       .addSelect("MAX(job.updatedAt)", "updatedAt")
       .getRawOne();
+    const scope = { ownerId: user.id, section, problemId: query.problemId || null };
     if (query.cursor) {
-      let cursor: { at: string; id: string };
+      let cursor: typeof scope & { at: string; id: string };
       try {
         cursor = JSON.parse(Buffer.from(query.cursor, "base64url").toString());
       } catch {
@@ -108,6 +111,9 @@ export class AiJobViewService {
       }
       if (
         !cursor ||
+        cursor.ownerId !== scope.ownerId ||
+        cursor.section !== scope.section ||
+        cursor.problemId !== scope.problemId ||
         typeof cursor.at !== "string" ||
         !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6}$/.test(cursor.at) ||
         !Number.isFinite(Date.parse(`${cursor.at.replace(" ", "T")}Z`)) ||
@@ -146,8 +152,8 @@ export class AiJobViewService {
     const problems = await this.problemRows(page, user);
     const { paused } = await this.coordinator.policy();
     const version = digest({
-      section,
-      problemId: query.problemId || null,
+      ...scope,
+      page: page.map(job => [job.id, job.revision]),
       cursor: query.cursor || null,
       limit: query.limit || 50,
       paused,
@@ -161,10 +167,16 @@ export class AiJobViewService {
       version,
       section,
       total: Number(marker.count),
-      jobs: page.map(job => jobSummary(job, problems.get(job.problemId) || null)),
+      jobs: page.map((job, index) => ({
+        ...jobSummary(job, problems.get(job.problemId) || null),
+        // The driver returns Date at millisecond precision; retain the last three database digits.
+        createdAt: `${job.createdAt.toISOString().slice(0, -1)}${raw[index].cursorCreatedAt.slice(-3)}Z`
+      })),
       nextCursor:
         hasMore && last
-          ? Buffer.from(JSON.stringify({ at: raw[page.length - 1].cursorCreatedAt, id: last.id })).toString("base64url")
+          ? Buffer.from(JSON.stringify({ ...scope, at: raw[page.length - 1].cursorCreatedAt, id: last.id })).toString(
+              "base64url"
+            )
           : null,
       paused
     };
@@ -285,7 +297,25 @@ export class AiJobViewService {
   }
 
   async detail(user: UserEntity, query: AiJobDetailDto, exportProvenance = false) {
-    const job = await this.authorizedJob(user, query.id);
+    let job: AiJobEntity;
+    try {
+      job = await this.authorizedJob(user, query.id);
+    } catch (error) {
+      if (!user?.isAdmin || !(error instanceof AiError) || error.code !== "NO_SUCH_JOB") throw error;
+      await this.administrator(user);
+      const summary = await this.db.getRepository(AiJobEntity).findOne({
+        where: { id: query.id },
+        select: ["id", "revision", "projection"]
+      });
+      if (!summary) throw error;
+      if (query.ifRevision === summary.revision) return { unchanged: true, id: summary.id, revision: summary.revision };
+      return {
+        unchanged: false,
+        id: summary.id,
+        revision: summary.revision,
+        metrics: diagnosticMetrics(summary.projection?.metrics)
+      };
+    }
     // Authorization is checked even for an unchanged response.
     if (query.ifRevision === job.revision) return { unchanged: true, id: job.id, revision: job.revision };
     const [totals, generations, observations, problems, generationCounts, requestFailures, stageTotals] =
@@ -308,6 +338,8 @@ export class AiJobViewService {
     );
     await this.coordinator.assertEvidenceAccess(user, job);
     const state = job.state || {};
+    for (const stage of (state.workflow?.stages || []) as AiStageAttempt[])
+      mergeStageUsage(stage, stageTotals.get(stage.id));
     const projection = { ...projectJob(job), ...job.projection };
     // Small progress projections may predate the last full workflow checkpoint.
     const workflowProjection = projectJob(job);
@@ -367,6 +399,7 @@ export class AiJobViewService {
       revision: job.revision || 1,
       job: legacyJob,
       blockingReason,
+      metrics: workflowProjection.metrics ?? null,
       errorCode: job.error?.match(/^([A-Z][A-Z0-9_]{0,79})(?::|$)/)?.[1] ?? (job.error ? "UNCLASSIFIED_ERROR" : null),
       requestFailures,
       warnings: state.warnings || [],

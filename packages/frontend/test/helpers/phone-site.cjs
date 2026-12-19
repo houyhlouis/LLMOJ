@@ -1,0 +1,400 @@
+// The built frontend with a mock API, for browser tests of its layout: long names, samples and file names, in pages of
+// each kind a phone user needs.
+const fs = require("node:fs");
+const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
+const { execFileSync } = require("node:child_process");
+
+const frontend = path.join(__dirname, "../..");
+const TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript",
+  ".css": "text/css",
+  ".svg": "image/svg+xml",
+  ".json": "application/json",
+  ".woff2": "font/woff2",
+  ".woff": "font/woff",
+  ".png": "image/png"
+};
+
+const AT = "2026-11-20T10:00:00.000Z";
+// The longest valid username, in wide letters
+const LONG_NAME = "WWWWWWWWWWWW_MMMMMMMMMMM";
+const SAMPLE = "0123456789".repeat(16);
+
+const user = {
+  id: 7,
+  username: LONG_NAME,
+  email: "contestant@example.com",
+  nickname: "",
+  bio: "",
+  avatar: { type: "gravatar", key: "x" },
+  isAdmin: true,
+  acceptedProblemCount: 3,
+  submissionCount: 10,
+  rating: 1500,
+  registrationTime: AT
+};
+
+const serverPreference = {
+  siteName: "LLMOJ",
+  copyrightNotice: "",
+  security: {
+    registrationMode: "open",
+    captchaEnabled: false,
+    requireEmailVerification: true,
+    allowUserChangeUsername: true,
+    allowEveryoneCreateProblem: true,
+    allowNonPrivilegedUserEditPublicProblem: true,
+    allowOwnerManageProblemPermission: true,
+    allowOwnerDeleteProblem: true,
+    discussionDefaultPublic: true,
+    discussionReplyDefaultPublic: true,
+    allowEveryoneCreateDiscussion: true
+  },
+  pagination: {
+    homepageUserList: 10,
+    homepageProblemList: 10,
+    problemSet: 50,
+    searchProblemsPreview: 7,
+    submissions: 10,
+    submissionStatistics: 10,
+    userList: 30,
+    userAuditLogs: 15,
+    discussions: 10,
+    searchDiscussionsPreview: 7,
+    discussionReplies: 40,
+    discussionRepliesHead: 20,
+    discussionRepliesMore: 20
+  },
+  misc: {
+    appLogo: "",
+    appLogoForTheme: {},
+    googleAnalyticsId: "",
+    plausibleApiEndpoint: "",
+    gravatarCdn: "/no-avatar/",
+    redirectLegacyUrls: false,
+    legacyContestsEntryUrl: false,
+    homepageUserListOnMainView: true,
+    sortUserByRating: false,
+    renderMarkdownInUserBio: false,
+    discussionReactionEmojis: [],
+    discussionReactionAllowCustomEmojis: false
+  }
+};
+
+const session = signedIn => ({
+  userMeta: signedIn ? user : undefined,
+  joinedGroupsCount: 0,
+  userPrivileges: [],
+  userPreference: {},
+  serverPreference,
+  serverVersion: { hash: "0".repeat(40), date: AT },
+  judgeArchitectures: ["x86_64"]
+});
+
+const problemMeta = {
+  id: 1,
+  displayId: 1001,
+  type: "Traditional",
+  isPublic: true,
+  publicTime: AT,
+  ownerId: 7,
+  locales: ["en_US", "zh_CN"],
+  difficulty: 1500,
+  originalProblem: "",
+  submissionCount: 10,
+  acceptedSubmissionCount: 3
+};
+const problemTitle = "A problem with a rather long title, as statements from elsewhere often have";
+const file = filename => ({ uuid: filename, filename, size: 123456, sha256: "0".repeat(64) });
+const testData = ["1.in", "1.out", "a-test-case-with-an-unusually-long-file-name-01.in"].map(file);
+
+const problem = {
+  meta: problemMeta,
+  owner: user,
+  localizedContentsOfLocale: {
+    locale: "en_US",
+    title: problemTitle,
+    contentSections: [
+      {
+        sectionTitle: "Description",
+        type: "Text",
+        text: "Add $a$ and $b$. `an_identifier_that_does_not_wrap_by_itself_at_all`"
+      },
+      { sectionTitle: "Sample", type: "Sample", sampleId: 0, text: "" }
+    ]
+  },
+  tagsOfLocale: [],
+  samples: [{ inputData: SAMPLE, outputData: `${SAMPLE}\n1 2 3` }],
+  judgeInfo: {
+    timeLimit: 1000,
+    memoryLimit: 256,
+    fileIo: { inputFilename: "a-rather-long-input-name.in", outputFilename: "a-rather-long-output-name.out" },
+    subtasks: [
+      { scoringType: "Sum", points: 40, testcases: [{ inputFile: "1.in", outputFile: "1.out" }] },
+      {
+        scoringType: "GroupMin",
+        points: 60,
+        dependencies: [0],
+        testcases: [{ inputFile: "1.in", outputFile: "1.out" }]
+      }
+    ],
+    checker: { type: "lines", caseSensitive: true }
+  },
+  submittable: true,
+  testData,
+  additionalFiles: testData,
+  discussionCount: 3,
+  solutionCount: 0,
+  permissionOfCurrentUser: ["View", "Modify", "ManagePermission", "ManagePublicness", "Delete"],
+  permissions: { userPermissions: [], groupPermissions: [] },
+  lastSubmission: {}
+};
+
+const submission = (id, values = {}) => ({
+  id,
+  isPublic: true,
+  codeLanguage: "cpp",
+  answerSize: 12345,
+  score: 100,
+  status: "Accepted",
+  submitTime: AT,
+  timeUsed: 123,
+  memoryUsed: 4567,
+  problem: problemMeta,
+  problemTitle,
+  submitter: user,
+  ...values
+});
+
+const contest = {
+  id: 3,
+  title: "A contest with a title that takes more than one line on a phone",
+  description: "Good luck.",
+  rule: "IOI",
+  startTime: AT,
+  endTime: "2036-11-20T10:00:00.000Z",
+  freezeTime: null,
+  languages: ["cpp", "python"],
+  isPublic: true
+};
+const contestProblems = Array.from({ length: 12 }, (_, i) => ({
+  id: i + 1,
+  title: `${problemTitle} ${i + 1}`,
+  points: 100,
+  score: 100,
+  type: "Traditional"
+}));
+const contestDetail = {
+  contest,
+  started: true,
+  ended: false,
+  registered: true,
+  canRank: true,
+  manager: false,
+  canManage: false,
+  problems: contestProblems,
+  serverTime: AT
+};
+const contestProblem = {
+  contest,
+  problem: {
+    id: 1,
+    problemId: 1,
+    inputFilename: "a-rather-long-input-name.in",
+    outputFilename: "a-rather-long-output-name.out",
+    attachments: [{ uuid: "a", filename: "an-attachment-with-an-unusually-long-file-name.zip" }]
+  },
+  title: problemTitle,
+  type: "Traditional",
+  locale: "en_US",
+  locales: ["en_US", "zh_CN"],
+  limits: { timeLimit: 1000, memoryLimit: 256 },
+  content: problem.localizedContentsOfLocale.contentSections,
+  samples: problem.samples,
+  submittable: true,
+  manager: false
+};
+const judgeClient = {
+  id: 1,
+  name: "a-judge-client-with-a-long-name.example.com",
+  key: "",
+  allowedHosts: ["203.0.113.10"],
+  online: true,
+  draining: false,
+  runningTasks: 3,
+  systemInfo: {
+    os: "Debian GNU/Linux 13 (trixie)",
+    kernel: "7.0.0-44-generic",
+    arch: "x86_64",
+    cpu: { model: "A processor with a long model name, 3.90 GHz", flags: "fpu vme de", cache: { L1: 32768 } },
+    memory: { size: 16777216, description: "DDR5" }
+  }
+};
+const failedJob = {
+  id: "11111111-2222-4333-8444-555555555555",
+  problem: { id: 1, displayId: 1001, title: problemTitle },
+  action: "testcases",
+  state: "failed",
+  stage: { kind: "validation", step: "validation", startedAt: AT, elapsedMs: 123456 },
+  attention: { kind: "failed", code: "CANDIDATE_VALIDATION_FAILED", since: AT },
+  relevantAction: { kind: "retry", jobId: "11111111-2222-4333-8444-555555555555" },
+  createdAt: AT,
+  updatedAt: AT,
+  revision: 1
+};
+const aiConfiguration = {
+  llm: {
+    type: "responses",
+    baseUrl: "https://provider.example.com/v1",
+    model: "a-model",
+    reasoning: "high",
+    maxTokens: 16384
+  },
+  search: { type: "none", baseUrl: "", tool: "" },
+  sourcePolicy: "optional",
+  modelPolicies: {},
+  presets: [],
+  searchPresets: [],
+  parallelism: { max: 8 },
+  maxConcurrentJobs: 3
+};
+
+const api = {
+  "auth/getSessionInfo": ({ signedIn }) => session(signedIn),
+  "user/getUserMeta": () => ({ meta: user, privileges: ["ManageContest"] }),
+  "user/getUserPreference": () => ({ meta: user, preference: {} }),
+  "user/queryAuditLogs": () => ({
+    results: [1, 2].map(() => ({
+      user,
+      ip: "2001:db8:1234:5678:9abc:def0:1234:5678",
+      ipLocation: "A place with a long name",
+      action: "problem.update_judge_info",
+      time: AT,
+      firstObjectType: "Problem",
+      firstObjectId: 1,
+      firstObject: [problemMeta, problemTitle],
+      details: { before: SAMPLE, after: SAMPLE }
+    })),
+    count: 2
+  }),
+  "homepage/getHomepageSettings": () => ({
+    settings: {
+      notice: { enabled: true, contents: { en_US: SAMPLE, zh_CN: SAMPLE } },
+      annnouncements: { items: { en_US: [], zh_CN: [] } },
+      hitokoto: { enabled: true, apiUrl: "https://quotes.example.com/", customTitle: "" },
+      countdown: { enabled: true, items: { "A contest far from now": AT } },
+      friendLinks: { enabled: true, links: { en_US: { "Another site": "https://example.com/" } } }
+    },
+    annnouncementDiscussions: []
+  }),
+  "homepage/getHomepage": () => ({
+    notice: "Welcome",
+    noticeLocale: "en_US",
+    annnouncements: [],
+    annnouncementsLocale: "en_US",
+    topUsers: [user],
+    latestUpdatedProblems: [{ meta: problemMeta, title: problemTitle, submission: submission(12) }]
+  }),
+  "judgeClient/listJudgeClients": () => ({ judgeClients: [judgeClient], hasManagePermission: true }),
+  "ai/getConfiguration": () => aiConfiguration,
+  "ai/jobsSummary": (state, { section }) => {
+    const jobs = section === "attention" ? [failedJob] : [];
+    return { unchanged: false, version: "1", section, total: jobs.length, paused: false, nextCursor: null, jobs };
+  },
+  "ai/deploymentIdentity": () => null,
+  "judgeClient/getJudgeQueueStatus": () => ({ status: { queued: 3, leased: 1, failedRecently: 0, jobs: [] } }),
+  "problem/queryProblemSet": () => ({
+    result: [{ meta: problemMeta, title: problemTitle, tags: [], submission: submission(12) }],
+    count: 1,
+    permissions: { createProblem: true, manageTags: true, filterByOwner: true, filterNonpublic: true }
+  }),
+  "user/getUserList": () => ({ userMetas: [user, user], count: 2 }),
+  "contest/list": () => ({ contests: [contest], total: 1, canCreate: true }),
+  "contest/problem": () => contestProblem,
+  "problem/getProblem": () => problem,
+  "submission/querySubmission": () => ({
+    submissions: [submission(12), submission(11, { status: "PartiallyCorrect", score: 40 }), submission(10)],
+    hasSmallerId: true,
+    hasLargerId: false
+  }),
+  "contest/detail": () => contestDetail,
+  "contest/ranklist": () => ({
+    problems: contestProblems,
+    rows: [1, 2, 3].map(rank => ({
+      rank,
+      userId: rank,
+      username: LONG_NAME,
+      score: 1200 - rank,
+      penalty: 12345,
+      virtual: rank === 2,
+      virtualStartTime: rank === 2 ? AT : null,
+      problems: Object.fromEntries(contestProblems.map(p => [p.id, { score: 100, status: "Accepted", versions: 2 }]))
+    })),
+    total: 3,
+    pageSize: 50
+  })
+};
+
+let built;
+/** The frontend, built once for the tests of a file, or the build that LLMOJ_TEST_FRONTEND_DIST names. */
+function builtFrontend() {
+  if (process.env.LLMOJ_TEST_FRONTEND_DIST) return process.env.LLMOJ_TEST_FRONTEND_DIST;
+  if (!built) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llmoj-phone-site-"));
+    process.once("exit", () => fs.rmSync(directory, { recursive: true, force: true }));
+    execFileSync(
+      process.execPath,
+      [path.join(frontend, "node_modules/vite/bin/vite.js"), "build", "--outDir", directory, "--logLevel", "error"],
+      { cwd: frontend, env: { ...process.env, NODE_ENV: "production" }, stdio: ["ignore", "ignore", "inherit"] }
+    );
+    built = directory;
+  }
+  return built;
+}
+
+/** Serves the built frontend with the API above (and the test's own answers). */
+async function startPhoneSite(t, answers = {}) {
+  const dist = builtFrontend();
+  const requests = [],
+    unanswered = new Set();
+  const state = { signedIn: true, locale: "en_US" };
+  const server = http.createServer((request, response) => {
+    const { pathname } = new URL(request.url, "http://site");
+    const send = (status, type, body) => {
+      response.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store" });
+      response.end(body);
+    };
+    if (pathname.startsWith("/api/")) {
+      let text = "";
+      request.on("data", chunk => (text += chunk));
+      request.on("end", () => {
+        const name = pathname.slice("/api/".length);
+        const body = text ? JSON.parse(text) : undefined;
+        requests.push({ name, body });
+        const answer = answers[name] || api[name];
+        if (!answer) unanswered.add(name);
+        send(answer ? 200 : 404, "application/json", JSON.stringify(answer ? answer(state, body) : {}));
+      });
+      return;
+    }
+    const asset = path.join(dist, decodeURIComponent(pathname));
+    if (asset.startsWith(dist + path.sep) && path.extname(asset) && fs.existsSync(asset))
+      send(200, TYPES[path.extname(asset)] || "application/octet-stream", fs.readFileSync(asset));
+    else if (path.extname(pathname)) send(404, "text/plain", "");
+    else send(200, "text/html; charset=utf-8", fs.readFileSync(path.join(dist, "index.html")));
+  });
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise(resolve => server.close(resolve));
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  return { origin: `http://127.0.0.1:${server.address().port}`, requests, unanswered, state };
+}
+
+module.exports = { AT, LONG_NAME, SAMPLE, startPhoneSite };

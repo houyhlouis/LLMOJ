@@ -27,6 +27,8 @@ const fixtures = [
   ['lock_lease', 'llmoj_test_lock_lease', { LLMOJ_LOCK_LEASE_TEST_DB_CONFIG: ['backend'] }],
   ['data_version', 'llmoj_test_data_version', { LLMOJ_DATA_VERSION_TEST_DB_CONFIG: ['backend'] }],
   ['ai', 'llmoj_test_ai', { HYHOJ_AI_TEST_DB_CONFIG: ['ai'] }],
+  ['session_revocation', 'llmoj_test_session_revocation', { LLMOJ_SESSION_REVOCATION_TEST_DB_CONFIG: ['backend'] }],
+  ['ai_job_action', 'llmoj_test_ai_job_action', { LLMOJ_AI_JOB_ACTION_TEST_DB_CONFIG: ['ai'] }],
   ['ai_budget', 'llmoj_test_ai_budget', { LLMOJ_AI_BUDGET_TEST_DB_CONFIG: ['ai'] }],
   ['access_matrix', 'llmoj_test_access_matrix', { LLMOJ_ACCESS_MATRIX_TEST_DB_CONFIG: ['backend'] }],
   ['operations', 'llmoj_test_operations', { LLMOJ_OPERATIONS_TEST_DB_CONFIG: ['ai', 'backend'] }],
@@ -34,6 +36,12 @@ const fixtures = [
   ['judge_info_cache', 'llmoj_test_judge_info_cache', { LLMOJ_JUDGE_INFO_CACHE_TEST_DB_CONFIG: ['backend'] }],
   ['statistics_cache', 'llmoj_test_statistics_cache', { LLMOJ_STATISTICS_CACHE_TEST_DB_CONFIG: ['backend'] }],
   ['contest_virtual', 'llmoj_test_contest_virtual', { LLMOJ_CONTEST_VIRTUAL_TEST_DB_CONFIG: ['backend'] }],
+  ['contest_clarification', 'llmoj_test_contest_clarification', { LLMOJ_CONTEST_CLARIFICATION_TEST_DB_CONFIG: ['backend'] }],
+  ['problem_package', 'llmoj_test_problem_package', { LLMOJ_PROBLEM_PACKAGE_TEST_DB_CONFIG: ['backend'] }],
+  ['ai_manifest', 'llmoj_test_ai_manifest', { LLMOJ_AI_MANIFEST_TEST_DB_CONFIG: ['ai'] }],
+  ['contest_rejudge', 'llmoj_test_contest_rejudge', { LLMOJ_CONTEST_REJUDGE_TEST_DB_CONFIG: ['backend'] }],
+  ['problem_archive_plan', 'llmoj_test_problem_archive_plan', { LLMOJ_PROBLEM_ARCHIVE_PLAN_TEST_DB_CONFIG: ['backend'] }],
+  ['ai_scheduler', 'llmoj_test_ai_scheduler', { LLMOJ_AI_SCHEDULER_TEST_DB_CONFIG: ['ai'] }],
   ['contest_admission', 'llmoj_test_contest_admission', { LLMOJ_CONTEST_ADMISSION_TEST_DB_CONFIG: ['backend'] }],
   ['diagnostic_bundle', 'llmoj_test_diagnostic_bundle', { LLMOJ_DIAGNOSTIC_BUNDLE_TEST_DB_CONFIG: ['backend'] }]
 ];

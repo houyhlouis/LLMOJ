@@ -1,0 +1,592 @@
+// Each run uses its own empty disposable database and a private temporary Redis. The judge sends a synthetic
+// final verdict through the production claim, preparation and fenced result paths.
+const assert = require("node:assert/strict");
+const { randomUUID } = require("node:crypto");
+const fs = require("node:fs");
+const test = require("node:test");
+require("../redis/register-typescript.cjs");
+require("@nestjs/common").Logger.overrideLogger(false);
+const { DataSource } = require("typeorm");
+const { startRedis } = require("../../test/temporary-redis.cjs");
+const { RedisService } = require("../redis/redis.service.ts");
+const { LockService } = require("../redis/lock.service.ts");
+const { LockLeaseSubscriber } = require("../redis/lock-lease.subscriber.ts");
+const { ProblemLockService } = require("../problem/problem-lock.service.ts");
+const { ContestAccessService } = require("./contest-access.service.ts");
+const { ContestSubmissionService } = require("./contest-submission.service.ts");
+const { ContestController } = require("./contest.controller.ts");
+const { ContestRejudgeService } = require("./contest-rejudge.service.ts");
+const { UserPrivilegeService } = require("../user/user-privilege.service.ts");
+const { ProblemDataVersionService } = require("../problem/problem-data-version.service.ts");
+const { SubmissionController } = require("../submission/submission.controller.ts");
+const { SubmissionService } = require("../submission/submission.service.ts");
+const { SubmissionJudgingService } = require("../submission/submission-judging.service.ts");
+const { StatisticsOutboxService } = require("../submission/statistics-outbox.service.ts");
+const { JudgeQueueService } = require("../judge/judge-queue.service.ts");
+const { ContestEntity: Contest } = require("./contest.entity.ts");
+const { ContestRejudgeBatchEntity: Batch, ContestRejudgeItemEntity: Item } = require("./contest-rejudge.entity.ts");
+const { ContestRejudgeCandidateEntity: Candidate, ContestRejudgeCandidateResultEntity: CandidateResult } = require("./contest-rejudge-candidate.entity.ts");
+const { ContestScoreService } = require("./contest-score.service.ts");
+const { ContestVirtualParticipationEntity: Run } = require("./contest-virtual-participation.entity.ts");
+const { ContestProblemEntity: Slot } = require("./contest-problem.entity.ts");
+const { ProblemEntity: Problem } = require("../problem/problem.entity.ts");
+const { ProblemSampleEntity } = require("../problem/problem-sample.entity.ts");
+const { ProblemJudgeInfoEntity: Info } = require("../problem/problem-judge-info.entity.ts");
+const { ProblemDataVersionEntity: Version } = require("../problem/problem-data-version.entity.ts");
+const { UserEntity: User } = require("../user/user.entity.ts");
+const { UserAuthEntity } = require("../auth/user-auth.entity.ts");
+const { UserPermissionRuleEntity: Rule } = require("../access/user-permission-rule.entity.ts");
+const { UserPrivilegeEntity: Priv } = require("../user/user-privilege.entity.ts");
+const { TeamResourceEntity } = require("../team/team.entity.ts");
+const { AuditLogEntity: Audit } = require("../audit/audit-log.entity.ts");
+const { SubmissionEntity: Submission } = require("../submission/submission.entity.ts");
+const { SubmissionDetailEntity: Detail } = require("../submission/submission-detail.entity.ts");
+const { SubmissionResultHistoryEntity: History } = require("../submission/submission-result-history.entity.ts");
+const { FileEntity } = require("../file/file.entity.ts");
+const { JudgeJobEntity: Job, JudgeJobAttemptEntity: Attempt } = require("../judge/judge-job.entity.ts");
+const configPath = process.env.LLMOJ_CONTEST_REJUDGE_TEST_DB_CONFIG;
+const entities = [Batch, Item, Candidate, CandidateResult, Contest, Slot, Run, Problem, Info, ProblemSampleEntity, Version, User, UserAuthEntity,
+  Priv, Rule, TeamResourceEntity, Audit, Submission, Detail, History, Job, Attempt, FileEntity];
+const verdict = { progressType: "Finished", status:"Accepted", score:100, totalOccupiedTime:5 };
+const expectedCode = code => error => error.getResponse?.().error === code;
+const judge = { connectionId: "fake-judge", judgeClientId: 3 };
+
+test("rejudge actions keep the client operation, problem ids, status and cursor intact", async () => {
+  const calls = [];
+  const batchService = Object.fromEntries(["start","list","page","change","candidatePage","decide"].map(method => [method, (...args) => calls.push([method,...args])]));
+  const c = new ContestController(null,null,null,null,batchService), u = {id:11}, op = randomUUID();
+  c.startRejudge(u,{id:5,operationId:op,problemIds:[28,31]});
+  c.rejudgeBatches(u,{id:5});
+  c.rejudgeBatch(u,{id:5,batchId:9,status:"failed",cursor:"70"});
+  c.resumeRejudge(u,{id:5,batchId:9});
+  c.cancelRejudge(u,{id:5,batchId:9});
+  c.startRejudge(u,{id:5,operationId:op,mode:"candidate"});
+  c.rejudgeCandidate(u,{id:5,batchId:9,cursor:"50"});
+  c.applyRejudge(u,{id:5,batchId:9,digest:"digest",confirm:true});
+  c.discardRejudge(u,{id:5,batchId:9});
+  c.revertRejudge(u,{id:5,batchId:9});
+  assert.deepEqual(calls, [["start",u,5,op,[28,31],undefined],["list",u,5],["page",u,5,9,"failed","70"],
+    ["change",u,5,9,"resume"],["change",u,5,9,"cancel"],["start",u,5,op,undefined,"candidate"],["candidatePage",u,5,9,"50"],
+    ["decide",u,5,9,"apply","digest",true],["decide",u,5,9,"discard"],["decide",u,5,9,"revert"]]);
+});
+
+test("durable contest rejudge batches on MariaDB", {
+  skip: !configPath && "needs LLMOJ_CONTEST_REJUDGE_TEST_DB_CONFIG", timeout: 600000
+}, async t => {
+  const {database} = JSON.parse(fs.readFileSync(configPath, "utf8")).services;
+  assert.equal(database.database, "llmoj_test_contest_rejudge", "dedicated disposable rejudge database required");
+  const db = new DataSource({...database,entities,subscribers:[LockLeaseSubscriber],synchronize:false,logging:false});
+  await db.initialize();
+  let owned = false;
+  t.after(async () => {
+    try { if (owned) await db.dropDatabase(); }
+    finally { await db.destroy(); }
+  });
+  assert.deepEqual(await db.query("SHOW TABLES"), [], "disposable database must start empty");
+  owned = true;
+  const m = db.manager;
+  const redis = Object.assign(Object.create(RedisService.prototype), {client:await startRedis(t)});
+  const locks = new LockService(redis);
+  t.after(() => locks.onModuleDestroy());
+  let queries = 0;
+  db.subscribers.push({beforeQuery() {queries++;}});
+  const queue = Object.assign(Object.create(JudgeQueueService.prototype), {
+    connection:db,taskServices:new Map(), taskArchitectures:new Map(), claimsSinceAged:0,
+    metricJudgeTaskQueueTime:{observe(){}}, notifyJobsAvailable(){}
+  });
+  const config = {config:{resourceLimit:{problemSamplesToRun:2},preference:{serverSideOnly:{dynamicTaskPriority:false}}}};
+  const problems = {
+    findProblemById: id => m.findOneBy(Problem,{id}),
+    async readJudgingInputs(problemId,manager) {
+      const row = await manager.findOneOrFail(Info,{where:{problemId},lock:{mode:"pessimistic_read"}});
+      return {problemType:"Traditional", judgeInfo:row.judgeInfo, samples:null, files:[]};
+    }
+  };
+  const versions = new ProblemDataVersionService(db.getRepository(Version),problems,{getContentHashes:async () => ({})},config);
+  const judging = Object.assign(Object.create(SubmissionJudgingService.prototype),{
+    connection:db,submissionRepository:db.getRepository(Submission),submissionDetailRepository:db.getRepository(Detail),
+    problemService:problems,problemDataVersionService:versions,problemLocks:new ProblemLockService(db.getRepository(Problem),locks),
+    problemTypeFactoryService:{type:() => ({shouldUploadAnswerFile:() => false, getTimeAndMemoryUsedFromFinishedSubmissionProgress:() => ({timeUsed:1,memoryUsed:1})})},
+    judgeQueueService:queue,lockService:locks,configService:config,statisticsOutboxService:new StatisticsOutboxService(db,redis),
+    judgeGateway:{cancelTask:id => queue.cancel(id)},submissionStatisticsService:{onSubmissionUpdated(){}},
+    submissionProgressService:{emitSubmissionEvent(){}},metricSubmissionJudgeTime:{observe(){}},
+    submissionAccessService: {userHasPermission:actor => actor.isAdmin}
+  });
+  queue.registerTaskType("Submission",judging);
+  const access = new ContestAccessService(db,new UserPrivilegeService(db,db.getRepository(Priv)));
+  const coordinator = () => new ContestRejudgeService(db,access,judging);
+  const service = coordinator();
+  const submissions = new ContestSubmissionService(db,access,null,null,null,judging.submissionAccessService,judging,service);
+  const controller = new ContestController(null,null,submissions,null,service);
+  const mkUser = async (username,isAdmin) => m.save(User,{
+    username,email:username+"@test.invalid",nickname:"",bio:"",avatarInfo:"",isAdmin,acceptedProblemCount:0,
+    submissionCount:0,rating:1500,publicEmail:false
+  });
+  let a, b, player;
+  t.beforeEach(async () => {
+    // A crash test can leave a real queued job. Each fake judge must see only this subtest's work.
+    await db.synchronize(true);
+    a = await mkUser("one",true);
+    b = await mkUser("two",true);
+    player = await mkUser("player",false);
+  });
+  const createContest = async () => m.save(Contest,{
+    title:"Batch test",subtitle:"",description:"",rule:"ioi",startTime:new Date(Date.now()-60000),
+    endTime:new Date(Date.now()+3600000),ownerId:a.id,adminIds:[],isPublic:true,languages:[],createdAt:new Date()
+  });
+  const createProblem = async () => {
+    const p = await m.save(Problem,{type:"Traditional",isPublic:true,ownerId:a.id,locales:["en_US"],submissionCount:0,acceptedSubmissionCount:0});
+    await m.insert(Info,{problemId:p.id,judgeInfo:{timeLimit:1000}});
+    return p;
+  };
+  const slot = async (c,p) => m.save(Slot,{contestId:c.id,problemId:p.id,position:1,weight:1,attachments:[]});
+  const seed = async (c,p,sl,total) => {
+    // Starting from graded submissions makes every unintended replacement visible as a second history row.
+    const [max] = await db.query("SELECT COALESCE(MAX(id),0) n FROM submission");
+    const ids = Array.from({length:total},(_,i)=>Number(max.n)+i+1);
+    for (let i=0; i<total; i+=100) {
+      const part = ids.slice(i,i+100);
+      await m.insert(Submission,part.map(id => ({id,contestId:c.id,contestProblemId:sl.id,problemId:p.id,submitterId:player.id,
+        isPublic:false,codeLanguage:"cpp",status:"WrongAnswer",score:0,submitTime:new Date()})));
+      await m.insert(Detail,part.map(submissionId => ({submissionId,content:{language:"cpp",code:"int main(){}"},result:{...verdict,status:"WrongAnswer",score:0}})));
+    }
+    return ids;
+  };
+  const tick = async (svc,id) => {
+    // Advance the database-clock schedule. The application still has to acquire and validate its lease.
+    await db.query("UPDATE contest_rejudge_batch SET workAfter=NOW(3) WHERE id=? AND workAfter IS NOT NULL",[id]);
+    await svc.work(id);
+  };
+  const finish = async (expectedLimit=1000) => {
+    const claimed = await queue.claim(judge,["Submission"]);
+    assert.ok(claimed,"a selected job was ready");
+    assert.equal(claimed.task.extraInfo.judgeInfo.timeLimit,expectedLimit,"the fake judge receives the original data");
+    assert.equal(await queue.onTaskProgress({taskId:claimed.task.taskId,type:"Submission"},{...judge,fence:claimed.fence},verdict),true);
+    return claimed;
+  };
+  const detail = (u,c,id,status,cursor) => controller.rejudgeBatch(u,{id:c.id,batchId:id,status,cursor});
+  const stop = (u,c,id) => controller.cancelRejudge(u,{id:c.id,batchId:id});
+  const resume = (u,c,id) => controller.resumeRejudge(u,{id:c.id,batchId:id});
+
+  await t.test("two operators, fixed cutoff and pins, rollback after enqueue, crash after item one, 1000 items", async scenario => {
+    const c = await createContest(), other = await createContest(), p = await createProblem(), sl = await slot(c,p);
+    const ids = await seed(c,p,sl,1000);
+    const [first,failPin,fake,hacked,gone,moved,newOwner,duringFake,duringHack] = ids;
+    await m.update(Submission,fake,{status:"Fake"});
+    await m.update(Submission,hacked,{status:"Hacked"});
+    const op = randomUUID(), payload = {id:c.id,operationId:op,problemIds:[p.id]};
+    const [{batch},again] = await Promise.all([controller.startRejudge(a,payload),controller.startRejudge(b,payload)]);
+    assert.equal(again.batch.id,batch.id);
+    assert.equal(batch.counts.total,1000);
+    assert.equal(batch.counts.skipped,2);
+    assert.equal(batch.cutoff,ids.at(-1));
+    assert.equal(await m.countBy(Audit,{action:"contest.rejudge.start"}),1);
+    assert.equal(await m.count(Item),1000);
+    await assert.rejects(controller.startRejudge(b,{id:c.id,operationId:op}),expectedCode("REJUDGE_OPERATION_MISMATCH"));
+    await assert.rejects(controller.startRejudge(b,{id:other.id,operationId:op}),expectedCode("REJUDGE_OPERATION_MISMATCH"));
+    const otherKeys = await Promise.allSettled([a,b].map(u=>controller.startRejudge(u,{id:c.id,operationId:randomUUID()})));
+    for (const result of otherKeys) {
+      assert.equal(result.status,"rejected"); assert.equal(result.reason.getResponse().error,"REJUDGE_IN_PROGRESS");
+      assert.equal(result.reason.getResponse().batchId,batch.id);
+    }
+    const [late] = await seed(c,p,sl,1);
+    await m.delete(Submission,gone);
+    await m.update(Submission,moved,{contestId:null});
+    await m.update(Submission,newOwner,{submitterId:b.id});
+    await m.update(Submission,duringFake,{status:"Fake"});
+    await m.update(Submission,duringHack,{status:"Hacked"});
+    await m.update(Info,p.id,{judgeInfo:{timeLimit:2000}});
+    const pin = batch.problems[0].dataVersionId;
+    assert.notEqual((await versions.current(p)).id,pin);
+    const processItem = service.processItem;
+    const crash = new Error("simulated loss after first commit");
+    const crashHook = scenario.mock.method(service, "processItem", async function (...args) {
+      await processItem.apply(this, args);
+      throw crash;
+    });
+    try {
+      await assert.rejects(service.work(batch.id), error => error === crash);
+    } finally {
+      crashHook.mock.restore();
+    }
+    const committed = await m.findOneByOrFail(Item, { batchId: batch.id, submissionId: first });
+    assert.equal(committed.status, "dispatched", committed.reason ?? "first item was not dispatched");
+    assert.equal(await m.count(History),1);
+    assert.equal(await m.count(Job),1);
+    assert.equal((await detail(a,c,batch.id,"dispatched")).items[0].submissionId,first);
+    const restarted = coordinator();
+    await restarted.work(batch.id);
+    assert.equal(await m.count(Job),1,"unexpired lease excludes a second worker");
+    const finishOne = await finish();
+    assert.equal((await m.findOneByOrFail(Submission,{id:first})).status,"Accepted");
+
+    // An exception between queue insertion and item marking rolls back the history, submission and job.
+    const realQueue = judging.queuePinnedSubmission;
+    const enqueueHook = scenario.mock.method(judging, "queuePinnedSubmission", async function(manager,s,...args) {
+      const after = await realQueue.call(this,manager,s,...args);
+      if (s.id === failPin) throw new Error("interrupted before item marker");
+      return after;
+    });
+    try {
+      await tick(restarted,batch.id);
+    } finally {
+      enqueueHook.mock.restore();
+    }
+    assert.equal((await m.findOneByOrFail(Item,{batchId:batch.id,submissionId:failPin})).reason,"DISPATCH_FAILED");
+    assert.equal((await m.findOneByOrFail(Submission,{id:failPin})).status,"WrongAnswer");
+    assert.equal(await m.countBy(History,{submissionId:failPin}),0);
+    const cancelled = await stop(a,c,batch.id);
+    assert.equal(cancelled.batch.state,"cancelled");
+    const whileCancelled = await m.count(Job);
+    const dispatched = await m.countBy(Item,{batchId:batch.id,status:"dispatched"});
+    for (let i=0; i<dispatched; i++) await finish();
+    await tick(restarted,batch.id);
+    assert.equal(await m.count(Job),whileCancelled);
+    assert.equal((await detail(b,c,batch.id)).batch.counts.dispatched,0);
+    assert.equal(await m.countBy(Attempt,{taskId:finishOne.task.taskId}),1);
+
+    await resume(b,c,batch.id);
+    await m.update(User,b.id,{isAdmin:false});
+    try {
+      await m.insert(Rule,{userId:b.id,permission:"RejudgeSubmission",allowed:false});
+      await tick(restarted,batch.id);
+      const stopped = (await detail(a,c,batch.id)).batch;
+      assert.equal(stopped.state,"stopped");
+      assert.equal(stopped.reason,"PERMISSION_DENIED");
+      assert.equal(await m.count(Job),whileCancelled);
+      await assert.rejects(detail(b,c,batch.id),e=>e.getStatus()===403);
+    } finally {
+      await m.delete(Rule,{userId:b.id,permission:"RejudgeSubmission"});
+      await m.update(User,b.id,{isAdmin:true});
+    }
+    await resume(a,c,batch.id);
+
+    const baselineQueries=queries, baselineHeap=process.memoryUsage().heapUsed;
+    let highHeap=baselineHeap, peakQueries=0, largestWindow=0;
+    for (let slice=0; slice<150; slice++) {
+      const start=queries;
+      await tick(restarted,batch.id);
+      const states = await m.findBy(Item,{batchId:batch.id,status:"dispatched"});
+      largestWindow=Math.max(largestWindow,states.length);
+      assert.ok(states.length<=8,"bounded outstanding replacements");
+      for (const row of states) await finish();
+      peakQueries=Math.max(peakQueries,(queries-start)/Math.max(1,states.length));
+      highHeap=Math.max(highHeap,process.memoryUsage().heapUsed);
+      if (!states.length && !(await m.existsBy(Item,{batchId:batch.id,status:"queued"}))) break;
+    }
+    const final = await detail(a,c,batch.id);
+    assert.equal(final.batch.state,"completed");
+    assert.equal(final.batch.counts.done,993);
+    assert.equal(final.batch.counts.skipped,7);
+    assert.equal(final.batch.counts.failed,0);
+    assert.equal(await m.count(Job),993);
+    assert.equal(await m.count(History),993);
+    assert.equal(await m.count(Attempt),993);
+    assert.equal(+((await db.query("SELECT COUNT(DISTINCT submissionId) n FROM submission_result_history"))[0].n),993);
+    assert.equal((await m.findOneByOrFail(Submission,{id:late})).status,"WrongAnswer");
+    assert.equal(await m.countBy(Submission,{contestId:c.id,problemDataVersionId:pin,status:"Accepted"}),993);
+    const skipped = await detail(a,c,batch.id,"skipped");
+    assert.deepEqual(Object.fromEntries(skipped.items.map(i => [i.submissionId,i.reason])),{
+      [fake]:"SUBMISSION_FAKE",[hacked]:"SUBMISSION_HACKED",[gone]:"SUBMISSION_DELETED",[moved]:"SUBMISSION_LEFT_CONTEST",
+      [newOwner]:"SUBMISSION_OWNER_CHANGED",[duringFake]:"SUBMISSION_FAKE",[duringHack]:"SUBMISSION_HACKED"
+    });
+    const firstPage=await detail(a,c,batch.id,"done");
+    const nextPage=await detail(a,c,batch.id,"done",firstPage.nextCursor);
+    assert.equal(firstPage.items.length,50); assert.equal(nextPage.items.length,50);
+    assert.ok(nextPage.items[0].submissionId>firstPage.items.at(-1).submissionId);
+    assert.ok(peakQueries<150,"SQL bounded per item independent of selection size");
+    assert.ok(highHeap-baselineHeap<192*1024*1024,"bounded Node heap while draining 1000 rows");
+    t.diagnostic(JSON.stringify({selected:1000,largestWindow,queries:queries-baselineQueries,peakQueriesPerItem:peakQueries,peakHeapGrowth:highHeap-baselineHeap}));
+    assert.equal((await resume(a,c,batch.id)).batch.state,"completed");
+    assert.equal((await controller.rejudgeBatches(a,{id:c.id})).batches[0].id,batch.id);
+    assert.equal(await m.countBy(Audit,{action:"contest.rejudge.resume"}),2);
+    assert.equal(await m.countBy(Audit,{action:"contest.rejudge.cancel"}),1);
+    await m.delete(Contest,c.id);
+    assert.equal(await m.countBy(Batch,{contestId:c.id}),0);
+    assert.equal(await m.countBy(Item,{batchId:batch.id}),0);
+  });
+
+  await t.test("different keys racing from idle have one winner; a selected empty problem has its pin and zero counts", async () => {
+    const c=await createContest(), p=await createProblem(), empty=await createProblem(), sl=await slot(c,p);
+    await slot(c,empty);
+    await seed(c,p,sl,1);
+    const results=await Promise.allSettled([a,b].map(u=>controller.startRejudge(u,{id:c.id,operationId:randomUUID(),problemIds:[p.id,empty.id]})));
+    const won=results.filter(r=>r.status==="fulfilled"), rejected=results.filter(r=>r.status==="rejected");
+    assert.equal(won.length,1); assert.equal(rejected.length,1);
+    const {batch}=won[0].value;
+    assert.equal(rejected[0].reason.getResponse().batchId,batch.id);
+    assert.equal(rejected[0].reason.getResponse().error,"REJUDGE_IN_PROGRESS");
+    assert.equal(batch.problems.length,2);
+    assert.deepEqual(batch.problems[1],{problemId:empty.id,dataVersionId:(await versions.current(empty)).id,total:0,done:0,failed:0});
+    await stop(a,c,batch.id);
+    await tick(service,batch.id);
+    await m.delete(Contest,c.id);
+  });
+
+  await t.test("a version requires every retained file when the connection and file collations differ", async () => {
+    const p = await createProblem();
+    const files = [randomUUID(), randomUUID()];
+    await m.insert(FileEntity, files.map(uuid => ({uuid, size:1, uploadTime:new Date()})));
+    const version = await m.save(Version, {
+      problemId:p.id, version:1, digest:"0".repeat(64), problemType:"Traditional", judgeInfo:{},
+      testData:files.map((uuid, i) => ({filename:`${i}.in`, uuid})), createdAt:new Date()
+    });
+    await db.transaction(async manager => {
+      const [{previous}] = await manager.query("SELECT @@collation_connection AS previous");
+      try {
+        await manager.query("SET SESSION collation_connection = 'utf8mb4_general_ci'");
+        const item = {problemId:p.id, dataVersionId:version.id};
+        assert.equal(await service.available(manager, item), true);
+        await manager.delete(FileEntity, {uuid:files[1]});
+        assert.equal(await service.available(manager, item), false);
+      } finally {
+        await manager.query("SET SESSION collation_connection = ?", [previous]);
+      }
+    });
+  });
+
+  await t.test("legacy endpoints, missing pin before dispatch, lost judge task, explicit retry preserves task and history", async () => {
+    const c=await createContest(),p=await createProblem(),sl=await slot(c,p), [one,two,three]=await seed(c,p,sl,3);
+    await m.update(Submission,three,{status:"Fake"});
+    const legacy=await controller.rejudge(a,{id:c.id});
+    assert.equal(legacy.count,2);
+    const {batchId}=legacy;
+    const v=(await detail(a,c,batchId)).batch.problems[0].dataVersionId;
+    await m.update(Item,{batchId,submissionId:one},{dataVersionId:v+1000000});
+    await tick(service,batchId);
+    assert.equal((await detail(a,c,batchId,"failed")).items[0].reason,"DATA_VERSION_UNAVAILABLE");
+    assert.equal(await m.countBy(History,{submissionId:one}),0);
+    const row=await m.findOneByOrFail(Item,{batchId,submissionId:two});
+    const claimed=await queue.claim(judge,["Submission"]);
+    await queue.fail(claimed.task.taskId,"synthetic interrupted judge",{...judge,fence:claimed.fence,outcome:"Failed"});
+    await tick(service,batchId);
+    assert.equal((await detail(a,c,batchId)).batch.state,"completed");
+    assert.equal((await m.findOneByOrFail(Item,{batchId,submissionId:two})).reason,"JUDGE_TASK_FAILED");
+    await m.update(Item,{batchId,submissionId:one},{dataVersionId:v});
+    await resume(a,c,batchId);
+    await tick(service,batchId);
+    const second=await m.findOneByOrFail(Item,{batchId,submissionId:two});
+    assert.equal(row.taskId,second.taskId,"failed job retains identity and original history");
+    await judging.onTaskFailed(row.taskId,"delayed failure from the earlier attempt");
+    assert.equal((await m.findOneByOrFail(Submission,{id:two})).status,"Pending");
+    await finish(); await finish();
+    await tick(service,batchId);
+    assert.equal((await detail(a,c,batchId)).batch.counts.done,2);
+    assert.equal(await m.countBy(History,{submissionId:two}),1);
+    assert.equal(await m.countBy(Attempt,{taskId:row.taskId}),2);
+    assert.equal(await m.countBy(Job,{taskId:row.taskId}),1);
+    assert.deepEqual(await controller.rejudge(a,{id:c.id,submissionId:three}),{count:1});
+    assert.equal(await m.countBy(History,{submissionId:three}),1);
+    assert.equal(await m.countBy(Batch,{contestId:c.id}),1);
+    await finish();
+    await m.update(Batch,batchId,{finishedAt:new Date(Date.now()-31*86400000)});
+    await service.cleanup();
+    assert.equal(await m.countBy(Item,{batchId}),0);
+  });
+  const candidateFlag = (scenario, value) => {
+    const previous = process.env.LLMOJ_CONTEST_REJUDGE_CANDIDATES;
+    process.env.LLMOJ_CONTEST_REJUDGE_CANDIDATES = value;
+    scenario.after(() => {
+      if (previous === undefined) delete process.env.LLMOJ_CONTEST_REJUDGE_CANDIDATES;
+      else process.env.LLMOJ_CONTEST_REJUDGE_CANDIDATES = previous;
+    });
+  };
+  const startCandidate = (actor,c,op=randomUUID()) => controller.startRejudge(actor,{id:c.id,operationId:op,mode:"candidate"});
+
+  await t.test("review, interrupted publication, concurrent managers and audited rollback",async scenario=>{
+    candidateFlag(scenario,"0");
+    const c=await createContest(),p=await createProblem(),sl=await slot(c,p);
+    const [first,second,moderated]=await seed(c,p,sl,3);
+    await m.update(Submission,moderated,{status:"Fake"});
+    const op=randomUUID();
+    assert.equal((await controller.rejudgeBatches(a,{id:c.id})).candidateMode,false);
+    await assert.rejects(startCandidate(a,c,op),expectedCode("CANDIDATE_MODE_DISABLED"));
+    assert.equal(await m.count(Batch),0);
+    process.env.LLMOJ_CONTEST_REJUDGE_CANDIDATES="1";
+    const {batch}=await startCandidate(a,c,op), request={id:c.id,batchId:batch.id};
+    assert.equal(batch.mode,"candidate");
+    assert.equal((await startCandidate(b,c,op)).batch.id,batch.id);
+    await assert.rejects(controller.startRejudge(b,{id:c.id,operationId:op}),expectedCode("REJUDGE_OPERATION_MISMATCH"));
+    await assert.rejects(controller.rejudgeCandidate(player,request),e=>e.getStatus()===403);
+    const original=await m.find(Detail,{order:{submissionId:"ASC"}});
+    const scores=new ContestScoreService(db);
+    scores.scoreRevisions={revision:async()=>"same-redis-revision"};
+    const official=()=>scores.contestScores(c,[sl]);
+    const old=await official();
+    await tick(service,batch.id);
+    assert.equal(await m.countBy(Submission,{status:"Pending"}),0);
+    const claimed=await finish();
+    assert.equal(claimed.task.priorityType,3);
+    const partial=await controller.rejudgeCandidate(a,request);
+    assert.deepEqual(partial.candidate.counts,{total:2,judged:1,changed:1});
+    await assert.rejects(controller.applyRejudge(b,{...request,digest:partial.candidate.digest,confirm:true}),expectedCode("CANDIDATE_INCOMPLETE"));
+    await finish(); await tick(service,batch.id);
+    const page=await controller.rejudgeCandidate(a,request);
+    assert.equal(page.candidate.state,"ready");
+    assert.equal(page.changes.length,2);
+    assert.deepEqual(page.changes[0],{submissionId:first,problemId:p.id,submitterId:player.id,submitterName:"player",
+      before:{status:"WrongAnswer",score:0},after:{status:"Accepted",score:100}});
+    assert.deepEqual(page.rankChanges[0],{userId:player.id,username:"player",before:{rank:1,score:0},after:{rank:1,score:100},virtual:false});
+    assert.deepEqual(await official(),old);
+    assert.deepEqual(await m.find(Detail,{order:{submissionId:"ASC"}}),original);
+    assert.equal(await m.count(History),0);
+    const approved={...request,digest:page.candidate.digest,confirm:true};
+    await assert.rejects(controller.applyRejudge(a,{...approved,digest:partial.candidate.digest}),expectedCode("CANDIDATE_DIGEST_MISMATCH"));
+    await assert.rejects(controller.applyRejudge(a,{...approved,confirm:false}),e=>e.getStatus()===400);
+    const publish=judging.publishContestResult;
+    const crash=scenario.mock.method(judging,"publishContestResult",async function(manager,s,...args) {
+      await publish.call(this,manager,s,...args);
+      if(s.id===second) throw new Error("simulated process loss before commit");
+    });
+    try { await assert.rejects(controller.applyRejudge(a,approved),/simulated process loss/); } finally { crash.mock.restore(); }
+    assert.equal(await m.countBy(Submission,{status:"Accepted"}),0);
+    assert.equal(await m.count(History),0);
+    assert.equal(await m.countBy(Audit,{action:"contest.rejudge.apply"}),0);
+    const decisions=await Promise.all([a,b].map(u=>controller.applyRejudge(u,approved)));
+    const winners=decisions.filter(r=>!r.error), losers=decisions.filter(r=>r.error);
+    assert.equal(winners.length,1); assert.equal(losers.length,1);
+    assert.equal(losers[0].error,"CANDIDATE_FINISHED");
+    assert.deepEqual(losers[0].candidate,winners[0].candidate);
+    assert.equal((await official())[0].score,100,"publication revision works even if Redis didn't change");
+    assert.equal(await m.countBy(Submission,{status:"Accepted"}),2);
+    assert.equal(await m.countBy(Submission,{status:"Fake"}),1);
+    const published=await m.findOneByOrFail(Candidate,{batchId:batch.id});
+    const audit=await m.findOneByOrFail(Audit,{id:published.revision});
+    assert.equal(audit.action,"contest.rejudge.apply");
+    assert.equal(audit.details.digest,approved.digest);
+    assert.equal(await m.countBy(History,{status:"WrongAnswer",replacedBy:audit.userId}),2);
+    assert.equal((await controller.revertRejudge(b,request)).candidate.state,"reverted");
+    assert.equal(await m.countBy(History,{status:"Accepted",replacedBy:b.id}),2);
+    assert.deepEqual(await m.find(Detail,{order:{submissionId:"ASC"}}),original);
+    assert.deepEqual(await official(),old);
+    const finished=await controller.discardRejudge(b,request);
+    assert.equal(finished.error,"CANDIDATE_FINISHED"); assert.equal(finished.candidate.state,"reverted");
+    await m.update(Batch,batch.id,{finishedAt:new Date(Date.now()-31*86400000)});
+    await service.cleanup();
+    assert.equal(await m.count(CandidateResult),0); assert.equal(await m.count(Candidate),0);
+    assert.equal(await m.count(History),4); assert.equal(await m.countBy(Audit,{action:"contest.rejudge.revert"}),1);
+  });
+
+  for (const changed of ["selection","data","moderation","same score completion"]) {
+    await t.test("candidate staleness after changed "+changed,async scenario=>{
+      candidateFlag(scenario,"1");
+      const c=await createContest(),p=await createProblem(),sl=await slot(c,p),[id]=await seed(c,p,sl,1);
+      const {batch}=await startCandidate(a,c),req={id:c.id,batchId:batch.id};
+      await tick(service,batch.id);await finish();await tick(service,batch.id);
+      const {candidate}=await controller.rejudgeCandidate(a,req);
+      if(changed==="selection") await seed(c,p,sl,1);
+      if(changed==="data") await m.update(Info,p.id,{judgeInfo:{timeLimit:2000}});
+      if(changed==="moderation") await m.update(Submission,id,{status:"Hacked",score:0});
+      if(changed==="same score completion") await m.update(Detail,id,{result:{...verdict,status:"WrongAnswer",score:0,
+        completion:{judgedAt:new Date().toISOString(),taskId:randomUUID(),judgeMachineId:3}}});
+      assert.equal((await controller.rejudgeCandidate(b,req)).candidate.state,"stale");
+      await assert.rejects(controller.applyRejudge(b,{...req,confirm:true,digest:candidate.digest}),expectedCode("CANDIDATE_STALE"));
+      assert.equal((await m.findOneByOrFail(Candidate,{batchId:batch.id})).phase,"stale");
+      assert.equal(await m.count(History),0);
+      assert.equal((await controller.discardRejudge(a,req)).candidate.state,"discarded");
+    });
+  }
+
+  await t.test("reads straddling a publication expose one verdict, detail and history revision on both official HTTP routes",async scenario=>{
+    candidateFlag(scenario,"1");
+    const c=await createContest(),p=await createProblem(),sl=await slot(c,p),[id]=await seed(c,p,sl,1);
+    const image=(status,score)=>({...verdict,status,score,subtasks:[{score,fullScore:100,testcases:[]}]});
+    await m.update(Detail,id,{result:image("WrongAnswer",0)});
+    const {batch}=await startCandidate(a,c),req={id:c.id,batchId:batch.id};
+    await tick(service,batch.id);
+    const leased=await queue.claim(judge,["Submission"]);
+    assert.equal(await queue.onTaskProgress({taskId:leased.task.taskId,type:"Submission"},{...judge,fence:leased.fence},image("Accepted",100)),true);
+    const {candidate}=await controller.rejudgeCandidate(a,req);
+
+    const gradeService=Object.assign(Object.create(SubmissionService.prototype),{connection:db,
+      submissionRepository:m.getRepository(Submission), submissionDetailRepository:m.getRepository(Detail),
+      problemDataVersionService:versions,testDataRetentionService:{describeAvailability:async()=>new Map()}});
+    const contestRoute=new ContestController(null,null,new ContestSubmissionService(db,access,null,null,gradeService,
+      judging.submissionAccessService,judging,service),null,service);
+    const rawRoute=Object.assign(Object.create(SubmissionController.prototype),{
+      submissionService:gradeService,
+      problemService:{...problems,getProblemMeta:async()=>({id:p.id}),getProblemLocalizedTitle:async()=>"fixture"},
+      userService:{findUserById:id=>m.findOneBy(User,{id}),getUserMeta:u=>({id:u.id})},
+      userPrivilegeService:{userHasPrivilege:async()=>true,permissionDecision:async()=>true},
+      submissionAccessService:judging.submissionAccessService
+    });
+    const read=()=>Promise.all([contestRoute.submission(a,{id:c.id,submissionId:id}),rawRoute.getSubmissionDetail(a,{submissionId:id,locale:"en_US"},{})]);
+    const get=gradeService.getSubmissionDetail.bind(gradeService);
+    // Each reader has loaded its summary. Let the independent writer commit before either reads the judge detail.
+    let started=0, release, bothReaders;
+    const entered=new Promise(resolve=>{bothReaders=resolve;}), gate=new Promise(resolve=>{release=resolve;});
+    const paused=scenario.mock.method(gradeService,"getSubmissionDetail",async(...args)=>{
+      if(++started===2)bothReaders();
+      await gate;
+      return get(...args);
+    });
+    const before=read();
+    let timer;
+    try {
+      await Promise.race([entered,before.then(()=>{throw new Error("detail reader did not reach the gate");}),
+        new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error("detail readers did not enter in time")),10000);})]);
+      await controller.applyRejudge(a,{...req,digest:candidate.digest,confirm:true});
+    } finally {clearTimeout(timer);release();paused.mock.restore();}
+    const [oldContest,oldRaw]=await before;
+    assert.deepEqual([oldContest.submission.score,oldContest.subtasks[0].score],[0,0]);
+    assert.deepEqual([oldRaw.meta.score,oldRaw.progress.subtasks[0].score,oldRaw.earlierResults.length],[0,0,0]);
+    const [newContest,newRaw]=await read();
+    assert.deepEqual([newContest.submission.score,newContest.subtasks[0].score],[100,100]);
+    assert.deepEqual([newRaw.meta.score,newRaw.progress.subtasks[0].score,newRaw.earlierResults.map(r=>r.score)],[100,100,[0]]);
+  });
+
+  await t.test("Strict IOI reviews changed subtask combinations at the same score; a later official change blocks rollback",async scenario=>{
+    candidateFlag(scenario,"1");
+    const c=await createContest(),p=await createProblem(),sl=await slot(c,p),ids=await seed(c,p,sl,2);
+    await m.update(Contest,c.id,{rule:"strictioi"});
+    const partial=scores=>({...verdict,status:"PartiallyCorrect",score:50,subtasks:scores.map(score=>({score,fullScore:50,testcases:[]}))});
+    for(const id of ids) {
+      await m.update(Submission,id,{status:"PartiallyCorrect",score:50});
+      await m.update(Detail,id,{result:partial([50,0])});
+    }
+    const {batch}=await startCandidate(a,c),req={id:c.id,batchId:batch.id};
+    await tick(service,batch.id);
+    for(const scores of [[0,50],[50,0]]) {
+      const lease=await queue.claim(judge,["Submission"]);
+      assert.equal(await queue.onTaskProgress({taskId:lease.task.taskId,type:"Submission"},
+        {...judge,fence:lease.fence},partial(scores)),true);
+    }
+    const page=await controller.rejudgeCandidate(a,req);
+    assert.deepEqual(page.candidate.counts,{total:2,judged:2,changed:0});
+    assert.deepEqual(page.changes,[]);
+    assert.deepEqual(page.rankChanges.map(r=>[r.before.score,r.after.score]),[[50,100]]);
+    await controller.applyRejudge(a,{...req,digest:page.candidate.digest,confirm:true});
+    await m.update(Submission,ids[1],{status:"Fake",score:0});
+    await assert.rejects(controller.revertRejudge(b,req),expectedCode("CANDIDATE_STALE"));
+    assert.equal((await m.findOneByOrFail(Submission,{id:ids[1]})).status,"Fake");
+    assert.equal(await m.countBy(Audit,{action:"contest.rejudge.revert"}),0);
+    assert.equal(await m.count(History),2);
+  });
+
+  await t.test("private result fencing, submitted virtual run, scoreboard permission and discard",async scenario=>{
+    candidateFlag(scenario,"1");
+    const c=await createContest(),p=await createProblem(),sl=await slot(c,p);
+    const virtual=await mkUser("virtual",false);
+    const [one,two,three]=await seed(c,p,sl,3);
+    const start=new Date(+c.endTime+60000),end=new Date(+start+3600000);
+    await m.insert(Run,{contestId:c.id,userId:virtual.id,startTime:start,endTime:end,createdAt:start});
+    await m.update(Submission,two,{submitterId:virtual.id,submitTime:new Date(+start+2000)});
+    const {batch}=await startCandidate(a,c),req={id:c.id,batchId:batch.id};
+    await tick(service,batch.id);
+    await finish();await finish();
+    const preview=await controller.rejudgeCandidate(a,req);
+    assert.deepEqual(preview.rankChanges.map(r=>[r.username,r.virtual,r.after.score]),[["player",false,100],["virtual",true,100]]);
+    const deny=scenario.mock.method(access,"scoreboard",async()=>"denied");
+    try { assert.deepEqual((await controller.rejudgeCandidate(a,req)).rankChanges,[]); } finally { deny.mock.restore(); }
+    const lease=await queue.claim(judge,["Submission"]);
+    const taskId=lease.task.taskId;
+    await controller.discardRejudge(b,req);
+    assert.equal(await queue.onTaskProgress({taskId,type:"Submission"},{...judge,fence:lease.fence},verdict),false);
+    assert.equal((await m.findOneByOrFail(Job,{taskId})).state,"Canceled");
+    assert.equal(await m.countBy(Submission,{status:"WrongAnswer"}),3);
+    assert.equal(await m.count(History),0);
+    assert.equal((await m.findOneByOrFail(CandidateResult,{batchId:batch.id,submissionId:three})).judged,null);
+    await assert.rejects(controller.resumeRejudge(a,req),expectedCode("CANDIDATE_FINISHED"));
+  });
+
+});

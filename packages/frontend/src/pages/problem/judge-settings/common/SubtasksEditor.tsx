@@ -9,8 +9,12 @@ import style from "./SubtasksEditor.module.less";
 import { useLocalizer, useDialog, useScreenWidthWithin } from "@/utils/hooks";
 import TestDataFileSelector from "./TestDataFileSelector";
 import { JudgeInfoProcessor, EditorComponentProps } from "./interface";
-import { detectTestcasesByMatchingInputToOutput, detectTestcasesByMatchingOutputToInput } from "./detect-testcases";
+import { detectTestcases, sortByFilename } from "./detect-testcases";
+import AmbiguousTestcases from "./AmbiguousTestcases";
+import { matchFilenames } from "./match-filenames";
+import { allocationProblem, dropLoneWeight } from "./allocation";
 import { actsAsButton, keyboardMenu } from "@/utils/keyboard";
+import { TestcaseFilePair } from "@judge-protocol/testcase-pairing";
 
 interface Testcase {
   uuid: string;
@@ -51,6 +55,9 @@ interface SubtasksEditorOptions {
   enableOutputFile: boolean | "optional";
   enableUserOutputFilename: boolean;
 }
+
+// How many of the files that match in several ways the dialog names
+const MAX_LISTED_AMBIGUOUS = 5;
 
 function randomColorFromUuid(uuid: string) {
   const hex = uuid.split("-").join(""),
@@ -174,8 +181,9 @@ let SubtaskEditorTastcaseItem: React.FC<SubtaskEditorTastcaseItemProps> = props 
         <Menu.Item className={style.itemTestcaseScore}>
           <Input
             transparent
-            placeholder={props.defaultPercentagePoints}
-            value={props.testcase.points == null ? "" : props.testcase.points}
+            // The only test case takes the whole score of its subtask
+            placeholder={props.testcaseCount === 1 ? 100 : props.defaultPercentagePoints}
+            value={props.testcaseCount === 1 || props.testcase.points == null ? "" : props.testcase.points}
             disabled={props.testcaseCount === 1}
             icon="percent"
             onChange={(e, { value }) =>
@@ -322,6 +330,7 @@ let SubtaskEditor: React.FC<SubtaskEditorProps> = props => {
   const [autoAddTestcaseErrorCompileForOutput, setAutoAddTestcaseErrorCompileForOutput] = useState("");
   const [autoAddTestcaseErrorMatching, setAutoAddTestcaseErrorMatching] = useState("");
   const [autoAddTestcaseMatchResult, setAutoAddTestcaseMatchResult] = useState<[string, string][]>([]);
+  const [autoAddTestcaseAmbiguous, setAutoAddTestcaseAmbiguous] = useState<[string, string[]][]>([]);
 
   // If the user only input one of the regexes, generate the default for another automatically
   function getDefaultRegexForOutput(regexForInput: string) {
@@ -350,7 +359,15 @@ let SubtaskEditor: React.FC<SubtaskEditorProps> = props => {
     return re === regexForOutput ? "" : re;
   }
 
+  const allocation = allocationProblem(props.subtask.testcases);
+
   const enableOutputFile = props.options.enableOutputFile;
+
+  function clearAutoAddTestcaseMatches() {
+    setAutoAddTestcaseErrorMatching("");
+    setAutoAddTestcaseMatchResult([]);
+    setAutoAddTestcaseAmbiguous([]);
+  }
 
   // Pass the new value via argument
   // Because the states' values are not being updated immediately after setState()
@@ -373,8 +390,7 @@ let SubtaskEditor: React.FC<SubtaskEditorProps> = props => {
     if (!input || !output) {
       setAutoAddTestcaseErrorCompileForInput("");
       setAutoAddTestcaseErrorCompileForOutput("");
-      setAutoAddTestcaseErrorMatching("");
-      setAutoAddTestcaseMatchResult([]);
+      clearAutoAddTestcaseMatches();
       return;
     }
 
@@ -389,8 +405,7 @@ let SubtaskEditor: React.FC<SubtaskEditorProps> = props => {
           _(".subtasks.auto_add_testcases.can_not_compile_for_input", { message: e.message })
         );
       } else setAutoAddTestcaseErrorCompileForInput("");
-      setAutoAddTestcaseErrorMatching("");
-      setAutoAddTestcaseMatchResult([]);
+      clearAutoAddTestcaseMatches();
     }
     if (enableOutputFile) {
       try {
@@ -403,58 +418,29 @@ let SubtaskEditor: React.FC<SubtaskEditorProps> = props => {
             _(".subtasks.auto_add_testcases.can_not_compile_for_output", { message: e.message })
           );
         } else setAutoAddTestcaseErrorCompileForOutput("");
-        setAutoAddTestcaseErrorMatching("");
-        setAutoAddTestcaseMatchResult([]);
+        clearAutoAddTestcaseMatches();
       }
     }
 
     if (regexForInput == null || (regexForOutput == null && enableOutputFile)) return;
 
-    if (!enableOutputFile) {
-      const result: [string, string][] = props.testData
-        .filter(file => file.filename.match(regexForInput))
-        .map(file => [file.filename, null]);
-      setAutoAddTestcaseMatchResult(result);
-    } else {
-      const matchesForInput = props.testData.map(file => file.filename.match(regexForInput)).filter(x => x);
-      const matchesForOutput = props.testData.map(file => file.filename.match(regexForOutput)).filter(x => x);
-      const result: [string, string][] = [];
-      if (matchesForInput.length > 0 && matchesForOutput.length > 0) {
-        const groupCount = matchesForInput[0].length - 1;
-        if (groupCount !== matchesForOutput[0].length - 1) {
-          setAutoAddTestcaseErrorMatching(
-            _(".subtasks.auto_add_testcases.capturing_groups_do_not_match", {
-              countInInputFilename: String(groupCount),
-              countInOutputFilename: String(matchesForOutput[0].length - 1)
+    const match = matchFilenames(
+      props.testData.map(file => file.filename),
+      regexForInput,
+      enableOutputFile ? regexForOutput : null
+    );
+    if (match.groups) {
+      setAutoAddTestcaseErrorMatching(
+        match.groups.input === match.groups.output
+          ? _(".subtasks.auto_add_testcases.no_capturing_groups")
+          : _(".subtasks.auto_add_testcases.capturing_groups_do_not_match", {
+              countInInputFilename: String(match.groups.input),
+              countInOutputFilename: String(match.groups.output)
             })
-          );
-        } else if (groupCount === 0) {
-          setAutoAddTestcaseErrorMatching(_(".subtasks.auto_add_testcases.no_capturing_groups"));
-        } else {
-          while (matchesForInput.length !== 0) {
-            const currentMatchForInput = matchesForInput.shift();
-
-            // Find the matching output filename with the current input filename
-            for (let i = 0; i < matchesForOutput.length; i++) {
-              let foundNonMatch = false;
-              for (let j = 1; j <= groupCount; j++) {
-                if (currentMatchForInput[j] !== matchesForOutput[i][j]) {
-                  foundNonMatch = true;
-                  break;
-                }
-              }
-
-              if (!foundNonMatch) {
-                result.push([currentMatchForInput.input, matchesForOutput[i].input]);
-                matchesForOutput.splice(i, 1);
-              }
-            }
-          }
-
-          setAutoAddTestcaseMatchResult(result);
-        }
-      }
-    }
+      );
+    } else setAutoAddTestcaseErrorMatching("");
+    setAutoAddTestcaseMatchResult(match.pairs);
+    setAutoAddTestcaseAmbiguous(match.ambiguous);
   }
 
   function getNewTestcases(matchResult: [string, string][]): Testcase[] {
@@ -557,6 +543,25 @@ let SubtaskEditor: React.FC<SubtaskEditorProps> = props => {
               }
             />
           )}
+          {autoAddTestcaseAmbiguous.length > 0 && (
+            <Message className={style.dialogMessage} warning>
+              <p>{_(".subtasks.auto_add_testcases.ambiguous")}</p>
+              <ul className={style.ambiguousFiles}>
+                {autoAddTestcaseAmbiguous.slice(0, MAX_LISTED_AMBIGUOUS).map(([input, outputs]) => (
+                  <li key={input}>
+                    {_(".subtasks.auto_add_testcases.ambiguous_file", { input, outputs: outputs.join(", ") })}
+                  </li>
+                ))}
+                {autoAddTestcaseAmbiguous.length > MAX_LISTED_AMBIGUOUS && (
+                  <li>
+                    {_(".subtasks.auto_add_testcases.ambiguous_more", {
+                      count: String(autoAddTestcaseAmbiguous.length - MAX_LISTED_AMBIGUOUS)
+                    })}
+                  </li>
+                )}
+              </ul>
+            </Message>
+          )}
           {autoAddTestcaseMatchResult.length > 0 && (
             <Table textAlign="center" compact="very" celled unstackable>
               <Table.Header>
@@ -644,19 +649,7 @@ let SubtaskEditor: React.FC<SubtaskEditorProps> = props => {
   }
 
   function sortTestcases() {
-    const temp: [number[], Testcase][] = props.subtask.testcases.map(testcase => [
-      (testcase.inputFile || testcase.outputFile).match(/\d+/g).map(parseInt),
-      testcase
-    ]);
-    temp.sort(([a], [b]) => {
-      if (a.length != b.length) return a.length - b.length;
-      for (let i = 0; i < a.length; i++) if (a[i] != b[i]) return a[i] - b[i];
-      return 0;
-    });
-
-    props.onUpdate({
-      testcases: temp.map(([numbers, testcase]) => testcase)
-    });
+    props.onUpdate({ testcases: sortByFilename(props.subtask.testcases) });
   }
 
   const isWideScreen = useScreenWidthWithin(1128, Infinity);
@@ -829,6 +822,16 @@ let SubtaskEditor: React.FC<SubtaskEditorProps> = props => {
           )}
         </Menu.Menu>
       </Menu>
+      {allocation && (
+        <Message
+          attached
+          negative
+          role="status"
+          content={_(allocation.over ? ".subtasks.allocation.testcases_over" : ".subtasks.allocation.testcases_under", {
+            sum: String(allocation.sum)
+          })}
+        />
+      )}
       {testcasesExpanded &&
         props.subtask.testcases.map((testcase, testcaseIndex) => (
           <SubtaskEditorTastcaseItem
@@ -887,14 +890,25 @@ let SubtasksEditor: React.FC<SubtasksEditorProps> = props => {
 
   const judgeInfo = props.judgeInfo;
 
-  const autoTestcases = useMemo(() => {
-    if (
-      props.options.enableInputFile === true ||
-      (props.options.enableInputFile === "optional" && props.options.enableOutputFile !== true)
-    )
-      return detectTestcasesByMatchingInputToOutput(props.testData, props.options.enableOutputFile !== true);
-    else return detectTestcasesByMatchingOutputToInput(props.testData, true);
-  }, [props.testData]);
+  const detected = useMemo(
+    () => detectTestcases(props.testData, props.options),
+    [props.testData, props.options.enableInputFile, props.options.enableOutputFile]
+  );
+  const autoTestcases = detected.pairing.pairs;
+
+  // The choices for files that can be paired in several ways become explicit test cases, so nothing is guessed later
+  function onChoosePairs(pairs: TestcaseFilePair[]) {
+    props.onUpdateJudgeInfo({
+      subtasks: [
+        {
+          uuid: uuid(),
+          scoringType: SubtaskScoringType.Sum,
+          testcases: pairs.map(pair => ({ uuid: uuid(), ...pair })),
+          dependencies: []
+        }
+      ]
+    });
+  }
 
   // Prevent losing subtasks by toggling "auto detect testcases"
   const [subtasksBackup, setSubtasksBackup] = useState(
@@ -911,6 +925,8 @@ let SubtasksEditor: React.FC<SubtasksEditorProps> = props => {
     (sumSpecfiedPercentagePoints > 100
       ? 0
       : Math.round((100 - sumSpecfiedPercentagePoints) / countUnspecfiedPercentagePoints)) || 0;
+
+  const allocation = allocationProblem(judgeInfo.subtasks || []);
 
   function updateSubtasks($spec: Spec<Subtask[]>) {
     props.onUpdateJudgeInfo({ subtasks: update(judgeInfo.subtasks, $spec) });
@@ -1090,6 +1106,18 @@ let SubtasksEditor: React.FC<SubtasksEditorProps> = props => {
       </Form>
       {judgeInfo.subtasks ? (
         <div className={style.subtasksEditor}>
+          {allocation && (
+            <Message
+              negative
+              role="status"
+              content={_(
+                allocation.over ? ".subtasks.allocation.subtasks_over" : ".subtasks.allocation.subtasks_under",
+                {
+                  sum: String(allocation.sum)
+                }
+              )}
+            />
+          )}
           {judgeInfo.subtasks.map((subtask, index) => (
             <SubtaskEditor
               key={subtask.uuid}
@@ -1116,38 +1144,43 @@ let SubtasksEditor: React.FC<SubtasksEditorProps> = props => {
           ))}
         </div>
       ) : (
-        <Table textAlign="center">
-          <Table.Header>
-            <Table.Row>
-              <Table.HeaderCell width={2}>#</Table.HeaderCell>
-              {props.options.enableInputFile && (
-                <Table.HeaderCell width={props.options.enableOutputFile ? 7 : 14}>
-                  {_(".subtasks.testcase.input_file")}
-                </Table.HeaderCell>
-              )}
-              {props.options.enableOutputFile && (
-                <Table.HeaderCell width={props.options.enableInputFile ? 7 : 14}>
-                  {_(".subtasks.testcase.output_file")}
-                </Table.HeaderCell>
-              )}
-            </Table.Row>
-          </Table.Header>
-          <Table.Body>
-            {autoTestcases.length > 0 ? (
-              autoTestcases.map((testcase, i) => (
-                <Table.Row key={i}>
-                  <Table.Cell>{i + 1}</Table.Cell>
-                  <Table.Cell>{testcase.inputFile}</Table.Cell>
-                  {props.options.enableOutputFile && <Table.Cell>{testcase.outputFile}</Table.Cell>}
-                </Table.Row>
-              ))
-            ) : (
+        <>
+          {detected.pairing.ambiguous.length > 0 && (
+            <AmbiguousTestcases key={detected.key} {...detected} onChoose={onChoosePairs} />
+          )}
+          <Table textAlign="center">
+            <Table.Header>
               <Table.Row>
-                <Table.Cell colSpan={3}>{_(".subtasks.cannot_detect_testcases_from_testdata")}</Table.Cell>
+                <Table.HeaderCell width={2}>#</Table.HeaderCell>
+                {props.options.enableInputFile && (
+                  <Table.HeaderCell width={props.options.enableOutputFile ? 7 : 14}>
+                    {_(".subtasks.testcase.input_file")}
+                  </Table.HeaderCell>
+                )}
+                {props.options.enableOutputFile && (
+                  <Table.HeaderCell width={props.options.enableInputFile ? 7 : 14}>
+                    {_(".subtasks.testcase.output_file")}
+                  </Table.HeaderCell>
+                )}
               </Table.Row>
-            )}
-          </Table.Body>
-        </Table>
+            </Table.Header>
+            <Table.Body>
+              {autoTestcases.length > 0 ? (
+                autoTestcases.map((testcase, i) => (
+                  <Table.Row key={i}>
+                    <Table.Cell>{i + 1}</Table.Cell>
+                    <Table.Cell>{testcase.inputFile}</Table.Cell>
+                    {props.options.enableOutputFile && <Table.Cell>{testcase.outputFile}</Table.Cell>}
+                  </Table.Row>
+                ))
+              ) : (
+                <Table.Row>
+                  <Table.Cell colSpan={3}>{_(".subtasks.cannot_detect_testcases_from_testdata")}</Table.Cell>
+                </Table.Row>
+              )}
+            </Table.Body>
+          </Table>
+        </>
       )}
     </>
   );
@@ -1199,7 +1232,7 @@ const judgeInfoProcessor: JudgeInfoProcessor<JudgeInfoWithSubtasks, SubtasksEdit
                             ? rawTestcase.userOutputFilename
                             : "",
                         points:
-                          Number.isSafeInteger(rawTestcase.points) && rawSubtask.testcases.length > 0
+                          Number.isSafeInteger(rawTestcase.points) && rawSubtask.testcases.length > 1
                             ? rawTestcase.points
                             : null,
                         timeLimit:
@@ -1218,7 +1251,9 @@ const judgeInfoProcessor: JudgeInfoProcessor<JudgeInfoWithSubtasks, SubtasksEdit
   },
   normalizeJudgeInfo(judgeInfo, options) {
     if (judgeInfo.subtasks) {
+      dropLoneWeight(judgeInfo.subtasks);
       for (const subtask of judgeInfo.subtasks) {
+        dropLoneWeight(subtask.testcases);
         delete subtask.uuid;
         if (subtask.points == null) delete subtask.points;
         if (!options.enableTimeMemoryLimit || subtask.timeLimit == null) delete subtask.timeLimit;

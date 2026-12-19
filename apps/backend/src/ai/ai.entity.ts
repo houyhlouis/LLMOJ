@@ -50,6 +50,9 @@ export class AiJobEntity {
   @Column({ type: "varchar", length: 80, default: "queued" }) step: string;
 
   @JsonColumn() input: {
+    candidatePreview?: boolean;
+    candidateSubmissionIds?: number[];
+    features?: ReturnType<typeof import("./ai-job-options").aiJobFeatures>;
     count: number;
     workflow?: import("./ai-workflow-state").AiWorkflowOption;
     corpusPolicy?: import("./ai-workflow-state").AiCorpusPolicy;

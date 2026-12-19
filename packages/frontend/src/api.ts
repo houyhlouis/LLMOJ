@@ -7,6 +7,14 @@ import { ProofOfWorkAction, ProofOfWorkResult, solveProofOfWork } from "./utils/
 import { confirmIdentity, needsReauthentication, REAUTHENTICATION_REQUIRED } from "./utils/reauthentication";
 import { noteSessionEnded, responseRequestId, sessionHeaders } from "./utils/session";
 
+// Refusals that say more than their HTTP status: each has its own message (common.request_error.code)
+const CODED_REQUEST_ERRORS = new Set([
+  "DATA_VERSION_UNAVAILABLE",
+  "HACK_TARGET_DATA_UNAVAILABLE",
+  "SESSION_STORE_UNAVAILABLE",
+  "SESSION_REVOCATION_UNAVAILABLE"
+]);
+
 export interface ApiResponse<T> {
   requestCancelled?: boolean;
   requestError?: ToBeLocalizedText;
@@ -78,6 +86,11 @@ async function request<T>(
       return {
         ...errorDetails,
         requestError: makeToBeLocalizedText("common.request_error.reauthentication_required")
+      };
+    if (CODED_REQUEST_ERRORS.has(errorDetails.requestErrorCode))
+      return {
+        ...errorDetails,
+        requestError: makeToBeLocalizedText(`common.request_error.code.${errorDetails.requestErrorCode}`)
       };
     if (response.status >= 500 && requestId)
       return {

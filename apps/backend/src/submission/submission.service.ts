@@ -1,5 +1,3 @@
-import { createHash } from "crypto";
-
 import { Injectable, Inject, forwardRef, Optional } from "@nestjs/common";
 import { InjectRepository, InjectDataSource } from "@nestjs/typeorm";
 
@@ -18,6 +16,7 @@ import { SubmissionStatisticsService } from "./submission-statistics.service";
 import { SubmissionJudgingService } from "./submission-judging.service";
 
 import { SubmissionEntity } from "./submission.entity";
+import { hackTargetFingerprint } from "./submission-fingerprint";
 
 import { SubmissionDetailEntity } from "./submission-detail.entity";
 import { SubmissionResultHistoryEntity } from "./submission-result-history.entity";
@@ -249,7 +248,6 @@ export class SubmissionService {
     admitToContest?: (transaction: EntityManager, uploadStartedAt?: number) => Promise<ContestAdmission>
   ): Promise<CreateSubmissionResult> {
     const problemTypeService = this.problemTypeFactoryService.type(problem.type);
-    const dataVersion = await this.submissionJudgingService.dataVersionToPin(problem);
     let countChanges: number[] = [];
 
     const needsFile = problemTypeService.shouldUploadAnswerFile();
@@ -261,6 +259,7 @@ export class SubmissionService {
         submission.isPublic = admitToContest ? false : problem.isPublic;
         if (admitToContest)
           Object.assign(submission, await admitToContest(transactionalEntityManager, uploadStartedAt));
+        const dataVersion = await this.submissionJudgingService.dataVersionToPin(problem, transactionalEntityManager);
         let file: FileEntity = null;
         if (registerFile) {
           const result = await registerFile(transactionalEntityManager);
@@ -276,7 +275,7 @@ export class SubmissionService {
         submission.submitTime ??= new Date();
         submission.problemId = problem.id;
         submission.submitterId = submitter.id;
-        submission.problemDataVersionId = dataVersion?.id ?? null;
+        submission.problemDataVersionId = dataVersion.id;
         await transactionalEntityManager.save(submission);
 
         const submissionDetail = new SubmissionDetailEntity();
@@ -322,9 +321,40 @@ export class SubmissionService {
     };
   }
 
-  async getSubmissionDetail(submission: SubmissionEntity): Promise<SubmissionDetailEntity> {
-    return await this.submissionDetailRepository.findOneBy({
+  async getSubmissionDetail(submission: SubmissionEntity, manager?: EntityManager): Promise<SubmissionDetailEntity> {
+    return await (manager?.getRepository(SubmissionDetailEntity) ?? this.submissionDetailRepository).findOneBy({
       submissionId: submission.id
+    });
+  }
+
+  /** The caller has checked View. Do not follow a submission moved to another owner, contest or problem since that check. */
+  async contestGradeSnapshot(viewed: SubmissionEntity) {
+    return await this.connection.transaction("REPEATABLE READ", async manager => {
+      const submission = await manager.findOneBy(SubmissionEntity, {
+        id: viewed.id,
+        submitterId: viewed.submitterId,
+        contestId: viewed.contestId,
+        problemId: viewed.problemId
+      });
+      if (!submission) return null;
+      const detail = await this.getSubmissionDetail(submission, manager);
+      if (!detail) return null;
+      // The historical DTO only uses these fields; do not copy old hidden judge logs into the snapshot.
+      const history = await manager.find(SubmissionResultHistoryEntity, {
+        where: { submissionId: submission.id },
+        order: { id: "DESC" },
+        select: [
+          "id",
+          "status",
+          "score",
+          "timeUsed",
+          "memoryUsed",
+          "problemDataVersionId",
+          "judgeRuntimeId",
+          "replacedAt"
+        ]
+      });
+      return { submission, detail, history };
     });
   }
 
@@ -437,10 +467,7 @@ export class SubmissionService {
       if (!locked || locked.taskId || [SubmissionStatus.Fake, SubmissionStatus.Hacked].includes(locked.status))
         return false;
       const detail = await this.getSubmissionDetail(locked);
-      const current = createHash("sha256")
-        .update(JSON.stringify([locked.id, locked.submitTime, locked.status, locked.score, detail.content]))
-        .digest("hex");
-      if (current !== fingerprint) return false;
+      if (hackTargetFingerprint(locked, detail) !== fingerprint) return false;
       const old = { ...locked };
       locked.status = SubmissionStatus.Hacked;
       locked.score = 0;
@@ -518,11 +545,16 @@ export class SubmissionService {
   }
 
   /** The results rejudges replaced, the most recent first. */
-  async getEarlierResults(submission: SubmissionEntity): Promise<SubmissionEarlierResultDto[]> {
-    const history = await this.connection.getRepository(SubmissionResultHistoryEntity).find({
-      where: { submissionId: submission.id },
-      order: { id: "DESC" }
-    });
+  async getEarlierResults(
+    submission: SubmissionEntity,
+    snapshot?: SubmissionResultHistoryEntity[]
+  ): Promise<SubmissionEarlierResultDto[]> {
+    const history =
+      snapshot ??
+      (await this.connection.getRepository(SubmissionResultHistoryEntity).find({
+        where: { submissionId: submission.id },
+        order: { id: "DESC" }
+      }));
     const versionIds = history.map(result => result.problemDataVersionId);
     const [versions, testData, runtimes] = await Promise.all([
       this.problemDataVersionService.findVersionNumbers(versionIds),

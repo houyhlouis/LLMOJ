@@ -11,6 +11,15 @@ import { ContestScoreService } from "./contest-score.service";
 import { ContestProblemService } from "./contest-problem.service";
 import { ContestSubmissionService } from "./contest-submission.service";
 import { ContestStatementService } from "./contest-statement.service";
+import { ContestClarificationService } from "./contest-clarification.service";
+import {
+  ContestClarificationEntity,
+  ContestClarificationAnswerEntity,
+  ContestClarificationReadEntity
+} from "./contest-clarification.entity";
+import { ContestRejudgeCandidateEntity, ContestRejudgeCandidateResultEntity } from "./contest-rejudge-candidate.entity";
+import { ContestRejudgeService } from "./contest-rejudge.service";
+import { ContestRejudgeBatchEntity, ContestRejudgeItemEntity } from "./contest-rejudge.entity";
 import { ContestController } from "./contest.controller";
 
 import { ProblemModule } from "../problem/problem.module";
@@ -25,7 +34,14 @@ import { StatementExportModule } from "../statement-export/statement-export.modu
       ContestEntity,
       ContestProblemEntity,
       ContestSummaryEntity,
-      ContestVirtualParticipationEntity
+      ContestVirtualParticipationEntity,
+      ContestRejudgeBatchEntity,
+      ContestRejudgeItemEntity,
+      ContestRejudgeCandidateEntity,
+      ContestRejudgeCandidateResultEntity,
+      ContestClarificationEntity,
+      ContestClarificationAnswerEntity,
+      ContestClarificationReadEntity
     ]),
     forwardRef(() => ProblemModule),
     forwardRef(() => SubmissionModule),
@@ -35,6 +51,8 @@ import { StatementExportModule } from "../statement-export/statement-export.modu
   ],
   providers: [
     ContestAccessService,
+    ContestClarificationService,
+    ContestRejudgeService,
     ContestScoreService,
     ContestProblemService,
     ContestSubmissionService,

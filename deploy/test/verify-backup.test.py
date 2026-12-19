@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import shutil
 import subprocess
 import tarfile
@@ -130,6 +131,117 @@ class ArchiveTests(unittest.TestCase):
         differing = [b for a, b in zip(english, chinese) if a != b and not b.startswith('#')]
         self.assertEqual(len(english), len(chinese))
         self.assertEqual(differing, ['export LLMOJ_LANG=zh-CN'])
+
+
+class CoverageTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.path = self.base/'libreoj-test.tar.gz'
+        self.objects = []
+        self.legacy = False
+        self.ai = 0
+        self.batches = []
+        self.wrong = False
+
+    def run_cli(self, *options, storage=False, helper=True, corrupt=False, root=True):
+        config = 'services: {database: {database: oj}, minio: {bucket: oj-files}}\nsecurity: {sessionSecret: fixture}'
+        entries = [('config/backend.yaml', config, {}), ('config/minio.env', 'fixture', {}),
+                   ('config/secrets.json', '{}', {}), ('data/mariadb', None, {}),
+                   ('data/redis/data', 'fixture', {})]
+        for uuid, _, _ in self.objects:
+            entries.append((f'data/minio/oj-files/{uuid}/xl.meta', 'fixture', {}))
+        archive(self.path, entries)
+        if corrupt:
+            Path(str(self.path) + '.sha256').write_text('0' * 64)
+        def rows(query):
+            if query == 'SELECT uuid FROM `file`':
+                return [[row[0]] for row in self.objects]
+            if query.startswith('SHOW COLUMNS'):
+                return [] if self.legacy else [['sha256']]
+            if query.startswith('SELECT COUNT(*) FROM `file`'):
+                return [[str(sum(row[1] is None for row in self.objects))]]
+            if query.startswith('SELECT uuid, sha256'):
+                return [row for row in self.objects if row[1] is not None]
+            if query.startswith('SELECT COUNT(*) FROM ai_configuration'):
+                return [[str(self.ai)]]
+            if query.startswith('SELECT userId, encrypted'):
+                start = re.search(r'userId > (\d+)', query)
+                last = int(start[1]) if start else 0
+                return [[str(n), f'encrypted-{n}'] for n in range(last + 1, last + 1 + int(query.split()[-1]))]
+            self.fail(f'Unexpected query: {query}')
+        def start_storage(verifier):
+            class Store:
+                def digest(inner, bucket, uuid):
+                    return next((('different' if self.wrong else sha, size) for name, sha, size in self.objects if name == uuid))
+            verifier.storage = Store()
+        def node(args, input, **kwargs):
+            request = json.loads(input)
+            values = request['ai']
+            self.batches.append(values)
+            return subprocess.CompletedProcess(args, 0, json.dumps({'ai': {'key': 'ok', 'checked': len(values), 'failed': 0}}))
+        output = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for item in (patch.object(v.os, 'geteuid', return_value=0 if root else 1000), patch.object(v.os, 'umask'),
+                         patch.object(v.signal, 'signal'), patch.object(v.Verifier, 'start_database'),
+                         patch.object(v.Verifier, 'tables', lambda verifier: setattr(verifier, 'table_names', {'file', 'ai_configuration'})),
+                         patch.object(v.Verifier, 'rows', side_effect=rows), patch.object(v.subprocess, 'run', side_effect=node),
+                         patch.object(v.shutil, 'which', return_value='/test/node' if helper else None)):
+                stack.enter_context(item)
+            if storage:
+                stack.enter_context(patch.object(v.Verifier, 'start_storage', start_storage))
+            with contextlib.redirect_stdout(output):
+                code = v.main([str(self.path), '--json', '--prefix', str(self.base), '--work-dir', str(self.base), *options])
+        return code, json.loads(output.getvalue())
+
+    def test_empty_dataset_needs_no_object_reader_or_key_checker(self):
+        code, result = self.run_cli('--strict', helper=False)
+        self.assertEqual((code, result['status']), (0, 'complete'))
+        self.assertEqual(result['objects'], {'seen': 0, 'hashed': 0, 'hashless': 0, 'unchecked': 0})
+        self.assertEqual(result['keys'], {name: {'total': 0, 'checked': 0, 'failed': 0} for name in ('ai', 'twoFactor')})
+
+    def test_unavailable_minio_and_explicit_shallow_checks_report_partial(self):
+        self.objects = [('one', 'hash', 9)]
+        for options, expected in (((), 0), (('--strict',), 1), (('--strict', '--no-contents'), 1)):
+            code, result = self.run_cli(*options)
+            self.assertEqual((code, result['status']), (expected, 'partial'))
+            self.assertEqual(result['objects'], {'seen': 1, 'hashed': 0, 'hashless': 0, 'unchecked': 1})
+        code, result = self.run_cli('--strict', storage=True)
+        self.assertEqual((code, result['status'], result['objects']['hashed']), (0, 'complete', 1))
+
+    def test_legacy_hashless_files_in_both_database_generations(self):
+        self.objects = [('one', None, 9), ('two', 'hash', 2)]
+        for legacy, hashed, hashless in ((False, 1, 1), (True, 0, 2)):
+            self.legacy = legacy
+            code, result = self.run_cli('--strict', storage=True)
+            self.assertEqual((code, result['status']), (1, 'partial'))
+            self.assertEqual(result['objects'], {'seen': 2, 'hashed': hashed, 'hashless': hashless, 'unchecked': hashless})
+
+    def test_bad_archive_and_wrong_content_fail_in_both_modes(self):
+        self.objects = [('one', 'hash', 9)]
+        self.wrong = True
+        for options in ((), ('--strict',)):
+            code, result = self.run_cli(*options, corrupt=True)
+            self.assertEqual((code, result['status'], result['objects']['seen']), (1, 'failed', None))
+            code, result = self.run_cli(*options, storage=True)
+            self.assertEqual((code, result['status'], result['objects']['hashed']), (1, 'failed', 1))
+        code, result = self.run_cli('--strict', root=False)
+        self.assertEqual((code, result['status'], result['keys']['ai']['total']), (2, 'failed', None))
+
+    def test_shallow_key_sample_strict_batches_and_missing_key_helper(self):
+        self.ai = 123
+        code, result = self.run_cli()
+        self.assertEqual((code, result['status']), (0, 'partial'))
+        self.assertEqual(result['keys']['ai'], {'total': 123, 'checked': 20, 'failed': 0})
+        self.batches.clear()
+        code, result = self.run_cli('--strict')
+        self.assertEqual((code, result['status']), (0, 'complete'))
+        self.assertEqual(result['keys']['ai'], {'total': 123, 'checked': 123, 'failed': 0})
+        self.assertEqual([v for batch in self.batches for v in batch], [f'encrypted-{i}' for i in range(1, 124)])
+        code, result = self.run_cli('--strict', helper=False)
+        self.assertEqual((code, result['status']), (1, 'partial'))
+        self.assertEqual(result['keys']['ai'], {'total': 123, 'checked': 0, 'failed': 0})
 
 
 def encrypt_ai(key, text):
@@ -296,7 +408,7 @@ INSERT INTO user_two_factor VALUES (1, '{totp}'), (2, NULL);''')
         work.mkdir(exist_ok=True)
         lines = []
         with patch.dict(os.environ, {'LLMOJ_LANG': language}):
-            code = v.Verifier(path, self.prefix, work, out=lines.append).run()
+            code = v.Verifier(path, self.prefix, work, out=lines.append).run().exit_code(strict=False)
         self.assertEqual(list(work.iterdir()), [], 'the temporary copy is removed')
         text = '\n'.join(lines)
         for secret in (*SECRETS, 'sk-model-key', 'totp-secret-bytes'):
@@ -311,11 +423,11 @@ INSERT INTO user_two_factor VALUES (1, '{totp}'), (2, NULL);''')
                          'Every table passes CHECK TABLE', 'All 3 files the database lists are in storage',
                          *(['The contents of all 3 files match their recorded hashes'] if MINIO else []),
                          '1 stored objects belong to no file', 'data/ai/master.key decrypts the saved AI settings (2 checked)',
-                         'data/ai/two-factor.key decrypts the authenticator secrets (1 checked)', 'The backup can be restored'):
+                         'data/ai/two-factor.key decrypts the authenticator secrets (1 checked)', 'The backup can be restored' if MINIO else 'Backup verification is partial'):
             self.assertIn(expected, text)
         code, text = self.verify(self.backup('chinese'), 'zh-CN')
         self.assertEqual(code, 0, text)
-        self.assertIn('此备份可以恢复', text)
+        self.assertIn('此备份可以恢复' if MINIO else '备份仅通过部分验证', text)
 
     def test_missing_file_and_wrong_keys(self):
         def damage(copy):
@@ -365,7 +477,7 @@ INSERT INTO user_two_factor VALUES (1, '{totp}'), (2, NULL);''')
             code, text = self.verify(encrypted)
         self.assertEqual(code, 0, text)
         self.assertIn('The encrypted backup was decrypted with the private key', text)
-        self.assertIn('The backup can be restored', text)
+        self.assertIn('The backup can be restored' if MINIO else 'Backup verification is partial', text)
         with patch.dict(os.environ, {'GNUPGHOME': str(self.base/'no-keys')}):
             (self.base/'no-keys').mkdir(mode=0o700, exist_ok=True)
             code, text = self.verify(encrypted)

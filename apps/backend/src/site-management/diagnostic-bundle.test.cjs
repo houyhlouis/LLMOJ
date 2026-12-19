@@ -192,6 +192,22 @@ test("the exported JSON conforms to the closed Swagger response schema and conta
   assert.throws(() => check(bundle), /unknown field .*unexpected/);
 });
 
+test("selected jobs include projected metrics without private values or malformed token counts", async () => {
+  const { controller, job } = setup();
+  job.metrics = JSON.stringify({phases: { firstDraftMs: 151, extra: "PRIVATE_FIXTURE_PHASE" }, roles: [
+    {role: "testdata.std", purpose: "programs", model: "reasoning", generations: 1, tokens: {input: 13, output: 2, cachedInput: 1},
+      reportedTokens: {input: 13, output: 2, cachedInput: 1}, prompt: "PRIVATE_FIXTURE_CONTENT"},
+    {role: "tags", purpose: "tags", model: "metadata", tokens: {input: "PRIVATE_FIXTURE_TOKEN"}},
+    {role: "PRIVATE_FIXTURE_FILENAME", purpose: "plan"}
+  ]});
+  const bundle = await controller.diagnosticBundle(admin, {aiJobIds: [jobId]}, {requestId});
+  (await schemaTools())(bundle);
+  const metrics = bundle.selected.aiJobs[0].metrics;
+  assert.equal(metrics.phases.firstDraftMs, 151);
+  assert.deepEqual(metrics.roles.map(r => r.tokens), [{input: 13, cachedInput: 1, output: 2}, null]);
+  assert.doesNotMatch(JSON.stringify(bundle), /PRIVATE_FIXTURE_/);
+});
+
 test("the bundle revision follows the verified startup binding and disappears on a mismatched deployment", async t => {
   const identity = require("../health/deployment-identity.ts");
   const startup = identity.deploymentBuildIdentity;

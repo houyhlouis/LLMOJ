@@ -39,7 +39,7 @@ let HomeSettingsPage: React.FC<HomeSettingsPageProps> = props => {
   const _ = useLocalizer("home_settings");
 
   useEffect(() => {
-    appState.enterNewPage(_(".title"), null, false);
+    appState.enterNewPage(_(".title"), null);
   }, [appState.locale]);
 
   const [modified, setModified] = useConfirmNavigation();
@@ -211,97 +211,99 @@ let HomeSettingsPage: React.FC<HomeSettingsPageProps> = props => {
         onAddLocale={getOnAddLocale(setAnnnouncements, setAnnnouncementsActiveLocale, [])}
         item={(locale, isDefault, isOnly) => (
           <>
-            <Table unstackable className={style.table} basic>
-              <Table.Header>
-                <Table.Row>
-                  <Table.HeaderCell width={1} className={style.noWrap} textAlign="center">
-                    #
-                  </Table.HeaderCell>
-                  <Table.HeaderCell>{_(".annnouncements.title")}</Table.HeaderCell>
-                  <Table.HeaderCell width={1} className={style.noWrap} textAlign="center">
-                    {_(".annnouncements.date")}
-                  </Table.HeaderCell>
-                  <Table.HeaderCell width={1} className={style.noWrap} textAlign="center">
-                    {_(".annnouncements.operations")}
-                  </Table.HeaderCell>
-                </Table.Row>
-              </Table.Header>
-              <Table.Body>
-                {annnouncements[locale].map(annnouncement => (
-                  <Table.Row key={annnouncement.id}>
-                    <Table.Cell textAlign="center" className={style.noWrap}>
-                      {annnouncement.id}
-                    </Table.Cell>
-                    <Table.Cell>
-                      <EmojiRenderer>
-                        <Link href={getDiscussionUrl(annnouncement)} target="_blank">
-                          {getDiscussionDisplayTitle(annnouncement.title, _)}
-                        </Link>
-                      </EmojiRenderer>
-                    </Table.Cell>
-                    <Table.Cell width={1} className={style.noWrap}>
-                      {formatDateTime(annnouncement.publishTime, true)[1]}
-                    </Table.Cell>
-                    <Table.Cell className={style.noWrap} textAlign="center">
-                      <Icon
-                        {...actsAsButton}
-                        aria-label={_("common.controls.delete")}
-                        className={style.operation}
-                        name="delete"
-                        onClick={() => {
-                          setModified(true);
-                          setAnnnouncements(annnouncements => ({
-                            ...annnouncements,
-                            [locale]: annnouncements[locale].filter(x => x.id !== annnouncement.id)
-                          }));
-                        }}
-                      />
+            <div className={style.tableScroll} tabIndex={0} role="region" aria-label={_(".annnouncements.title")}>
+              <Table unstackable className={style.table} basic>
+                <Table.Header>
+                  <Table.Row>
+                    <Table.HeaderCell width={1} className={style.noWrap} textAlign="center">
+                      #
+                    </Table.HeaderCell>
+                    <Table.HeaderCell>{_(".annnouncements.title")}</Table.HeaderCell>
+                    <Table.HeaderCell width={1} className={style.noWrap} textAlign="center">
+                      {_(".annnouncements.date")}
+                    </Table.HeaderCell>
+                    <Table.HeaderCell width={1} className={style.noWrap} textAlign="center">
+                      {_(".annnouncements.operations")}
+                    </Table.HeaderCell>
+                  </Table.Row>
+                </Table.Header>
+                <Table.Body>
+                  {annnouncements[locale].map(annnouncement => (
+                    <Table.Row key={annnouncement.id}>
+                      <Table.Cell textAlign="center" className={style.noWrap}>
+                        {annnouncement.id}
+                      </Table.Cell>
+                      <Table.Cell>
+                        <EmojiRenderer>
+                          <Link href={getDiscussionUrl(annnouncement)} target="_blank">
+                            {getDiscussionDisplayTitle(annnouncement.title, _)}
+                          </Link>
+                        </EmojiRenderer>
+                      </Table.Cell>
+                      <Table.Cell width={1} className={style.noWrap}>
+                        {formatDateTime(annnouncement.publishTime, true)[1]}
+                      </Table.Cell>
+                      <Table.Cell className={style.noWrap} textAlign="center">
+                        <Icon
+                          {...actsAsButton}
+                          aria-label={_("common.controls.delete")}
+                          className={style.operation}
+                          name="delete"
+                          onClick={() => {
+                            setModified(true);
+                            setAnnnouncements(annnouncements => ({
+                              ...annnouncements,
+                              [locale]: annnouncements[locale].filter(x => x.id !== annnouncement.id)
+                            }));
+                          }}
+                        />
+                      </Table.Cell>
+                    </Table.Row>
+                  ))}
+                  <Table.Row>
+                    <Table.Cell colSpan={4}>
+                      <div className={style.footer}>
+                        <Header size="tiny">{_(".annnouncements.add")}</Header>
+                        <DiscussionSearch
+                          onResultSelect={({ meta }) => {
+                            setModified(true);
+                            setAnnnouncements(annnouncements =>
+                              annnouncements[locale].some(x => x.id === meta.id)
+                                ? annnouncements
+                                : {
+                                    ...annnouncements,
+                                    [locale]: [...annnouncements[locale], meta].sort((a, b) => b.id - a.id)
+                                  }
+                            );
+                          }}
+                        />
+                        <div className={style.space} />
+                        {!isDefault && (
+                          <Button
+                            content={_(".set_default_locale")}
+                            onClick={getOnSetDefaultLocale(setAnnnouncements, locale)}
+                          />
+                        )}
+                        {!isOnly && (
+                          <Popup
+                            trigger={<Button negative content={_(".delete_locale")} />}
+                            content={
+                              <Button
+                                negative
+                                content={_(".confirm_delete_locale")}
+                                onClick={getOnDeleteLocale(setAnnnouncements, setAnnnouncementsActiveLocale, locale)}
+                              />
+                            }
+                            on="click"
+                            position="top center"
+                          />
+                        )}
+                      </div>
                     </Table.Cell>
                   </Table.Row>
-                ))}
-                <Table.Row>
-                  <Table.Cell colSpan={4}>
-                    <div className={style.footer}>
-                      <Header size="tiny">{_(".annnouncements.add")}</Header>
-                      <DiscussionSearch
-                        onResultSelect={({ meta }) => {
-                          setModified(true);
-                          setAnnnouncements(annnouncements =>
-                            annnouncements[locale].some(x => x.id === meta.id)
-                              ? annnouncements
-                              : {
-                                  ...annnouncements,
-                                  [locale]: [...annnouncements[locale], meta].sort((a, b) => b.id - a.id)
-                                }
-                          );
-                        }}
-                      />
-                      <div className={style.space} />
-                      {!isDefault && (
-                        <Button
-                          content={_(".set_default_locale")}
-                          onClick={getOnSetDefaultLocale(setAnnnouncements, locale)}
-                        />
-                      )}
-                      {!isOnly && (
-                        <Popup
-                          trigger={<Button negative content={_(".delete_locale")} />}
-                          content={
-                            <Button
-                              negative
-                              content={_(".confirm_delete_locale")}
-                              onClick={getOnDeleteLocale(setAnnnouncements, setAnnnouncementsActiveLocale, locale)}
-                            />
-                          }
-                          on="click"
-                          position="top center"
-                        />
-                      )}
-                    </div>
-                  </Table.Cell>
-                </Table.Row>
-              </Table.Body>
-            </Table>
+                </Table.Body>
+              </Table>
+            </div>
           </>
         )}
       />

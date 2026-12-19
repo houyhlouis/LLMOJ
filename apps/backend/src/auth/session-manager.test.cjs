@@ -86,6 +86,16 @@ test("sessions expire after the idle timeout and the maximum age", { skip: !avai
     [forever]
   );
 
+  // The logout command atomically distinguishes expiration from successful revocation and leaves other devices alone.
+  const logout = (id, now) => redis.session("end", now, 5, id, DAY, 30 * DAY);
+  const sibling = await login(5, t0 + DAY);
+  const device = await login(5, t0 + DAY);
+  const expired = await login(5, t0 - DAY);
+  assert.equal(await logout(device, t0 + DAY), 1);
+  assert.equal(await logout(device, t0 + DAY), null);
+  assert.equal(await logout(expired, t0 + DAY), null);
+  assert.equal(await access(5, sibling, t0 + DAY), true);
+
   // Revocation and the per-user limit are unchanged.
   assert.equal(await redis.session("revoke", 4, forever), 1);
   assert.equal(await access(4, forever, t0 + 3000 * DAY, 0, 0), false);

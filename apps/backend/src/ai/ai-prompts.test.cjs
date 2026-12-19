@@ -69,6 +69,8 @@ function promptRecords() {
         if (ts.isCallExpression(node)) {
           const callee = node.expression;
           if (ts.isIdentifier(callee) && callee.text === "generateText") expressions.push(node.arguments[1], node.arguments[2]);
+          else if (ts.isIdentifier(callee) && callee.text === "generateRoleText") expressions.push(node.arguments[2], node.arguments[3]);
+          else if (ts.isPropertyAccessExpression(callee) && callee.name.text === "roleModel") expressions.push(node.arguments[2]);
           else if (ts.isPropertyAccessExpression(callee) && callee.name.text === "model")
             expressions.push(node.arguments[callee.expression.kind === ts.SyntaxKind.ThisKeyword ? 1 : 0]);
           else if (ts.isIdentifier(callee) && callee.text === "model") expressions.push(node.arguments[0]);

@@ -1,4 +1,5 @@
 import toposort from "toposort";
+import { allocatedPoints, allocationError } from "@libreoj/judge-protocol";
 import winston from "winston";
 
 import { TestcaseResources, testcaseResources } from "./testcaseResources";
@@ -90,19 +91,7 @@ export async function runCommonTask<
         (typeof sample.outputData === "string" && sample.outputData.trim()))
   );
 
-  const sumSpecfiedPercentagePointsForSubtasks = judgeInfo.subtasks
-    .map(testcase => testcase.points)
-    .filter(x => x != null)
-    .reduce((s, x) => s + x, 0);
-  const countUnspecfiedPercentagePointsForSubtasks = judgeInfo.subtasks.filter(
-    testcase => testcase.points == null
-  ).length;
-  const defaultPercentagePointsForSubtasks =
-    (100 - sumSpecfiedPercentagePointsForSubtasks) / countUnspecfiedPercentagePointsForSubtasks;
-
-  const subtaskFullScores = judgeInfo.subtasks.map(subtask =>
-    subtask.points != null ? subtask.points : defaultPercentagePointsForSubtasks
-  );
+  const subtaskFullScores = allocatedPoints(judgeInfo.subtasks);
 
   const runSamples = !!(judgeInfo.runSamples && samples.length > 0 && !task.extraInfo.submissionContent.skipSamples);
   task.events.startedRunning(runSamples ? samples.length : 0, subtaskFullScores);
@@ -189,7 +178,7 @@ export async function runCommonTask<
     // If any of a subtask's dependencies failed, skip it
     if (
       samplesFailed ||
-      (Array.isArray(subtask.dependencies) && subtask.dependencies.some(i => Math.round(subtaskScores[i]) === 0))
+      (Array.isArray(subtask.dependencies) && subtask.dependencies.some(i => subtaskScores[i] === 0))
     ) {
       // Skip
       task.events.subtaskScoreUpdated(subtaskIndex, 0);
@@ -200,20 +189,8 @@ export async function runCommonTask<
       continue;
     }
 
-    const sumSpecfiedPercentagePointsForTestcases = subtask.testcases
-      .map(testcase => testcase.points)
-      .filter(x => x != null)
-      .reduce((s, x) => s + x, 0);
-    const countUnspecfiedPercentagePointsForTestcases = subtask.testcases.filter(
-      testcase => testcase.points == null
-    ).length;
-    const defaultPercentagePointsForTestcases =
-      (100 - sumSpecfiedPercentagePointsForTestcases) / countUnspecfiedPercentagePointsForTestcases;
-
-    const normalizedTestcases = subtask.testcases.map(testcase => ({
-      ...testcase,
-      points: testcase.points == null ? defaultPercentagePointsForTestcases : testcase.points
-    }));
+    const points = allocatedPoints(subtask.testcases);
+    const normalizedTestcases = subtask.testcases.map((testcase, i) => ({ ...testcase, points: points[i] }));
 
     let subtaskScore = 0;
     if (scoringType !== "Sum") subtaskScore = 100;
@@ -233,7 +210,7 @@ export async function runCommonTask<
       for (const i of normalizedTestcases.keys()) {
         const testcase = normalizedTestcases[i];
 
-        if (Math.round(subtaskScore) === 0) {
+        if (subtaskScore === 0) {
           task.events.testcaseFinished(subtaskIndex, i, null);
         } else {
           const result = await runTestcaseQueued(null, null, subtaskIndex, i, testcase);
@@ -260,6 +237,7 @@ export async function runCommonTask<
     totalScore += (subtaskScore * subtaskFullScores[subtaskIndex]) / 100;
   }
 
+  // Dependencies, group early exit and progress retain fractional credit. Round the final submission total once.
   const roundedScore = totalScore > 100 ? 100 : Math.round(totalScore);
   if (firstNonAcceptedStatus === null && roundedScore !== 100) {
     // This shouldn't happen
@@ -273,7 +251,11 @@ export async function runCommonTask<
 
 interface JudgeInfoWithSubtasks {
   subtasks: {
+    points?: number;
+    scoringType?: "Sum" | "GroupMin" | "GroupMul";
+    automaticPairingError?: { file: string; candidates: string[] };
     testcases: {
+      points?: number;
       inputFile?: string;
       outputFile?: string;
     }[];
@@ -287,12 +269,23 @@ export function validateJudgeInfoSubtasks(
   enableInputFile: boolean | "optional" = true,
   enableOutputFile: boolean | "optional" = true
 ) {
+  const pairingError = judgeInfo.subtasks[0]?.automaticPairingError;
+  if (pairingError) throw `Ambiguous testcase file ${pairingError.file}: ${pairingError.candidates.join(", ")}.`;
+
+  function checkPoints(items: { points?: number }[], scope: string) {
+    const error = allocationError(items);
+    if (error?.kind === "invalid") throw `${scope}: invalid points for item ${error.index + 1}.`;
+    if (error) throw `${scope}: allocated points total ${error.sum}, expected 100.`;
+  }
+  checkPoints(judgeInfo.subtasks, "Subtasks");
   if (
     judgeInfo.subtasks.length === 0 ||
     (judgeInfo.subtasks.length === 1 && judgeInfo.subtasks[0].testcases.length === 0)
   )
     throw "No testcases.";
   judgeInfo.subtasks.forEach((subtask, i) => {
+    // GroupMin and GroupMul do not use case weights. Old stored groups with unused weights remain scoreable.
+    if ((subtask.scoringType ?? "Sum") === "Sum") checkPoints(subtask.testcases, `Subtask ${i + 1} testcases`);
     if (subtask.testcases.length === 0) throw `Subtask ${i + 1} has no testcases.`;
 
     subtask.testcases.forEach(({ inputFile, outputFile }, j) => {

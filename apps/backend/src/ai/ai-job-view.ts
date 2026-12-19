@@ -1,5 +1,6 @@
 import { randomUUID } from "crypto";
 
+import { jobMetrics } from "./ai-job-metrics";
 import type { AiJobEntity } from "./ai.entity";
 import type { AiBlockingReason, AiStageAttempt as WorkflowStage } from "./ai-workflow-state";
 
@@ -62,6 +63,11 @@ export interface AiStageAttempt {
   generationId?: string;
   status?: WorkflowStage["status"];
   model?: string;
+  requestedModel?: string;
+  action?: string;
+  purpose?: string;
+  renderedDigest?: string;
+  promptVersion?: number;
   policy?: string;
   promptBytes?: number;
   outputBytes?: number;
@@ -76,6 +82,7 @@ export interface AiStageAttempt {
 export interface AiJobProjection {
   version: 1;
   attention?: AiAttention;
+  metrics?: ReturnType<typeof jobMetrics>;
   requested: number;
   planned: number | null;
   generated: number | null;
@@ -128,6 +135,11 @@ export function attention(job: Pick<AiJobEntity, "status" | "error" | "projectio
       "provider_recovery",
       "The synchronous response finished but its result is unavailable; an explicit retry starts fresh work.",
       true
+    ],
+    RESPONSE_PROVIDER_BINDING_CHANGED: [
+      "provider_recovery",
+      "Restore the original provider account and endpoint to resume this generation.",
+      false
     ],
     RESPONSE_RECOVERY_INTERRUPTED: ["provider_recovery", "Resume polling the existing provider response.", true],
     PROVIDER_ACKNOWLEDGEMENT_UNKNOWN: [
@@ -208,11 +220,12 @@ export function workflowAttention(reason?: AiBlockingReason): AiAttention | null
     };
   return values[reason.kind];
 }
-export function projectJob(job: AiJobEntity): AiJobProjection {
+export function projectJob<T extends Pick<AiJobEntity, "state" | "input" | "status">>(job: T): AiJobProjection {
   const state = job.state || {};
   const result = state.generated;
   const projection: AiJobProjection = {
     version: 1,
+    ...(job.input?.features?.dispatch === 1 ? { metrics: jobMetrics(job) } : {}),
     requested: job.input?.count || 0,
     planned: state.caseAllocation?.count ?? null,
     generated: result?.count ?? state.caseProgress?.generated ?? null,
@@ -283,6 +296,11 @@ export function syncWorkflowTimeline(job: Pick<AiJobEntity, "timeline" | "state"
       generationId: stage.generationId,
       status: stage.status,
       model: stage.model,
+      requestedModel: stage.requestedModel,
+      action: stage.action,
+      purpose: stage.purpose,
+      renderedDigest: stage.renderedDigest,
+      promptVersion: stage.promptVersion,
       policy: stage.policy,
       promptBytes: stage.promptBytes,
       outputBytes: stage.outputBytes,

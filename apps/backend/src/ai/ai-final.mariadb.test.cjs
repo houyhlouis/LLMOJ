@@ -202,6 +202,9 @@ test(
         }
       ]
     ];
+    definitions.push([backendRequire("./ai-job-action.entity.ts").AiJobActionEntity, "job_action", {
+      jobId: { ...text, primary: true }, ownerId: integer, kind: text, token: text, expiresAt: { type: "datetime", precision: 3 }
+    }]);
     definitions.push([AiResponseCheckpointEntity, "response", {ownerId: {...integer, primary: true}, jobId: {...text, primary: true}, requestHash: {...text, primary: true}, generationId: {...text, nullable: true}, responseId: text, createdAt: {type: Date, nullable: true}}]);
     for (const [entity, , columns] of definitions) {
       if (entity === AiJobEntity) Object.assign(columns, {

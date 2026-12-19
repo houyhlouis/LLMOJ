@@ -3,6 +3,27 @@
   height: 48px;
 }
 
+// A long account name is cut short instead of pushing what's beside it, or its own menu, off the screen
+.accountItems {
+  flex-shrink: 1;
+  min-width: 0;
+
+  > :global(.ui.dropdown.item) {
+    flex-shrink: 1;
+    min-width: 0;
+
+    > :global(.text) {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  }
+
+  > :global(.icon) {
+    flex-shrink: 0;
+  }
+}
+
 .logo {
   margin-left: -8px;
   display: inline-block;

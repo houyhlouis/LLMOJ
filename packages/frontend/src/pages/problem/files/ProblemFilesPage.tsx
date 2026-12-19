@@ -27,6 +27,7 @@ import style from "./ProblemFilesPage.module.less";
 import api, { createPostApi } from "@/api";
 import { aiText } from "@/pages/ai/api";
 import { appState } from "@/appState";
+import { announce } from "@/utils/announce";
 import toast from "@/utils/toast";
 import { useAsyncCallbackPending, useLocalizer, useScreenWidthWithin, Link } from "@/utils/hooks";
 import getFileIcon from "@/utils/getFileIcon";
@@ -38,6 +39,17 @@ import { observer } from "mobx-react";
 import { defineRoute, RouteError } from "@/AppRouter";
 import { callApiWithFileUpload } from "@/utils/callApiWithFileUpload";
 import { createZipStream } from "@/utils/zip";
+import { JudgeDataReportView } from "@/components/JudgeDataReport";
+import {
+  ArchiveUploadSession,
+  TestDataZipPlan,
+  ProblemActionError,
+  callProblemAction,
+  uploadTestDataArchive,
+  inspectTestDataZip,
+  applyTestDataZip,
+  discardTestDataZip
+} from "./testDataArchive";
 import { getProblemIdString, getProblemUrl } from "../utils";
 import { onEnterPress } from "@/utils/onEnterPress";
 import { isValidFilename } from "@/utils/validators";
@@ -138,8 +150,11 @@ async function fetchData(idType: "id" | "displayId", id: number) {
 
 interface FileUploadInfo {
   file: File;
-  progressType: "Waiting" | "Uploading" | "Retrying" | "Requesting" | "Error" | "Cancelled";
+  progressType: "Waiting" | "Uploading" | "Retrying" | "Requesting" | "Finalizing" | "Error" | "Cancelled";
+  // Stops the transfer; only while bytes are being sent
   cancel?: () => void;
+  // Uploads the same file again after a failure or a cancellation
+  retry?: () => void;
   progress?: number;
   error?: string;
 }
@@ -169,6 +184,7 @@ let FileTableRow: React.FC<FileTableRowProps> = props => {
 
   const [renameOpen, setRenameOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [errorOpen, setErrorOpen] = useState(false);
 
   const [newFilename, setNewFilename] = useState(props.file.filename);
 
@@ -229,6 +245,13 @@ let FileTableRow: React.FC<FileTableRowProps> = props => {
               {_(".progress_requesting")}
             </>
           );
+        case "Finalizing":
+          return (
+            <>
+              <Icon name="spinner" />
+              {_(".progress_finalizing")}
+            </>
+          );
         case "Error":
           return (
             <>
@@ -246,32 +269,55 @@ let FileTableRow: React.FC<FileTableRowProps> = props => {
       }
     })();
 
-    if (props.file.upload.progressType === "Error") {
-      return (
-        <>
-          <Popup
-            trigger={<span>{status}</span>}
-            hoverable
-            content={props.file.upload.error}
-            on="hover"
-            position="top center"
-          />
-        </>
-      );
-    } else if (props.file.upload.cancel) {
-      return (
-        <>
-          <Popup
-            trigger={<span>{status}</span>}
-            content={<Button onClick={props.file.upload.cancel}>{_(".cancel_upload")}</Button>}
-            on="hover"
-            hoverable
-            position="top center"
-          />
-        </>
-      );
-    }
-    return status;
+    const { progressType, cancel, retry, error } = props.file.upload;
+    return (
+      <div className={style.uploadStatus}>
+        <span>{status}</span>
+        {progressType === "Error" && error && (
+          // Pressed to read why: hovering isn't possible on a phone
+          <Button
+            type="button"
+            basic
+            compact
+            size="mini"
+            aria-expanded={errorOpen}
+            onClick={() => setErrorOpen(!errorOpen)}
+          >
+            {errorOpen ? _(".hide_upload_error") : _(".show_upload_error")}
+          </Button>
+        )}
+        {cancel && (
+          // Only while the file's bytes are being sent
+          <Button
+            type="button"
+            basic
+            compact
+            size="mini"
+            aria-label={_(".cancel_upload_of", { filename: props.file.filename })}
+            onClick={cancel}
+          >
+            {_(".cancel_upload")}
+          </Button>
+        )}
+        {retry && (
+          <Button
+            type="button"
+            basic
+            compact
+            size="mini"
+            aria-label={_(".retry_upload_of", { filename: props.file.filename })}
+            onClick={retry}
+          >
+            {_(".retry_upload")}
+          </Button>
+        )}
+        {progressType === "Error" && errorOpen && (
+          <div role="alert" className={style.uploadError}>
+            {error}
+          </div>
+        )}
+      </div>
+    );
   }
 
   const isMobile = useScreenWidthWithin(0, 425 + 1);
@@ -711,7 +757,12 @@ let ProblemFilesPage: React.FC<ProblemFilesPageProps> = props => {
     [archivePending, setArchivePending] = useState(false),
     [archiveProgress, setArchiveProgress] = useState(0),
     [archivePhase, setArchivePhase] = useState(""),
-    [archiveError, setArchiveError] = useState("");
+    [archiveError, setArchiveError] = useState(""),
+    [archivePlan, setArchivePlan] = useState<TestDataZipPlan>(null),
+    [archiveChoices, setArchiveChoices] = useState<Record<string, string>>({});
+  // The upload session of the selected archive: a failed upload resumes, a sealed one is checked again without uploading.
+  const archiveUpload = useRef<{ file: File; session?: ArchiveUploadSession; sealed?: string }>(null);
+  const archiveAbort = useRef<AbortController>(null);
 
   function selectArchive() {
     openUploadDialog(files => {
@@ -724,90 +775,181 @@ let ProblemFilesPage: React.FC<ProblemFilesPageProps> = props => {
         toast.error(aiText("ZIP 压缩包不能超过 8 GiB。", "ZIP archives must not exceed 8 GiB."));
         return;
       }
+      archiveUpload.current = { file: files[0] };
       setArchive(files[0]);
       setReplaceExisting(false);
+      setArchivePlan(null);
       setArchiveError("");
     }, ".zip,application/zip");
   }
 
-  async function uploadArchive() {
+  function archiveErrorText(e: unknown) {
+    if (!(e instanceof ProblemActionError))
+      return aiText(
+        "压缩包上传失败，请重试；已上传的部分会保留。",
+        "Archive upload failed. Retry to continue where it stopped."
+      );
+    if (e.response?.requestError) return e.response.requestError(_);
+    const code = e.code;
+    const errors: Record<string, [string, string]> = {
+      FILE_ALREADY_EXISTS: [
+        "存在同名文件；如需替换，请勾选替换选项。",
+        "Files already exist. Select the replacement option to overwrite them."
+      ],
+      ZIP_FILENAME_CONFLICT: [
+        "压缩包内存在会重名的文件，请重命名后重试。",
+        "Archive filenames conflict after extraction. Rename them and retry."
+      ],
+      AMBIGUOUS_ZIP_PAIR: [
+        "测试点输入输出配对不唯一，请检查 .out 和 .ans 文件。",
+        "Test case pairing is ambiguous. Check the .out and .ans files."
+      ],
+      ZIP_INTEGRITY_ERROR: ["压缩包已损坏或校验失败。", "The archive is corrupt or failed its integrity check."],
+      ZIP_INSUFFICIENT_STORAGE: ["服务器可用存储空间不足。", "The server has insufficient storage space."],
+      ZIP_TIMEOUT: ["解压超时，请分成较小的压缩包。", "Extraction timed out. Split the archive into smaller files."],
+      UNSUPPORTED_ZIP: [
+        "不支持此 ZIP 格式，请勿加密压缩包。",
+        "This ZIP format is unsupported. Do not encrypt the archive."
+      ],
+      UNSAFE_ZIP_PATH: ["压缩包包含不安全的路径。", "The archive contains unsafe paths."],
+      UNSAFE_ZIP_ENTRY: ["压缩包包含不支持的特殊文件。", "The archive contains unsupported special files."],
+      DUPLICATE_ZIP_PATH: ["压缩包存在重复路径。", "The archive contains duplicate paths."],
+      INVALID_ZIP_FILENAME: ["压缩包内的文件名无效。", "An archive filename is invalid."],
+      INVALID_ZIP: ["无效的 ZIP 压缩包。", "Invalid ZIP archive."],
+      PLAN_CONFLICT: [
+        "检查之后题目的文件或评测设置已被修改，请重新检查。",
+        "The problem's files or judge settings changed after the check. Check the archive again."
+      ],
+      PLAN_EXPIRED: ["检查结果已过期，请重新检查。", "The check has expired. Check the archive again."],
+      PLAN_MISMATCH: [
+        "检查结果与此次导入不符，请重新检查。",
+        "The check doesn't match this import. Check the archive again."
+      ],
+      AMBIGUOUS_TESTCASES: [
+        "请为每个有多个候选输出文件的输入文件选择输出文件。",
+        "Choose an output file for every input file that has more than one candidate."
+      ],
+      EXPLICIT_TESTCASES_REQUIRED: [
+        "自动配对仍有歧义：请先在评测设置中明确列出测试点，或改用不会混淆的文件名。",
+        "Automatic pairing is still ambiguous: list the test cases explicitly in Judge settings first, or use filenames that can't be confused."
+      ],
+      TOO_MANY_AMBIGUOUS_TESTCASES: [
+        "压缩包中有歧义的测试点太多，无法一次确认。请拆分压缩包或重命名文件。",
+        "The archive has too many ambiguous test cases to confirm at once. Split it or rename the files."
+      ],
+      UPLOAD_SESSION_EXPIRED: ["上传已过期，请重新选择压缩包。", "The upload has expired. Select the archive again."]
+    };
+    const limits = [
+      "ZIP_SIZE_LIMIT",
+      "ZIP_DIRECTORY_LIMIT",
+      "ZIP_FILE_SIZE_LIMIT",
+      "ZIP_FILE_COUNT_LIMIT",
+      "ZIP_TOTAL_SIZE_LIMIT",
+      "ZIP_EXPANSION_LIMIT"
+    ];
+    return limits.includes(code)
+      ? aiText(
+          "压缩包超出大小或数量限制：最多 4096 个文件，单文件 256 MiB，压缩包及展开总量 8 GiB，且不能超过题目剩余配额。",
+          "Archive limits exceeded: up to 4,096 files, 256 MiB per file, and 8 GiB compressed / extracted, within the problem's remaining quota."
+        )
+      : errors[code]
+        ? aiText(...errors[code])
+        : _(`.error.${code}`);
+  }
+
+  // Uploads the archive (or continues its upload) and asks the server what importing it would do. Nothing changes yet.
+  async function checkArchive() {
     if (!archive || archivePending) return;
+    const upload = archiveUpload.current?.file === archive ? archiveUpload.current : { file: archive };
+    archiveUpload.current = upload;
+    const controller = new AbortController();
+    archiveAbort.current = controller;
     setArchivePending(true);
     setArchiveError("");
     try {
-      const result = await callApiWithFileUpload<any, any>({
-        api: createPostApi<any, any>("problem/importTestDataZip", { proofOfWorkAction: "add_problem_file" }),
-        request: { problemId: props.problem.meta.id, filename: archive.name, replaceExisting },
-        file: archive,
-        onProgress: progress => {
-          setArchiveProgress(Math.round(progress.progress * 100));
-          setArchivePhase(progress.status);
-        }
-      });
-      if (result.requestError) throw new Error(result.requestError(_));
-      if (result.uploadError || result.uploadCancelled)
-        throw new Error(aiText("压缩包上传失败，请重试。", "Archive upload failed. Please retry."));
-      if (!result.response || result.response.error) {
-        const code = result.response?.error || "UNKNOWN";
-        const errors: Record<string, [string, string]> = {
-          FILE_ALREADY_EXISTS: [
-            "存在同名文件；如需替换，请勾选替换选项。",
-            "Files already exist. Select the replacement option to overwrite them."
-          ],
-          ZIP_FILENAME_CONFLICT: [
-            "压缩包内存在会重名的文件，请重命名后重试。",
-            "Archive filenames conflict after extraction. Rename them and retry."
-          ],
-          AMBIGUOUS_ZIP_PAIR: [
-            "测试点输入输出配对不唯一，请检查 .out 和 .ans 文件。",
-            "Test case pairing is ambiguous. Check the .out and .ans files."
-          ],
-          ZIP_INTEGRITY_ERROR: ["压缩包已损坏或校验失败。", "The archive is corrupt or failed its integrity check."],
-          ZIP_INSUFFICIENT_STORAGE: ["服务器可用存储空间不足。", "The server has insufficient storage space."],
-          ZIP_TIMEOUT: [
-            "解压超时，请分成较小的压缩包。",
-            "Extraction timed out. Split the archive into smaller files."
-          ],
-          UNSUPPORTED_ZIP: [
-            "不支持此 ZIP 格式，请勿加密压缩包。",
-            "This ZIP format is unsupported. Do not encrypt the archive."
-          ],
-          UNSAFE_ZIP_PATH: ["压缩包包含不安全的路径。", "The archive contains unsafe paths."],
-          UNSAFE_ZIP_ENTRY: ["压缩包包含不支持的特殊文件。", "The archive contains unsupported special files."],
-          DUPLICATE_ZIP_PATH: ["压缩包存在重复路径。", "The archive contains duplicate paths."],
-          INVALID_ZIP_FILENAME: ["压缩包内的文件名无效。", "An archive filename is invalid."],
-          INVALID_ZIP: ["无效的 ZIP 压缩包。", "Invalid ZIP archive."]
-        };
-        const limits = [
-          "ZIP_SIZE_LIMIT",
-          "ZIP_DIRECTORY_LIMIT",
-          "ZIP_FILE_SIZE_LIMIT",
-          "ZIP_FILE_COUNT_LIMIT",
-          "ZIP_TOTAL_SIZE_LIMIT",
-          "ZIP_EXPANSION_LIMIT"
-        ];
-        const detail = limits.includes(code)
-          ? aiText(
-              "压缩包超出大小或数量限制：最多 4096 个文件，单文件 256 MiB，压缩包及展开总量 8 GiB，且不能超过题目剩余配额。",
-              "Archive limits exceeded: up to 4,096 files, 256 MiB per file, and 8 GiB compressed / extracted, within the problem's remaining quota."
-            )
-          : errors[code]
-            ? aiText(...errors[code])
-            : _(`.error.${code}`);
-        throw new Error(detail);
+      if (!upload.sealed) {
+        setArchivePhase("Uploading");
+        upload.sealed = await uploadTestDataArchive({
+          problemId: props.problem.meta.id,
+          file: archive,
+          previous: upload.session,
+          signal: controller.signal,
+          onSession: session => (upload.session = session),
+          onProgress: progress => setArchiveProgress(Math.round(progress * 100))
+        });
       }
-      const imported = transformResponseToFileTableItems(result.response.importedFiles || []);
+      setArchivePhase("Processing");
+      const plan = await inspectTestDataZip(props.problem.meta.id, upload.sealed, replaceExisting);
+      setArchiveChoices({});
+      setArchivePlan(plan);
+    } catch (e) {
+      if (e instanceof ProblemActionError && e.code === "UPLOAD_SESSION_EXPIRED")
+        archiveUpload.current = { file: archive };
+      if (e?.name !== "AbortError") setArchiveError(archiveErrorText(e));
+    } finally {
+      archiveAbort.current = null;
+      setArchivePending(false);
+      setArchiveProgress(0);
+      setArchivePhase("");
+    }
+  }
+
+  // Installs exactly the checked state.
+  async function applyArchive() {
+    if (!archivePlan || archivePending) return;
+    setArchivePending(true);
+    setArchiveError("");
+    try {
+      const response = await applyTestDataZip(
+        props.problem.meta.id,
+        archivePlan,
+        Object.entries(archiveChoices).map(([input, output]) => ({ input, output }))
+      );
+      const imported = transformResponseToFileTableItems(response.importedFiles || []);
       setFileListTestData(current =>
         current.filter(file => !imported.some(next => next.filename === file.filename)).concat(imported)
       );
       toast.success(aiText(`已导入 ${imported.length} 个文件。`, `Imported ${imported.length} files.`));
+      archiveUpload.current = null;
+      setArchivePlan(null);
       setArchive(null);
     } catch (e) {
-      setArchiveError(e.message);
+      if (e instanceof ProblemActionError && ["PLAN_CONFLICT", "PLAN_EXPIRED", "PLAN_MISMATCH"].includes(e.code))
+        setArchivePlan(null);
+      setArchiveError(archiveErrorText(e));
     } finally {
       setArchivePending(false);
-      setArchiveProgress(0);
     }
+  }
+
+  function backFromArchivePlan() {
+    if (archivePlan) discardTestDataZip(props.problem.meta.id, archivePlan.id);
+    setArchivePlan(null);
+    setArchiveError("");
+  }
+
+  // Closing stops an upload in progress; a closed dialog leaves nothing behind on the server.
+  function closeArchive() {
+    if (archivePending) {
+      archiveAbort.current?.abort();
+      return;
+    }
+    const problemId = props.problem.meta.id,
+      plan = archivePlan,
+      upload = archiveUpload.current;
+    // A sealed upload can only be cancelled once no plan uses it
+    (async () => {
+      if (plan) await discardTestDataZip(problemId, plan.id);
+      if (upload?.session || upload?.sealed)
+        await callProblemAction("archiveUpload/cancel", {
+          problemId,
+          uuid: upload.session?.uuid ?? upload.sealed
+        }).catch(() => null);
+    })();
+    archiveUpload.current = null;
+    setArchivePlan(null);
+    setArchive(null);
+    setArchiveError("");
   }
 
   async function onRenameFile(
@@ -911,52 +1053,62 @@ let ProblemFilesPage: React.FC<ProblemFilesPageProps> = props => {
       });
     }
 
-    const uploadTasks: Array<() => Promise<void>> = [];
-    for (const item of uploadingFileList) {
-      uploadTasks.push(async () => {
-        const { uploadCancelled, uploadError, requestError, response } = await callApiWithFileUpload({
-          api: api.problem.addProblemFile,
-          request: {
-            problemId: props.problem.meta.id,
-            type,
-            filename: item.filename
-          },
-          file: item.upload.file,
-          onProgress: progress =>
-            updateFileUploadInfo(item.uuid, {
-              progressType: progress.status,
-              progress: progress.progress * 100
-            }),
-          onCancelAvailable: cancelFunction =>
-            updateFileUploadInfo(item.uuid, {
-              cancel: cancelFunction
-            })
-        });
-
-        if (uploadCancelled) {
+    async function uploadItem(item: FileTableItem) {
+      const { uploadCancelled, uploadError, requestError, response } = await callApiWithFileUpload({
+        api: api.problem.addProblemFile,
+        request: {
+          problemId: props.problem.meta.id,
+          type,
+          filename: item.filename
+        },
+        file: item.upload.file,
+        onProgress: progress => {
+          const finalizing = progress.status === "Finalizing";
           updateFileUploadInfo(item.uuid, {
-            progressType: "Cancelled",
-            cancel: null
+            progressType: progress.status,
+            progress: progress.progress * 100,
+            // Once the server has the whole file there is nothing left to cancel
+            ...(finalizing ? { cancel: null } : {})
           });
-        } else if (uploadError) {
-          console.log("Error uploading file", uploadError);
+          if (finalizing) announce(_(".finalizing_announcement", { filename: item.filename }));
+        },
+        onCancelAvailable: cancelFunction =>
           updateFileUploadInfo(item.uuid, {
-            progressType: "Error",
-            error: String(uploadError)
-          });
-        } else if (requestError) {
-          updateFileUploadInfo(item.uuid, {
-            progressType: "Error",
-            error: requestError(_)
-          });
-        } else if (response.error) {
-          updateFileUploadInfo(item.uuid, {
-            progressType: "Error",
-            error: _(`.error.${response.error}`)
-          });
-        } else updateFileUploadInfo(item.uuid, null);
+            cancel: cancelFunction
+          })
       });
+
+      const failed = (error: string) => {
+        announce(_(".upload_failed_announcement", { filename: item.filename, error }), "assertive");
+        updateFileUploadInfo(item.uuid, {
+          progressType: "Error",
+          error,
+          cancel: null,
+          retry: () => restartItem(item)
+        });
+      };
+      if (uploadCancelled) {
+        updateFileUploadInfo(item.uuid, {
+          progressType: "Cancelled",
+          cancel: null,
+          retry: () => restartItem(item)
+        });
+      } else if (uploadError) {
+        console.log("Error uploading file", uploadError);
+        failed(String(uploadError));
+      } else if (requestError) {
+        failed(requestError(_));
+      } else if (response.error) {
+        failed(_(`.error.${response.error}`));
+      } else updateFileUploadInfo(item.uuid, null);
     }
+
+    function restartItem(item: FileTableItem) {
+      updateFileUploadInfo(item.uuid, { progressType: "Waiting", progress: null, error: null, retry: null });
+      uploadItem(item);
+    }
+
+    const uploadTasks: Array<() => Promise<void>> = uploadingFileList.map(item => () => uploadItem(item));
 
     await pAll(uploadTasks, {
       concurrency: MAX_UPLOAD_CONCURRENCY
@@ -1037,47 +1189,85 @@ let ProblemFilesPage: React.FC<ProblemFilesPageProps> = props => {
     <>
       <Modal
         open={!!archive}
-        size="small"
-        closeOnDimmerClick={!archivePending}
+        size={archivePlan ? "large" : "small"}
+        closeOnDimmerClick={false}
         closeOnEscape={!archivePending}
-        onClose={() => !archivePending && setArchive(null)}
+        onClose={closeArchive}
       >
         <Modal.Header>{aiText("导入测试数据 ZIP", "Import test data ZIP")}</Modal.Header>
-        <Modal.Content>
+        <Modal.Content scrolling={!!archivePlan}>
           <p>{archive?.name}</p>
-          <p>
-            {aiText(
-              "上传打包好的 .in 和 .out / .ans 文件。系统会展开文件夹并自动配对测试点；同名文件默认不覆盖。导入后可在评测设置中配置子任务和分值。",
-              "Upload paired .in and .out / .ans files. Folders are unpacked and test cases paired automatically; existing files are kept by default. Configure subtasks and scores in Judge settings after import."
-            )}
-          </p>
-          <Form.Checkbox
-            label={aiText("替换已有同名文件", "Replace existing files with matching names")}
-            checked={replaceExisting}
-            disabled={archivePending}
-            onChange={(_e, value) => setReplaceExisting(!!value.checked)}
-          />
-          {archivePending && (
-            <Progress
-              active
-              percent={archiveProgress}
-              progress={archivePhase === "Uploading"}
-              label={
-                archivePhase === "Uploading"
-                  ? aiText("上传中", "Uploading")
-                  : aiText("正在处理压缩包", "Processing archive")
-              }
-            />
+          {archivePlan ? (
+            <>
+              <p>
+                {aiText(
+                  "检查结果如下。导入只会写入这里列出的更改；如果题目在此期间被修改，需要重新检查。",
+                  "This is what the import will do. It installs exactly these changes; if the problem changes in the meantime, check again."
+                )}
+              </p>
+              <JudgeDataReportView
+                report={archivePlan.report}
+                choices={archiveChoices}
+                onChoose={(input, output) => setArchiveChoices(current => ({ ...current, [input]: output }))}
+              />
+            </>
+          ) : (
+            <>
+              <p>
+                {aiText(
+                  "上传打包好的 .in 和 .out / .ans 文件。系统会展开文件夹并自动配对测试点，先检查再导入：确认之前不会改动题目。同名文件默认不覆盖。导入后可在评测设置中配置子任务和分值。",
+                  "Upload paired .in and .out / .ans files. Folders are unpacked and test cases paired automatically. The archive is checked first: nothing changes until you confirm the import. Existing files are kept by default. Configure subtasks and scores in Judge settings after import."
+                )}
+              </p>
+              <Form.Checkbox
+                label={aiText("替换已有同名文件", "Replace existing files with matching names")}
+                checked={replaceExisting}
+                disabled={archivePending}
+                onChange={(_e, value) => setReplaceExisting(!!value.checked)}
+              />
+              {archivePending && (
+                <Progress
+                  active
+                  percent={archivePhase === "Uploading" ? archiveProgress : 100}
+                  progress={archivePhase === "Uploading"}
+                  label={
+                    archivePhase === "Uploading"
+                      ? aiText("上传中", "Uploading")
+                      : aiText("正在检查压缩包", "Checking the archive")
+                  }
+                />
+              )}
+            </>
           )}
           {archiveError && <Message negative>{archiveError}</Message>}
         </Modal.Content>
         <Modal.Actions>
-          <Button disabled={archivePending} onClick={() => setArchive(null)}>
-            {aiText("取消", "Cancel")}
-          </Button>
-          <Button primary loading={archivePending} disabled={archivePending} onClick={uploadArchive}>
-            {aiText("上传并导入", "Upload and import")}
-          </Button>
+          {archivePlan ? (
+            <>
+              <Button disabled={archivePending} onClick={backFromArchivePlan}>
+                {aiText("返回", "Back")}
+              </Button>
+              <Button
+                primary
+                loading={archivePending}
+                disabled={archivePending || archivePlan.report.ambiguous.some(set => !archiveChoices[set.input])}
+                onClick={applyArchive}
+              >
+                {aiText("导入", "Import")}
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button disabled={archivePending && archivePhase !== "Uploading"} onClick={closeArchive}>
+                {archivePending ? aiText("停止上传", "Stop upload") : aiText("取消", "Cancel")}
+              </Button>
+              <Button primary loading={archivePending} disabled={archivePending} onClick={checkArchive}>
+                {archiveUpload.current?.sealed || archiveUpload.current?.session
+                  ? aiText("继续并检查", "Continue and check")
+                  : aiText("上传并检查", "Upload and check")}
+              </Button>
+            </>
+          )}
         </Modal.Actions>
       </Modal>
       {props.problem.permissionOfCurrentUser.includes("Modify") && (

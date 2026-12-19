@@ -18,6 +18,7 @@ import {
 } from "./ai-provider";
 import { SaveAiConfigurationDto, StartAiJobDto } from "./ai.dto";
 import { normalizeLlmConfiguration } from "./ai-validation";
+import { aiImportPreflight } from "./ai-import-preflight";
 import { resolveAiImportType } from "./ai-import-type";
 
 import { AiUsageService } from "./ai-usage.service";
@@ -360,9 +361,7 @@ export class AiService {
     };
   }
 
-  async start(user: UserEntity, input: StartAiJobDto) {
-    // Old browser tabs must not re-enable the removed automatic-on-save workflow.
-    if (input.automatic) return { skipped: true };
+  private async validateStart(user: UserEntity, input: StartAiJobDto) {
     await this.coordinator.requirePrivilege(user, UserPrivilegeType.UseAi);
     if (["testdata", "all", "import"].includes(input.action))
       await this.coordinator.requirePrivilege(user, UserPrivilegeType.GenerateTestdata);
@@ -383,8 +382,19 @@ export class AiService {
       await this.coordinator.editable(user, input.problemId);
     }
     const config = await this.configuration.config(user.id);
-    if (input.automatic && (!config.autoOnSave || !config.llm.apiKey || !config.llm.model)) return { skipped: true };
     if (!config.llm.apiKey || !config.llm.model) throw new AiError("LLM_NOT_CONFIGURED");
+    return config;
+  }
+
+  async importPreflight(user: UserEntity, input: StartAiJobDto) {
+    if (input.action !== "import") throw new AiError("INVALID_IMPORT_TARGET");
+    return aiImportPreflight(input, await this.validateStart(user, input));
+  }
+
+  async start(user: UserEntity, input: StartAiJobDto) {
+    // Old browser tabs must not re-enable the removed automatic-on-save workflow.
+    if (input.automatic) return { skipped: true };
+    await this.validateStart(user, input);
     const job = await this.coordinator.enqueue(user, input);
     await this.coordinator.recordAiAudit(user, "job.queue", job);
     this.coordinator.wake();
@@ -479,7 +489,7 @@ export class AiService {
     return { tutorial: await this.workflow.tutorialStatus(user, discussionId) };
   }
 
-  async retry(user: UserEntity, id: string, retryFrom?: AiRetryFrom, role?: string) {
+  private async retryableJob(user: UserEntity, id: string) {
     await this.coordinator.requirePrivilege(user, UserPrivilegeType.UseAi);
     const job = await this.jobs.findOneBy({ id, ownerId: user.id });
     if (!job) throw new AiError("NO_SUCH_JOB");
@@ -487,8 +497,23 @@ export class AiService {
     if (job.problemId) await this.coordinator.editable(user, job.problemId);
     if (["testdata", "all", "import"].includes(job.action))
       await this.coordinator.requirePrivilege(user, UserPrivilegeType.GenerateTestdata);
-    // A replay runs where the job's programs run, and the local AI runner runs one of a job at a time
-    if (await this.replays?.running(job.id)) throw new AiError("AI_REPLAY_BUSY");
+    return job;
+  }
+
+  async retryPreview(user: UserEntity, id: string, retryFrom?: AiRetryFrom, role?: string) {
+    const job = await this.retryableJob(user, id);
+    return await this.coordinator.previewRequeue(user, job, async (current, problem, manager) =>
+      this.workflow.previewRetryState(
+        current,
+        retryFrom,
+        role,
+        problem ? await this.workflow.problemSnapshot(problem, manager) : undefined
+      )
+    );
+  }
+
+  async retry(user: UserEntity, id: string, retryFrom?: AiRetryFrom, role?: string) {
+    const job = await this.retryableJob(user, id);
     // An approved scoring change is recorded with what was approved
     const review = retryFrom === "replace-scoring" ? job.state.scoringReview : undefined;
     await this.coordinator.requeue(user, job, () => this.workflow.retryState(job, retryFrom, role));

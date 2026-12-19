@@ -7,10 +7,8 @@ const { test } = require("node:test");
 
 const root = path.resolve(__dirname, "../../../..");
 const backend = createRequire(path.join(root, "apps/backend/package.json"));
-const judge = createRequire(path.join(root, "apps/judge/package.json"));
-backend("reflect-metadata");
-process.env.SWC_NODE_PROJECT = path.join(root, "apps/backend/tsconfig.json");
-judge("@swc-node/register");
+// Exercise the backend's real config service without depending on a native judge compiler.
+require("../redis/register-typescript.cjs");
 const yaml = backend("js-yaml");
 const { ConfigService } = require("./config.service.ts");
 

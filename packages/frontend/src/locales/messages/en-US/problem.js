@@ -23,6 +23,8 @@ return {
   },
   action: {
     solutions: "Solutions",
+    reply_unknown:
+      "The server's reply didn't arrive, and your submission may have been received: check your submissions before submitting again.",
     submit: "Submit",
     login_to_submit: "Login to submit",
     submission: "Submissions",

@@ -60,6 +60,7 @@ import { isContestRule } from "../contest/contest-rules";
 import { SubmissionEntity } from "../submission/submission.entity";
 import { FileService, MinioSignFor } from "../file/file.service";
 import { FileEntity } from "../file/file.entity";
+import { uploadPartCount, uploadPartSize } from "../file/multipart-upload";
 import { AuditService, AuditLogObjectType } from "../audit/audit.service";
 
 const FILE_UPLOAD_LIFETIME = 24 * 3600 * 1000;
@@ -1174,10 +1175,7 @@ export class TeamService {
           teamId: team.id,
           userId: user.id,
           size: data.size,
-          parts:
-            data.size > TEAM_FILE_PART_SIZE
-              ? Array.from({ length: Math.ceil(data.size / TEAM_FILE_PART_SIZE) }, () => uuid())
-              : [],
+          parts: Array.from({ length: uploadPartCount(data.size) }, () => uuid()),
           expiresAt: new Date(Date.now() + FILE_UPLOAD_LIFETIME)
         })
       );
@@ -1212,7 +1210,7 @@ export class TeamService {
       const upload = await this.pendingFileUpload(manager, user, team.id, data.uuid);
       if (!Number.isSafeInteger(data.part) || data.part < 1 || data.part > upload.parts.length)
         throw new BadRequestException("Invalid upload part");
-      const size = Math.min(TEAM_FILE_PART_SIZE, upload.size - (data.part - 1) * TEAM_FILE_PART_SIZE);
+      const size = uploadPartSize(upload.size, data.part);
       return {
         signedUploadRequest: await this.files.signTeamUploadPart(upload.parts[data.part - 1], size, upload.expiresAt)
       };
@@ -1268,7 +1266,7 @@ export class TeamService {
       upload.size,
       upload.parts.map((part, index) => ({
         uuid: part,
-        size: Math.min(TEAM_FILE_PART_SIZE, upload.size - index * TEAM_FILE_PART_SIZE)
+        size: uploadPartSize(upload.size, index + 1)
       })),
       false,
       true

@@ -35,7 +35,8 @@ function sessions(security = {}) {
     { config: { security: { sessionSecret: secret, ...security } } },
     { findUserById: async id => (id === 2 ? member : null) },
     { getClient: () => redis },
-    approved
+    approved,
+    { existsBy: async () => false }
   );
 }
 
@@ -186,16 +187,16 @@ function auth(sessionService) {
 test("signing out ends the session and removes the cookie", async () => {
   const service = sessions();
   const ended = [];
-  service.endSession = async key => ended.push(key);
+  service.endSession = async key => { ended.push(key); return { outcome: "revoked", userId: member.id }; };
   const req = request({ headers: { cookie: `llmoj_session=${token}`, ...page() } });
   req.session = { sessionKey: token, sessionId: 9, viaCookie: true, user: member };
-  assert.deepEqual(await auth(service).logout(member, req), {});
+  assert.deepEqual(await auth(service).logout(req), { outcome: "revoked" });
   assert.deepEqual(ended, [token]);
   assert.match(req.cookies[0], /^llmoj_session=; Path=\/; Max-Age=0/);
   // Without a cookie there is nothing to remove
   const header = request({ headers: { authorization: `Bearer ${token}` } });
   header.session = { sessionKey: token, sessionId: 9, user: member };
-  await auth(service).logout(member, header);
+  await auth(service).logout(header);
   assert.deepEqual(header.cookies, []);
 });
 

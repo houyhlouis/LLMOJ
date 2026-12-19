@@ -10,7 +10,7 @@ import { releaseSource, releaseManifest } from '../apps/backend/src/health/relea
 import { judgeProgramDigest } from '../apps/judge/src/judge-program.ts';
 
 const upgrade = fileURLToPath(new URL('./upgrade.py', import.meta.url));
-const treeDigest = root => execFileSync('python3', ['-B', upgrade, '--source', root, '--source-digest'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+export const treeDigest = root => execFileSync('python3', ['-B', upgrade, '--source', root, '--source-digest'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 
 export function installSource(source, target) {
   let identity;

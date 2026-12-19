@@ -1,28 +1,35 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { closeSync, openSync } from "node:fs";
-import fs from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { closeSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-const program =
-    process.env.HYHOJ_TEST_CHECKER_BINARY || new URL("../../build/Release/builtin_checker", import.meta.url).pathname,
-  dir = await fs.mkdtemp(path.join(tmpdir(), "hyhoj-tokens-"));
-// The judge's call: the output and the answer as descriptors 3 and 4, testlib's message on standard error
-async function run(actual, expected, checker) {
-  const args = [checker.type];
-  if (checker.type === "floats") args.push(String(checker.precision));
-  if ("caseSensitive" in checker) args.push(checker.caseSensitive ? "1" : "0");
-  const files = [openSync(actual, "r"), openSync(expected, "r")];
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const builtChecker = fileURLToPath(new URL("../../build/Release/builtin_checker", import.meta.url));
+
+// The judge passes output and answer as descriptors 3 and 4 and reads testlib's message from standard error.
+export function runChecker(t, actual, expected, args, program = builtChecker) {
+  const dir = mkdtempSync(path.join(tmpdir(), "libreoj-builtin-checker-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const files = [];
   try {
-    const child = spawn(program, args, { stdio: ["ignore", "ignore", "pipe", ...files] });
-    let message = "";
-    child.stderr.on("data", chunk => (message += chunk));
-    await new Promise((resolve, reject) => child.on("error", reject).on("close", resolve));
-    return message;
+    for (const [name, contents] of [
+      ["actual", actual],
+      ["expected", expected]
+    ]) {
+      const file = path.join(dir, name);
+      writeFileSync(file, contents);
+      files.push(openSync(file, "r"));
+    }
+    const result = spawnSync(program, args, { stdio: ["ignore", "ignore", "pipe", ...files], encoding: "utf8" });
+    assert.ifError(result.error);
+    return result;
   } finally {
     files.forEach(closeSync);
   }
 }
+
 const cases = [
   ["missing terminal newline", "1 2", "1 2\n", true, true],
   ["trailing spaces", "1 2   \n\n", "1 2\n", true, true],
@@ -40,38 +47,27 @@ const cases = [
   ["no implicit float epsilon", "1.000001", "1.000000", true, false],
   ["unicode exact", "答案 你好", "答案\n你好", true, true]
 ];
-try {
-  for (const [name, actual, expected, caseSensitive, accept] of cases) {
-    await fs.writeFile(dir + "/actual", actual);
-    await fs.writeFile(dir + "/expected", expected);
-    const result = await run(dir + "/actual", dir + "/expected", { type: "tokens", caseSensitive });
-    assert.equal(result.startsWith("ok"), accept, name + ": " + result);
-  }
-  await fs.writeFile(dir + "/actual", "1\n2\n");
-  await fs.writeFile(dir + "/expected", "1 2\n");
-  assert(
-    (await run(dir + "/actual", dir + "/expected", { type: "lines", caseSensitive: true })).startsWith("wrong answer"),
-    "Existing lines format must remain strict"
-  );
-  await fs.writeFile(dir + "/actual", "1.0000001\n");
-  await fs.writeFile(dir + "/expected", "1.0");
-  assert(
-    (await run(dir + "/actual", dir + "/expected", { type: "floats", precision: 6 })).startsWith("ok"),
-    "Explicit float tolerance"
-  );
-  await fs.writeFile(dir + "/actual", "1.01");
-  assert(
-    (await run(dir + "/actual", dir + "/expected", { type: "floats", precision: 6 })).startsWith("wrong answer"),
-    "Float outside tolerance"
-  );
-  console.log(
-    JSON.stringify({
-      passed: true,
-      cases: cases.length + 3,
-      comparison: "tokens/lines/floats",
-      unchangedLegacyLines: true
-    })
-  );
-} finally {
-  await fs.rm(dir, { recursive: true, force: true });
+
+let passed = 0;
+function compare(name, actual, expected, args, accept) {
+  test(name, t => {
+    const result = runChecker(t, actual, expected, args, process.env.HYHOJ_TEST_CHECKER_BINARY || builtChecker);
+    assert.equal(result.status, accept ? 0 : 1, result.stderr);
+    assert.match(result.stderr, accept ? /^ok\b/ : /^wrong answer\b/);
+    passed++;
+  });
 }
+for (const [name, actual, expected, caseSensitive, accept] of cases) {
+  compare(`tokens: ${name}`, actual, expected, ["tokens", caseSensitive ? "1" : "0"], accept);
+}
+compare("lines: wrapped lines differ", "1\n2\n", "1 2\n", ["lines", "1"], false);
+compare("floats: explicit tolerance", "1.0000001\n", "1.0", ["floats", "6"], true);
+compare("floats: outside tolerance", "1.01", "1.0", ["floats", "6"], false);
+
+// Keep the aggregate printed by the standalone comparisons in addition to each named node:test case.
+after(() => {
+  if (passed === cases.length + 3)
+    console.log(
+      JSON.stringify({ passed: true, cases: passed, comparison: "tokens/lines/floats", unchangedLegacyLines: true })
+    );
+});

@@ -18,9 +18,9 @@ export class ImportTestDataZipRequestDto {
   @ApiProperty({ required: false }) @IsOptional() @IsBoolean() readonly replaceExisting?: boolean;
 }
 export class ArchiveTestcaseDto {
-  @ApiProperty() inputFile: string;
+  @ApiProperty({ required: false }) inputFile?: string;
 
-  @ApiProperty() outputFile: string;
+  @ApiProperty({ required: false }) outputFile?: string;
 }
 export class ArchiveNameMapDto {
   @ApiProperty() archivePath: string;
@@ -29,6 +29,9 @@ export class ArchiveNameMapDto {
 }
 export class ImportTestDataZipResponseDto {
   @ApiProperty() error?: string;
+
+  @ApiProperty({ type: "array", items: { oneOf: [{ type: "string" }, { type: "number" }] }, required: false })
+  judgeInfoError?: (string | number)[];
 
   @ApiProperty() signedUploadRequest?: SignedFileUploadRequestDto;
 

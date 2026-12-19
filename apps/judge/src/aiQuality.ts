@@ -89,6 +89,7 @@ export interface QualityEnvironment {
   checkCanceled: () => void;
   progress: (phase: string, completed: number, total: number) => void;
   customChecker: boolean;
+  confirmResource?: boolean;
   verifySample?: (name: string, input: QualityData, expected: QualityData, label: string) => Promise<void>;
 }
 
@@ -248,6 +249,21 @@ export class AiQuality {
     verdict: QualityVerdict;
   }[] = [];
 
+  private async confirmResource(verdict: QualityVerdict, candidate: string, rerun: () => Promise<void>) {
+    if (!this.environment.confirmResource || (verdict !== "TLE" && verdict !== "MLE")) return;
+    this.environment.checkCanceled();
+    try {
+      await rerun();
+    } catch (error) {
+      if (verdictOf(error) === verdict) return;
+      if (!verdictOf(error)) throw error;
+    }
+    throw describe(new Error(`Resource verdict for ${candidate} did not repeat on the same input`), {
+      kind: "invalid_challenge",
+      candidate
+    });
+  }
+
   async checkSample(
     input: QualityData,
     expected: QualityData,
@@ -272,11 +288,14 @@ export class AiQuality {
     }
     for (const [index, challenge] of this.request.challenges.entries()) {
       this.environment.checkCanceled();
-      try {
+      const run = async () =>
         await verify(`quality-challenge-${index}`, `challenge ${challenge.id} sample ${number}`, challenge.id);
+      try {
+        await run();
       } catch (error) {
         if (!verdictOf(error)) throw error;
         if (preflight) {
+          await this.confirmResource(verdictOf(error), challenge.id, run);
           this.baselines.push({ id: challenge.id, sample: number, corpus, verdict: verdictOf(error) });
           continue;
         }
@@ -289,7 +308,7 @@ export class AiQuality {
     }
   }
 
-  async runDifferential() {
+  async runDifferential(baselines: ReadonlySet<string> = new Set()) {
     const checkedCheckerSubtasks = new Set<number>();
     for (const [caseIndex, testcase] of this.request.fuzzCases.entries()) {
       this.environment.checkCanceled();
@@ -297,12 +316,13 @@ export class AiQuality {
       const subject = `differential case ${caseIndex + 1}`;
       await within(
         { phase: "quality-differential", subject, subtask, scenarioIndex: seed, classification: "author-private" },
-        async () => await this.differentialCase(caseIndex, subtask, seed, subject, checkedCheckerSubtasks)
+        async () => await this.differentialCase(caseIndex, subtask, seed, subject, checkedCheckerSubtasks, baselines)
       );
       this.fuzzPassed++;
       this.environment.progress("quality-differential", this.fuzzPassed, this.request.fuzzCases.length);
     }
     for (const [index, challenge] of this.request.challenges.entries()) {
+      if (baselines.has(challenge.id)) continue;
       const missing = challenge.subtasks.filter(subtask => !this.smallPassed.get(index)?.has(subtask));
       if (missing.length)
         throw describe(
@@ -322,7 +342,8 @@ export class AiQuality {
     subtask: number,
     seed: number,
     subject: string,
-    checkedCheckerSubtasks: Set<number>
+    checkedCheckerSubtasks: Set<number>,
+    baselines: ReadonlySet<string>
   ) {
     const input = await this.environment.execute("quality-small-make", Buffer.from(`${subtask} ${seed}\n`), [
       String(subtask),
@@ -395,6 +416,7 @@ export class AiQuality {
       // A wrong challenge runs until it passed a small case of the subtask and failed one (the counterexample that
       // may be promoted, see nextCandidate); small cases are cheap
       if (
+        baselines.has(challenge.id) ||
         !challenge.subtasks.includes(subtask) ||
         (challenge.kind === "wrong" &&
           this.smallPassed.get(index)?.has(subtask) &&
@@ -484,9 +506,12 @@ export class AiQuality {
     for (const [index, challenge] of this.request.challenges.entries()) {
       if ((!all && this.killed.has(index)) || !challenge.subtasks.includes(subtask)) continue;
       this.environment.checkCanceled();
-      try {
+      const run = async () => {
         const actual = await this.environment.execute(`quality-challenge-${index}`, input);
         await this.environment.compare(input, actual, answer, `challenge ${challenge.id}`);
+      };
+      try {
+        await run();
         row.passed.push(index);
       } catch (error) {
         const verdict = verdictOf(error);
@@ -503,6 +528,7 @@ export class AiQuality {
               data: { input, expected: answer }
             }
           );
+        await this.confirmResource(verdict, challenge.id, run);
         row.killed.push({ index, verdict });
       }
     }

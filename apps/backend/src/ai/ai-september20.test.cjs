@@ -294,7 +294,7 @@ test("malformed tutorial model responses reject as an AiError before creating di
 test("stale worker authorization and checkpoint compare-and-swap reject before overwriting state", async () => {
   const service = bareAiServices(),
     job = { id: "old-job", runToken: "old", state: {}, progress: 0 };
-  service.jobs = { findOneBy: async () => ({ id: job.id, runToken: "new", status: "running" }) };
+  service.jobs = { findOne: async () => ({ id: job.id, runToken: "new", status: "running" }) };
   await assert.rejects(service.assertJob(job), /JOB_LEASE_LOST/);
   service.assertJob = async () => ({ id: 1 });
   service.jobs.update = async where => {

@@ -225,6 +225,36 @@ test("schedule edits hold the exclusive contest lock and preserve every stored r
   assert.deepEqual(locks, Array(4).fill("pessimistic_write"));
 });
 
+test("an API-created schedule keeps its seconds through title edits across the DST offset change and a virtual start", async t => {
+  const { ContestController } = require("./contest.controller.ts");
+  const f = fixture(t);
+  const endpoint = new ContestController(f.service);
+  const user = { ...f.me, isAdmin: true };
+  let stored;
+  const repo = f.service.db.getRepository;
+  f.service.db.getRepository = entity => entity.name === "ContestEntity" ? {
+    create: value => ({ ...value, id: 8 }),
+    save: async row => { stored = { ...row }; }
+  } : repo(entity);
+  f.access.get = async () => ({ contest: { ...stored }, manager: true, now: 0 });
+  f.transaction.findOne = async () => ({ ...stored });
+  f.transaction.save = async row => { stored = { ...row }; };
+  const data = { rule: "acm", title: "Initial", adminIds: [], languages: ["cpp:c++17"], isPublic: true,
+    startTime: "2026-11-01T01:00:30-04:00", endTime: "2026-11-01T01:00:30-05:00" };
+  assert.deepEqual(await endpoint.save(user, { data }), { id: 8 });
+  assert.equal(stored.startTime.toISOString(), "2026-11-01T05:00:30.000Z");
+  assert.equal(stored.endTime.toISOString(), "2026-11-01T06:00:30.000Z");
+  for (const afterRun of [false, true]) {
+    if (afterRun) f.runs.push({ contestId: 8, userId: 10 });
+    await endpoint.save(user, { id: 8, data: { ...data, title: "New title", startTime: "2026-11-01T05:00:30Z" } });
+    assert.equal(stored.startTime.toISOString(), "2026-11-01T05:00:30.000Z");
+    assert.equal(stored.endTime.toISOString(), "2026-11-01T06:00:30.000Z");
+  }
+  await assert.rejects(endpoint.save(user, { id: 8, data: { ...data, endTime: "2026-11-01T06:00:31Z" } }),
+    denied(400, "VIRTUAL_RUNS_EXIST"));
+  assert.equal(stored.endTime.toISOString(), "2026-11-01T06:00:30.000Z");
+});
+
 test("contest deletion drains new submissions outside its finalization lock", async t => {
   const f = fixture(t);
   let locked = false, contestDeleted = false, removedFiles = false;

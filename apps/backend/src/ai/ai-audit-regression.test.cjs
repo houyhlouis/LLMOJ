@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const execFile = require('node:util').promisify(require('node:child_process').execFile);
 const ts = require('typescript');
 require('reflect-metadata');
 require.extensions['.ts'] = (module, filename) => module._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
@@ -142,9 +142,12 @@ test('real GCC compiler diagnostics trigger one repair, which compiles; other ro
       compiles++;await progress({phase:'compile-make'});
       for(const key of ['stdCode','validatorCode','managerCode','extraSourceFiles'])assert.deepEqual(req[key],f.request[key]);
       const filename=path.join(directory,'make.cpp');fs.writeFileSync(filename,req.makeCode);
-      const out=spawnSync('g++',['-std=c++17','-fsyntax-only',filename],{encoding:'utf8'});
-      if(out.error)throw out.error;
-      if(out.status!==0)throw f.keep(compileFailure(out.stderr),req.makeCode);
+      try {
+        await execFile('g++',['-std=c++17','-fsyntax-only',filename],{encoding:'utf8',timeout:30000});
+      } catch (error) {
+        if (typeof error.code !== 'number' || error.signal) throw error;
+        throw f.keep(compileFailure(error.stderr),req.makeCode);
+      }
       return {validated:true};
     };
     await withModel(async(_config,_system,prompt)=>{

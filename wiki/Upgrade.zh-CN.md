@@ -9,7 +9,7 @@
 ## 支持范围
 
 - 由安装器安装、模式为 `all` 或 `web`、使用默认服务布局以及本机 MariaDB、Redis 和 MinIO 的站点。
-- 网站代码、评测机和沙箱的修改。在 `all` 安装中，有改动的沙箱或评测机会在切换前重新构建并测试（见[评测机自检](Judge-Configuration.zh-CN.md#沙箱系统调用过滤器与自检)）。
+- 网站代码、评测机和沙箱的修改。在 `all` 安装中，有改动的沙箱或评测机会在切换前重新构建并测试：`apps/judge/native/`（包括其中的内置校验器测试脚本）、`apps/judge/CMakeLists.txt` 或 `apps/judge/vendor/` 下的改动会重新构建评测机原生扩展和 `builtin_checker` 并运行 `test:native`，`packages/simple-sandbox/` 下的任何改动（包括演示程序和测试）会重新构建 `simple-sandbox` 并运行宿主机沙箱校验（`verify-installed.mjs`），同时执行评测机回归测试和[评测机自检](Judge-Configuration.zh-CN.md#沙箱系统调用过滤器与自检)。`deploy/test/` 下的测试工具不需要新增软件包或执行数据库迁移。
 - 依赖和锁文件的修改：见[依赖变更](#依赖变更)。
 - 沙箱镜像配方的修改，只要已安装镜像（本服务器架构）的配方保持不变，例如另一种架构的配方（见 [ARM64 服务器](ARM64.zh-CN.md#升级)）。安装计划在 `rootfsRecipe` 下列出。
 - LLMOJ 自身功能带来的数据库修改，每一项都会与预期的确切形式核对。完整列表见[功能升级](Community-Upgrade.zh-CN.md)。
@@ -55,6 +55,8 @@ sudo bash /tmp/llmoj-upgrade.zh-CN.sh --prefix /opt/LLMOJ --plan
 5. 切换到新文件并执行数据库修改；
 6. 等待新后端[就绪](Operations-Configuration.zh-CN.md#存活与就绪检查)（能连接数据库、Redis 和对象存储，最多等待三分钟）并检查本机评测机，然后启动之前在运行的服务，最后启动 Nginx。
 
+升级较早的站点后，可运行 `sudo bash /opt/LLMOJ/deploy/judge-inventory.sh --prefix /opt/LLMOJ`（加 `--json` 输出 JSON；无问题时退出码为 `0`，发现问题时为 `1`，无法执行时为 `2`）。它在单次只读数据库检查中列出存在子任务分值总和异常、`subtasks: null` 下文件名有歧义、旧式空数据版本绑定或缺失绑定、`domjudge`/`qduoj`/`hustoj` 自定义校验器 `JudgementFailed` 记录或失效 Hack 目标的 `affectedProblemIds`，便于修正设置并仅重测受影响的题目（见[运维手册](Runbook.zh-CN.md#评测)）。恢复每台[远程评测机](Remote-Judge.zh-CN.md#更新远程评测机)前，请先将其更新并重启至与服务器当前生效的已验证版本一致。
+
 ## 查看升级进度
 
 输入 `UPGRADE` 后，升级器会在 17 个步骤各自开始和完成时显示出来，并给出用时；这次升级不需要的步骤显示为 **不需要**。在终端中，正在进行的步骤会实时计时。没有终端时（例如在脚本中使用 `--apply --drained`，或把输出写入文件），耗时较长的步骤每分钟提示一次仍在进行。第 9 步之前网站照常运行，升级器会提示网站何时暂停访问、何时恢复。例如：
@@ -91,6 +93,14 @@ sudo bash /tmp/llmoj-upgrade.zh-CN.sh --prefix /opt/LLMOJ --status
 安装器和升级器在构建完成后都会生成 `deploy/release-manifest.json`。它是构建时生成的文件，不进入 Git 也不包含在源码包中（见[发布](Publishing.zh-CN.md#从源码包创建新仓库)）。升级时，升级器在切换前把该文件写入暂存副本，因此它会随代码一起切换；回滚（自动回滚或 `--rollback`）会恢复上一个版本的清单，若回滚到没有该清单的旧版本则会将其移除。
 
 该清单记录构建时间、源码来源——从 GitHub 下载时记录仓库名、源码提交、归档 SHA-256 和源码树 SHA-256（干净的 Git 检出记录提交和源码树 SHA-256，从可信本地源码升级只记录源码树 SHA-256，经过修改、叠加旧文件或没有来源归属的源码树记录为 `dirty` 或 `unknown`）——以及构建产物的 SHA-256 摘要（后端、已部署前端的离线清单，以及 `all` 安装上的评测程序；`web` 仅网站安装的评测程序记为 `null`）。其中不包含任何密钥、凭据或文件路径。后端启动时读取一次该清单，用于核验已加载的文件并向[诊断信息](Runbook.zh-CN.md#收集诊断包)提供经验证的来源。
+
+在 `all` 或 `web` 安装的服务器上，要查询当前生效的已验证版本，请运行：
+
+```bash
+sudo /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/active-revision.mjs --prefix /opt/LLMOJ --json
+```
+
+它会核对 `deploy/release-manifest.json`、源码树 SHA-256、已构建后端摘要、`public/offline-manifest.json` 及其中列出的每个前端已发布文件的大小和 SHA-256、本机评测程序摘要（`web` 安装为 `null`），以及实时 `/api/health/identity`（含运行中后端启动时的 `releaseBindingSha256`）。它输出 `{status, reason, commit, treeSha256, backendSha256, judgeProgramSha256}`：`status` 为 `"verified"` 时退出码为 `0`；为 `"unknown"` 时退出码为 `1`（所有标识字段均为 `null`，`reason` 说明具体原因，例如 `no_manifest`、`locally_modified`、`unverifiable_source`、`unverifiable_artifacts`、`manifest_mismatch`、早于启动发布绑定的旧版运行中后端返回的 `unverifiable_running_backend`、`running_release_mismatch`、`release_changed_during_verification` 或 `unverifiable`）；参数有误时退出码为 `2`。不同于只在 `all`（记录 `rootfsId`）和 `web`（`rootfsId` 为 `null`）服务器初次安装时写入一次、升级和回滚永不更新且独立远程评测机上不存在的 `config/install-complete.json`，`active-revision.mjs` 检查的是当前实际部署并正在运行的发布版本。
 
 ## 启动时检查数据库
 
@@ -145,6 +155,7 @@ sudo bash /opt/LLMOJ/deploy/upgrade.sh --prefix /opt/LLMOJ \
 
 - 如果在 **网站管理** 中保存了注册模式，而旧版本没有该页面，请先点击 **恢复服务器配置**，并确认 `backend.yaml` 中的模式符合你的需要。
 - 只要还有待审核或已拒绝的注册申请，旧版本就可能让这些人未经审核登录，因此会拒绝回滚。如果升级把旧的待审核或已拒绝账号转换成了申请，即使它们之后都已通过，回滚仍会被拒绝。
+- 如果还有目标旧版本无法恢复或清理的在途工作——尚未完成的 `session_revocation` 会话撤销记录（旧版后端不会继续拦截待撤销会话）、未过期的 30 分钟 `ai_job_action` 任务操作预留、正在运行的比赛重测批次或已派发的重测项、待处理或尚未完成的待确认比赛重测候选、进行中的断点续传测试数据 ZIP 或题目包上传、未过期且尚未应用的归档或题目包检查计划，或者暂存/待确认的 AI 测试数据清单、待完成的评测设置缓存失效及进行中的候选分数对比评测——回滚会被拒绝，请先完成、取消或丢弃这些工作并等待排空。切换失败触发自动回滚时（包括仅更新锁文件的依赖升级），原本在升级前已停止或被屏蔽的服务仍保持停止状态。
 
 ## Redis 锁
 

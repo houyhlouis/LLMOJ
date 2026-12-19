@@ -16,6 +16,8 @@ import { FileService } from "../file/file.service";
 import { RedisService } from "../redis/redis.service";
 import { SubmissionEntity } from "../submission/submission.entity";
 import { SubmissionResultHistoryEntity } from "../submission/submission-result-history.entity";
+import { ContestRejudgeCandidateEntity } from "../contest/contest-rejudge-candidate.entity";
+import { ContestRejudgeItemEntity } from "../contest/contest-rejudge.entity";
 import { ContestEntity } from "../contest/contest.entity";
 import { HackEntity } from "../hack/hack.entity";
 import { SelfEvalEntity, SelfEvalSetEntity } from "../self-eval/self-eval.entity";
@@ -36,7 +38,7 @@ const DAY = 24 * 60 * 60 * 1000;
 export enum TestDataRetentionReasonKind {
   // Removed less than 15 minutes ago: a submission whose data version was taken just before may not be saved yet
   Grace = "Grace",
-  // A waiting submission's data version uses it
+  // A waiting submission, including one selected by a resumable rejudge, uses this version.
   WaitingSubmission = "WaitingSubmission",
   // A waiting hack or self-evaluation was given it
   WaitingHack = "WaitingHack",
@@ -232,6 +234,24 @@ export class TestDataRetentionService implements OnModuleInit, OnModuleDestroy {
     const earlier = new Map<number, Date>();
     const kept = new Map<number, ProblemDataVersionKeepEntity>();
     if (versionIds.length > 0) {
+      if (manager.connection.hasMetadata(ContestRejudgeItemEntity)) {
+        const items = await manager.query(
+          "SELECT DISTINCT dataVersionId FROM contest_rejudge_item WHERE dataVersionId IN (?) AND status IN ('queued','dispatched','failed')",
+          [versionIds]
+        );
+        for (const item of items) waiting.add(Number(item.dataVersionId));
+      }
+      if (manager.connection.hasMetadata(ContestRejudgeCandidateEntity)) {
+        const pins = await manager.query(
+          "SELECT DISTINCT i.dataVersionId id FROM contest_rejudge_item i JOIN contest_rejudge_candidate c ON c.batchId=i.batchId " +
+            "WHERE c.phase IN ('pending','applied') AND i.dataVersionId IN (?) " +
+            "UNION SELECT DISTINCT CAST(JSON_VALUE(r.prior,'$.problemDataVersionId') AS SIGNED) id " +
+            "FROM contest_rejudge_candidate_result r JOIN contest_rejudge_candidate c ON c.batchId=r.batchId " +
+            "WHERE c.phase IN ('pending','applied') AND CAST(JSON_VALUE(r.prior,'$.problemDataVersionId') AS SIGNED) IN (?)",
+          [versionIds, versionIds]
+        );
+        for (const row of pins) waiting.add(Number(row.id));
+      }
       for (const row of await manager
         .createQueryBuilder(SubmissionEntity, "submission")
         .select("submission.problemDataVersionId", "id")

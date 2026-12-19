@@ -15,12 +15,40 @@ The installer sets these in the services' systemd units, using your installation
 | `HYHOJ_AI_SAMPLE_INPUTS_DIR` | backend and judge | `/opt/LLMOJ/data/ai-sample-inputs` | Private samples and input files handed to the AI worker. Both services must use the same directory. |
 | `HYHOJ_AI_RUNNER_SOCKET` | backend | `/opt/LLMOJ/data/judge/ai-runner.sock` | The local AI worker's socket. Must match `aiRunnerSocket` in the local `judge.yaml`. |
 | `LLMOJ_AI_EXECUTION` | backend | automatic | Where AI jobs run their programs: `local` (the local AI worker's socket) or `judges` (the judge queue, on judges of judge protocol 9 that announce quality policy 2 and receipt version 1; see [Distributed judging](Distributed-Judging.md#ai)). Without it, `local` when the socket exists, otherwise `judges`. Files a judge generates are downloaded to the backend's `TMPDIR` (`data/tmp`) before they're published, up to 8 GiB for a job. |
-| `HYHOJ_ARCHIVE_WORK_DIRECTORY` | backend | `/opt/LLMOJ/data/backend-archives` | Temporary space for archives, including AI ZIP attachments while they're checked |
+| `HYHOJ_ARCHIVE_WORK_DIRECTORY` | backend | `/opt/LLMOJ/data/backend-archives` | Temporary space for archives, including AI ZIP attachments, problem test-data ZIPs and problem packages while they're checked |
 | `HYHOJ_AI_PRIVATE_HOSTS` | backend | none | Hosts approved for every account, in addition to the [addresses approved in Site management](AI.md#which-addresses-accounts-may-use), separated by commas or spaces, each with an optional port, for example `llm.lan, 10.0.0.5:8000, [fd00::5]:8080`. Prefer Site management, which needs no restart and shows who uses what. |
 
 These are absolute file system paths, not URLs. Setting one doesn't move existing data or change the other service's configuration, and `HYHOJ_ROOT` doesn't change them at runtime.
 
 Model and search requests are made by the backend; the local judge compiles and runs generated programs. Only the `all` role has the local AI worker: remote judges have it turned off, and a `web` site has none and sends its AI runs to remote judges instead. See [Distributed judging](Distributed-Judging.md).
+
+## Workflow switches
+
+These optional backend environment variables control AI prompt projection, dispatch metrics and pilot execution paths (`1` turns a boolean switch on and `0` turns it off). They are read when a new job is enqueued and snapshotted into `job.input.features`, so changing one requires restarting `libreoj-backend` and doesn't alter jobs already queued or running. Set them identically on every backend worker, and let jobs using an opt-in pilot switch finish before rolling back to an older release.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `LLMOJ_AI_DISPATCH_IDENTITY` | `1` (on) | Records an immutable per-operation dispatch identity, binds background provider recovery to the original provider/account/model, and records per-role `metrics` on jobs. Required by `LLMOJ_AI_DEPENDENCY_RECEIPTS` and `LLMOJ_AI_SHARED_QUALIFICATION`. |
+| `LLMOJ_AI_PROJECT_PROMPTS` | `1` (on) | Uses role-projected prompts and reuses the canonical authored task-contract summary across stages. |
+| `LLMOJ_AI_TUTORIAL_SCORING` | `1` (on) | Feeds effective active subtask scoring facts into tutorial generation and correction, and checks both locales against them before publishing. |
+| `LLMOJ_AI_COMPACT_CALIBRATION` | `1` (on) | Uses the compact all-anchor Codeforces difficulty calibration table. |
+| `LLMOJ_AI_CALIBRATION_SHORTLIST` | `0` (off) | Trial retrieval shortlist across rating bands for difficulty calibration (independent of `LLMOJ_AI_COMPACT_CALIBRATION`). |
+| `LLMOJ_AI_BOUNDED_SOURCE_REVIEWS` | `1` (on) | Ranks and deduplicates source-review excerpts within a bounded UTF-8 budget and records negative-decision evidence digests. |
+| `LLMOJ_AI_SOURCE_REVIEW_BYTES` | `49152` | UTF-8 byte budget (`8192` to `131072`; out-of-range values fall back to `49152`) per source review, including system instructions. |
+| `LLMOJ_AI_DEPENDENCY_RECEIPTS` | `0` (off) | Reuses compatible independent quality programs on targeted `std` retries through verifiable dependency receipts (requires `LLMOJ_AI_DISPATCH_IDENTITY=1`). |
+| `LLMOJ_AI_SHARED_QUALIFICATION` | `0` (off) | Pilot shared preflight qualification of all wrong and slow candidates in one operation for Traditional built-in-checker jobs on compatible runners, confirming time/memory limit witnesses twice (requires `LLMOJ_AI_DISPATCH_IDENTITY=1`; trial on isolated hardware and live providers first). |
+
+### Test-data publication switches
+
+Unlike the per-job workflow switches above, these backend variables control how AI test-data manifests and candidate previews behave across the site. Configure them identically on every backend worker and restart `libreoj-backend` after changing them:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `LLMOJ_AI_TESTDATA_MANIFEST` | `1` (on) | Enables private staged AI test-data manifests (`ai_testdata_manifest`), candidate review endpoints and 10-minute manifest cleanup sweeps. Setting `0` refuses new AI test-data jobs with `AI_MANIFEST_DISABLED`, turns candidate review routes off, and freezes staged objects while leaving installed problem data intact. |
+| `LLMOJ_AI_CANDIDATE_PREVIEW` | `0` (off) | Default for the per-job **Generated test data** option when it is set to **Follow the site setting** (`candidatePreview` omitted): `0` activates validated test data straight away, and `1` holds it for the job owner's approval with private shadow score comparisons (see [AI](AI.md#reviewing-generated-test-data)). |
+| `LLMOJ_AI_REMOTE_PROMOTION` | `0` (off) | Opt-in direct promotion of remote-judge-generated case files into private staged manifest objects (`1` turns it on; `0` or unset keeps standard backend download-and-reupload collection). Requires `LLMOJ_AI_TESTDATA_MANIFEST=1`; see below. |
+
+**Turning `LLMOJ_AI_REMOTE_PROMOTION` on and back off.** When `LLMOJ_AI_REMOTE_PROMOTION=1` is set on a site running AI programs through the judge queue (`--role web` or `LLMOJ_AI_EXECUTION=judges`), the backend promotes eligible case files that a remote judge uploaded to temporary targets directly into reserved private manifest UUIDs via conditional server-side object copies, reading back and verifying each sealed destination's size and SHA-256 while still enforcing permissions, problem baselines, whole-set quotas and prior-version UUID reference checks (so pinned submissions and Hacks retain their bytes). To turn it on, update the judge protocol, matching remote judges and backend first, keep `LLMOJ_AI_TESTDATA_MANIFEST=1`, set `LLMOJ_AI_REMOTE_PROMOTION=1` identically on every backend worker, and restart `libreoj-backend`. To turn it back off, set `LLMOJ_AI_REMOTE_PROMOTION=0` (or remove the variable) across all backend workers and restart `libreoj-backend`: collection falls back at once to downloading and re-uploading generated files, and already-sealed manifests and pinned data versions stay readable in either mode. Before downgrading binaries to an earlier release, let active admissions, reservations, uploads, AI attempts and pending candidates drain first.
 
 ## Directories, keys and the socket
 
@@ -85,13 +113,15 @@ These are fixed in the code; setting variables with similar names has no effect.
 | Connection recovery | Polls every 2 seconds, backing off to 10 seconds after errors; 30 seconds per poll; gives up after 120 seconds without a connection, or 30 minutes after the request started |
 | Jobs | 8 running on the site; 100 running or queued per user; 1 to 8 running per user (3 by default); one per problem. The local worker accepts 8 requests and runs 3 pipelines at once, sharing judge slots. |
 | Worker socket | Requests up to 16 MiB; the backend buffers up to 1048576 characters of an answer; 32 connections, closed after 30 seconds without a request |
-| Worker output and disk | 16 MiB per output file, 256 MiB per sample input, 8 GiB in total; generation needs 2 GiB of free disk |
+| Worker output and disk | 16 MiB per output file, 256 MiB per sample input (up to 1,000 sample pairs, 8 GiB in total; one immutable verified sample snapshot per attempt is reused across qualifications and final generation, protected by reader leases and swept after 1 day of inactivity every 10 minutes); generation needs 2 GiB of free disk |
+| Generation progress writes | Replaceable counter updates coalesce in a 250 ms trailing window (at most 1 active write plus 1 latest counter per phase, up to 32 phases); phase transitions and terminal completion or failure flush immediately |
 | Test data checks | At least 64 small inputs (the worker accepts 64 to 1000), one second solution (the worker accepts 1 to 3), 1 to 4 challenge programs, and up to 16 extra counterexamples (the worker accepts 32) |
 | Auxiliary programs | 5 seconds and 512 MiB for each run of the small-input generator and the oracle; second solutions and challenges use the problem's own limits |
 | Waiting for the worker | Scales with the number of cases and checks, up to 4 hours in total. Not a limit on how long a generated program may run. |
 | Temporary results | Kept for 24 hours; cleaned up hourly. Published problem data is stored separately. |
 | Budget holds | Kept 48 hours, then deleted; they count only within the last 24 hours |
 | Repairs of failed programs | 3 made by the job itself and 8 in all, for the job's life; the same programs run again at most 2 times after infrastructure failures, until you retry |
+| Retry and replay reservations | 30-minute SQL lease (`ai_job_action`, using database time); 1 active replay per job and per account (`AI_REPLAY_BUSY`), mutually exclusive with retry, case-count approval and tutorial correction (`AI_JOB_BUSY`) |
 
 Browser reads also depend on the operating system: Firefox installed as a Snap couldn't read test files owned by root, while copies owned by the desktop user worked. Use such copies; don't turn off AppArmor or the browser's sandbox.
 
@@ -103,6 +133,9 @@ Never set these in production services. They point tests at disposable resources
 | --- | --- |
 | `HYHOJ_AI_TEST_DB_CONFIG` | YAML file with `services.database` for the `ai-*.mariadb.test.cjs` tests, which use a real database and temporary tables. Point it at a disposable database. Without it, they're skipped. Their ZIP cases need 2 GiB free in the temporary directory (`TMPDIR`). |
 | `LLMOJ_AI_BUDGET_TEST_DB_CONFIG` | YAML file with `services.database` for `ai-budget.mariadb.test.cjs`, which needs an empty disposable database |
+| `LLMOJ_AI_JOB_ACTION_TEST_DB_CONFIG` | YAML file with `services.database` for `ai-job-action.mariadb.test.cjs`, which needs an empty disposable database (for example `llmoj_test_ai_job_action`) |
+| `LLMOJ_AI_SCHEDULER_TEST_DB_CONFIG` | YAML file with `services.database` for `ai-scheduler.mariadb.test.cjs` and `deploy/benchmark/polled-reads.mjs --mariadb`, which need an empty disposable database (for example `llmoj_test_ai_scheduler`) |
+| `LLMOJ_AI_MANIFEST_TEST_DB_CONFIG` | YAML file with `services.database` for `ai-manifest.mariadb.test.cjs`, which needs an empty disposable database (for example `llmoj_test_ai_manifest`) |
 | `HYHOJ_AI_TEST_RESULTS` | Optional JSON results file for some database tests; its directory must exist |
 | `HYHOJ_TEST_CONFIG` | Backend YAML for the integration tests: the database name must start with `hyhoj_test_`, the host must be a loopback address, and Redis must be a dedicated non-zero database on loopback (not port 16379) |
 | `HYHOJ_TEST_STATE` | JSON file with the integration tests' fixture `users` and `tokens`; keep it private |

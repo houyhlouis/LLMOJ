@@ -10,11 +10,15 @@ import {
 } from "@nestjs/common";
 import { InjectDataSource, InjectRepository } from "@nestjs/typeorm";
 
-import { DataSource, EntityManager, In, Raw, Repository } from "typeorm";
+import { DataSource, EntityManager, In, LessThanOrEqual, MoreThan, Raw, Repository } from "typeorm";
 
-import { tallyWorkflowRequest } from "./ai-workflow-state";
+import { recordQueueWait } from "./ai-job-metrics";
+import { currentModelDispatch } from "./ai-model-dispatch";
+import { aiJobFeatures } from "./ai-job-options";
+import { tallyWorkflowRequest, workflowActions } from "./ai-workflow-state";
 import { advanceStage, projectJob, stageKind, queueStage, syncWorkflowTimeline } from "./ai-job-view";
 
+import { AiJobActionEntity, AI_JOB_ACTION_TTL } from "./ai-job-action.entity";
 import { AiJobEntity, AiJobStatus } from "./ai.entity";
 import { AiError } from "./ai.types";
 import { isAllowedPrivateHost } from "./ai-provider";
@@ -119,6 +123,11 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
    * returned instead of a new one. A user has at most 100 active jobs.
    */
   async enqueue(user: UserEntity, input: StartAiJobDto): Promise<AiJobEntity> {
+    if (
+      process.env.LLMOJ_AI_TESTDATA_MANIFEST === "0" &&
+      workflowActions(input.action, input.workflow || "default").includes("testdata")
+    )
+      throw new AiError("AI_MANIFEST_DISABLED");
     return await this.db.transaction(async manager => {
       await manager.findOne(UserEntity, { where: { id: user.id }, lock: { mode: "pessimistic_write" } });
       const repository = manager.getRepository(AiJobEntity);
@@ -132,7 +141,12 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
       }
       if ((await repository.countBy({ ownerId: user.id, status: In(["queued", "running"]) })) >= 100)
         throw new AiError("TOO_MANY_ACTIVE_JOBS");
+      const features = aiJobFeatures();
+      const count = input.count || 20;
       return await repository.save({
+        ...(features.dispatch === 1
+          ? { projection: projectJob({ state: {}, input: { count, features }, status: "queued" }) }
+          : {}),
         id: randomUUID(),
         ownerId: user.id,
         problemId: input.problemId || null,
@@ -142,7 +156,10 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
         progress: 0,
         ...queueStage({ attempt: 0, timeline: { entries: [], omitted: 0, legacyHistoryUnavailable: false } }),
         input: {
-          count: input.count || 20,
+          features,
+          candidatePreview: input.candidatePreview ?? process.env.LLMOJ_AI_CANDIDATE_PREVIEW === "1",
+          candidateSubmissionIds: input.candidateSubmissionIds,
+          count,
           workflow: input.workflow || "default",
           corpusPolicy: input.corpusPolicy || "private",
           allocationMode: input.allocationMode || "coverage",
@@ -203,6 +220,117 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /** Serializes both actions on the owner and current job, including the per-owner replay limit. */
+  async admitJobAction<T>(
+    user: UserEntity,
+    observed: AiJobEntity,
+    kind: AiJobActionEntity["kind"] | "retryPreview",
+    work: (manager: EntityManager, job: AiJobEntity, problem: ProblemEntity, token: string) => Promise<T>
+  ): Promise<T> {
+    return await this.db.transaction("READ COMMITTED", async manager => {
+      const owner = await manager.findOne(UserEntity, { where: { id: user.id }, lock: { mode: "pessimistic_write" } });
+      if (!owner) throw new AiError("PERMISSION_DENIED");
+      const problem = observed.problemId
+        ? await manager.findOne(ProblemEntity, {
+            where: { id: observed.problemId },
+            lock: { mode: "pessimistic_write" }
+          })
+        : null;
+      const job = await manager.findOne(AiJobEntity, {
+        where: { id: observed.id, ownerId: user.id },
+        lock: { mode: "pessimistic_write" }
+      });
+      if (!job) throw new AiError("NO_SUCH_JOB");
+      if (job.problemId !== observed.problemId) throw new AiError("AI_JOB_BUSY");
+      await this.requirePrivilege(owner, UserPrivilegeType.UseAi, manager);
+      const testdata = ["testdata", "all", "import"].includes(job.action);
+      if (testdata) await this.requirePrivilege(owner, UserPrivilegeType.GenerateTestdata, manager);
+      if (
+        job.problemId &&
+        (!problem ||
+          !(await this.problemAccess.userHasPermission(
+            owner,
+            problem,
+            ProblemPermissionType.Modify,
+            undefined,
+            manager
+          )))
+      )
+        throw new AiError("PERMISSION_DENIED");
+      if (kind === "replay") {
+        if (!job.problemId && job.action === "import")
+          await this.requirePrivilege(owner, UserPrivilegeType.ImportProblem, manager);
+        if (
+          testdata &&
+          !(await this.privileges.permissionDecision(owner, UserPrivilegeType.EditProblemData, true, manager))
+        )
+          throw new AiError("PERMISSION_DENIED");
+        if ((await this.policy(manager)).paused) throw new AiError("AI_PAUSED");
+      }
+      const actions = manager.getRepository(AiJobActionEntity);
+      const [{ seconds }] = await manager.query("SELECT UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) AS seconds");
+      const now = new Date(Number(seconds) * 1000);
+      if (kind !== "retryPreview") await actions.delete({ ownerId: owner.id, expiresAt: LessThanOrEqual(now) });
+      const held = await actions.findOneBy({
+        jobId: job.id,
+        ...(kind === "retryPreview" ? { expiresAt: MoreThan(now) } : {})
+      });
+      if (held) throw new AiError(held.kind === "replay" && kind === "replay" ? "AI_REPLAY_BUSY" : "AI_JOB_BUSY");
+      if (observed.status !== job.status || observed.revision !== job.revision) throw new AiError("AI_JOB_BUSY");
+      if (kind === "replay") {
+        if (job.status === "queued" || job.status === "running") throw new AiError("AI_JOB_ACTIVE");
+        if (await actions.existsBy({ ownerId: owner.id, kind, expiresAt: MoreThan(now) }))
+          throw new AiError("AI_REPLAY_BUSY");
+      }
+      if (kind === "retryPreview") return await work(manager, job, problem, null);
+      const token = randomUUID();
+      await actions.insert({
+        jobId: job.id,
+        ownerId: owner.id,
+        kind,
+        token,
+        expiresAt: new Date(+now + AI_JOB_ACTION_TTL)
+      });
+      return await work(manager, job, problem, token);
+    });
+  }
+
+  /** Finish only this unexpired replay, under the same job lock as admission. A late worker has no effect. */
+  async finishReplay(jobId: string, token: string, work: (manager: EntityManager, job: AiJobEntity) => Promise<void>) {
+    await this.db.transaction("READ COMMITTED", async manager => {
+      const job = await manager.findOne(AiJobEntity, { where: { id: jobId }, lock: { mode: "pessimistic_write" } });
+      const released = await manager.delete(AiJobActionEntity, {
+        jobId,
+        token,
+        expiresAt: Raw(alias => `${alias} > CURRENT_TIMESTAMP(3)`)
+      });
+      if (job && released.affected) await work(manager, job);
+    });
+  }
+
+  private async checkRequeue(manager: EntityManager, current: AiJobEntity, statuses: AiJobStatus[]) {
+    const repository = manager.getRepository(AiJobEntity);
+    if (!statuses.includes(current.status))
+      throw new AiError(statuses.includes("completed") ? "JOB_NOT_COMPLETED" : "JOB_NOT_FAILED");
+    if ((await repository.countBy({ ownerId: current.ownerId, status: In(["queued", "running"]) })) >= 100)
+      throw new AiError("TOO_MANY_ACTIVE_JOBS");
+    if (current.problemId) {
+      if (await repository.findOneBy({ problemId: current.problemId, status: In(["queued", "running"]) }))
+        throw new AiError("PROBLEM_AI_BUSY");
+    }
+  }
+
+  async previewRequeue<T>(
+    user: UserEntity,
+    job: AiJobEntity,
+    preview: (current: AiJobEntity, problem: ProblemEntity, manager: EntityManager) => T
+  ) {
+    return await this.admitJobAction(user, job, "retryPreview", async (manager, current, problem) => {
+      await this.checkRequeue(manager, current, ["failed"]);
+      return preview(current, problem, manager);
+    });
+  }
+
   /**
    * Queues the user's failed job again (or one in `statuses`: a completed job reopened for one step), with the state
    * it resumes from.
@@ -213,16 +341,9 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     retryState: () => AiJobEntity["state"],
     statuses: AiJobStatus[] = ["failed"]
   ) {
-    await this.db.transaction(async manager => {
-      await manager.findOne(UserEntity, { where: { id: user.id }, lock: { mode: "pessimistic_write" } });
+    const token = await this.admitJobAction(user, job, "retry", async (manager, current, _problem, ownerToken) => {
       const repository = manager.getRepository(AiJobEntity);
-      if ((await repository.countBy({ ownerId: user.id, status: In(["queued", "running"]) })) >= 100)
-        throw new AiError("TOO_MANY_ACTIVE_JOBS");
-      if (job.problemId) {
-        await manager.findOne(ProblemEntity, { where: { id: job.problemId }, lock: { mode: "pessimistic_write" } });
-        if (await repository.findOneBy({ problemId: job.problemId, status: In(["queued", "running"]) }))
-          throw new AiError("PROBLEM_AI_BUSY");
-      }
+      await this.checkRequeue(manager, current, statuses);
       // Recovery retries keep the same paid response; a deliberate semantic/expired retry must
       // permit a fresh generation rather than replaying an already rejected model result forever.
       const state = retryState();
@@ -236,6 +357,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           {
             ownerId: user.id,
             jobId: job.id,
+            ...(job.input?.features?.dispatch === 1 ? { lifecycle: In(["terminal", "prepared"]) } : {}),
             ...(repairGeneration
               ? {
                   generationId: Raw(alias => `(${alias} IS NULL OR ${alias} != :repairGeneration)`, {
@@ -256,12 +378,19 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           step: "queued",
           error: null,
           state,
-          projection: null,
+          projection:
+            current.input?.features?.dispatch === 1 ? projectJob({ ...current, state, status: "queued" }) : null,
           ...queueStage(job)
         }
       );
       if (!updated.affected) throw new AiError(statuses.includes("completed") ? "JOB_NOT_COMPLETED" : "JOB_NOT_FAILED");
+      return ownerToken;
     });
+    // The queued state now excludes replay. A lost response here leaves a bounded, token-owned reservation.
+    await this.db
+      .getRepository(AiJobActionEntity)
+      .delete({ jobId: job.id, token })
+      .catch(() => logger.warn("AI retry reservation cleanup deferred until expiry"));
   }
 
   /**
@@ -290,11 +419,22 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     actor: UserEntity | number,
     action: string,
     job?: AiJobEntity,
-    details: Record<string, unknown> = {}
+    details: Record<string, unknown> = {},
+    manager?: EntityManager
   ) {
     if (!this.aiAudit) return;
     const userId = typeof actor === "number" ? actor : actor.id;
     const safe = { ...details, origin: "AI", ...(job ? { jobId: job.id, action: job.action } : {}) };
+    if (manager) {
+      await this.aiAudit.logInTransaction(
+        manager,
+        userId,
+        `ai.${action}`,
+        safe,
+        job?.problemId ? { type: AuditLogObjectType.Problem, id: job.problemId } : undefined
+      );
+      return;
+    }
     if (job?.problemId) await this.aiAudit.log(userId, `ai.${action}`, AuditLogObjectType.Problem, job.problemId, safe);
     else await this.aiAudit.log(userId, `ai.${action}`, safe);
   }
@@ -366,8 +506,8 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
   }
 
   /** Isolated harnesses construct the service without the site's AI policy. */
-  async policy(): Promise<AiPolicy> {
-    return this.policies ? await this.policies.get() : { ...DEFAULT_AI_POLICY };
+  async policy(manager?: EntityManager): Promise<AiPolicy> {
+    return this.policies ? await this.policies.get(manager) : { ...DEFAULT_AI_POLICY };
   }
 
   withRuntime<T>(
@@ -404,6 +544,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
               // Fixed when each request is sent (review Part IV, W01)
               purpose: () => purposeOfStep(job.step),
               stageId: () =>
+                (job.input?.features?.dispatch === 1 ? currentModelDispatch()?.stageId : undefined) ??
                 job.timeline?.entries
                   .slice()
                   .reverse()
@@ -445,9 +586,13 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
   }
 
   async assertJob(job: AiJobEntity, manager?: EntityManager, problem?: ProblemEntity) {
+    const options = {
+      where: { id: job.id },
+      select: { id: true, ownerId: true, problemId: true, action: true, status: true, runToken: true } as const
+    };
     const current = manager
-      ? await manager.findOne(AiJobEntity, { where: { id: job.id }, lock: { mode: "pessimistic_write" } })
-      : await this.jobs.findOneBy({ id: job.id });
+      ? await manager.findOne(AiJobEntity, { ...options, lock: { mode: "pessimistic_write" } })
+      : await this.jobs.findOne(options);
     if (job.runToken && current?.runToken !== job.runToken) throw new AiError("JOB_LEASE_LOST");
     if (!current || current.status === "cancelled") throw new AiError("JOB_CANCELLED");
     if (manager && current.status !== "running") throw new AiError("JOB_LEASE_LOST");
@@ -547,6 +692,19 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     if (saved.affected === 0) throw new AiError("JOB_LEASE_LOST");
   }
 
+  private queuedCandidates() {
+    return this.jobs.find({
+      select: { id: true, ownerId: true, problemId: true },
+      where: { status: "queued" },
+      order: { createdAt: "ASC" },
+      take: 1000
+    });
+  }
+
+  private runLease(id: string) {
+    return this.jobs.findOne({ where: { id }, select: { status: true, runToken: true } });
+  }
+
   private async runJob(job: AiJobEntity) {
     const controller = new AbortController();
     // Isolated harnesses may construct a service without invoking its constructor.
@@ -557,8 +715,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     const cancellationTimer = setInterval(() => {
       if (checking || controller.signal.aborted) return;
       checking = true;
-      this.jobs
-        .findOneBy({ id: job.id })
+      this.runLease(job.id)
         .then(current => {
           if (!current || current.status === "cancelled") controller.abort(new AiError("JOB_CANCELLED"));
           else if (current.runToken !== job.runToken) controller.abort(new AiError("JOB_LEASE_LOST"));
@@ -570,10 +727,16 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     }, 500);
     cancellationTimer.unref();
     try {
+      recordQueueWait(job);
       advanceStage(job, job.step);
       const started = await this.jobs.update(
         { id: job.id, status: "running", runToken: job.runToken },
-        { timeline: job.timeline, stageStartedAt: job.stageStartedAt, stageEndedAt: null }
+        {
+          timeline: job.timeline,
+          stageStartedAt: job.stageStartedAt,
+          stageEndedAt: null,
+          ...(job.input?.features?.dispatch === 1 ? { state: job.state } : {})
+        }
       );
       if (started.affected === 0) throw new AiError("JOB_LEASE_LOST");
       await this.recordAiAudit(job.ownerId, "job.start", job);
@@ -591,7 +754,10 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           stageEndedAt: job.stageEndedAt,
           projection: projectJob(job),
           input: {
+            ...(job.input.features ? { features: job.input.features } : {}),
             count: job.input.count,
+            candidatePreview: job.input.candidatePreview,
+            candidateSubmissionIds: job.input.candidateSubmissionIds,
             allocationMode: job.input.allocationMode,
             workflow: job.input.workflow,
             corpusPolicy: job.input.corpusPolicy
@@ -649,13 +815,18 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     this.busy = true;
     const lock = this.db.createQueryRunner();
     const lockName = aiWorkerLockName(this.db.options?.database);
+    const ownedStatus = (status: AiJobStatus) =>
+      Raw(alias => `${alias} = :workerStatus AND IS_USED_LOCK(:lockName) = CONNECTION_ID()`, {
+        workerStatus: status,
+        lockName
+      });
     const running = new Map<string, { ownerId: number; job: AiJobEntity; promise: Promise<void> }>();
     try {
       await lock.connect();
       const result = await lock.query("SELECT GET_LOCK(?, 0) AS acquired", [lockName]);
       if (Number(result[0]?.acquired) !== 1) return;
       // The advisory lock spans all concurrent tasks; only its next holder reclaims abandoned jobs.
-      await this.jobs.update({ status: "running" }, { status: "queued", runToken: null });
+      await lock.manager.update(AiJobEntity, { status: ownedStatus("running") }, { status: "queued", runToken: null });
       while (!this.stopped || running.size) {
         // eslint-disable-next-line no-await-in-loop -- Each step depends on prior results, cancellation checks, or retry state.
         const { paused } = await this.policy();
@@ -665,31 +836,38 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           const lease = await lock.query("SELECT (IS_USED_LOCK(?) = CONNECTION_ID()) AS owned", [lockName]);
           if (Number(lease[0]?.owned) !== 1) throw new AiError("JOB_LEASE_LOST");
           // eslint-disable-next-line no-await-in-loop -- Each step depends on prior results, cancellation checks, or retry state.
-          const queued = await this.jobs.find({ where: { status: "queued" }, order: { createdAt: "ASC" }, take: 1000 });
+          const queued = await this.queuedCandidates();
           const ownerLimits = new Map<number, number>();
-          for (const job of queued) {
+          for (const candidate of queued) {
             if (running.size >= 8 || this.stopped) break;
-            if (!ownerLimits.has(job.ownerId)) {
+            if (!ownerLimits.has(candidate.ownerId)) {
               try {
                 // eslint-disable-next-line no-await-in-loop -- Each step depends on prior results, cancellation checks, or retry state.
-                ownerLimits.set(job.ownerId, (await this.configuration.config(job.ownerId)).maxConcurrentJobs);
+                const config = await this.configuration.config(candidate.ownerId);
+                ownerLimits.set(candidate.ownerId, config.maxConcurrentJobs);
               } catch {
-                ownerLimits.set(job.ownerId, 1);
+                ownerLimits.set(candidate.ownerId, 1);
               } // A corrupt owner's config must fail its job, not block other users.
             }
             const active = [...running.values()];
-            if (active.filter(item => item.ownerId === job.ownerId).length >= ownerLimits.get(job.ownerId)) continue;
-            if (job.problemId && active.some(item => item.job.problemId === job.problemId)) continue;
+            if (active.filter(item => item.ownerId === candidate.ownerId).length >= ownerLimits.get(candidate.ownerId))
+              continue;
+            if (candidate.problemId && active.some(item => item.job.problemId === candidate.problemId)) continue;
             const runToken = randomUUID();
             // eslint-disable-next-line no-await-in-loop -- Each step depends on prior results, cancellation checks, or retry state.
-            const claimed = await this.jobs.update(
-              { id: job.id, status: "queued" },
+            const claimed = await lock.manager.update(
+              AiJobEntity,
+              {
+                id: candidate.id,
+                status: ownedStatus("queued")
+              },
               { status: "running", runToken, attempt: () => "attempt + 1" }
             );
             if (!claimed.affected) continue;
-            job.status = "running";
-            job.runToken = runToken;
-            job.attempt = (job.attempt || 0) + 1;
+            // A cancellation or another lease holder can win after the UPDATE and before hydration.
+            // eslint-disable-next-line no-await-in-loop -- Only hydrate a job that this scheduler just claimed.
+            const job = await this.jobs.findOneBy({ id: candidate.id, status: "running", runToken });
+            if (!job) continue;
             // Defer execution one microtask so its slot exists before any completion callback.
             const promise = Promise.resolve()
               .then(() => this.runJob(job))

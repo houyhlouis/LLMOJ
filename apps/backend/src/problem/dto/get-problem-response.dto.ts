@@ -87,6 +87,9 @@ export class GetProblemResponseDto {
   @ApiProperty()
   submittable?: boolean;
 
+  @ApiProperty()
+  judgeInfoRevision?: string;
+
   @ApiProperty({ type: ProblemFileDto, isArray: true })
   testData?: ProblemFileDto[];
 

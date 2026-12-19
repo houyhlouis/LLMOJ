@@ -5,19 +5,29 @@ import style from "./Ai.module.less";
 
 export type AiWorkflowOption = "default" | "qualify_first" | "metadata_only";
 export type AiCorpusPolicy = "private" | "summaries" | "model_visible";
+/** Whether generated test data waits for the owner's approval: the site's setting, or this job's choice. */
+export type AiCandidatePreview = "site" | "review" | "auto";
 
 export interface AiStartOptionValues {
   workflow: AiWorkflowOption;
   corpusPolicy: AiCorpusPolicy;
+  candidatePreview?: AiCandidatePreview;
 }
 
-export const defaultStartOptions: AiStartOptionValues = { workflow: "default", corpusPolicy: "private" };
+export const defaultStartOptions: AiStartOptionValues = {
+  workflow: "default",
+  corpusPolicy: "private",
+  candidatePreview: "site"
+};
 
 /** The fields to send with `start`; defaults are left out so the server keeps its own defaults (review Part V, R3/R5). */
 export function startOptionFields(values: AiStartOptionValues) {
   return {
     ...(values.workflow !== "default" ? { workflow: values.workflow } : {}),
-    ...(values.corpusPolicy !== "private" ? { corpusPolicy: values.corpusPolicy } : {})
+    ...(values.corpusPolicy !== "private" ? { corpusPolicy: values.corpusPolicy } : {}),
+    ...(values.candidatePreview && values.candidatePreview !== "site"
+      ? { candidatePreview: values.candidatePreview === "review" }
+      : {})
   };
 }
 
@@ -58,17 +68,25 @@ const corpusNotes: Record<AiCorpusPolicy, () => string> = {
 };
 
 /** How a job orders its work and what of the author's samples the model may see (review Part V, R3/R5). */
+/** A caption and the control it names: the list boxes are told their label by ID, and native inputs by `htmlFor`. */
+export function labelledBy(id: string, text: string) {
+  return { id, "aria-labelledby": `${id}-label`, label: { id: `${id}-label`, htmlFor: id, content: text } };
+}
+
 export default function AiStartOptions({
   value,
   onChange,
   disabled,
-  testdata = true
+  testdata = true,
+  idPrefix = "ai-start"
 }: {
   value: AiStartOptionValues;
   onChange: (value: AiStartOptionValues) => void;
   disabled?: boolean;
   // Whether the job can make test data (the corpus policy only matters then)
   testdata?: boolean;
+  // Of the controls' IDs, so two of these on one page don't share them
+  idPrefix?: string;
 }) {
   const workflows: AiWorkflowOption[] = testdata
     ? ["default", "qualify_first", "metadata_only"]
@@ -76,7 +94,7 @@ export default function AiStartOptions({
   return (
     <div className={style.startOptions}>
       <Form.Select
-        label={aiText("执行顺序", "Order of work")}
+        {...labelledBy(`${idPrefix}-workflow`, aiText("执行顺序", "Order of work"))}
         disabled={disabled}
         value={value.workflow}
         options={workflows.map(option => ({
@@ -95,7 +113,10 @@ export default function AiStartOptions({
       {testdata && value.workflow !== "metadata_only" && (
         <>
           <Form.Select
-            label={aiText("上传样例对模型的可见性", "What the model may learn from uploaded samples")}
+            {...labelledBy(
+              `${idPrefix}-corpus`,
+              aiText("上传样例对模型的可见性", "What the model may learn from uploaded samples")
+            )}
             disabled={disabled}
             value={value.corpusPolicy}
             options={[
@@ -108,6 +129,25 @@ export default function AiStartOptions({
             }
           />
           <p className={style.notes}>{corpusNotes[value.corpusPolicy]()}</p>
+          <Form.Select
+            {...labelledBy(`${idPrefix}-candidate`, aiText("生成的测试数据", "Generated test data"))}
+            disabled={disabled}
+            value={value.candidatePreview ?? "site"}
+            options={[
+              { key: "site", value: "site", text: aiText("按站点设置", "Follow the site setting") },
+              { key: "review", value: "review", text: aiText("由我审核后再启用", "Wait for my approval") },
+              { key: "auto", value: "auto", text: aiText("验证通过后直接启用", "Use it once it passes validation") }
+            ]}
+            onChange={(_e, { value: candidatePreview }) =>
+              onChange({ ...value, candidatePreview: candidatePreview as AiCandidatePreview })
+            }
+          />
+          <p className={style.notes}>
+            {aiText(
+              "审核时可以看到测试点变化、参考程序是否一致以及已有提交的分数变化；批准前，题目继续使用原有数据。",
+              "The review shows the changed test cases, whether the reference programs agree and how existing submissions would score; until you approve, the problem keeps its current data."
+            )}
+          </p>
         </>
       )}
     </div>

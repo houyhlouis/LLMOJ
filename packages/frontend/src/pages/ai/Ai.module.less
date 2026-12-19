@@ -176,8 +176,9 @@
   margin-top: 4px;
 }
 
+// The limits a subtask is judged with are information, not a disabled control: their text needs enough contrast
 .scoringNote {
-  color: var(--theme-foreground-disabled);
+  color: var(--theme-secondary-title);
 }
 
 .failures {
@@ -558,4 +559,27 @@
   padding-left: 18px;
   font-size: 13px;
   list-style: circle;
+}
+
+// What an import will be given, each with a way to take it back
+.inputList {
+  margin: 0 0 1em;
+
+  ul {
+    margin: 0;
+    padding-left: 1.2em;
+  }
+
+  li {
+    margin-bottom: 0.4em;
+    overflow-wrap: anywhere;
+  }
+}
+
+.inputPreview {
+  display: block;
+  max-width: 100%;
+  max-height: 160px;
+  margin: 0.4em 0;
+  border: 1px solid var(--theme-border);
 }

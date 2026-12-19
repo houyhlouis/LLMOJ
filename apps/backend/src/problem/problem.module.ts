@@ -1,7 +1,14 @@
 import { Module, forwardRef } from "@nestjs/common";
 import { TypeOrmModule } from "@nestjs/typeorm";
 
+import { ProblemArchivePlanService } from "./problem-archive-plan.service";
+import { ProblemArchivePlanEntity } from "./problem-archive-plan.entity";
+import { ProblemArchiveUploadService } from "./problem-archive-upload.service";
+import { ProblemArchiveUploadEntity } from "./problem-archive-upload.entity";
+import { ProblemArchiveUploadController } from "./problem-archive-upload.controller";
 import { ProblemArchiveService } from "./problem-archive.service";
+import { ProblemPackageService } from "./problem-package.service";
+import { ProblemPackageController } from "./problem-package.controller";
 
 import { ProblemService } from "./problem.service";
 import { ProblemAccessService } from "./problem-access.service";
@@ -40,7 +47,7 @@ import { SettingsModule } from "../settings/settings.module";
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([ProblemEntity]),
+    TypeOrmModule.forFeature([ProblemEntity, ProblemArchivePlanEntity, ProblemArchiveUploadEntity]),
     TypeOrmModule.forFeature([ProblemJudgeInfoEntity]),
     TypeOrmModule.forFeature([ProblemSampleEntity]),
     TypeOrmModule.forFeature([ProblemFileEntity]),
@@ -66,10 +73,13 @@ import { SettingsModule } from "../settings/settings.module";
     ProblemFileService,
     ProblemService,
     ProblemArchiveService,
+    ProblemArchivePlanService,
+    ProblemArchiveUploadService,
+    ProblemPackageService,
     ProblemDataVersionService,
     TestDataRetentionService
   ],
-  controllers: [ProblemController],
+  controllers: [ProblemController, ProblemArchiveUploadController, ProblemPackageController],
   exports: [
     ProblemAccessService,
     ProblemLockService,

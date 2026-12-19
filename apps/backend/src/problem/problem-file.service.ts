@@ -32,6 +32,36 @@ import { ProblemTypeFactoryService } from "../problem-type/problem-type-factory.
 import { FileEntity } from "../file/file.entity";
 import { FileUploadInfoDto, SignedFileUploadRequestDto } from "../file/dto";
 
+/** Install already verified, server-owned objects inside the caller's locked publication transaction. */
+export async function registerSealedProblemFiles(
+  manager: EntityManager,
+  problemId: number,
+  files: (Pick<ProblemFileEntity, "filename" | "uuid" | "type"> & Pick<FileEntity, "size" | "sha256">)[],
+  retiredTestData: Pick<ProblemFileEntity, "uuid" | "filename">[] = []
+) {
+  if (retiredTestData.length) {
+    await manager.delete(ProblemFileEntity, {
+      problemId,
+      type: ProblemFileType.TestData,
+      filename: In(retiredTestData.map(f => f.filename))
+    });
+    await deferTestDataDeletion(
+      retiredTestData.map(f => f.uuid),
+      manager
+    );
+  }
+  if (!files.length) return;
+  const uploadTime = new Date();
+  await manager.insert(
+    FileEntity,
+    files.map(({ uuid, size, sha256 }) => ({ uuid, size, sha256, uploadTime }))
+  );
+  await manager.insert(
+    ProblemFileEntity,
+    files.map(({ uuid, filename, type }) => ({ uuid, filename, type, problemId }))
+  );
+}
+
 /**
  * A problem's files: its test data and additional files, added, renamed and removed within the site's limits.
  * Replaced test data stays stored while submissions pinned to an earlier data version may need it.
@@ -63,7 +93,7 @@ export class ProblemFileService {
       replaceExisting?: boolean;
       noLimit?: boolean | ((manager?: EntityManager) => Promise<boolean>);
       hiddenSamples?: ArchivePair[];
-      onRegistered?: (manager: EntityManager) => Promise<void>;
+      onRegistered?: (manager: EntityManager, registered: ProblemFileDto[]) => Promise<void>;
       authorizeCommit?: (manager: EntityManager, currentProblem: ProblemEntity) => Promise<void>;
     }
   ): Promise<ProblemFileDto[]> {
@@ -206,7 +236,11 @@ export class ProblemFileService {
               info.judgeInfo = judgeInfo;
               await manager.save(info);
             }
-            if (options.onRegistered) await options.onRegistered(manager);
+            if (options.onRegistered)
+              await options.onRegistered(
+                manager,
+                prepared.map(({ uuid, filename, size }) => ({ uuid, filename, size }))
+              );
           }
         );
         committed = true;
@@ -457,21 +491,19 @@ export class ProblemFileService {
     return await this.connection.transaction("REPEATABLE READ", async transcationalEntityManager => {
       const problemFiles = await this.getProblemFiles(problem, type, transcationalEntityManager);
 
-      if (withSize) {
-        const fileSizes = await this.fileService.getFileSizes(
-          problemFiles.map(problemFile => problemFile.uuid),
-          transcationalEntityManager
-        );
-        const hashes = await this.fileService.getContentHashes(problemFiles.map(problemFile => problemFile.uuid));
-        return problemFiles.map((problemFile, i) => ({
-          ...problemFile,
-          size: fileSizes[i],
-          ...(hashes[problemFile.uuid] ? { sha256: hashes[problemFile.uuid] } : {})
-        }));
-      }
-
-      return problemFiles;
+      return withSize ? await this.describeProblemFiles(problemFiles, transcationalEntityManager) : problemFiles;
     });
+  }
+
+  async describeProblemFiles(problemFiles: ProblemFileEntity[], manager: EntityManager): Promise<ProblemFileDto[]> {
+    const uuids = problemFiles.map(file => file.uuid);
+    const fileSizes = await this.fileService.getFileSizes(uuids, manager);
+    const hashes = await this.fileService.getContentHashes(uuids, manager);
+    return problemFiles.map((file, i) => ({
+      ...file,
+      size: fileSizes[i],
+      ...(hashes[file.uuid] ? { sha256: hashes[file.uuid] } : {})
+    }));
   }
 
   async renameProblemFile(

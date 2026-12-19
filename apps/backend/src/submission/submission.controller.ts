@@ -58,6 +58,7 @@ import { ProofOfWorkAction } from "../proof-of-work/proof-of-work-action.enum";
 import { RequestWithSession } from "../auth/auth.middleware";
 
 import { CurrentUser } from "../common/user.decorator";
+import { candidateMode } from "../contest/contest-rejudge-candidate.entity";
 import { UserEntity } from "../user/user.entity";
 import { ProblemService } from "../problem/problem.service";
 import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-access.service";
@@ -282,7 +283,7 @@ export class SubmissionController {
     @Body() request: GetSubmissionDetailRequestDto,
     @Req() req: RequestWithSession
   ): Promise<GetSubmissionDetailResponseDto> {
-    const submission = await this.submissionService.findSubmissionById(Number(request.submissionId));
+    let submission = await this.submissionService.findSubmissionById(Number(request.submissionId));
     if (!submission)
       return {
         error: GetSubmissionDetailResponseError.NO_SUCH_SUBMISSION
@@ -305,6 +306,10 @@ export class SubmissionController {
       return {
         error: GetSubmissionDetailResponseError.PERMISSION_DENIED
       };
+    const reviewingContest = submission.contestId != null && candidateMode();
+    const snapshot = reviewingContest ? await this.submissionService.contestGradeSnapshot(submission) : null;
+    if (reviewingContest && !snapshot) return { error: GetSubmissionDetailResponseError.NO_SUCH_SUBMISSION };
+    if (snapshot) submission = snapshot.submission;
     const titleLocale = problem.locales.includes(request.locale) ? request.locale : problem.locales[0];
     const pending = submission.status === SubmissionStatus.Pending;
 
@@ -319,7 +324,7 @@ export class SubmissionController {
       permissionFake
     ] = await Promise.all([
       this.userService.findUserById(submission.submitterId),
-      this.submissionService.getSubmissionDetail(submission),
+      snapshot ? snapshot.detail : this.submissionService.getSubmissionDetail(submission),
       pending && this.submissionProgressService.getPendingSubmissionProgress(submission.id),
       this.submissionAccessService.userHasPermission(
         currentUser,
@@ -367,7 +372,7 @@ export class SubmissionController {
     const [dataVersion, earlierResults, judgeRuntime] = permissionRejudge
       ? await Promise.all([
           this.submissionService.getSubmissionDataVersion(submission, problem),
-          this.submissionService.getEarlierResults(submission),
+          this.submissionService.getEarlierResults(submission, snapshot?.history),
           this.submissionService.getSubmissionJudgeRuntime(submission)
         ])
       : [null, null, null];

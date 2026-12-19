@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useRef } from "react";
-import { Table, Form, Icon, Button, Segment, Header } from "semantic-ui-react";
+import { Table, Form, Icon, Button, Label, Segment, Header } from "semantic-ui-react";
 import { observer } from "mobx-react";
 import { v4 as uuid } from "uuid";
 import { patch } from "jsondiffpatch/with-text-diffs"; // the backend sends text diffs of long strings
@@ -19,7 +19,7 @@ import toast from "@/utils/toast";
 import { CodeLanguage, compileAndRunOptions } from "@/interfaces/CodeLanguage";
 import { SubmissionStatus } from "@/interfaces/SubmissionStatus";
 import { isValidUsername } from "@/utils/validators";
-import StatusText from "@/components/StatusText";
+import StatusText, { statusName } from "@/components/StatusText";
 import {
   SubmissionItem,
   SubmissionItemMobile,
@@ -125,9 +125,40 @@ let SubmissionsPage: React.FC<SubmissionsPageProps> = props => {
     if (queryCodeLanguage) query.codeLanguage = queryCodeLanguage;
     if (queryStatus) query.status = queryStatus;
 
+    navigateToQuery(query);
+  }
+
+  function navigateToQuery(query: Partial<SubmissionsQuery>) {
     navigation.navigate({
       query: Object.fromEntries(Object.entries(query).map(([key, value]) => [key, value.toString()]))
     });
+  }
+
+  // What the list is filtered by now (the address's query, so a bookmark or Back says it too), each with a way to
+  // remove it. The controls above only take effect when applied.
+  const activeFilters: { keys: (keyof SubmissionsQuery)[]; name: string; text: string }[] = [];
+  if (props.query.problemDisplayId || props.query.problemId)
+    activeFilters.push({
+      keys: ["problemId", "problemDisplayId"],
+      name: _(".query.problem_id"),
+      text: props.query.problemDisplayId ? `#${props.query.problemDisplayId}` : `P${props.query.problemId}`
+    });
+  if (props.query.submitter)
+    activeFilters.push({ keys: ["submitter"], name: _(".query.submitter"), text: props.query.submitter });
+  if (props.query.codeLanguage)
+    activeFilters.push({
+      keys: ["codeLanguage"],
+      name: _(".query.code_language"),
+      text: _(`code_language.${props.query.codeLanguage}.name`)
+    });
+  if (props.query.status)
+    activeFilters.push({ keys: ["status"], name: _(".query.status"), text: statusName(props.query.status) });
+
+  function clearFilters(keys?: (keyof SubmissionsQuery)[]) {
+    const query: Partial<SubmissionsQuery> = {};
+    for (const key of ["problemId", "problemDisplayId", "submitter", "codeLanguage", "status"] as const)
+      if (keys && !keys.includes(key) && props.query[key] != null) query[key] = props.query[key] as never;
+    navigateToQuery(query);
   }
 
   const [submissions, setSubmissions] = useState(props.queryResult.submissions || []);
@@ -211,8 +242,8 @@ let SubmissionsPage: React.FC<SubmissionsPageProps> = props => {
         live={submissions.some(submission => submission.status === "Pending")}
         onReload={() => navigation.refresh()}
       />
-      <Form className={style.queryForm}>
-        <Form.Group inline unstackable>
+      <Form className={style.queryForm} onSubmit={() => onFilter(false)}>
+        <Form.Group inline unstackable className={style.queryGroup}>
           <Form.Input
             className={style.queryInputProblemId}
             icon="hashtag"
@@ -291,14 +322,14 @@ let SubmissionsPage: React.FC<SubmissionsPageProps> = props => {
             ]}
           />
           <Button
-            className={style.queryButton + (isWideScreen ? " labeled icon" : "")}
+            type="submit"
+            className={style.queryButton + " labeled icon"}
             icon="search"
-            aria-label={_(".query.filter")}
-            content={isWideScreen ? _(".query.filter") : null}
-            onClick={() => onFilter(false)}
+            content={_(".query.filter")}
           />
           {appState.currentUser && (
             <Button
+              type="button"
               className={(isWideScreen ? "labeled icon " : "") + style.mySubmissions}
               primary
               icon="user"
@@ -309,6 +340,26 @@ let SubmissionsPage: React.FC<SubmissionsPageProps> = props => {
           )}
         </Form.Group>
       </Form>
+      {activeFilters.length > 0 && (
+        <div className={style.activeFilters} role="group" aria-label={_(".query.active")}>
+          {activeFilters.map(filter => (
+            <Label
+              key={filter.keys[0]}
+              as="button"
+              type="button"
+              className={style.activeFilter}
+              aria-label={`${_(".query.remove")}: ${filter.name} ${filter.text}`}
+              onClick={() => clearFilters(filter.keys)}
+            >
+              {filter.name}: {filter.text}
+              <Icon name="delete" />
+            </Label>
+          ))}
+          <Button type="button" basic compact size="mini" onClick={() => clearFilters()}>
+            {_(".query.clear")}
+          </Button>
+        </div>
+      )}
       {submissions.length === 0 ? (
         <Segment placeholder>
           <Header icon>

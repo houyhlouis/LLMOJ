@@ -103,12 +103,12 @@ sudo bash /opt/LLMOJ/deploy/doctor.sh
 | Redis | It saves its data to disk; how full it is (writes fail when it's full); that it never evicts keys; its number of connections |
 | Database, object storage | MariaDB and MinIO answer; the size of the site's data |
 | Judging on this server | The sandbox image is the configured one; the judge can limit CPU, memory and processes; its workspaces are mounted; the AI runner socket exists |
-| Work queues | Connected judge machines, waiting submissions and how long the oldest has waited, waiting submissions to running contests, tasks that lost their judge machine, failed tasks, how far the problem and user counts are behind, waiting AI jobs, which AI addresses accounts may use, AI requests whose usage wasn't reported. Needs the backend's [metrics](#metrics), which the installer turns on. |
+| Work queues | Connected judge machines (with `server.clusters` set, each worker slot `1..N` is read on `metrics.basePort + slot` with a 30-second freshness check on `libreoj_backend_scrape_time_seconds{slot}`, while queue-wide figures come once from `metrics.basePort`; unreachable or stale worker slots are named explicitly alongside the known judge subtotal), waiting submissions and how long the oldest has waited, waiting submissions to running contests, tasks that lost their judge machine, failed tasks, how far the problem and user counts are behind, waiting AI jobs, which AI addresses accounts may use, AI requests whose usage wasn't reported. Needs the backend's [metrics](#metrics), which the installer turns on. |
 | This server | Free disk space and file entries, available memory, whether the clock is synchronized |
-| Files and permissions | Configuration, keys, data directories and backups have the owners the installer gives them, and other users can't read them |
-| Backups | The age of the latest `backup.sh` backup; the space upgrade backups use |
+| Files and permissions | Configuration (including `config/install-complete.json`), keys, data directories and the latest 10 backup archives (`*.tar.gz` and `*.tar.gz.gpg`) have the owners the installer gives them, and other users can't read them |
+| Backups | Counts of encrypted (`*.tar.gz.gpg`) and plaintext (`*.tar.gz`) `backup.sh` archives (ordered by the UTC timestamp in `libreoj-<UTC time>.tar.gz[.gpg]` names, or file modification time for renamed copies), the age and `.sha256` checksum presence of the latest archive, and the space upgrade backups use |
 
-Each line is **OK**, **INFO**, **WARN** or **FAIL**, and the command exits with 1 if anything failed, otherwise 0. [Runbook](Runbook.md) says what to do about each warning and failure. `--json` prints the result as JSON, for monitoring; `--prefix` checks another installation directory. Doctor doesn't run programs in the sandbox, because that competes with judging: for an in-depth check of the sandbox and every language, run `sudo bash /opt/LLMOJ/deploy/sandbox/self-test.sh`.
+Each line is **OK**, **INFO**, **WARN** or **FAIL**, and the command exits with `1` if anything failed, `0` otherwise, or `2` when not run as root. [Runbook](Runbook.md) says what to do about each warning and failure. `--json` prints the result as JSON, for monitoring; `--prefix` checks another installation directory. Doctor doesn't run programs in the sandbox, because that competes with judging: for an in-depth check of the sandbox and every language, run `sudo bash /opt/LLMOJ/deploy/sandbox/self-test.sh`.
 
 ### Liveness and readiness
 
@@ -186,6 +186,7 @@ Both are safe while the site is running. Use `--prefix` for another installation
 - `config/secrets.json` records the passwords and keys generated at installation (`database`, `redis`, `minioAccess`, `minioSecret`, `session`, `maintenance`, `judge`, `instanceId`). Editing it doesn't change them anywhere: to change one, change it in the service that uses it, in `backend.yaml` and on the judges. Never delete the file and reinstall.
 - `config/admin-credentials.json` records the first administrator's password; changing the file doesn't change the account.
 - `config/install-state.json` records the original installation options and progress, not later changes such as resizing.
+- `config/install-complete.json` is written once (`root:root`, mode `0600`) when a full (`all`) or web-only (`web`) installation finishes, recording the initial options, architecture, sandbox `rootfsId` (`null` on a `web`-only installation), `treeSha256`, `sourceRepository` and `sourceCommit`. Standalone remote judges (configured with `deploy/configure-judge.py`, not the installer) have no `config/install-complete.json`. Upgrades and rollbacks never rewrite this file; to read the server's currently active verified commit on either an `all` or a `web` installation, run `sudo /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/active-revision.mjs --prefix /opt/LLMOJ --json` (see [Upgrading](Upgrade.md#release-manifest) and [Remote judges](Remote-Judge.md)).
 - The AI state directory holds the AI master key and `two-factor.key`. They decrypt users' AI keys (`ai_configuration.encrypted`) and authenticator secrets (`user_two_factor`) in the database, so a database backup is only usable with the matching keys. To move the directory, see [AI environment](AI-Environment.md).
 
 Don't change the owner of the whole installation directory recursively: the sandbox image and judge directories need specific owners and mounts.
@@ -199,16 +200,16 @@ sudo bash /opt/LLMOJ/deploy/backup.sh
 It backs up `/opt/LLMOJ`, or the directory given with `--prefix` (or `HYHOJ_ROOT`). It:
 
 1. refuses to run while an installation, upgrade or judge resize is in progress;
-2. stops the site's services, so the site is down while it runs;
-3. writes `config`, `data` and `deploy` to `backups/libreoj-<UTC time>.tar.gz` with a `.sha256` checksum, leaving out `data/judge`, `data/tmp`, `data/nginx` and `data/ai-generated`;
-4. starts again whatever was running before, even if the backup failed; a site that was stopped stays stopped;
+2. leaves `libreoj.target` in its observed state (starting the target would pull deliberately stopped `Wants=` services back up), holds a transient systemd ordering unit (`libreoj-backup-*.service`) before the installed services, stops active services so the site is down while the archive is written, and stops active masked units without queueing a start for them;
+3. writes `config`, `data` and `deploy` to `backups/libreoj-<UTC time>.tar.gz` (or `.tar.gz.gpg` with `--encrypt-to`) with a `.sha256` checksum, leaving out `data/judge`, `data/tmp`, `data/nginx` and `data/ai-generated`;
+4. releases the ordering unit under the maintenance lock so only unmasked services that were active before the backup start again (`systemctl try-restart --no-block --job-mode=ignore-requirements`), whether the backup succeeded, failed, or received `SIGINT`/`SIGTERM`. Services that were already stopped or masked stay down, and running `systemctl stop` on a previously active service during the backup cancels its pending restart so it stays stopped;
 5. with the options below, copies the backup elsewhere and deletes older ones, after the site is back.
 
 | Option | What it does |
 | --- | --- |
 | `--encrypt-to KEY.asc` | Encrypts the backup for an OpenPGP public key file, as it's written: the backup is `libreoj-<UTC time>.tar.gz.gpg`, and no unencrypted copy is ever on disk. Only the matching private key reads it; keep that key off the server, so a stolen backup or a compromised server doesn't expose the site's secrets. |
 | `--copy-to DESTINATION` | Copies the backup and its `.sha256` with `rsync`, to a directory (for example a mounted network share) or to `user@host:directory` over SSH, using root's SSH keys. A failed copy leaves the backup in place and exits with 3. |
-| `--keep N` | After a successful backup, keeps only the newest `N` backups in `backups/` (upgrade backups in `backups/upgrade` are never touched). The copies elsewhere are for you to rotate. |
+| `--keep N` | After a successful backup, keeps only the newest `N` archives (`libreoj-*.tar.gz` and `libreoj-*.tar.gz.gpg`, with their `.sha256` files) in `backups/` (upgrade backups in `backups/upgrade` are never touched). The copies elsewhere are for you to rotate. |
 
 The `.sha256` file names the backup by its file name, so `sha256sum -c libreoj-<UTC time>.tar.gz.sha256` checks a copy wherever it is.
 
@@ -246,20 +247,35 @@ The backup doesn't include the sandbox image, the installed runtimes, systemd dr
 ### Verifying a backup
 
 ```bash
-sudo bash /opt/LLMOJ/deploy/verify-backup.sh /opt/LLMOJ/backups/libreoj-<UTC time>.tar.gz
+sudo bash /opt/LLMOJ/deploy/verify-backup.sh --strict /opt/LLMOJ/backups/libreoj-<UTC time>.tar.gz
 ```
 
-`verify-backup.zh-CN.sh` prints the same in Chinese. It checks that the backup can be restored, while the site keeps running:
+`verify-backup.zh-CN.sh` prints the same in Chinese (`verify-backup.sh` runs `deploy/verify-backup.py`). Pass either a `.tar.gz` or an encrypted `.tar.gz.gpg` archive. It checks that the backup can be restored, while the site keeps running:
 
-1. the archive matches its `.sha256` file and holds only what `backup.sh` writes: no paths or links that leave it, no device files. An encrypted backup (`.tar.gz.gpg`) is decrypted with the private key in root's GnuPG keyring: import it first (`sudo gpg --import llmoj-backups-private.asc`) on the machine that verifies, preferably not the server itself;
+1. the archive matches its `.sha256` file and holds only what `backup.sh` writes: no paths or links that leave it, no device files. An encrypted backup (`.tar.gz.gpg`) is decrypted into the private working directory with the private key in root's GnuPG keyring: import it first (`sudo gpg --import llmoj-backups-private.asc`) on the machine that verifies, preferably not the server itself;
 2. it unpacks the archive into a private temporary directory in `/var/tmp`. Use `--work-dir` for another directory with room for the unpacked backup; it must be under `/var/tmp` or `/tmp`, the only places outside its own where AppArmor lets MariaDB work;
 3. it starts a separate MariaDB on that copy of the database, without network access and on its own socket, and runs `CHECK TABLE` on every table;
 4. it checks that each file the database lists is in the backup's object storage;
-5. it starts a temporary MinIO on that copy of the storage (on the local interface only, as an unprivileged user) and reads every file whose content hash the database records, comparing the hash and the size. `--no-contents` skips this, which reads the whole storage;
-6. it tries `data/ai/master.key` and `data/ai/two-factor.key` on the saved AI settings and authenticator secrets they protect;
+5. it starts a temporary MinIO on that copy of the storage (on the local interface only, as an unprivileged user) and reads every file whose content hash the database records, comparing the hash and the size. `--no-contents` skips this read; files without a recorded hash (`sha256 IS NULL`, or backups from before content hashes) count as `hashless` and `unchecked`;
+6. it tries `data/ai/master.key` and `data/ai/two-factor.key` on the saved AI settings (`ai_configuration.encrypted`) and authenticator secrets (`user_two_factor.totpSecret`) they protect: by default it samples up to 20 encrypted rows per key, and with `--strict` it checks every encrypted row in batches of 100;
 7. it stops the temporary servers and deletes the copy. `--keep` keeps the copy for inspection; delete it afterwards, because it holds secrets.
 
-It prints counts, never contents or secrets, and exits with 1 if the backup can't be restored as it is. While it runs, it needs disk space for the unpacked copy and some memory for the temporary MariaDB, which gets a 64 MB buffer pool. It can't show that a restored site judges submissions: for that, practise a restore on a spare machine.
+Every run ends with a status of `complete`, `partial` or `failed`:
+
+- `complete`: no errors or warnings, every stored file in the database was content-checked (`objects.unchecked == 0`; an empty `file` table needs no MinIO reader), and every encrypted AI and two-factor row was decrypted (`checked == total` with `0` failed; empty tables need no key checker).
+- `partial`: no restore-blocking failure was found, but coverage was incomplete or a warning occurred — for example shallow mode sampled 20 of more than 20 encrypted rows, `--no-contents` skipped reading hashed files, legacy files had no recorded `sha256`, `.sha256` was missing, or MinIO or the Node.js key checker wasn't available.
+- `failed`: the archive, configuration, database tables, stored files or encryption keys failed a check.
+
+`--json` prints `{status, objects: {seen, hashed, hashless, unchecked}, keys: {ai, twoFactor}, checks: [{level, message}]}` without any file contents or secrets. Exit codes depend on whether `--strict` is set:
+
+| Exit code | Default (shallow) | `--strict` |
+| --- | --- | --- |
+| `0` | `complete` or `partial` | `complete` only |
+| `1` | `failed` | `partial` or `failed` |
+| `2` | The verifier couldn't run (not root, backup path isn't a file, `gpg` missing for `.gpg`, `mariadbd` missing, or environment/cleanup failure) | Same as default |
+| `130` | Interrupted (`SIGINT` or `SIGTERM`) | Same as default |
+
+Use `--strict --json` for automated backup checks and restore rehearsals. While it runs, it needs disk space for the unpacked copy and some memory for the temporary MariaDB, which gets a 64 MB buffer pool. It can't show that a restored site judges submissions: for that, practise a restore on a spare machine.
 
 ### Restoring a backup
 
@@ -268,7 +284,7 @@ Restore into an installation of the same LLMOJ version, with the same role (site
 An encrypted backup is decrypted first, where the private key is: `gpg --output libreoj-<UTC time>.tar.gz --decrypt libreoj-<UTC time>.tar.gz.gpg`. Then:
 
 ```bash
-sudo bash /opt/LLMOJ/deploy/verify-backup.sh /path/to/libreoj-<UTC time>.tar.gz
+sudo bash /opt/LLMOJ/deploy/verify-backup.sh --strict /path/to/libreoj-<UTC time>.tar.gz
 sudo systemctl stop libreoj.target
 sudo systemctl stop libreoj-nginx libreoj-judge libreoj-backend libreoj-minio libreoj-redis libreoj-mariadb
 findmnt -rn -o TARGET | grep '^/opt/LLMOJ/data/'

@@ -81,6 +81,7 @@ export function serializeAiJob(
       generatedCount: job.state.generated?.count || job.state.caseAllocation?.count,
       warnings: job.state.warnings || [],
       difficultyRationale: job.state.difficultyRationale,
+      difficultyEvidence: job.state.difficultyEvidence,
       sourceEvidence: job.state.sourceEvidence,
       sourceSearch: job.state.sourceSearch,
       testdataQuality: job.state.generated?.qualityValidation || job.state.qualityValidation,

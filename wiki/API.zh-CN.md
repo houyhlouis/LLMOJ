@@ -15,7 +15,12 @@
 1. `POST /api/auth/login`，请求体为 `{"username": "...", "password": "..."}`（也可以用 `"email"` 代替 `"username"`）。需要[工作量证明](#工作量证明与人机验证)。
 2. 回答中有 `token`。之后每个请求都带上它：`Authorization: Bearer <token>`。
 3. 开启了[两步验证](Two-Factor-Sign-In.zh-CN.md)的账号会收到 `twoFactorChallenge`。再用 `POST /api/twoFactor/completeLogin` 提交这个 `challenge` 和验证器应用给出的 `totpCode`（或 `recoveryCode`），即可得到 token。
-4. `POST /api/auth/logout` 结束会话。站点也可能结束会话（过期、在别处退出或被撤销）：这时回答带有响应头 `X-Session-Ended: 1`，请求按访客处理。请重新登录。
+4. `POST /api/auth/logout`（请求体为 `{}`）结束当前设备的会话。它接受 `Authorization: Bearer <token>` 或带 `X-Session-Mode: cookie` 的同源会话 Cookie（同时发送时优先处理 Bearer token），总会让 Cookie 立即过期，并返回以下四种结果之一：
+   - `201 {"outcome": "revoked"}`：Redis 已立即删除该会话（审计事件为 `auth.logout`）。
+   - `201 {"outcome": "not_signed_in"}`：未附带有效的签名会话凭据，或该会话已不存在。
+   - `201 {"outcome": "pending", "error": "SESSION_REVOCATION_PENDING"}`：Redis 未能立即确认删除，后端已在 `session_revocation` 表中写入持久化撤销记录（审计事件为 `auth.logout.pending`）。所有后端都会立即拒绝该会话编号，后台任务每 30 秒按每批 100 条重试从 Redis 中清除它；客户端仍应照常丢弃本地 token 或会话标记。
+   - `503 {"outcome": "pending", "error": "SESSION_REVOCATION_UNAVAILABLE"}`：Redis 和 SQL 都未能确认或记录此次撤销。
+   会话已过期或已被撤销时，后续请求的回答带有响应头 `X-Session-Ended: 1`，请求按访客处理，请重新登录。如果在校验有效签名的会话凭据时 Redis 或 `session_revocation` 暂时不可达，服务器会返回 `503 {"error": "SESSION_STORE_UNAVAILABLE"}`，而不会发送 `X-Session-Ended: 1`——请保留 token，待服务恢复后重试。
 
 与 API 同源的网站页面把会话保存在 HttpOnly Cookie 中（它们发送 `X-Session-Mode: cookie`，得到的 `cookie:<会话编号>` 标记不是凭据）。脚本和其他来源的页面始终使用 token。token 就是该账号的完整会话：请妥善保管，并使用只具有脚本所需权限的账号。
 
@@ -36,15 +41,22 @@
 ## 回答与错误
 
 - **成功：** HTTP 200 或 201，回答为 JSON。
-- **预期内的失败**放在回答中，HTTP 状态仍为 200 或 201：`{"error": "NO_SUCH_PROBLEM"}`、`{"error": "PERMISSION_DENIED"}` 等。生成的客户端列出了每个接口的错误码。
-- **HTTP 错误：** 400 表示请求格式不对（响应体指出无效的字段）；403 表示站点权限或工作量证明拒绝了请求；404；409 表示请求与同时进行的修改冲突（请重新发送）；429 表示该地址请求过多（`security.rateLimit`：默认 10 秒 200 个）；500 表示服务器故障：
-  - `{"error": "INTERNAL_ERROR", "requestId": "..."}` 表示意外故障。
-  - `{"error": "LOCK_LEASE_LOST", "requestId": "..."}` 表示操作失去了保护它的 Redis 锁（Redis 无法连接、变慢、重启或淘汰了锁，或后端进程暂停超过了锁的租期）。失锁之后该操作本来要写入的内容都不会写入，但在失锁前已完成的步骤可能已经保存，因此重试前请先重新加载该资源。
+- **预期内的失败**放在回答中，HTTP 状态仍为 200 或 201：`{"error": "NO_SUCH_PROBLEM"}`、`{"error": "PERMISSION_DENIED"}`、`{"error": "JUDGE_INFO_CONFLICT", "currentRevision": 4}`（`problem/updateProblemJudgeInfo` 的 `expectedRevision` 已过期时）、`{"error": "AMBIGUOUS_ZIP_PAIR"}` / `{"error": "AMBIGUOUS_TESTCASE_FILES"}` / `{"error": "EXPLICIT_TESTCASES_REQUIRED"}`、`{"error": "PLAN_CONFLICT"}` / `{"error": "PLAN_MISMATCH"}` / `{"error": "PLAN_EXPIRED"}`、`{"error": "AI_JOB_BUSY"}` / `{"error": "AI_REPLAY_BUSY"}`、`{"error": "CANDIDATE_FINISHED", "candidate": ...}` 等。生成的客户端列出了每个接口的错误码。
+- **HTTP 错误：** 400 表示请求格式不对或当前状态拒绝该请求（例如 Hack 发起/重测或复制 STD 时目标绑定数据已缺失返回 `HACK_TARGET_DATA_UNAVAILABLE`、已有虚拟参赛记录后在 `contest/save` 中修改整秒 `startTime` 或 `endTime` 返回 `VIRTUAL_RUNS_EXIST`、`ai/jobsSummary` 收到无效游标返回 `INVALID_JOB_CURSOR`，或 `contest/applyRejudge` 未传 `confirm: true`）；403 表示站点权限、功能开关（`CLARIFICATIONS_DISABLED`、`CLARIFICATIONS_CLOSED`、`AI_MANIFEST_DISABLED`）或工作量证明拒绝了请求；404；409 表示请求与在途工作或并发修改冲突（例如 `REJUDGE_IN_PROGRESS`、`REJUDGE_OPERATION_MISMATCH`、`CANDIDATE_MODE_DISABLED`、`CANDIDATE_INCOMPLETE`、`CANDIDATE_STALE` 或 `CANDIDATE_DIGEST_MISMATCH`）；429 表示该地址请求过多（`security.rateLimit`：默认 10 秒 200 个，或 `contest/ask` 触发单用户 30 秒提问冷却返回 `RATE_LIMITED`）；500 表示意外服务器故障；503 表示底层存储暂时不可用：
+  - `{"error": "INTERNAL_ERROR", "requestId": "..."}`（HTTP 500）表示意外故障。
+  - `{"error": "LOCK_LEASE_LOST", "requestId": "..."}`（HTTP 500）表示操作失去了保护它的 Redis 锁（Redis 无法连接、变慢、重启或淘汰了锁，或后端进程暂停超过了锁的租期）。失锁之后该操作本来要写入的内容都不会写入，但在失锁前已完成的步骤可能已经保存，因此重试前请先重新加载该资源。
+  - `{"error": "SESSION_STORE_UNAVAILABLE"}`（HTTP 503）表示校验有效签名的会话凭据时 Redis 或 `session_revocation` 暂时不可达；请保留凭据并稍后重试。
+  - `{"error": "DATA_VERSION_UNAVAILABLE"}`（HTTP 503）在 `submission/submit`、`contest/submit`、`submission/rejudgeSubmission` 或 `contest/rejudge` 无法捕获评测数据版本元数据时返回；系统不会写入未绑定版本的提交，也不会覆盖原结果，恢复后重试即可。
+  - `{"outcome": "pending", "error": "SESSION_REVOCATION_UNAVAILABLE"}`（HTTP 503）在 `auth/logout` 期间 Redis 与 SQL 均无法确认或记录退出时返回。
 - **请求编号：** 每个回答都有 `X-Request-Id` 响应头，服务器错误还会在响应体中重复它。报告问题时请附上它：服务器日志中该请求的记录带有同一编号。
 
 ## 分页
 
 列表按页读取：`skipCount`（跳过多少条）和 `takeCount`（返回多少条），每个接口都有上限（后端配置中的 `queryLimit`；`takeCount` 超过上限会被拒绝）。有总数的接口会在回答中给出 `count`。比赛中的列表改用 `page`，每页 50 行。读取期间结果可能变化：要读取全部内容，请按编号范围或筛选条件读取，不要只靠页码。
+
+`POST /api/ai/jobsSummary` 改用基于值的不透明游标分页：传入 `section`（`"history"` 或 `"attention"`）、可选的 `problemId`、`limit`（`1..100`，默认 `50`）、上一页 `nextCursor` 给出的 `cursor`，以及可选的 `ifVersion`（仅限未带 `problemId` 和 `cursor` 的 `history` 首页）。每条任务的 `createdAt` 精确到 6 位 UTC 微秒，到达该账号/分区/题目筛选切片末尾时 `nextCursor` 为 `null`；来自其他账号、其他分区或其他题目筛选条件的游标（或损坏的游标）会返回 HTTP 400 `INVALID_JOB_CURSOR`。`contest/rejudgeBatch`、`contest/rejudgeCandidate` 和 `contest/clarifications` 同样使用 `cursor` / `nextCursor` 游标分页（每页最多 50 条；`contest/clarifications` 只把本次返回的那一页标为已读）。
+
+只读预检与候选审核接口可在真正落库或消耗模型额度前查看影响：`problem/validateJudgeData`（对未保存的评测设置草稿试跑数据报告）、`ai/importPreflight` 与 `ai/retryPreview`（不创建任务也不占用预留，预估阶段模型路由与逻辑生成次数）、`ai/candidate` 配合 `ai/approveCandidate` 与 `ai/discardCandidate`（AI 测试数据等待所有者确认时），以及 `contest/startRejudge`（`mode: "official"` 或 `"candidate"`）配合 `contest/rejudgeCandidate`、`contest/applyRejudge`、`contest/discardRejudge` 与 `contest/revertRejudge`。
 
 ## 上传文件
 
@@ -55,6 +67,8 @@
 3. 再次调用接口，带上 `uploadInfo: {"size": <字节数>, "uuid": "<上传的 uuid>"}`。
 
 第 3 步中，后端把上传的对象复制到任何表单都不能写入的新对象中，检查大小并记录 SHA-256，然后才随这次修改登记文件。`FILE_NOT_UPLOADED` 表示找不到上传的文件（已过期或未发送），大小不符会被拒绝。
+
+大型 ZIP 归档——题目测试数据 ZIP（传入 `problemId`）和可迁移的[题目包](Problem-Authoring.zh-CN.md#7-导出与导入题目包)（传入 `purpose: "package"` 且不传 `problemId`；导出接口 `problem/exportPackage` 签发 10 分钟有效的签名下载链接）——使用 `POST /api/problem/archiveUpload/{prepare,part,status,complete,cancel}` 断点续传会话（`prepare` 需 `add_problem_file` 工作量证明，支持 22 字节至 8 GiB；不超过 32 MiB 用单张签名表单，超过 32 MiB 从分片 `1` 起按 32 MiB 分片上传；表单签名 10 分钟有效且可续签，会话空闲 24 小时或创建满 7 天过期，封存后 48 小时内可认领）。调用 `complete` 封存后，先检查归档（`problem/inspectTestDataZip` 或 `problem/inspectPackage`，生成 1 小时有效的计划与校验 `digest`），再提交应用（`problem/applyTestDataZip` 或 `problem/importPackage`，保留 24 小时幂等回执）或先丢弃计划（`problem/discardTestDataZip` 或 `problem/discardPackage`）再取消未使用的封存上传。
 
 ## 实时跟踪评测
 

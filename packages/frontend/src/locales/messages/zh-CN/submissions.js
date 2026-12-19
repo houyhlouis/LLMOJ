@@ -8,7 +8,10 @@ return {
     status: "状态",
     status_all: "不限状态",
     filter: "筛选",
-    my_submissions: "我的提交"
+    my_submissions: "我的提交",
+    active: "当前筛选条件",
+    remove: "移除筛选条件",
+    clear: "清除全部"
   },
   query_error: {
     INVALID_PROBLEM_ID: "无效的题目 ID。",

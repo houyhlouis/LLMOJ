@@ -63,7 +63,7 @@ function backend(db, redis) {
   const judging = Object.assign(Object.create(SubmissionJudgingService.prototype), {
     configService: config,
     judgeQueueService: queue,
-    problemDataVersionService: { current: async () => null }
+    problemDataVersionService: { current: async () => ({ id: 1 }) }
   });
   const submissions = Object.assign(Object.create(SubmissionService.prototype), {
     connection: db,

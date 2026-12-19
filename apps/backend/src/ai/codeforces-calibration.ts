@@ -13410,12 +13410,31 @@ export function exactCodeforcesRating(source: string): number | null {
     return null;
   }
 }
-export const CALIBRATION = [
-  "Official Codeforces difficulty anchors verified 2026-09-20: 280 recent non-interactive problems, TEN per 100-point band from 800 through 3500. These are problem ratings, not contest scores. Tags are metadata, not reviewed solutions or proof of similarity.",
-  ...calibrationExamples.map(
-    p => `${p.id} | ${p.rating} | ${p.title} | ${p.contestDateUTC} | ${p.tags.join(", ")} | ${p.officialProblemUrl}`
-  ),
+const calibrationIntro =
+  "Official Codeforces difficulty anchors verified 2026-09-20: 280 recent non-interactive problems, TEN per 100-point band from 800 through 3500. These are problem ratings, not contest scores. Tags are metadata, not reviewed solutions or proof of similarity.";
+const calibrationGuidance = [
   "First derive an efficient correct solution for the full constraints. Separately assess insight depth, required knowledge, proof difficulty, implementation burden and traps. Routine use of a segment tree, DP or graph algorithm does not by itself justify a high rating. Conversely a short solution may require a very hard insight. Do not use title, problem letter, statement length or tag count as difficulty proxies.",
   "Compare against at least THREE relevant verified anchors around the proposed level, including a lower and higher one. Explain concrete similarities and differences; do not fabricate details of anchor statements you do not know. If anchor knowledge is insufficient, say so. Evaluate a counterargument for both an overestimate and underestimate before choosing the final rating. Prefer an exact official source rating only when it is for the identical task and full constraints, not an easier/harder variant. Do not invent an official rating for non-Codeforces sources.",
   "Return 800..4000 rounded to 100. Give a calibrated range and confidence; narrow the range only with strong evidence. For estimates above 3500 explain the lack of anchors. The final point estimate is an estimate, not a guarantee."
 ].join("\n");
+
+export type CalibrationAnchor = (typeof calibrationExamples)[number];
+
+export function renderCalibration(rows: CalibrationAnchor[], compact: boolean) {
+  const intro =
+    rows === calibrationExamples && !compact
+      ? calibrationIntro
+      : "Selected official Codeforces problem ratings. Tags are metadata, not reviewed solutions or proof of similarity.";
+  return [
+    intro,
+    ...(compact ? ["id|rating|title|tags"] : []),
+    ...rows.map(p =>
+      compact
+        ? `${p.id}|${p.rating}|${p.title}|${p.tags.join(",")}`
+        : `${p.id} | ${p.rating} | ${p.title} | ${p.contestDateUTC} | ${p.tags.join(", ")} | ${p.officialProblemUrl}`
+    ),
+    calibrationGuidance
+  ].join("\n");
+}
+
+export const CALIBRATION = renderCalibration(calibrationExamples, false);

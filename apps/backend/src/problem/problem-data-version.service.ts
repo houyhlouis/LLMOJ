@@ -3,33 +3,23 @@ import { createHash } from "crypto";
 import { Injectable, Inject, forwardRef } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 
-import { In, Repository } from "typeorm";
+import { EntityManager, In, Repository } from "typeorm";
+
+import { canonicalJson } from "./canonical-json";
 
 import { ProblemDataVersionEntity, ProblemDataVersionFile } from "./problem-data-version.entity";
-import { ProblemFileType } from "./problem-file.entity";
 import { ProblemEntity } from "./problem.entity";
 import { ProblemService } from "./problem.service";
-import { ProblemFileService } from "./problem-file.service";
 
 import { ConfigService } from "../config/config.service";
 import { FileService } from "../file/file.service";
+
+export { canonicalJson } from "./canonical-json";
 
 export type ProblemDataVersionContent = Pick<
   ProblemDataVersionEntity,
   "problemType" | "judgeInfo" | "testData" | "samples"
 >;
-
-/** JSON with object keys sorted, so that equal content always has the same digest. */
-export function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  if (value && typeof value === "object")
-    return `{${Object.keys(value)
-      .filter(key => value[key] !== undefined)
-      .sort()
-      .map(key => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
-      .join(",")}}`;
-  return JSON.stringify(value ?? null);
-}
 
 export function dataVersionDigest(content: ProblemDataVersionContent): string {
   const testData = content.testData.map(({ filename, uuid }) => ({ filename, uuid }));
@@ -49,45 +39,48 @@ export class ProblemDataVersionService {
     private readonly problemDataVersionRepository: Repository<ProblemDataVersionEntity>,
     @Inject(forwardRef(() => ProblemService))
     private readonly problemService: ProblemService,
-    @Inject(forwardRef(() => ProblemFileService))
-    private readonly problemFiles: ProblemFileService,
     private readonly fileService: FileService,
     private readonly configService: ConfigService
   ) {}
 
-  /** What the problem is judged with now. */
-  async currentContent(problem: ProblemEntity): Promise<ProblemDataVersionContent> {
-    const [judgeInfo] = await this.problemService.getProblemPreprocessedJudgeInfo(problem);
-    const files = await this.problemFiles.getProblemFiles(problem, ProblemFileType.TestData);
-    const hashes = await this.fileService.getContentHashes(files.map(file => file.uuid));
+  /** What the problem is judged with now, consistently with the file set the judge info was preprocessed against. */
+  private async currentContent(problem: ProblemEntity, manager: EntityManager): Promise<ProblemDataVersionContent> {
+    const { problemType, judgeInfo, files, samples } = await this.problemService.readJudgingInputs(problem.id, manager);
+    const hashes = await this.fileService.getContentHashes(
+      files.map(file => file.uuid),
+      manager
+    );
     const testData: ProblemDataVersionFile[] = files
       .map(({ filename, uuid }) => (hashes[uuid] ? { filename, uuid, sha256: hashes[uuid] } : { filename, uuid }))
       .sort((a, b) => (a.filename < b.filename ? -1 : a.filename > b.filename ? 1 : 0));
-    const runSamples = !!(judgeInfo as { runSamples?: boolean })?.runSamples;
-    const samples = runSamples
-      ? ((await this.problemService.getProblemSamples(problem)) || []).slice(
-          0,
-          this.configService.config.resourceLimit.problemSamplesToRun
-        )
-      : null;
-    return { problemType: problem.type, judgeInfo, testData, samples };
+    return {
+      problemType,
+      judgeInfo,
+      testData,
+      samples: samples?.slice(0, this.configService.config.resourceLimit.problemSamplesToRun) ?? null
+    };
   }
 
-  /** The version with the problem's current content, created if the content is new. */
-  async current(problem: ProblemEntity): Promise<ProblemDataVersionEntity> {
-    const content = await this.currentContent(problem);
+  /** When a submission is being queued its new version, pin, submission and queue job all use its transaction. */
+  async current(problem: ProblemEntity, manager?: EntityManager): Promise<ProblemDataVersionEntity> {
+    if (!manager)
+      return await this.problemDataVersionRepository.manager.transaction("READ COMMITTED", tx =>
+        this.current(problem, tx)
+      );
+    const content = await this.currentContent(problem, manager);
     const digest = dataVersionDigest(content);
+    const repository = manager.getRepository(ProblemDataVersionEntity);
     for (let attempt = 1; ; attempt++) {
       // eslint-disable-next-line no-await-in-loop -- Retried after a concurrent insert.
-      const existing = await this.problemDataVersionRepository.findOneBy({ problemId: problem.id, digest });
+      const existing = await repository.findOneBy({ problemId: problem.id, digest });
       if (existing) return existing;
       // eslint-disable-next-line no-await-in-loop -- Retried after a concurrent insert.
-      const latest: { version: string } = await this.problemDataVersionRepository
+      const latest: { version: string } = await repository
         .createQueryBuilder()
         .select("MAX(version)", "version")
         .where({ problemId: problem.id })
         .getRawOne();
-      const version = this.problemDataVersionRepository.create({
+      const version = repository.create({
         problemId: problem.id,
         version: Number(latest?.version || 0) + 1,
         digest,
@@ -95,13 +88,10 @@ export class ProblemDataVersionService {
         createdAt: new Date()
       });
       try {
-        // eslint-disable-next-line no-await-in-loop -- Retried after a concurrent insert.
-        await this.problemDataVersionRepository.manager.transaction("READ COMMITTED", manager =>
-          manager.insert(ProblemDataVersionEntity, version)
-        );
+        // eslint-disable-next-line no-await-in-loop -- A concurrent submitter may insert the same digest/number.
+        await repository.insert(version);
         return version;
       } catch (e) {
-        // Another submission created a version at the same time
         if (attempt >= 5 || !isDuplicateEntry(e)) throw e;
       }
     }
@@ -126,7 +116,14 @@ export class ProblemDataVersionService {
   }
 
   /** Whether the version still has the problem's current content (also after edits nobody submitted since). */
-  async isCurrent(problem: ProblemEntity, version: ProblemDataVersionEntity): Promise<boolean> {
-    return dataVersionDigest(await this.currentContent(problem)) === version.digest;
+  async isCurrent(
+    problem: ProblemEntity,
+    version: ProblemDataVersionEntity,
+    manager?: EntityManager
+  ): Promise<boolean> {
+    if (manager) return dataVersionDigest(await this.currentContent(problem, manager)) === version.digest;
+    return await this.problemDataVersionRepository.manager.transaction("READ COMMITTED", tx =>
+      this.isCurrent(problem, version, tx)
+    );
   }
 }

@@ -60,7 +60,7 @@ const { JudgeGateway, aiExecutionLimit } = load("judge.gateway.ts", {
   "socket.io-msgpack-parser": {},
   "proxy-addr": () => "127.0.0.1",
   "@libreoj/judge-protocol": protocol,
-  "./judge-queue.service": { LEASE_RENEW_INTERVAL: 30000, JudgeTaskPriorityType: { LiveContest: 0 } },
+  "./judge-queue.service": { isFinalProgress: progress => progress?.finished === true || progress?.progressType === "Finished", LEASE_RENEW_INTERVAL: 30000, JudgeTaskPriorityType: { LiveContest: 0 } },
   "../settings/judge-policy.service": { JudgePolicyService: class JudgePolicyService {} },
   "./judge-client.service": { REDIS_CHANNEL_JUDGE_CLIENT_CHANGED: "judge-client-changed" },
   "../redis/lock-lease": require("../redis/lock-lease.ts"),
@@ -670,6 +670,62 @@ test("while a contest runs, judge machines keep the policy's task threads for it
   assert.deepEqual(claimOptions, [options(false), options(false), options(false), options(false)]);
 });
 
+async function consumeThreeThreads({ gateway, queue }, { client, emitted }, nextArrival) {
+  const leases = [];
+  const gate = Promise.withResolvers();
+  gateway.judgeQueueService.claim = async (_owner, types, { liveContestOnly }) => {
+    await gate.promise;
+    const index = queue.findIndex(task => types.includes(task.type) && (!liveContestOnly || task.priorityType === 0));
+    if (index < 0) return null;
+    const [task] = queue.splice(index, 1);
+    leases.push(task.taskId);
+    return { task, fence: 1 };
+  };
+  // A reserved thread with no eligible job can finish when new work arrives.
+  let arrivals = 0;
+  gateway.judgeQueueService.waitForJobs = async () => {
+    assert.ok(++arrivals <= 3, "eligible work should wake each waiting thread");
+    queue.push(nextArrival(arrivals));
+  };
+  const consumers = [0, 1, 2].map(thread => gateway.onConsumeTask(client, thread));
+  // Release the first lease on the next turn, after all three consume requests have started.
+  await new Promise(setImmediate);
+  gate.resolve();
+  await Promise.all(consumers);
+  const sent = emitted.filter(([event]) => event === "task").map(([, , task]) => task.taskId);
+  const assigned = gateway.mapSessionIdToJudgeClient.get(client.id).assignedTasks;
+  assert.deepEqual(sent.sort(), leases.toSorted());
+  assert.deepEqual([...assigned.keys()].sort(), leases.toSorted());
+  return leases.toSorted();
+}
+
+test("concurrent consumers leave one thread for a live contest and can take its next arrival", async () => {
+  const f = fixture();
+  const judge = await f.connect(1);
+  await f.gateway.onCapabilities(judge.client, capabilities({ consumerThreads: 3 }));
+  f.gateway.judgePolicyService = { current: async () => ({ contestReservedThreads: 1, agingMinutes: 30 }) };
+  f.contest.running = true;
+  f.queue.push(...[1, 2, 3].map(i => submissionTask(`practice-${i}`, [])));
+  const leases = await consumeThreeThreads(f, judge, i => ({
+    ...submissionTask(`contest-${i}`, []), priorityType: 0, priority: -1e-7
+  }));
+  assert.deepEqual(leases, ["contest-1", "practice-1", "practice-2"]);
+});
+
+test("three concurrent consumers admit one AI lease and two ordinary leases", async () => {
+  const f = fixture();
+  const judge = await f.connect(1);
+  await f.gateway.onCapabilities(judge.client, capabilities({
+    protocolVersion: protocol.AI_EXECUTION_PROTOCOL_VERSION,
+    aiCapabilities: protocol.AI_RUNNER_CAPABILITIES,
+    taskTypes: ["Submission", "AiExecution"],
+    consumerThreads: 3, aiExecutionSlots: 1
+  }));
+  f.queue.push(...[1, 2, 3].map(i => aiTask(`ai-${i}`)));
+  const leases = await consumeThreeThreads(f, judge, i => submissionTask(`practice-${i}`, []));
+  assert.deepEqual(leases, ["ai-1", "practice-1", "practice-2"]);
+});
+
 test("judge clients that build no 32-bit programs leave those tasks to ones that do, while the site has any", async () => {
   const { gateway, queue, claimOptions, stored, connect } = fixture();
   let fleet = ["64", "32"];
@@ -715,4 +771,106 @@ test("judge clients that build no 32-bit programs leave those tasks to ones that
   gateway.judgePolicyService = { current: async () => ({ contestReservedThreads: 0, agingMinutes: 30 }) };
   assert.deepEqual(await consume(arm, "task-6"), { skipArchitectures: ["32"], liveContestOnly: false, agingSeconds: 1800 });
   assert.deepEqual(await consume(x86, "task-7"), { liveContestOnly: false, agingSeconds: 1800 });
+});
+
+test("admission caps a fourth simultaneous request and releases capacity after confirmed final progress", async () => {
+  const f = fixture(), judge = await f.connect(1);
+  await f.gateway.onCapabilities(judge.client, capabilities({ consumerThreads: 3 }));
+  f.queue.push(...[1, 2, 3, 4].map(n => submissionTask("p" + n, [])));
+  const waiting = Promise.withResolvers(), wake = Promise.withResolvers();
+  f.gateway.judgeQueueService.waitForJobs = () => { waiting.resolve(); return wake.promise; };
+  const requests = [0, 1, 2, 3].map(thread => f.gateway.onConsumeTask(judge.client, thread));
+  await waiting.promise;
+  assert.equal(f.claims.length, 3);
+  const first = judge.emitted.find(([event]) => event === "task");
+  const meta = { taskId: first[2].taskId, type: "Submission" };
+  await f.gateway.onProgress(judge.client, { taskMeta: meta, progress: { progressType: "Finished" } });
+  wake.resolve();
+  await Promise.all(requests);
+  const assigned = f.gateway.mapSessionIdToJudgeClient.get(judge.client.id).assignedTasks;
+  assert.equal([...assigned.values()].filter(value => !value.finished).length, 3);
+  assert.deepEqual(judge.emitted.filter(([event]) => event === "task").map(([, , task]) => task.taskId), ["p1","p2","p3","p4"]);
+});
+
+test("a stale acknowledgement cannot release or unroute a re-leased assignment on the same socket", async () => {
+  const f = fixture(), judge = await f.connect(1);
+  const task = submissionTask("repeat", []);
+  f.queue.push(task);
+  await f.gateway.onConsumeTask(judge.client, 0);
+  const oldAck = judge.emitted.find(([event]) => event === "task")[3];
+  f.queue.push(task);
+  await f.gateway.onConsumeTask(judge.client, 1);
+  oldAck();
+  const active = f.gateway.mapSessionIdToJudgeClient.get(judge.client.id).assignedTasks.get("repeat");
+  assert.equal(active.fence, 2);
+  assert.equal(f.gateway.mapTaskIdToSocket.get("repeat"), judge.client);
+  assert.deepEqual(f.released, []);
+});
+
+for (const failure of ["connection recheck", "socket emit"]) {
+  test(`a post-claim ${failure} failure keeps its SQL slot until the fenced release succeeds`, { timeout: 5000 }, async () => {
+    const f = fixture(), judge = await f.connect(1);
+    await f.gateway.onCapabilities(judge.client, capabilities({ consumerThreads: 1 }));
+    const live = new Set(), claimed = [];
+    const retryRelease = Promise.withResolvers(), allowRelease = Promise.withResolvers(), delivered = Promise.withResolvers();
+    let peak = 0, inject = true, releaseAttempts = 0;
+    f.gateway.judgeQueueService.claim = async () => {
+      const task = submissionTask("lease-" + (claimed.length + 1), []);
+      claimed.push(task.taskId);
+      live.add(task.taskId);
+      peak = Math.max(peak, live.size);
+      return { task, fence: claimed.length };
+    };
+    f.gateway.judgeClientService.checkJudgeClientSession = async () => {
+      if (failure === "connection recheck" && live.has("lease-1") && inject) {
+        inject = false;
+        throw new Error("Redis GET unavailable after claim");
+      }
+      return true;
+    };
+    const emit = judge.client.emit;
+    judge.client.emit = (event, ...args) => {
+      if (event === "task" && failure === "socket emit" && inject) {
+        inject = false;
+        throw new Error("socket transport unavailable after claim");
+      }
+      if (event === "task") delivered.resolve();
+      return emit(event, ...args);
+    };
+    f.gateway.judgeQueueService.release = async (taskId, fence, connectionId) => {
+      assert.deepEqual([taskId, fence, connectionId], ["lease-1", 1, judge.client.id]);
+      if (++releaseAttempts === 1) throw new Error("uncertain SQL release acknowledgement");
+      retryRelease.resolve();
+      await allowRelease.promise;
+      live.delete(taskId);
+    };
+    const requests = [0, 1].map(thread => f.gateway.onConsumeTask(judge.client, thread));
+    await retryRelease.promise;
+    assert.deepEqual([...live], ["lease-1"]);
+    assert.deepEqual(claimed, ["lease-1"]);
+    assert.equal(f.gateway.mapTaskIdToSocket.size, 0);
+    assert.equal(f.gateway.mapSessionIdToJudgeClient.get(judge.client.id).assignedTasks.size, 0);
+    allowRelease.resolve();
+    await delivered.promise;
+    judge.client.connected = false;
+    await Promise.all(requests);
+    assert.deepEqual(claimed, ["lease-1", "lease-2"]);
+    assert.deepEqual([...live], ["lease-2"]);
+    assert.equal(peak, 1);
+  });
+}
+
+test("reconnection cannot open new capacity while a previous connection's durable leases cannot be released", async () => {
+  const f = fixture();
+  const original = f.gateway.judgeQueueService.releaseEarlierLeases;
+  f.gateway.judgeQueueService.releaseEarlierLeases = async () => { throw new Error("database temporarily unavailable"); };
+  f.gateway.judgeClientService.forgetDisconnectedSession = async () => {};
+  const refused = await f.connect(1);
+  assert.equal(refused.client.connected, false);
+  assert.equal(refused.emitted.some(([event]) => event === "ready"), false);
+  assert.equal(f.gateway.mapSessionIdToJudgeClient.size, 0);
+  f.gateway.judgeQueueService.releaseEarlierLeases = original;
+  const ready = await f.connect(1);
+  assert.equal(ready.emitted.some(([event]) => event === "ready"), true);
+  assert.deepEqual(f.releasedEarlier, [[1, ready.client.id]]);
 });

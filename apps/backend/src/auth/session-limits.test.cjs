@@ -23,7 +23,8 @@ function service({ security = {}, users = {}, access = 1, reviews = approved } =
     { config: { security: { sessionSecret: secret, ...security } } },
     { findUserById: async id => users[id] ?? null },
     { getClient: () => redis },
-    reviews
+    reviews,
+    { existsBy: async () => false }
   );
   return { sessions, calls };
 }
@@ -78,12 +79,13 @@ test("a session that can never be used again is reported as ended; a storage fai
   assert.deepEqual(await service({ users: { 2: member }, reviews: pending }).sessions.resolveSession(token), {
     ended: true
   });
-  // A database or Redis failure leaves the request a visitor's without ending the session.
+  // The caller can retry the same credential after a database or Redis outage.
+  const unavailable = error => error.getStatus() === 503 && error.getResponse().error === "SESSION_STORE_UNAVAILABLE";
   const failing = service({ users: { 2: member } });
   failing.sessions.redis.callSessionManager = async () => {
     throw new Error("connection lost");
   };
-  assert.deepEqual(await failing.sessions.resolveSession(token), {});
+  await assert.rejects(failing.sessions.resolveSession(token), unavailable);
   const unreadable = new RegistrationReviewService({
     manager: {
       findOneBy: async () => {
@@ -91,7 +93,7 @@ test("a session that can never be used again is reported as ended; a storage fai
       }
     }
   });
-  assert.deepEqual(await service({ users: { 2: member }, reviews: unreadable }).sessions.resolveSession(token), {});
+  await assert.rejects(service({ users: { 2: member }, reviews: unreadable }).sessions.resolveSession(token), unavailable);
 });
 
 test("the middleware tells the client when its session ended, and continues as a visitor", async () => {
@@ -129,4 +131,60 @@ test("page loads read the session from the Authorization header; JSONP still pas
   assert.equal((await auth.getSessionInfo({}, {}, undefined)).userMeta, undefined);
   assert.deepEqual((await auth.getSessionInfo({ token: "jsonp-key" }, {}, undefined)).userMeta, { id: 2 });
   assert.deepEqual(looked, ["jsonp-key"]);
+});
+
+test("logout retries only this device after a store failure; restarts and expired credentials keep their meaning", async () => {
+  const token = jwt.sign("2 9", secret);
+  const sibling = jwt.sign("2 10", secret);
+  const rows = new Map(), devices = new Set([9, 10]);
+  const key = ({ userId, sessionId }) => userId + "-" + sessionId;
+  const pending = {
+    existsBy: async row => rows.has(key(row)),
+    upsert: async row => rows.set(key(row), row),
+    find: async () => [...rows.values()],
+    delete: async row => rows.delete(key(row))
+  };
+  let offline = true;
+  function restart() {
+    const { sessions } = service({ users: { 2: member } });
+    sessions.pending = pending;
+    sessions.redis.callSessionManager = async (op, ...args) => {
+      if (offline) throw Error("temporary store outage");
+      if (op === "access") return devices.has(args[2]) ? 1 : null;
+      if (op === "end") return devices.delete(args[2]) ? 1 : null;
+      assert.equal(op, "revoke");
+      return devices.delete(args[1]) ? 1 : null;
+    };
+    return sessions;
+  }
+  const first = restart(), audits = [], cookies = [];
+  const auth = controller({ authSessionService: first, auditService: { log: async (...row) => audits.push(row) } });
+  const req = { method: "POST", headers: { cookie: "llmoj_session=" + token, "x-session-mode": "cookie" },
+    res: { append: (_key, value) => cookies.push(value) } };
+  assert.deepEqual(await auth.logout(req), { error: "SESSION_REVOCATION_PENDING", outcome: "pending" });
+  assert.match(cookies[0], /Max-Age=0/);
+  assert.deepEqual(audits, [[2, "auth.logout.pending"]]);
+  assert.equal(rows.size, 1);
+  const second = restart();
+  assert.deepEqual(await second.resolveSession(token), { ended: true });
+  const middleware = new AuthMiddleware(second, {});
+  await assert.rejects(middleware.use({ method: "GET", headers: { authorization: "Bearer " + sibling } }, {},
+    () => assert.fail("continued through an outage")), e => e.getStatus() === 503);
+  await assert.rejects(second.retryPending(), /outage/);
+  assert.equal(rows.size, 1);
+  offline = false;
+  assert.equal((await second.resolveSession(sibling)).user, member);
+  await second.retryPending();
+  assert.deepEqual([...devices], [10]);
+  assert.equal(rows.size, 0);
+  assert.deepEqual(await second.endSession(token), { outcome: "not_signed_in", userId: 2 });
+  assert.deepEqual(await second.endSession("invalid"), { outcome: "not_signed_in" });
+  const bearer = { headers: { authorization: "Bearer " + sibling }, method: "POST" };
+  assert.deepEqual(await auth.logout(bearer), { outcome: "revoked" });
+  assert.deepEqual(audits.at(-1), [2, "auth.logout"]);
+  offline = true;
+  await second.endSession(token);
+  offline = false;
+  await second.retryPending();
+  assert.equal(rows.size, 0, "a credential that expired before retry drops out");
 });

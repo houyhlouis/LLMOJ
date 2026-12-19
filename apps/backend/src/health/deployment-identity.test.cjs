@@ -71,3 +71,55 @@ test("the process verifies its loaded bytes once; only the matching judge and fr
     assert.ok(!JSON.stringify(capture().backend).includes(root));
   }
 });
+
+test("a judge-only release cannot borrow an older running backend's identical web artifact hashes", async t => {
+  const { createHash } = require("node:crypto");
+  const { treeDigest } = require("../../../../deploy/release-manifest.mjs");
+  const { activeRevision } = await import("../../../../deploy/active-revision.mjs");
+  const identity = require("./deployment-identity.ts");
+  const { HealthService } = require("./health.service.ts");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llmoj-running-release-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const backend = path.join(root, "apps/backend/dist");
+  const frontend = path.join(root, "public");
+  for (const dir of [backend, frontend, path.join(root, "deploy"), path.join(root, "apps/judge/src")])
+    fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(backend, "main.js"), "same backend");
+  const page = "same frontend";
+  const sha256 = createHash("sha256").update(page).digest("hex");
+  fs.writeFileSync(path.join(frontend, "index.html"), page);
+  fs.writeFileSync(path.join(frontend, "offline-manifest.json"),
+    JSON.stringify({ files: [{ path: "index.html", size: page.length, sha256 }] }));
+  const original = identity.deploymentBuildIdentity;
+  t.after(() => { identity.deploymentBuildIdentity = original; });
+  function install(commit) {
+    fs.writeFileSync(path.join(root, "apps/judge/src/main.ts"), "judge " + commit);
+    return writeManifest(root, "all", { kind: "checkout", commit, treeSha256: treeDigest(root) });
+  }
+  function restart() {
+    const loaded = captureDeployment(root, backend);
+    identity.deploymentBuildIdentity = { ...original, ...loaded, frontend: loaded.frontend(frontend) };
+  }
+  const health = new HealthService({ getRepository: () => ({ findOneBy: async () => null, find: async () => [] }) });
+  const live = () => health.identity();
+  restart();
+  assert.equal((await live()).backend.releaseBindingSha256, null);
+  const a = install("a".repeat(40));
+  restart();
+  const oldHealth = await live();
+  assert.match(oldHealth.backend.releaseBindingSha256, /^[0-9a-f]{64}$/);
+  assert.ok(!JSON.stringify(oldHealth).includes(a.source.commit));
+  assert.ok(!JSON.stringify(oldHealth).includes(a.source.treeSha256));
+  assert.equal((await activeRevision(root, live)).commit, a.source.commit);
+  const b = install("b".repeat(40));
+  assert.deepEqual([a.artifacts.backend, a.artifacts.frontend], [b.artifacts.backend, b.artifacts.frontend]);
+  assert.notEqual(a.artifacts.judgeProgram, b.artifacts.judgeProgram);
+  assert.deepEqual(await live(), oldHealth);
+  const stale = await activeRevision(root, live);
+  assert.equal(stale.status, "unknown");
+  assert.equal(stale.reason, "running_release_mismatch");
+  assert.equal(stale.commit, null);
+  restart();
+  assert.notEqual((await live()).backend.releaseBindingSha256, oldHealth.backend.releaseBindingSha256);
+  assert.equal((await activeRevision(root, live)).commit, b.source.commit);
+});

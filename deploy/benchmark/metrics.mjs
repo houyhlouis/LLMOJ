@@ -24,6 +24,25 @@ function samples(text) {
 const gauge = (sample, name) => sample.get(name)?.value ?? null;
 const average = (sum, count) => (count ? sum / count : null);
 
+// Percentiles must come from the combined bucket counts, not the mean of
+// worker percentiles. Each worker sees the same database-wide oldest age.
+export function summarizeEndpoints(before, after, routes) {
+  if (!before.length || before.length !== after.length) throw new Error("Missing worker metrics");
+  const workers = before.map((text, index) => summarizeMetrics(text, after[index], routes));
+  if (workers.length === 1) return workers[0];
+  const combine = texts => {
+    const metrics = new Map();
+    for (const text of texts) {
+      for (const [key, { name, value }] of samples(text)) {
+        if (name === startTime) continue;
+        metrics.set(key, name === oldest ? Math.max(value, metrics.get(key) ?? 0) : value + (metrics.get(key) ?? 0));
+      }
+    }
+    return [...metrics].map(([key, value]) => key + " " + value).join("\n");
+  };
+  return { ...summarizeMetrics(combine(before), combine(after), routes), workers: workers.length };
+}
+
 export function summarizeMetrics(beforeText, afterText, routes) {
   const before = samples(beforeText);
   const after = samples(afterText);
@@ -32,6 +51,7 @@ export function summarizeMetrics(beforeText, afterText, routes) {
 
   const byRoute = new Map(routes.map(route => [route, { queries: 0, requests: 0 }]));
   const buckets = new Map();
+  const classes = new Map();
   let queries = 0,
     requests = 0,
     waits = 0,
@@ -54,19 +74,41 @@ export function summarizeMetrics(beforeText, afterText, routes) {
         row.requests += delta;
         requests += delta;
       }
-    } else if (name === queue + "_count") {
+      continue;
+    }
+    const priority = /[,{]priority_type="([^"\\]+)"/.exec(labels)?.[1] ?? "unknown";
+    const row = classes.get(priority) ?? { waits: 0, buckets: new Map() };
+    classes.set(priority, row);
+    if (name === queue + "_count") {
       waits += delta;
+      row.waits += delta;
     } else if (name === queue + "_sum") {
       waitSeconds += delta;
     } else if (name === queue + "_bucket") {
       const le = /[,{]le="([^"]+)"/.exec(labels)?.[1];
       const bound = le === "+Inf" ? Infinity : Number(le);
-      if (!Number.isNaN(bound)) buckets.set(bound, (buckets.get(bound) ?? 0) + delta);
+      if (!Number.isNaN(bound)) {
+        buckets.set(bound, (buckets.get(bound) ?? 0) + delta);
+        row.buckets.set(bound, (row.buckets.get(bound) ?? 0) + delta);
+      }
     }
   }
 
   const p95 = waits && [...buckets].sort(([a], [b]) => a - b).find(([, count]) => count >= waits * 0.95);
+  const queueWaitByClass = Object.fromEntries([...classes].map(([priority, row]) => {
+    const ordered = [...row.buckets].sort(([a], [b]) => a - b);
+    if (ordered.some(([, count], i) => count > row.waits || (i && count < ordered[i-1][1])) ||
+      (row.buckets.has(Infinity) && row.buckets.get(Infinity) !== row.waits))
+      throw new Error("Inconsistent judge queue histogram");
+    const bound = fraction => {
+      if (!row.waits) return null;
+      const value = ordered.find(([, count]) => count >= row.waits * fraction)?.[0];
+      return value === Infinity ? "+Inf" : value ?? null;
+    };
+    return [priority, { waits: row.waits, p50BucketUpperSeconds: bound(0.5), p95BucketUpperSeconds: bound(0.95) }];
+  }));
   return {
+    queueWaitByClass,
     processRssBytes: { before: gauge(before, rss), after: gauge(after, rss) },
     sql: {
       requests,

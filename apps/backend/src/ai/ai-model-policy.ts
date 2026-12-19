@@ -1,18 +1,22 @@
 import { AsyncLocalStorage } from "async_hooks";
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
 
 import { generateText as providerText } from "./ai-provider";
-import { withAiPurpose } from "./ai-runtime";
+import { currentAiRuntime, withAiPurpose } from "./ai-runtime";
 import { purposeOfStep } from "./ai-session";
-import { startJobStage, workflowState, type AiStageAttempt } from "./ai-workflow-state";
+import { mergeStageUsage, startJobStage, workflowState, type AiStageAttempt } from "./ai-workflow-state";
 import type { AiJobEntity } from "./ai.entity";
-import type { AiConfiguration, LlmConfiguration } from "./ai.types";
+import { AiError, type AiConfiguration, type LlmConfiguration } from "./ai.types";
 import { dispatch, type AiModelOutput } from "./ai-model-dispatch";
 
 export type AiModelPurpose = "reasoning" | "schema_repair" | "metadata" | "compiler_fix";
 export type AiModelPolicies = Partial<
   Record<AiModelPurpose, { model: string; reasoning?: string; maxTokens?: number }>
 >;
+// Legacy workflows still use their checkpoint label, including the two explicitly parallel program stages.
+const roles = new AsyncLocalStorage<string>();
+export const withDispatchRole = <T>(role: string, work: () => Promise<T>) => roles.run(role, work);
+const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const modelStages = new AsyncLocalStorage<string>();
 export const withModelStage = <T>(stage: string, work: () => Promise<T>) => modelStages.run(stage, work);
 const jobs = new AsyncLocalStorage<{
@@ -45,10 +49,41 @@ export async function workflowText(
   const context = jobs.getStore();
   if (!context) return await providerText(config, system, prompt, image);
   const { job } = context;
-  const dispatchedStage = modelStages.getStore() || job.step;
+  const versioned = job.input?.features?.dispatch === 1;
+  const dispatchedStage = versioned ? roles.getStore() : modelStages.getStore() || job.step;
+  if (!dispatchedStage) throw new AiError("AI_DISPATCH_IDENTITY_REQUIRED");
+  const usagePurpose =
+    versioned && dispatchedStage === "testdata.contract"
+      ? "plan"
+      : versioned && /field-repair|compiler-fix/.test(dispatchedStage)
+        ? "repairs"
+        : purposeOfStep(dispatchedStage);
+  const promptVersion = job.input?.features?.prompts === 1 ? 1 : 0;
+  const renderedDigest = versioned
+    ? digest([promptVersion, system, prompt, image ? digest(image) : null, output || null])
+    : undefined;
+  const operationKey = versioned ? digest(["llmoj-dispatch-v1", dispatchedStage, renderedDigest]) : undefined;
   const purpose = modelPurpose(dispatchedStage);
   const selected = { ...config, ...context.config.modelPolicies?.[purpose] };
   const state = workflowState(job.state, job.input?.workflow);
+  // A role whose inputs changed cannot silently replace unresolved paid work (including a lost POST acknowledgement).
+  // For unchanged inputs the journal below owns claiming and recovery. Terminal, deliberately rotated rows are gone.
+  const previous =
+    versioned &&
+    state.stages
+      .slice()
+      .reverse()
+      .find(item => item.stage === dispatchedStage && item.operationKey);
+  if (previous && (previous.operationKey === operationKey || previous.status !== "completed")) {
+    const checkpoint = await currentAiRuntime()?.loadResponse?.(previous.operationKey);
+    if (checkpoint?.stageId === previous.id && previous.operationKey === operationKey) selected.model = previous.model;
+    if (
+      previous.operationKey !== operationKey &&
+      checkpoint &&
+      ["dispatching", "pending"].includes(checkpoint.lifecycle)
+    )
+      throw new AiError("PROVIDER_ACKNOWLEDGEMENT_UNKNOWN");
+  }
   let stage: AiStageAttempt;
   let resumption: NonNullable<AiStageAttempt["resumptions"]>[number];
   const write = () => {
@@ -56,6 +91,8 @@ export async function workflowText(
     return context.writes;
   };
   const identity = {
+    operationKey,
+    model: selected.model,
     stageId: randomUUID(),
     generationId: randomUUID(),
     requiredGenerationId: dispatchedStage.includes("field-repair")
@@ -69,10 +106,22 @@ export async function workflowText(
         stage = startJobStage(job, dispatchedStage, ["accepted-plan", "unaffected-artifacts"], []);
         stage.id = saved.stageId;
         stage.generationId = saved.generationId;
+        if (versioned)
+          Object.assign(stage, {
+            requestedModel: config.model,
+            action: dispatchedStage.split(".")[0],
+            purpose: saved.purpose ?? usagePurpose,
+            operationKey,
+            renderedDigest,
+            promptVersion,
+            retried: !!previous && (previous.status !== "completed" || previous.jobAttempt < job.attempt)
+          });
         stage.policy = purpose;
         stage.model = selected.model;
         stage.promptBytes = Buffer.byteLength(system) + Buffer.byteLength(prompt);
       } else {
+        identity.model = stage.model || selected.model;
+        if (versioned) mergeStageUsage(stage, await currentAiRuntime()?.recoverStageUsage?.(stage.id));
         resumption = { attempt: job.attempt || 0, startedAt: new Date().toISOString() };
         (stage.resumptions ||= []).push(resumption);
         stage.status = "running";
@@ -88,7 +137,7 @@ export async function workflowText(
   const started = Date.now();
   try {
     const result = await dispatch.run(identity, () =>
-      withAiPurpose(purposeOfStep(dispatchedStage), () => providerText(selected, system, prompt, image))
+      withAiPurpose(usagePurpose, () => providerText(selected, system, prompt, image))
     );
     if (stage) {
       stage.status = "completed";
@@ -116,16 +165,32 @@ export async function coordinateModelResult<T>(work: () => Promise<T>): Promise<
   return await result;
 }
 
-export async function workflowSearch<T>(query: string, work: () => Promise<T>): Promise<T> {
+export async function workflowSearch<T>(query: string, work: () => Promise<T>, role = "source.search"): Promise<T> {
   const context = jobs.getStore();
   if (!context) return await work();
-  const stage = startJobStage(context.job, context.job.step, ["verified-search-documents"], []);
+  const versioned = context.job.input?.features?.dispatch === 1;
+  const renderedDigest = versioned ? digest(query) : undefined;
+  const purpose = versioned ? purposeOfStep(role) : "source";
+  const previous =
+    versioned &&
+    workflowState(context.job.state).stages.find(
+      s => s.stage === role && s.renderedDigest === renderedDigest && s.status === "failed"
+    );
+  const stage = startJobStage(context.job, versioned ? role : context.job.step, ["verified-search-documents"], []);
+  if (versioned)
+    Object.assign(stage, {
+      action: role.split(".")[0],
+      purpose,
+      renderedDigest,
+      operationKey: digest([role, renderedDigest]),
+      retried: !!previous
+    });
   stage.policy = "search";
   stage.promptBytes = Buffer.byteLength(query);
   await coordinateModelResult(context.persist);
   try {
     const result = await dispatch.run({ stageId: stage.id, generationId: stage.id }, () =>
-      withAiPurpose("source", work)
+      withAiPurpose(purpose, work)
     );
     stage.status = "completed";
     return result;

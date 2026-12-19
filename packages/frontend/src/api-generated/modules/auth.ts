@@ -11,7 +11,7 @@ export const login = createPostApi<ApiTypes.LoginRequestDto, ApiTypes.LoginRespo
   "auth/login",
   { proofOfWorkAction: "login" }
 );
-export const logout = createPostApi<void, void>("auth/logout", {});
+export const logout = createPostApi<void, ApiTypes.LogoutResponseDto>("auth/logout", {});
 export const moveSessionToCookie = createPostApi<void, ApiTypes.MoveSessionToCookieResponseDto>(
   "auth/moveSessionToCookie",
   {}

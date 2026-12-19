@@ -8,7 +8,10 @@ return {
     status: "Status",
     status_all: "All",
     filter: "Filter",
-    my_submissions: "My submissions"
+    my_submissions: "My submissions",
+    active: "Active filters",
+    remove: "Remove filter",
+    clear: "Clear all"
   },
   query_error: {
     INVALID_PROBLEM_ID: "Invalid problem ID.",

@@ -1,4 +1,4 @@
-import { SandboxStatus } from "simple-sandbox";
+import { checkerExit } from "./process-exit";
 
 import { safelyJoinPath } from "../../utils";
 import { prependOmittableString, readFileOmitted } from "../../omittableString";
@@ -20,15 +20,15 @@ export const checker: CustomChecker = {
     workingDirectory,
     runSandboxForCustomChecker
   ) {
-    const sandboxResult = await runSandboxForCustomChecker(outputFile.inside, null, null, [
-      inputFile.inside,
-      answerFile.inside,
-      workingDirectory.inside
-    ]);
+    const exit = await checkerExit(
+      runSandboxForCustomChecker(outputFile.inside, null, null, [
+        inputFile.inside,
+        answerFile.inside,
+        workingDirectory.inside
+      ])
+    );
 
-    if (sandboxResult.status !== SandboxStatus.OK) {
-      return `Custom checker encountered a ${SandboxStatus[sandboxResult.status]}`;
-    }
+    if (typeof exit === "string") return exit;
 
     const MESSAGE_LENGTH_LIMIT = 256;
     const message = await readFileOmitted(
@@ -36,16 +36,12 @@ export const checker: CustomChecker = {
       MESSAGE_LENGTH_LIMIT
     );
 
-    if (!(sandboxResult.code in DomjudgeCheckerReturnCode)) {
-      return prependOmittableString(
-        `DOMjudge checker exited with an error return code: ${sandboxResult.code}.\n`,
-        message,
-        true
-      );
+    if (!(exit in DomjudgeCheckerReturnCode)) {
+      return prependOmittableString(`DOMjudge checker exited with an error return code: ${exit}.\n`, message, true);
     }
 
     return {
-      score: sandboxResult.code === DomjudgeCheckerReturnCode.AC ? 100 : 0,
+      score: exit === DomjudgeCheckerReturnCode.AC ? 100 : 0,
       checkerMessage: message
     };
   }

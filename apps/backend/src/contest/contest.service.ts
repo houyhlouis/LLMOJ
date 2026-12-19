@@ -8,6 +8,7 @@ import { ContestProblemEntity } from "./contest-problem.entity";
 import { ContestSummaryEntity } from "./contest-summary.entity";
 import { ContestVirtualParticipationEntity } from "./contest-virtual-participation.entity";
 import { runTimes } from "./contest-virtual";
+import { ContestClarificationService, clarificationsEnabled } from "./contest-clarification.service";
 import { ContestAccessService } from "./contest-access.service";
 import { ContestScoreService } from "./contest-score.service";
 import { ContestProblemService } from "./contest-problem.service";
@@ -44,7 +45,8 @@ export class ContestService {
     private readonly scores: ContestScoreService,
     private readonly contestProblems: ContestProblemService,
     private readonly submissions: SubmissionService,
-    private readonly files: FileService
+    private readonly files: FileService,
+    private readonly clarificationService: ContestClarificationService
   ) {}
 
   async list(user: UserEntity, page = 1) {
@@ -62,36 +64,43 @@ export class ContestService {
   }
 
   async detail(user: UserEntity, id: number) {
-    const { contest, manager, now, virtualRun, participation } = await this.access.get(user, id);
+    const access = await this.access.get(user, id);
+    const { contest, manager, now, virtualRun, participation } = access;
     const started = contestStarted(contest, now);
     const ended = contestEnded(contest, now);
     const problems = started || manager ? await this.contestProblems.problemList(contest.id) : [];
-    // Running NOI contests conceal verdicts even when aggregate statistics are enabled.
-    const showStatistics = problems.length && contestStatisticsVisible(contest, manager, now);
-    const scores = !problems.length
+    const showStatistics = problems.length > 0 && contestStatisticsVisible(contest, manager, now);
+    const showOwn = problems.length > 0 && user && (await this.access.canSeeOwnResults(user));
+    const elapsed = virtualRun ? now - +contest.startTime : undefined;
+    const scores = !showStatistics
       ? []
       : virtualRun
-        ? await this.scores.virtualScores(contest, problems, now - +contest.startTime)
+        ? await this.scores.virtualScores(contest, problems, elapsed)
         : await this.scores.contestScores(contest, problems);
     let own: (typeof scores)[number];
-    if (user && (await this.access.canSeeOwnResults(user))) {
-      // A finished virtual participant sees their own result; the ended contest's aggregate stays official.
-      const ownScores =
-        participation && !virtualRun && problems.length ? await this.scores.virtualScores(contest, problems) : scores;
-      own = ownScores.find(row => row.userId === user.id);
+    if (showOwn) {
+      if (showStatistics && (!participation || virtualRun)) {
+        own = scores.find(row => row.userId === user.id);
+      } else {
+        // A finished virtual participant's result uses their run, even when the aggregate is official.
+        const personal =
+          participation || virtualRun
+            ? await this.scores.virtualScores(contest, problems, elapsed, true, user.id)
+            : await this.scores.contestScores(contest, problems, user.id);
+        [own] = personal;
+      }
     }
     const problemStats = Object.fromEntries(
       problems.map(problem => {
+        if (!showStatistics) return [problem.id, null];
         const entries = scores.map(row => row.problems[problem.id]).filter(Boolean);
         return [
           problem.id,
-          showStatistics
-            ? {
-                attempted: entries.length,
-                accepted: entries.filter(x => x.accepted || x.status === "Accepted").length,
-                partially: entries.filter(x => x.score > 0).length
-              }
-            : null
+          {
+            attempted: entries.length,
+            accepted: entries.filter(x => x.accepted || x.status === "Accepted").length,
+            partially: entries.filter(x => x.score > 0).length
+          }
         ];
       })
     );
@@ -103,6 +112,7 @@ export class ContestService {
       })
     );
     const canRank = (await this.access.scoreboard(user, contest, manager, now, virtualRun)) === "allowed";
+    const canSubmit = await this.access.canSubmit(user, contest, manager, now);
     const reason = await this.access.virtualStartReason(user, contest, manager, participation);
     return {
       contest,
@@ -111,10 +121,13 @@ export class ContestService {
       started,
       ended,
       serverTime: new Date(),
+      ...(clarificationsEnabled()
+        ? { clarifications: await this.clarificationService.detail(user, access, canSubmit) }
+        : {}),
       problemStats,
       ownResults,
       canRank,
-      canSubmit: await this.access.canSubmit(user, contest, manager, now),
+      canSubmit,
       virtualParticipation: { canStart: reason === null, reason, run: participation ? runTimes(participation) : null },
       hasVirtualParticipants: !!(ended && canRank && (await this.scores.hasVirtualParticipants(contest)))
     };

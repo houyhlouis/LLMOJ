@@ -19,6 +19,8 @@ jobs:
     name: Code
     runs-on: ubuntu-latest
     timeout-minutes: 85
+    env:
+      LLMOJ_TEST_REPORT_DIR: ${{ github.workspace }}/deploy/verification/test-runs
     services:
       mariadb:
         image: mariadb:10.11
@@ -33,17 +35,23 @@ jobs:
           --health-timeout=5s
           --health-retries=10
     steps:
-      - uses: actions/checkout@v4
+      - id: checkout
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - id: setup-pnpm
+        uses: pnpm/action-setup@v4
+      - id: setup-node
+        uses: actions/setup-node@v4
         with:
           node-version-file: .node-version
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm check
+      - id: install
+        run: pnpm install --frozen-lockfile
+      - id: check
+        run: pnpm check
       - name: Check extracted source archive
+        id: archive
         shell: bash
         run: |
           set -euo pipefail
@@ -62,6 +70,7 @@ jobs:
           pnpm check-types
           pnpm lint
       - name: Prepare disposable databases and deployment test prerequisites
+        id: fixtures
         env:
           LLMOJ_CI_DATABASE_SETUP: '1'
           LLMOJ_CI_MARIADB_PASSWORD: llmoj-ci-disposable-root
@@ -84,25 +93,149 @@ jobs:
           path: ${{ runner.temp }}/llmoj-minio/minio
           key: minio-${{ runner.os }}-${{ runner.arch }}-${{ steps.minio.outputs.commit }}-${{ hashFiles('deploy/minio-source.sh', 'deploy/test/build-minio.sh') }}
       - name: Build the installer MinIO with its verified Go toolchain
+        id: build-minio
         if: steps.minio-cache.outputs.cache-hit != 'true'
         run: bash deploy/test/build-minio.sh "$LLMOJ_MINIO_BINARY"
       # The suites are listed in deploy/test/run-tests.mjs, which `pnpm test` runs locally
       - name: Run test-data generation regressions
+        id: ai
         run: node deploy/test/run-tests.mjs --ci ai
       - name: Run judge data-validation regressions
+        id: judge
         run: node deploy/test/run-tests.mjs --ci judge
       - name: Run community and moderation regressions
+        id: community
         timeout-minutes: 15
         run: python3 -B deploy/test/with-service-fixture.py registration -- node deploy/test/run-tests.mjs --ci backend frontend
       - name: Run deployment regressions and root-owned fixtures
+        id: deploy
         timeout-minutes: 20
         run: python3 -B deploy/test/with-service-fixture.py admin -- node deploy/test/run-tests.mjs --ci deploy
       - name: Check Wiki export and navigation
+        id: wiki
         run: node deploy/test/run-tests.mjs --ci wiki
+
+      - name: Record missing Code test evidence
+        id: missing-evidence
+        if: always()
+        working-directory: ${{ runner.temp }}
+        shell: /usr/bin/python3 {0}
+        env:
+          REPORT_GROUPS: ai judge backend frontend deploy wiki
+          STEP_OUTCOMES: |
+            ${{ steps.checkout.outcome }} actions/checkout@v4
+            ${{ steps.setup-pnpm.outcome }} pnpm/action-setup@v4
+            ${{ steps.setup-node.outcome }} actions/setup-node@v4
+            ${{ steps.install.outcome }} pnpm install --frozen-lockfile
+            ${{ steps.check.outcome }} pnpm check
+            ${{ steps.archive.outcome }} Check extracted source archive
+            ${{ steps.fixtures.outcome }} Prepare disposable databases and deployment test prerequisites
+            ${{ steps.minio.outcome }} Identify the pinned MinIO build
+            ${{ steps.minio-cache.outcome }} Cache the pinned MinIO executable
+            ${{ steps.build-minio.outcome }} Build the installer MinIO with its verified Go toolchain
+            ${{ steps.ai.outcome }} Run test-data generation regressions
+            ${{ steps.judge.outcome }} Run judge data-validation regressions
+            ${{ steps.community.outcome }} Run community and moderation regressions
+            ${{ steps.deploy.outcome }} Run deployment regressions and root-owned fixtures
+            ${{ steps.wiki.outcome }} Check Wiki export and navigation
+        # This also runs if checkout or Node setup failed, before the repository's reporter was available.
+        run: &record_missing_evidence |
+          import json, os, platform, subprocess, sys
+          from pathlib import Path
+          from tempfile import NamedTemporaryFile
+
+          env = os.environ
+          directory = Path(env["LLMOJ_TEST_REPORT_DIR"])
+          groups = env["REPORT_GROUPS"].split()
+          missing = [g for g in groups if not (directory / (g + ".json")).is_file()]
+          blocked_by = None
+          error = "Expected group report is missing after the workflow steps completed."
+          for line in env["STEP_OUTCOMES"].splitlines():
+              outcome, _, step = line.partition(" ")
+              if outcome in ("failure", "cancelled"):
+                  blocked_by = {"step": step, "outcome": outcome}
+                  error = f"Workflow step '{step}' ended with {outcome} before this group wrote its report."
+                  break
+          if not missing:
+              if blocked_by is None:
+                  for group in groups:
+                      report = json.loads((directory / (group + ".json")).read_text())
+                      if report.get("complete") is not True or report["counts"]["executed"] <= 0:
+                          sys.exit(f"Required CI group {group} lacks complete evidence of executed cases.")
+              sys.exit(0)
+          try:
+              node = subprocess.check_output(["node", "--version"], text=True, stderr=subprocess.DEVNULL).strip()
+          except (OSError, subprocess.CalledProcessError):
+              node = "unknown"
+          arch = {"X64": "x64", "ARM64": "arm64"}.get(env.get("RUNNER_ARCH"), platform.machine())
+          directory.mkdir(parents=True, exist_ok=True)
+          for group in missing:
+              report = {
+                  "group": group, "job": env["GITHUB_JOB"], "sha": env["GITHUB_SHA"], "node": node,
+                  "platform": sys.platform, "arch": arch, "cwd": env["GITHUB_WORKSPACE"], "command": None,
+                  "plannedSuites": None, "complete": False, "suites": [],
+                  "counts": {"executed": 0, "passed": 0, "failed": 0, "skipped": 0},
+                  "blockedBy": blocked_by, "error": error,
+              }
+              with NamedTemporaryFile("w", dir=directory) as output:
+                  output.write(json.dumps(report, indent=2) + "\n")
+                  output.flush()
+                  # Publish a complete file and preserve any report the group already wrote.
+                  try:
+                      os.link(output.name, directory / (group + ".json"))
+                  except FileExistsError:
+                      pass
+          if blocked_by is None:
+              sys.exit(error)
+      - name: Upload Code test evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-evidence-code
+          path: deploy/verification/test-runs/*.json
+          if-no-files-found: error
+
+  native-inputs:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.changes.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check native inputs
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -o pipefail
+          run=true
+          separator=..
+          case "$EVENT_NAME" in
+            pull_request) base="$BASE_SHA"; separator=... ;;
+            push) base="$BEFORE_SHA" ;;
+            *) base="" ;;
+          esac
+          if [[ -n "$base" && -n "$HEAD_SHA" && ! "$base" =~ ^0+$ ]] &&
+             decision=$(git diff --name-status -z --find-renames "$base$separator$HEAD_SHA" -- | node deploy/test/native-inputs.mjs) &&
+             [[ "$decision" == false ]]; then
+            run=false
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
 
   native:
     # The sandbox, its syscall filter and the judge's native code on both architectures LLMOJ runs on
     name: Native (${{ matrix.architecture }})
+    needs: native-inputs
+    # A failed selector job or a missing output must still run both architectures.
+    if: ${{ !cancelled() && (needs.native-inputs.result != 'success' || needs.native-inputs.outputs.run != 'false') }}
+    env:
+      LLMOJ_REQUIRE_NATIVE: '1'
+      # Runtime is outside the release source digest, including when probes run before qualification.
+      LLMOJ_TEST_REPORT_DIR: ${{ github.workspace }}/runtime/verification/test-runs
     strategy:
       fail-fast: false
       matrix:
@@ -112,111 +245,115 @@ jobs:
           - architecture: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - id: checkout
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
           submodules: recursive
 
-      - name: Check native inputs
-        id: changes
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BEFORE_SHA: ${{ github.event.before }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            echo "native=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if [[ "$EVENT_NAME" == "pull_request" ]]; then
-            base="$BASE_SHA"
-          else
-            base="$BEFORE_SHA"
-          fi
-
-          if [[ -z "$base" || "$base" =~ ^0+$ ]] || ! git cat-file -e "$base^{commit}"; then
-            echo "native=true" >> "$GITHUB_OUTPUT"
-          elif git diff --quiet "$base" "$HEAD_SHA" -- \
-            .github/workflows/ci.yml \
-            .gitmodules \
-            .node-version \
-            package.json \
-            pnpm-lock.yaml \
-            pnpm-workspace.yaml \
-            apps/judge/CMakeLists.txt \
-            apps/judge/native \
-            apps/judge/package.json \
-            apps/judge/src/architecture.ts \
-            apps/judge/src/architecture.test.cjs \
-            apps/judge/src/languages \
-            apps/judge/src/launcher \
-            apps/judge/test/launcher-fixture.c \
-            apps/judge/test/launcher-server.root.cjs \
-            apps/judge/vendor/testlib \
-            packages/simple-sandbox/CMakeLists.txt \
-            packages/simple-sandbox/demo \
-            packages/simple-sandbox/native \
-            packages/simple-sandbox/package.json \
-            packages/simple-sandbox/test/cgroup-events.cc \
-            packages/simple-sandbox/test/cgroup-events.test.mjs \
-            packages/simple-sandbox/test/io-redirection.cc \
-            packages/simple-sandbox/test/io-redirection.test.mjs \
-            packages/simple-sandbox/src; then
-            echo "native=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "native=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - uses: pnpm/action-setup@v4
-        if: steps.changes.outputs.native == 'true'
-      - uses: actions/setup-node@v4
-        if: steps.changes.outputs.native == 'true'
+      - id: setup-pnpm
+        uses: pnpm/action-setup@v4
+      - id: setup-node
+        uses: actions/setup-node@v4
         with:
           node-version-file: .node-version
           cache: pnpm
-      - if: steps.changes.outputs.native == 'true'
+      - id: libfmt
         run: sudo apt-get update && sudo apt-get install --yes libfmt-dev
-      - if: steps.changes.outputs.native == 'true'
+      - id: install
         run: pnpm install --frozen-lockfile
-      - if: steps.changes.outputs.native == 'true'
+      - id: build-protocol
+        run: pnpm --filter @libreoj/judge-protocol build
+      - id: build-sandbox
         run: pnpm --filter simple-sandbox build
-      - if: steps.changes.outputs.native == 'true'
+      - id: build-native
         run: pnpm build:native
-      - if: steps.changes.outputs.native == 'true'
-        name: Check cgroup events and redirected file descriptors
-        run: node --test packages/simple-sandbox/test/cgroup-events.test.mjs packages/simple-sandbox/test/io-redirection.test.mjs
-      - if: steps.changes.outputs.native == 'true'
-        run: pnpm --filter @libreoj/judge test:native
-      - if: steps.changes.outputs.native == 'true'
-        name: Check the built-in checker program as the judge starts it
-        run: node --test apps/judge/src/checkers/builtin.test.cjs
-      - if: steps.changes.outputs.native == 'true'
-        name: Check the C and C++ architectures of this machine
-        run: node --test apps/judge/src/architecture.test.cjs
-      - if: steps.changes.outputs.native == 'true'
+      - name: Run required native probes in the sandbox, checker and launcher
+        id: probes
+        run: node deploy/test/run-tests.mjs --ci native
+      - name: Identify the native sandbox recipe
+        id: recipe
         run: |
-          sudo systemd-run \
-            --wait \
-            --pipe \
-            --collect \
-            --property="Delegate=cpu memory pids" \
-            --property=DelegateSubgroup=supervisor \
-            --property=OOMPolicy=continue \
-            --working-directory="$GITHUB_WORKSPACE" \
-            "$(command -v node)" packages/simple-sandbox/demo/demo.js
-      - if: steps.changes.outputs.native == 'true'
-        name: Check the judge's sandbox launcher with real sandboxes
+          set -euo pipefail
+          plan=$(bash deploy/sandbox/build.sh plan)
+          grep -qx 'ARCHITECTURE=${{ matrix.architecture }}' <<< "$plan"
+          id=$(sed -n 's/^ROOTFS_ID=//p' <<< "$plan")
+          [[ "$id" =~ ^[0-9a-f]{64}$ ]]
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+      - name: Reuse a staged and tested recipe on routine runs
+        id: image-cache
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/cache@v4
+        with:
+          path: runtime/sandbox-archives
+          key: native-rootfs-v1-${{ matrix.architecture }}-${{ steps.recipe.outputs.id }}
+      - id: buildx
+        if: steps.image-cache.outputs.cache-hit != 'true'
+        uses: docker/setup-buildx-action@v3
+      - name: Build the architecture's sandbox image
+        id: image
+        if: steps.image-cache.outputs.cache-hit != 'true'
         run: |
-          sudo systemd-run \
-            --wait \
-            --pipe \
-            --collect \
-            --property="Delegate=cpu memory pids" \
-            --property=DelegateSubgroup=supervisor \
-            --property=OOMPolicy=continue \
-            --working-directory="$GITHUB_WORKSPACE/apps/judge" \
-            "$(command -v node)" -r @swc-node/register test/launcher-server.root.cjs
+          # As in RootFS, free unused hosted-runner toolchains for the Docker layers and tar.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          if mountpoint -q /mnt; then
+            output=$(sudo mktemp -d /mnt/llmoj-rootfs.XXXXXXXX)
+            sudo chown "$(id -u):$(id -g)" "$output"
+          else
+            output=$(mktemp -d "$RUNNER_TEMP/llmoj-rootfs.XXXXXXXX")
+          fi
+          OUTPUT_DIRECTORY="$output" bash deploy/sandbox/build.sh build
+          mkdir -p runtime/sandbox-archives
+          mv "$output"/rootfs-*.tar.gz{,.sha256} runtime/sandbox-archives/
+      - name: Verify and stage the rootfs in an isolated mount namespace
+        id: stage-image
+        run: |
+          sudo -n env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD" \
+            LIBREOJ_X32_SUPPORTED=0 unshare --net --mount --propagation private -- \
+            bash deploy/sandbox/build.sh stage "$PWD/runtime/sandbox-archives/rootfs-${{ steps.recipe.outputs.id }}.tar.gz"
+      - name: Judge the expected-verdict corpus
+        id: corpus
+        run: |
+          set -euo pipefail
+          sudo -n env GITHUB_SHA="$GITHUB_SHA" "$(command -v node)" deploy/qualify.mjs --ci --json \
+            | tee "$LLMOJ_TEST_REPORT_DIR/corpus.json"
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import { validateCorpus } from "./deploy/qualify.mjs";
+            const report = validateCorpus(JSON.parse(fs.readFileSync(process.argv[1], "utf8")));
+            if (report.architecture !== "${{ matrix.architecture }}" || report.revision.commit !== process.env.GITHUB_SHA)
+              throw new Error("Unexpected native qualification target");
+          ' "$LLMOJ_TEST_REPORT_DIR/corpus.json"
+      - name: Record missing native test evidence
+        id: missing-evidence
+        if: always()
+        working-directory: ${{ runner.temp }}
+        shell: /usr/bin/python3 {0}
+        env:
+          REPORT_GROUPS: native
+          STEP_OUTCOMES: |
+            ${{ steps.checkout.outcome }} actions/checkout@v4
+            ${{ steps.setup-pnpm.outcome }} pnpm/action-setup@v4
+            ${{ steps.setup-node.outcome }} actions/setup-node@v4
+            ${{ steps.libfmt.outcome }} Install libfmt-dev
+            ${{ steps.install.outcome }} pnpm install --frozen-lockfile
+            ${{ steps.build-protocol.outcome }} pnpm --filter @libreoj/judge-protocol build
+            ${{ steps.build-sandbox.outcome }} pnpm --filter simple-sandbox build
+            ${{ steps.build-native.outcome }} pnpm build:native
+            ${{ steps.probes.outcome }} Run required native probes in the sandbox, checker and launcher
+            ${{ steps.recipe.outcome }} Identify the native sandbox recipe
+            ${{ steps.image-cache.outcome }} Reuse rootfs archive
+            ${{ steps.buildx.outcome }} docker/setup-buildx-action@v3
+            ${{ steps.image.outcome }} Build the native sandbox image
+            ${{ steps.stage-image.outcome }} Stage the native sandbox image
+            ${{ steps.corpus.outcome }} Judge the expected-verdict corpus
+        run: *record_missing_evidence
+      - name: Upload native test evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-evidence-native-${{ matrix.architecture }}
+          path: runtime/verification/test-runs/*.json
+          if-no-files-found: error

@@ -44,7 +44,13 @@ Cancelling the dialog leaves everything unchanged.
 
 A session ends after 30 days without use, or 90 days after signing in. A site administrator's session ends sooner: after 3 days without use, or 30 days after signing in. [Backend configuration](Backend-Configuration.md#security-sessions-captcha-proof-of-work-and-rate-limits) explains how to change these.
 
-When a session has ended, or was signed out from another device, the page says **Your session has ended** with a **Sign in** button, instead of quietly treating you as a visitor.
+Signing out affects only this browser or token's session, clears the browser cookie, local session marker and saved contest drafts, and reports the server-side outcome:
+
+- **Revoked** (or already not signed in): removed on the server at once.
+- **Pending** (`SESSION_REVOCATION_PENDING`): Redis could not confirm deletion right away, so the backend recorded a durable revocation in the database. Every backend immediately rejects that session ID, and a background worker retries deleting it from Redis every 30 seconds.
+- **Unconfirmed** (`SESSION_REVOCATION_UNAVAILABLE`, HTTP 503): neither Redis nor the database could confirm or record the sign-out. Clear local state or close the browser, and try signing out again once service recovers.
+
+When a session has expired, or was signed out or revoked, the page says **Your session has ended** with a **Sign in** button, instead of quietly treating you as a visitor. If the session store is temporarily unreachable during ordinary requests, the server returns HTTP 503 (`SESSION_STORE_UNAVAILABLE`) instead of ending your session or treating you as a visitor; wait a moment and reload.
 
 ## Lost phone, passkeys and recovery codes
 

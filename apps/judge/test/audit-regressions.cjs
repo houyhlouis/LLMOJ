@@ -46,6 +46,11 @@ function loadCompiledProgram(remove) {
 const omitted = load("omittableString.ts", { fs: {}, "./safeFile": {} });
 const checkers = load("checkers/index.ts", { "../omittableString": omitted });
 const SandboxStatus = { OK: 1, TimeLimitExceeded: 2, MemoryLimitExceeded: 3, RuntimeError: 4, Cancelled: 5 };
+const processExit = load("checkers/custom/process-exit.ts", {
+  os: require("node:os"),
+  "simple-sandbox": { SandboxStatus },
+  "../../error": load("error.ts", { "./omittableString": omitted })
+});
 for (const row of [
   ["ok exit zero", 1, "exited", 0, "ok equal\n", 100],
   ["ok contradictory exit", 4, "exited", 77, "ok inconsistent checker exit\n", "error"],
@@ -63,6 +68,7 @@ for (const row of [
     const [, status, termination, code, message, expected] = row;
     const checker = load("checkers/custom/testlib.ts", {
       uuid: { v4: () => "stderr" },
+      "./process-exit": processExit,
       "simple-sandbox": { SandboxStatus },
       "../../utils": { safelyJoinPath: () => ({ inside: "/stderr", outside: "/stderr" }) },
       "../../omittableString": { ...omitted, readFileOmitted: async () => message },

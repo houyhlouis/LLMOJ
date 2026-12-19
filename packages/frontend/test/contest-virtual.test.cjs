@@ -192,6 +192,8 @@ function standings(detail) {
       },
       "./ContestFrame": { __esModule: true, default: { name: "ContestFrame" } },
       "@/markdown/MarkdownContent": { __esModule: true, default: { name: "MarkdownContent" } },
+      "@/components/Explain": { __esModule: true, default: { name: "Explain" } },
+      "@/utils/formatElapsed": { __esModule: true, default: seconds => `${seconds} s` },
       "./contest-rules": { ruleDescription: () => "" },
       "@/pages/submission/SubmissionPreview": {
         SubmissionPreviewLink: { name: "SubmissionPreviewLink" },
@@ -249,9 +251,11 @@ test("the standings are the official ones unless virtual participants are asked 
   assert.equal(next.request.data.virtual, true);
   next.resolve(rows(true));
   await page.h.settle();
-  const marks = page.h.all(node => node.type?.name === "Label" && /Virtual/.test(texts(node)));
+  // Pressing the mark explains it: hovering (a title) wouldn't work on a phone
+  const explained = page.h.all(node => node.type?.name === "Explain");
+  const marks = explained.filter(node => /Virtual/.test(texts(node)));
   assert.equal(marks.length, 1, "only the virtual row is marked");
-  assert.match(marks[0].props.title, /Virtual run, started <2026-11-20T10:00:00.000Z>/);
+  assert.match(marks[0].props.text, /Virtual run, started <2026-11-20T10:00:00.000Z>/);
 });
 
 test("no switch when there are no virtual runs; during your own run, the standings say whose time they follow", async () => {
@@ -350,4 +354,35 @@ test("the server's reasons for refusing a virtual run, or a change of times, are
     ["PERMISSION_DENIED", /You do not have permission/]
   ])
     await assert.rejects(load(code).callContest("startVirtual", { id: 3 }), { message });
+});
+
+test("retrying a lost rejudge start reply reuses the operation and selected problem IDs", async () => {
+  const requests = [];
+  let serial = 0;
+  const h = componentHarness("pages/contest/ContestRejudgePanel.tsx", {
+    component: "ContestRejudgePanel",
+    props: { contestId: 9, problems: [{ id: 10, problemId: 888, title: "Problem" }] },
+    deps: { uuid: { v4: () => String(++serial) }, "./api": {
+      tr: (_zh, en) => en, formatDate: value => value, problemLetter: () => "A",
+      contestRequest: name => async body => {
+        if (name === "rejudgeBatches") return { response: { batches: [] } };
+        requests.push(JSON.parse(JSON.stringify(body)));
+        return requests.length === 1 ? { requestError: "lost" } : { response: { batch: {} } };
+      }
+    } }
+  });
+  await h.settle();
+  const select = h.find("Dropdown");
+  const chosen = select.props.options[0].value;
+  assert.equal(chosen, 888);
+  select.props.onChange(null, { value: [chosen] });
+  await h.settle();
+  const button = label => h.click("Button", props => texts(props.children) === label);
+  await button("Rejudge the selected problems");
+  await button("Confirm rejudge");
+  await button("Confirm rejudge");
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1], requests[0]);
+  assert.deepEqual(requests[0], { id: 9, operationId: "1", problemIds: [888] });
+  h.unmount();
 });

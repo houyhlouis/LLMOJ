@@ -42,6 +42,10 @@ export class MetricsService {
 
     PromClient.collectDefaultMetrics({ register: this.registry });
 
+    this.gauge("libreoj_backend_scrape_time_seconds", ["slot"], gauge => {
+      gauge.set({ slot: String(this.workerSlot) }, Date.now() / 1000);
+    });
+
     const port = config.basePort + this.workerSlot;
     http
       .createServer(async (req, res) => {

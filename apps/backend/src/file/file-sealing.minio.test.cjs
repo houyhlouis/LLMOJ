@@ -233,3 +233,52 @@ async function list(client) {
   for await (const object of client.listObjectsV2("sealing", "", true)) names.push(object.name);
   return names.sort();
 }
+
+test("archive session resumes after its first form expires, completes concurrently, and owner-bound cleanup removes its objects", { skip }, async t => {
+  const { archiveFixture } = require("../../test/archive-upload-fixture.cjs");
+  const { UPLOAD_PART_SIZE } = require("./multipart-upload.ts");
+  const { service:files, client } = context;
+  const f = archiveFixture(files,context.files);
+  const { owner, api, problem } = f;
+  const first = Buffer.alloc(UPLOAD_PART_SIZE, 12), last = Buffer.from("zip tail");
+  const sha256 = crypto.createHash("sha256").update(first).update(last).digest("hex");
+  const now = Date.now();
+  let clock = now;
+  // Keep MinIO's real clock and the SDK's signature date unchanged, move the service's clock.
+  t.mock.method(Date, "now", () => clock);
+  const {uploadSession} = await api.prepare(owner,{problemId:problem.id,size:first.length+last.length,sha256});
+  const req = {problemId:problem.id,uuid:uploadSession.uuid};
+  const firstForm = (await api.part(owner,{...req, part:1})).signedUploadRequest;
+  const sameInstant = (await api.part(owner,{...req, part:1})).signedUploadRequest;
+  assert.notEqual(firstForm.extraFormData["x-amz-signature"],sameInstant.extraFormData["x-amz-signature"]);
+  assert((await post(firstForm,first)).ok);
+  clock += 11*60*1000;
+  const renewed = (await api.part(owner,{...req, part:1})).signedUploadRequest;
+  assert.notDeepEqual(renewed.extraFormData, firstForm.extraFormData);
+  assert.deepEqual(await api.status(owner,req),{state:"uploading",uploadedParts:[1]});
+  assert.deepEqual(await api.complete(owner,req),{error:"FILE_NOT_UPLOADED"});
+  const lastForm = (await api.part(owner,{...req,part:2})).signedUploadRequest;
+  assert((await post(lastForm,last)).ok);
+  assert.deepEqual(await Promise.all([api.complete(owner,req),api.complete(owner,req)]),[{state:"sealed"},{state:"sealed"}]);
+  const registered = context.files.filter(row => row.uploadUuid === req.uuid);
+  assert.equal(registered.length,1);
+  const file = registered[0];
+  assert.equal(file.sha256,sha256);
+  assert.deepEqual(await api.cancel({id:owner.id+1},req),{error:"PERMISSION_DENIED"});
+  // A replay of a signed form cannot mutate the sealed archive.
+  assert((await post(lastForm, Buffer.alloc(last.length))).ok);
+  await f.service.withSealedArchive(owner,problem.id,req.uuid,async archive => {
+    assert.equal(archive.uuid,file.uuid);
+    assert.deepEqual(await files.hashStoredObject(archive.uuid),{size:first.length+last.length,sha256});
+  });
+  await api.cancel(owner,req);
+  clock += 11*60*1000;
+  await f.service.sweep();
+  assert.equal(context.files.some(row=>row.uuid===file.uuid),false);
+  assert.equal((await list(client)).some(name=>name.includes(req.uuid)||name===file.uuid),false);
+});
+
+test("remote AI case promotion through signed judge uploads, sealed MinIO copies and manifest activation", { skip }, async t => {
+  const { exercisePromotion } = require("../ai/ai-transfer.fixture.cjs");
+  await exercisePromotion(t, { minio: context, post });
+});

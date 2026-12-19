@@ -3,6 +3,8 @@ import { Button, Checkbox, Form, Header, Label, Loader, Message, Pagination, Tab
 import { defineRoute } from "@/AppRouter";
 import { Link, useLocalizer, usePoll } from "@/utils/hooks";
 import MarkdownContent from "@/markdown/MarkdownContent";
+import Explain from "@/components/Explain";
+import formatElapsed from "@/utils/formatElapsed";
 import ContestFrame from "./ContestFrame";
 import {
   callContest,
@@ -257,7 +259,7 @@ export function ContestPage({ initial, tab }: { initial: any; tab: string }) {
                 <Table.Header>
                   <Table.Row>
                     <Table.HeaderCell>#</Table.HeaderCell>
-                    <Table.HeaderCell>{tr("用户", "User")}</Table.HeaderCell>
+                    <Table.HeaderCell className={style.whose}>{tr("用户", "User")}</Table.HeaderCell>
                     <Table.HeaderCell>{tr("总分", "Score")}</Table.HeaderCell>
                     <Table.HeaderCell>{tr("用时 / 罚时", "Time / penalty")}</Table.HeaderCell>
                     {data.problems.map((p: any, i: number) => (
@@ -274,23 +276,27 @@ export function ContestPage({ initial, tab }: { initial: any; tab: string }) {
                       className={row.virtual ? `${style.row} ${style.virtualRow}` : style.row}
                     >
                       <Table.Cell>{row.rank}</Table.Cell>
-                      <Table.Cell>
+                      <Table.Cell className={style.whose}>
                         <Link href={`/u/${row.username}`}>{row.username}</Link>
                         {row.virtual && (
-                          <Label
-                            size="mini"
-                            className={style.virtualLabel}
-                            title={tr(
+                          <Explain
+                            label={tr(
+                              `${row.username} 是虚拟参赛者，说明`,
+                              `${row.username} is a virtual participant: details`
+                            )}
+                            text={tr(
                               `虚拟参赛，开始于 ${formatDate(row.virtualStartTime)}`,
                               `Virtual run, started ${formatDate(row.virtualStartTime)}`
                             )}
                           >
-                            {tr("虚拟", "Virtual")}
-                          </Label>
+                            <Label size="mini" className={style.virtualLabel}>
+                              {tr("虚拟", "Virtual")}
+                            </Label>
+                          </Explain>
                         )}
                       </Table.Cell>
                       <Table.Cell>{row.score}</Table.Cell>
-                      <Table.Cell>{Math.round(row.penalty / 60)}</Table.Cell>
+                      <Table.Cell>{formatElapsed(row.penalty)}</Table.Cell>
                       {data.problems.map((p: any) => {
                         const x = row.problems[p.id];
                         return (
@@ -301,15 +307,15 @@ export function ContestPage({ initial, tab }: { initial: any; tab: string }) {
                                 ? `${x.accepted ? "+" : "−"}${x.wrong || ""}${x.accepted ? ` (${x.minutes})` : ""}`
                                 : (x.score ?? "—")}
                             {x?.versions > 1 && (
-                              <span
-                                className={style.versionsNote}
-                                title={tr(
+                              <Explain
+                                label={tr("测试数据版本说明", "About the test data versions")}
+                                text={tr(
                                   `有 ${x.versions} 个测试数据版本的结果：只合并同一版本的子任务`,
                                   `Results of ${x.versions} test data versions: only subtasks of one version combine`
                                 )}
                               >
-                                *
-                              </span>
+                                <span className={style.versionsNote}>*</span>
+                              </Explain>
                             )}
                           </Table.Cell>
                         );

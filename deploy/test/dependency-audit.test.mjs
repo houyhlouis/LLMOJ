@@ -7,10 +7,21 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { classify, loadTriage } from "../dependency-audit.mjs";
+import { classify, loadTriage, lockDigest } from "../dependency-audit.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const read = file => fs.readFileSync(path.join(root, file), "utf8");
+
+test("release inventory identity follows the current lockfile without changing the triage policy", t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llmoj-audit-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "pnpm-lock.yaml");
+  fs.copyFileSync(path.join(root, "pnpm-lock.yaml"), file);
+  assert.equal(lockDigest(directory), lockDigest());
+  fs.appendFileSync(file, "\n# changed resolution\n");
+  assert.notEqual(lockDigest(directory), lockDigest());
+  assert.deepEqual(loadTriage().block, { places: ["server", "browser"], severities: ["critical", "high"] });
+});
 
 const advisory = (id, name, severity, paths, version = "1.0.0") => ({
   id,

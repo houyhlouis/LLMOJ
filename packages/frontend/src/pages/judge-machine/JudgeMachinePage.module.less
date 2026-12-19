@@ -1,7 +1,9 @@
 .headerWrapper {
   width: 100%;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  gap: 8px 0;
 }
 
 .header {
@@ -82,4 +84,10 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+// The machine table keeps its columns on a phone and scrolls sideways on its own (reachable by keyboard)
+.tableScroll {
+  width: 100%;
+  overflow-x: auto;
 }

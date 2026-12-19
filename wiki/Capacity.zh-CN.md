@@ -50,8 +50,8 @@
 | 内容 | 最长保留 | 何时重新计算 |
 | --- | --- | --- |
 | 题目发给评测机的评测设置（包括从数据中找到的测试点），存于 Redis | 5 分钟 | 设置、测试数据或类型改变时 |
-| 题目的练习统计（分数分布，以及最快、最省内存、最早的通过提交），存于 Redis | 60 秒 | 提交的结果改变时：评测、重测、Fake、Hacked 或删除 |
-| 比赛的成绩，存于每个后端进程 | 60 秒 | 比赛的任一提交改变时 |
+| 题目的练习统计（分数分布，以及最快、最省内存、最短代码/最小答案、最早的练习通过提交；`rank-v3` 下同一用户并列取最小 `submissionId`，跨用户并列按最小 `userId` 取前 100 名），存于 Redis | 60 秒 | 提交的结果改变时：评测、重测、Fake、Hacked 或删除 |
+| 比赛的成绩，存于每个后端进程（按比赛和授权受众分别缓存：正式榜单与合并虚拟参赛榜单；`contest/detail` 对无权查看隐藏榜单的访客完全跳过计分与计分版本读取，对仅可查看个人进度的参赛者只查询并计算其本人的提交） | 60 秒 | 比赛的任一提交（或已发布的比赛重测修订）改变时 |
 
 每次改变都会推进缓存结果的代数，因此在改变之前开始读取旧数据的请求，之后无法再把旧结果存进缓存。如果改变时无法连接 Redis，做出改变的后端会在 Redis 恢复后立即丢弃该缓存结果，其他情况下最多显示上表所列的时间。没有 Redis 时，每次都从数据库计算。自 2026 年 11 月起，这些 Redis 条目使用新名称：升级时不需要清空 Redis，旧条目不再被读取（30 天内自行过期）。
 
@@ -70,6 +70,21 @@
 
 两者得到相同的成绩：工具会比较全部排名行的摘要。内存峰值包含后端自身启动所用的约 140 MiB。
 
+## 轮询读取、AI 进度写库与新旧构建对比
+
+AI 任务队列扫描和 500 毫秒一次的运行中任务心跳只读取轻量列（`id`、`ownerId`、`problemId`、`status`、`runToken`），仅在持有咨询锁并成功抢占任务后才加载体积较大的 `input`、`state` 和 `timeline` JSON 列（例如题面图片）。AI 程序生成期间，可被替代的中间计数更新在 250 毫秒窗口内合并（最多 1 个活动写入加最多 32 个阶段的最新计数），阶段切换与最终完成或失败则立即刷写。单次运行尝试内，样例输入只准备并校验一次不可变快照供候选验证和正式生成复用；开启 `LLMOJ_AI_REMOTE_PROMOTION=1` 时还可将符合条件的远程生成文件通过服务端条件复制直接晋升为私有清单对象。
+
+`deploy/benchmark/compare.mjs`（`node deploy/benchmark/compare.mjs [--seed 1] [--mariadb] [--live PLAN.json]`）在确定性合成夹具上并排比较审计基线版本（`efd20690c1b68b8207629aca13a087bb8b9b067f`）与当前构建：
+
+- **合成 SQLite 并排对比（`node deploy/benchmark/compare.mjs --seed 1`，在 120 名用户、8 道题目与 2,400 份严格 IOI 提交以及 199 个排队 AI 任务和 1 个运行租约上连续执行三个 1 秒窗口、每窗口 20 次定时轮询）：**
+  - `guest-cold`：每次轮询读取字节 `780,428 B` → `0 B`，平均 p95 `40.10 ms` → `0.15 ms`，峰值 RSS `355.04 MiB` → `194.76 MiB`（`guest-warm`：平均 p95 `0.36 ms` → `0.15 ms`）；
+  - `own-cold`：每次轮询读取字节 `780,428 B` → `6,504 B`，平均 p95 `49.17 ms` → `2.53 ms`，峰值 RSS `361.98 MiB` → `197.98 MiB`（`own-warm`：平均 p95 `0.27 ms` → `0.18 ms`）；
+  - `ai` 调度轮询：每次轮询读取字节 `3,426,998 B` → `15,306 B`，平均 p95 `10.60 ms` → `2.10 ms`，峰值 RSS `255.21 MiB` → `193.61 MiB`。
+- **合并后的 AI 进度写库（`deploy/benchmark/ai-writes.mjs`，SQLite，20 轮，64 组对拍种子 + 20 组测试点）：** 每次运行的 `ai_job` 与 `ai_execution` 进度更新均从 `104` 次降至 `4` 次（`ai_job` UPDATE 字节 `447,554` → `4,691`；`ai_execution` UPDATE 字节 `23,287` → `1,173`），终态完成零延迟。
+- **样例快照复用与远程直接晋升（`deploy/benchmark/transfers.mjs`）：** 在冷/热运行和空闲/选手并发负载夹具下对比 `refetch`、`reuse` 与 `promote` 三种传输路径（在含 4 个对抗目标的冷运行中，单次尝试的样例快照复用可省去 5 次样例传输中的 4 次）。
+
+上述合成 SQLite 与内存夹具数字仅用于核验查询次数、写库字节和传输次数的缩减，不代表真实网络、MariaDB、MinIO 或 ARM 物理硬件的延迟与吞吐。传入 `--mariadb`（配合 `LLMOJ_AI_SCHEDULER_TEST_DB_CONFIG`）可在一次性 MariaDB 实例上测量轮询读取；传入 `--live PLAN.json` 可在两套配对的一次性本机回环站点上按每秒 20、40、80 次页面访问（可选附加真实 C++ 提交 `LLMOJ qualification sum`）对比新旧构建，记录网页与 API p95、各类别队列等待直方图上界、最大 `oldestQueuedSeconds` 以及工作进程总 RSS。
+
 ## 重复这项测量
 
 `deploy/benchmark` 中的工具在一次性的环境上进行这类测量（见[本地开发](Development.zh-CN.md)），绝不在真实站点上进行：
@@ -81,6 +96,10 @@
 | `load.mjs` | 以固定速率打开页面，不论回答快慢（`--rate`、`--seconds`、`--signed-in`），报告每个页面和每种 API 请求的 p50、p95 和最大值、错误以及实际达到的速率，写入 `PREFIX.json` 和 `PREFIX.txt`（`--out PREFIX`）。加上 `--metrics-url` 时，还会报告每个请求的 SQL 查询数、后端的内存和评测队列的等待时间。发送任何请求之前，它会确认对方是生成了数据的那套环境；对不在本机上的地址，需要 `--yes-this-is-disposable`。 |
 | `metrics.mjs` | 比较后端指标的两次读数，供 `load.mjs` 使用。 |
 | `strict-ioi.mjs` | 上面的严格 IOI 对比。 |
+| `polled-reads.mjs` | 测量隐藏榜单访客与仅个人可见的严格 IOI `contest/detail` 读取，以及 AI 调度扫描/心跳轮询（`--mariadb` 在一次性 MariaDB 数据库 `llmoj_test_ai_scheduler` 上运行）。 |
+| `ai-writes.mjs` | 在合成的 64 组对拍种子 + 20 组测试点生成流程上对比合并前后的 `ai_job` 与 `ai_execution` 进度写库次数与字节数。 |
+| `transfers.mjs` | 在冷/热运行与空闲/选手并发夹具下测量 `refetch`、`reuse`（单次尝试样例快照）和 `promote`（`LLMOJ_AI_REMOTE_PROMOTION`）的样例及生成数据对象传输。 |
+| `compare.mjs` | 在 `polled-reads.mjs` 与 `ai-writes.mjs` 上并排对比审计基线与当前构建（`--seed 1`、`--mariadb`），加 `--live PLAN.json` 时在两套配对的一次性回环站点上按每秒 20、40、80 次访问（可选真实 C++ 评测）对比容量表现。 |
 
 第一张表中的各个速率，完整规模：
 

@@ -36,7 +36,8 @@ export const AiProblemPanel = observer(function AiProblemPanel({
         // The order of work applies to "Run all"; what the model may see of uploaded samples to test data
         ...startOptionFields({
           workflow: action === "all" ? startOptions.workflow : "default",
-          corpusPolicy: ["all", "testdata"].includes(action) ? startOptions.corpusPolicy : "private"
+          corpusPolicy: ["all", "testdata"].includes(action) ? startOptions.corpusPolicy : "private",
+          candidatePreview: ["all", "testdata"].includes(action) ? startOptions.candidatePreview : "site"
         })
       });
       setRefreshKey(x => x + 1);

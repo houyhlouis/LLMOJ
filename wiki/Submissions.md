@@ -37,31 +37,37 @@ Other files in the archive are skipped without being unpacked. Each judging of a
 
 A custom checker gives each test case a score from 0 to 100:
 
-| Checker | Score |
+| Checker | Score and exit codes |
 | --- | --- |
 | testlib, `points X` (`quitp`) | X, with its decimal part: `points 37.5` scores 37.5. Before, the decimal part was dropped (37). |
-| testlib, `partially correct (N)` (`_pc`) | N / 2, with its decimal part: N = 75 scores 37.5 (before, 37) |
-| Lemon, legacy | The whole number it writes |
+| testlib, `partially correct (N)` (`_pc`) | N / 2, with its decimal part: N = 75 scores 37.5 (before, 37). |
+| Lemon, legacy | The whole number it writes. |
+| DOMjudge (`domjudge`) | Exit code `42` scores 100 (**Accepted**); `43` scores 0 (**Wrong Answer**); any other normal exit is **Judgement Failed** (with `judgemessage.txt` when written). |
+| QDUOJ (`qduoj`) | Exit code `0` scores 100 (**Accepted**); `1` scores 0 (**Wrong Answer**); `255` or any other normal exit is **Judgement Failed** (with `message.txt` when written). |
+| HUSTOJ (`hustoj`) | Exit code `0` scores 100 (**Accepted**); any other normal exit scores 0 (**Wrong Answer**). |
 
-The score must be a whole token, ended by a space or the end of the message. A malformed score (`points 37abc`, `1e2`, `-5`, a decimal for Lemon) or one above 100 (`points 100.9`) is the checker's failure: **Judgement Failed**, with the reason. Before, such a score was cut short (37, 100). A testlib checker that reports `ok` must also exit successfully, as before. Scores already judged don't change until the submission is rejudged.
+For every custom checker interface, termination by a signal, exceeding time, memory or output limits, or failing to start is **Judgement Failed** rather than **Wrong Answer**. For testlib, Lemon and legacy checkers, the score must be a whole token, ended by a space or the end of the message. A malformed score (`points 37abc`, `1e2`, `-5`, a decimal for Lemon) or one above 100 (`points 100.9`) is the checker's failure: **Judgement Failed**, with the reason. Before, such a score was cut short (37, 100). A testlib checker that reports `ok` must also exit with 0, as before. Scores already judged don't change until the submission is rejudged.
 
 ## Test data versions and earlier results
 
-A submission is judged with the problem's judging data as it was when it was submitted: the judge settings, the test data files and the samples it runs form a **data version**, numbered per problem (#1, #2, …). Editing the problem afterwards doesn't change how a waiting submission is judged; submissions made after the edit use the new version. **Rejudge** always uses the problem's current data.
+Every new submission (`submission/submit`, `contest/submit`) and every rejudge (`submission/rejudgeSubmission`, `contest/rejudge`) captures a required **data version** — the problem's judge settings, test data files and samples, numbered per problem (#1, #2, …) — in the same database transaction that saves the submission or new attempt, queues its judge task and records its statistics update. Editing the problem afterwards doesn't change how a waiting submission is judged; submissions and rejudges accepted after the edit capture the new version. **Rejudge** always captures the problem's current data version.
 
-- Users who can rejudge a submission see its data version below the result, marked **current** or **changed since**. Submissions made before data versions were introduced show none; a rejudge gives them one.
+- If judging data version metadata cannot be captured at that moment, submitting or rejudging returns HTTP 503 (`DATA_VERSION_UNAVAILABLE`) without saving an unpinned submission, queuing a task or replacing an existing result. Try again once the service recovers.
+- Users who can rejudge a submission see its data version below the result, marked **current** or **changed since**. Only submissions stored before data versions were introduced have no recorded version (`null`) and use the problem's live settings, files and samples until rejudged; a rejudge gives them a pinned version.
+- If a submission's recorded data version row is missing from the database, task preparation finishes the submission with **System Error** naming the missing version, problem and submission instead of falling back to live problem settings.
+- If a stored problem with automatic test case matching has ambiguous file names, or if a stored `Sum` subtask or top-level subtask list has explicit point shares that don't add up to 100, judging finishes with **Configuration Error** naming the offending files or subtask group (see [Authoring a problem](Problem-Authoring.md)).
 - Replaced or removed test data files stay while something still needs them (see [How long removed test data stays](#how-long-removed-test-data-stays)). Removed attachments are deleted at once.
-- A rejudge keeps the result it replaces. Users who can rejudge the submission see the five most recent under **Earlier results**: when each was replaced, its status, score, time, memory, data version and what judged it. Deleting the submission deletes them too.
+- A rejudge moves the result it replaces to **Earlier results** only when the transaction that pins and queues the new attempt commits (a durable contest rejudge batch pins the selected problems' current data versions when the batch starts, and moves each submission's replaced result to **Earlier results** and sets its status to `Pending` when that item is dispatched; see [Contest rules](Contest-Rules.md#rejudging-a-contest)). Users who can rejudge the submission see the five most recent under **Earlier results**: when each was replaced, its status, score, time, memory, data version and what judged it. Deleting the submission deletes them too.
 
 ### Changing a problem's type
 
-A problem's type (traditional, interactive, communication, answer submission) can change only while it has no submissions. The change replaces its judge settings with the new type's defaults; existing data versions keep the settings they recorded. The new settings are used at once: every backend stops using the old ones as soon as the change is saved, and a data version made afterwards records the new type's settings. Whether the problem accepts submissions doesn't change. A problem that accepts them and becomes interactive or communication accepts them before its interactor or manager is set up, so set it up, or turn submissions off first.
+A problem's type (traditional, interactive, communication, answer submission) can change only while it has no submissions. The change replaces its judge settings with the new type's defaults and increments the judge settings revision; existing data versions keep the settings they recorded. The new settings are used at once: every backend stops using the old ones as soon as the change is saved, and a data version made afterwards records the new type's settings. Saving **Judge Settings** checks `expectedRevision` and the locked problem type, so a browser tab left open from before the conversion gets `JUDGE_INFO_CONFLICT` (or `INVALID_JUDGE_INFO` naming `currentType`) instead of overwriting the new defaults. Whether the problem accepts submissions doesn't change. A problem that accepts them and becomes interactive or communication accepts them before its interactor or manager is set up, so set it up, or turn submissions off first.
 
 ### How long removed test data stays
 
 A data version names its test data files, but a result can only be judged again with the same data while those files exist. When test data is replaced or removed, its files aren't deleted at once. A cleanup every ten minutes deletes those that nothing keeps any more:
 
-- **Always kept:** files that a waiting submission's data version uses, or that a waiting hack or self-evaluation was given, and the data versions a problem manager chose to keep. Every removed file also stays at least 15 minutes.
+- **Always kept:** files that a waiting submission's data version uses, files pinned by `queued` or `dispatched` items of a contest rejudge batch (or by a pending or applied reviewed contest rejudge candidate), files that a waiting hack or self-evaluation was given, and the data versions a problem manager chose to keep. Every removed file also stays at least 15 minutes.
 - **Kept by the site's policy** (**Site management**, **Removed test data**): files that submissions to a contest were judged with stay while the contest runs and 30 days after it ends; files that results were judged with stay 7 days after their removal, and 7 days after a rejudge replaces such a result. Administrators can change both numbers; 0 keeps nothing beyond the always-kept cases.
 
 Users who can rejudge a submission see whether its data version's test data is all still there, next to the version and in **Earlier results**:
@@ -80,7 +86,7 @@ Rejudging still uses the problem's current data; keeping an older version's test
 
 Every stored file gets a SHA-256 when it's accepted: uploaded test data, attachments and answer files, imported archives, and files that AI and Self Eval add. Files stored before this was introduced are hashed in the background, up to 1 GiB a minute; `deploy/doctor.sh` shows how many are left. A data version records the hashes of its test data files, and problem managers see a file's SHA-256 by pointing at its size on the problem's files page.
 
-Before judging, a judge checks each test data file and each submitted answer file against its hash, also the copies it kept from earlier tasks. A damaged copy is downloaded again. A file whose stored content changed after it was accepted makes the submission fail with **System Error** ("… doesn't match its recorded content") instead of being judged with other data than the other judges; upload that file again, then rejudge. Files without a hash yet are used as before.
+Before judging, a judge checks each test data file and each submitted answer file against its hash, also the copies it kept from earlier tasks. The judge binds each verified hash in memory to the local file's metadata (`device`, `inode`, `size`, `mtime` and `ctime`), waits past a one-second filesystem timestamp tick before caching a freshly written file's hash, checks metadata on unchanged warm copies without rereading the file, and verifies and repairs (downloads to a temporary file while hashing, then renames atomically) any local copy that changed. A file whose stored content in object storage changed after it was accepted makes the submission fail with **System Error** ("… doesn't match its recorded content") instead of being judged with other data than the other judges; upload that file again, then rejudge. Files without a hash yet are used as before.
 
 ### What judged a result
 

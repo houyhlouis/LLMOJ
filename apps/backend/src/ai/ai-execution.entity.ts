@@ -39,9 +39,12 @@ export class AiExecutionEntity {
   @JsonColumn()
   sampleFiles: { name: string; uuid: string }[];
 
-  // The latest progress while it runs
+  // A reclaimed task can report its earlier counters again. Keep their maxima
+  // with the latest progress, private to this execution.
   @JsonColumn({ nullable: true })
-  progress: Pick<AiExecutionProgress, "phase" | "completed" | "total" | "receipts">;
+  progress: Pick<AiExecutionProgress, "phase" | "completed" | "total" | "receipts"> & {
+    highWater?: [string, number][];
+  };
 
   // The judge's final progress, and the runtime the backend recorded for the judge machine
   @JsonColumn({ nullable: true })

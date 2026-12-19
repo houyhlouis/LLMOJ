@@ -6,7 +6,7 @@ import path from "path";
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { InjectDataSource } from "@nestjs/typeorm";
 
-import { Brackets, DataSource, EntityManager, MoreThan } from "typeorm";
+import { Brackets, DataSource, EntityManager, In, MoreThan } from "typeorm";
 import { v4 as uuid } from "uuid";
 import { HackProgress, HackStatus, JudgeTaskType, SubmissionStatus } from "@libreoj/judge-protocol";
 
@@ -19,7 +19,10 @@ import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.
 import { ProblemService } from "../problem/problem.service";
 import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-access.service";
 import { ProblemFileService } from "../problem/problem-file.service";
-import { ProblemType } from "../problem/problem.entity";
+import { ProblemEntity, ProblemType } from "../problem/problem.entity";
+import { DeferredFileDeletionEntity } from "../problem/deferred-file-deletion.entity";
+import { FileEntity } from "../file/file.entity";
+import { hackTargetFingerprint } from "../submission/submission-fingerprint";
 import { ProblemFileType } from "../problem/problem-file.entity";
 import { SubmissionService } from "../submission/submission.service";
 import { SubmissionAccessService, SubmissionPermissionType } from "../submission/submission-access.service";
@@ -31,7 +34,7 @@ import { contestHackDetailsHidden, contestSubmissionVisibility } from "../contes
 import { ContestEntity } from "../contest/contest.entity";
 import { isVirtualContestSubmission } from "../contest/contest-virtual-timeline";
 import { JudgeQueueService, JudgeTask, JudgeTaskPriorityType } from "../judge/judge-queue.service";
-import { JudgeTaskCompletion, JudgeTaskService } from "../judge/judge-task-service.interface";
+import { JudgeTaskCompletion, JudgeTaskService, MissingJudgeDataError } from "../judge/judge-task-service.interface";
 import { LockService } from "../redis/lock.service";
 import { LockLeaseLostError } from "../redis/lock-lease";
 import { teamResourceVisibilitySql } from "../team/team-access";
@@ -41,10 +44,11 @@ import { FileService } from "../file/file.service";
 import { SubmissionContentTraditional } from "../problem-type/types/traditional/submission-content.interface";
 import { ProblemJudgeInfoTraditional } from "../problem-type/types/traditional/problem-judge-info.interface";
 
-export function hackTargetFingerprint(submission: SubmissionEntity, content: unknown): string {
-  return createHash("sha256")
-    .update(JSON.stringify([submission.id, submission.submitTime, submission.status, submission.score, content]))
-    .digest("hex");
+function unavailableTarget() {
+  return new BadRequestException({
+    error: "HACK_TARGET_DATA_UNAVAILABLE",
+    message: "The target's judging data is unavailable. This challenge cannot be reproduced."
+  });
 }
 
 interface HackSnapshot {
@@ -245,18 +249,48 @@ export class HackService implements JudgeTaskService<HackProgress, HackSnapshot 
     return { inputFilename: io.inputFilename as string, outputFilename: io.outputFilename as string };
   }
 
+  private async targetData(submission: SubmissionEntity, problem: ProblemEntity) {
+    try {
+      return await this.submissionJudging.resolveJudgingData(submission, problem);
+    } catch (error) {
+      if (error instanceof MissingJudgeDataError) throw unavailableTarget();
+      throw error;
+    }
+  }
+
+  /** The cleanup uses these same deferred rows to serialize its final decision with the waiting snapshot. */
+  private async assertRetainedFiles(manager: EntityManager, uuids: string[]): Promise<void> {
+    const unique = [...new Set(uuids)];
+    if (!unique.length) return;
+    const where = { uuid: In(unique) };
+    await manager.find(DeferredFileDeletionEntity, {
+      where,
+      select: ["uuid"],
+      order: { uuid: "ASC" },
+      lock: { mode: "pessimistic_read" }
+    });
+    if ((await manager.countBy(FileEntity, where)) !== unique.length) throw unavailableTarget();
+    // A partial restore can leave any registered object missing, including one still in current use.
+    for (let i = 0; i < unique.length; i += 16) {
+      // eslint-disable-next-line no-await-in-loop
+      const present = await Promise.all(unique.slice(i, i + 16).map(fileId => this.files.fileExistsInMinio(fileId)));
+      if (present.includes(false)) throw unavailableTarget();
+    }
+  }
+
   private async submissionReferenceFileIo(
     submission: SubmissionEntity
   ): Promise<ProblemJudgeInfoTraditional["fileIo"] | null> {
-    if (submission.contestId)
-      return this.validateReferenceFileIo(
-        submission.contestInputFilename
-          ? { inputFilename: submission.contestInputFilename, outputFilename: submission.contestOutputFilename }
-          : null
-      );
     const problem = await this.problems.findProblemById(submission.problemId);
-    const [raw] = await this.problems.getProblemJudgeInfo(problem);
-    return this.validateReferenceFileIo((raw as ProblemJudgeInfoTraditional).fileIo);
+    const data = await this.targetData(submission, problem);
+    if (submission.problemDataVersionId != null)
+      await this.db.transaction("READ COMMITTED", manager =>
+        this.assertRetainedFiles(
+          manager,
+          data.testData.map(file => file.uuid)
+        )
+      );
+    return this.validateReferenceFileIo(data.judgeInfo.fileIo);
   }
 
   private async referenceFileIo(config: HackProblemEntity): Promise<ProblemJudgeInfoTraditional["fileIo"] | null> {
@@ -354,42 +388,46 @@ export class HackService implements JudgeTaskService<HackProgress, HackSnapshot 
     await this.require(user, UserPrivilegeType.ViewSubmission);
     const submission = await this.submissions.findSubmissionById(submissionId);
     if (!submission) throw new NotFoundException();
-    if (
-      !(await this.canConfigure(user, submission.problemId)) ||
-      !(await this.submissionAccess.userHasPermission(user, submission, SubmissionPermissionType.View))
-    )
-      throw new ForbiddenException();
-    if (submission.status !== SubmissionStatus.Accepted || submission.taskId)
-      throw new BadRequestException("Only a finished accepted submission can be used as the trusted standard program");
-    const content = (await this.submissions.getSubmissionDetail(submission)).content as SubmissionContentTraditional;
-    const problem = await this.problems.findProblemById(submission.problemId);
-    if (
-      problem.type !== ProblemType.Traditional ||
-      !content?.code ||
-      !Object.values(CodeLanguage).includes(content.language)
-    )
-      throw new BadRequestException("Only traditional code submissions can be used as the trusted standard program");
-    const existing = await this.db.getRepository(HackProblemEntity).findOneBy({ problemId: submission.problemId });
-    const validator = existing?.validatorCode ? null : await this.formalValidator(submission.problemId);
-    await this.db.getRepository(HackProblemEntity).save({
-      problemId: submission.problemId,
-      referenceSubmissionId: submission.id,
-      standardContent: {
-        language: content.language,
-        code: content.code,
-        compileAndRunOptions: content.compileAndRunOptions,
-        fileIo: await this.submissionReferenceFileIo(submission)
-      },
-      validatorLanguage: existing?.validatorLanguage || validator?.language || "cpp",
-      validatorCode: existing?.validatorCode || validator?.code || "",
-      configuredById: user.id,
-      updateTime: new Date()
+    return await this.submissionJudging.lockSubmission(submission, true, async (locked, problem) => {
+      if (!locked) throw new NotFoundException();
+      if (
+        !(await this.canConfigure(user, locked.problemId)) ||
+        !(await this.submissionAccess.userHasPermission(user, locked, SubmissionPermissionType.View))
+      )
+        throw new ForbiddenException();
+      if (locked.status !== SubmissionStatus.Accepted || locked.taskId)
+        throw new BadRequestException(
+          "Only a finished accepted submission can be used as the trusted standard program"
+        );
+      const content = (await this.submissions.getSubmissionDetail(locked)).content as SubmissionContentTraditional;
+      if (
+        problem.type !== ProblemType.Traditional ||
+        !content?.code ||
+        !Object.values(CodeLanguage).includes(content.language)
+      )
+        throw new BadRequestException("Only traditional code submissions can be used as the trusted standard program");
+      const existing = await this.db.getRepository(HackProblemEntity).findOneBy({ problemId: locked.problemId });
+      const validator = existing?.validatorCode ? null : await this.formalValidator(locked.problemId);
+      await this.db.getRepository(HackProblemEntity).save({
+        problemId: locked.problemId,
+        referenceSubmissionId: locked.id,
+        standardContent: {
+          language: content.language,
+          code: content.code,
+          compileAndRunOptions: content.compileAndRunOptions,
+          fileIo: await this.submissionReferenceFileIo(locked)
+        },
+        validatorLanguage: existing?.validatorLanguage || validator?.language || "cpp",
+        validatorCode: existing?.validatorCode || validator?.code || "",
+        configuredById: user.id,
+        updateTime: new Date()
+      });
+      return {
+        ok: true,
+        problemId: locked.problemId,
+        validatorRequired: !existing?.validatorCode && !validator?.code
+      };
     });
-    return {
-      ok: true,
-      problemId: submission.problemId,
-      validatorRequired: !existing?.validatorCode && !validator?.code
-    };
   }
 
   async create(user: UserEntity, request: HackRequestDto) {
@@ -418,50 +456,39 @@ export class HackService implements JudgeTaskService<HackProgress, HackSnapshot 
         const targetDetail = await this.submissions.getSubmissionDetail(locked);
         const reference = await this.standardContent(config);
         const problem = await this.problems.findProblemById(locked.problemId);
-        const [base] = await this.problems.getProblemPreprocessedJudgeInfo(problem);
-        const judgeInfo = {
-          ...base,
-          ...(locked.contestId
-            ? {
-                fileIo: locked.contestInputFilename
-                  ? { inputFilename: locked.contestInputFilename, outputFilename: locked.contestOutputFilename }
-                  : null
+        const data = await this.targetData(locked, problem);
+        const testData = Object.fromEntries(data.testData.map(file => [file.filename, file.uuid]));
+        const referenceFileIo = await this.referenceFileIo(config);
+        const hack = await this.db.transaction("READ COMMITTED", async manager => {
+          await this.assertRetainedFiles(manager, Object.values(testData));
+          return await manager.save(
+            repository.create({
+              submissionId: locked.id,
+              problemId: locked.problemId,
+              contestId: locked.contestId,
+              contestProblemId: locked.contestProblemId,
+              submitterId: locked.submitterId,
+              hackerId: user.id,
+              inputData: request.inputData,
+              taskId: uuid(),
+              status: HackStatus.Pending,
+              createTime: new Date(),
+              targetFingerprint: hackTargetFingerprint(locked, targetDetail),
+              snapshot: {
+                judgeInfo: data.judgeInfo,
+                testData,
+                target: targetDetail.content,
+                reference,
+                referenceFileIo,
+                validator: {
+                  language: config.validatorLanguage,
+                  code: config.validatorCode,
+                  compileAndRunOptions: validatorOptions[config.validatorLanguage as CodeLanguage]
+                }
               }
-            : {})
-        };
-        const testData = Object.fromEntries(
-          (await this.problemFiles.getProblemFiles(problem, ProblemFileType.TestData)).map(file => [
-            file.filename,
-            file.uuid
-          ])
-        );
-        const hack = await repository.save(
-          repository.create({
-            submissionId: locked.id,
-            problemId: locked.problemId,
-            contestId: locked.contestId,
-            contestProblemId: locked.contestProblemId,
-            submitterId: locked.submitterId,
-            hackerId: user.id,
-            inputData: request.inputData,
-            taskId: uuid(),
-            status: HackStatus.Pending,
-            createTime: new Date(),
-            targetFingerprint: hackTargetFingerprint(locked, targetDetail.content),
-            snapshot: {
-              judgeInfo,
-              testData,
-              target: targetDetail.content,
-              reference,
-              referenceFileIo: await this.referenceFileIo(config),
-              validator: {
-                language: config.validatorLanguage,
-                code: config.validatorCode,
-                compileAndRunOptions: validatorOptions[config.validatorLanguage as CodeLanguage]
-              }
-            }
-          })
-        );
+            })
+          );
+        });
         try {
           await this.queue.enqueue(hack.taskId, JudgeTaskType.Hack, JudgeTaskPriorityType.Low + hack.id / 1e9);
         } catch (error) {
@@ -631,7 +658,10 @@ export class HackService implements JudgeTaskService<HackProgress, HackSnapshot 
       const snapshot = { ...(fresh.snapshot as HackSnapshot) };
       delete snapshot.targetResult;
       fresh.snapshot = snapshot;
-      await this.db.getRepository(HackEntity).save(fresh);
+      await this.db.transaction("READ COMMITTED", async manager => {
+        await this.assertRetainedFiles(manager, Object.values(snapshot.testData ?? {}));
+        await manager.save(fresh);
+      });
       await this.queue.enqueue(fresh.taskId, JudgeTaskType.Hack, JudgeTaskPriorityType.Low + fresh.id / 1e9);
       return { ok: true };
     });
@@ -641,12 +671,15 @@ export class HackService implements JudgeTaskService<HackProgress, HackSnapshot 
     const hack = await this.db.getRepository(HackEntity).findOneBy({ taskId });
     if (!hack) return null;
     if (!(await this.taskAuthorised(hack))) {
-      await this.db.getRepository(HackEntity).update(hack.id, {
-        taskId: null,
-        status: HackStatus.Canceled,
-        message: "Hack access or the trusted judging configuration changed",
-        finishTime: new Date()
-      });
+      await this.db.getRepository(HackEntity).update(
+        { id: hack.id, taskId },
+        {
+          taskId: null,
+          status: HackStatus.Canceled,
+          message: "Hack access, the target attempt or the trusted judging configuration changed",
+          finishTime: new Date()
+        }
+      );
       return null;
     }
     return new JudgeTask(taskId, JudgeTaskType.Hack, JudgeTaskPriorityType.Low, priority, {
@@ -682,6 +715,11 @@ export class HackService implements JudgeTaskService<HackProgress, HackSnapshot 
     } catch {
       return false;
     }
+    if (
+      target.taskId ||
+      hackTargetFingerprint(target, await this.submissions.getSubmissionDetail(target)) !== hack.targetFingerprint
+    )
+      return false;
     const config = await this.db.getRepository(HackProblemEntity).findOneBy({ problemId: hack.problemId });
     const snapshot = hack.snapshot as HackSnapshot;
     if (
@@ -746,7 +784,7 @@ export class HackService implements JudgeTaskService<HackProgress, HackSnapshot 
           manager.update(HackEntity, fresh.id, {
             taskId: null,
             status: HackStatus.Canceled,
-            message: "Hack access or the trusted judging configuration changed",
+            message: "Hack access, the target attempt or the trusted judging configuration changed",
             finishTime: new Date()
           })
         );

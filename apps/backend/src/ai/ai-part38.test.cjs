@@ -251,3 +251,35 @@ test('replayed evidence preserves the reused timing label', () => {
   const runs = parseAiReplayRuns([{ outcome: 'failed', kind: 'solver_disagreement', summary: 'mismatch', execution: { status: 'OK', timeMs: 2, timing: 'reused' } }], 1);
   assert.equal(runs[0].execution.timing, 'reused');
 });
+
+test('workflow sends one pinned shared preflight, keeps the final cohort distinct, and falls back for old workers', async () => {
+  const {generationFixture}=require('./ai-prompt-replay.fixture.cjs');
+  const {aiContractDigest}=require('@libreoj/judge-protocol');
+  for (const mode of ['shared','old-handshake','old-completion','legacy']) {
+    const f=generationFixture('10',mode==='legacy' ? undefined : {sharedQualification:1,dependencyReceipts:1});
+    delete f.svc.services.workflow.qualifyCandidate;
+    workflowState(f.job.state).contract={available:[mode==='old-handshake' ? {...AI_RUNNER_CAPABILITIES,sharedQualification:undefined} : {...AI_RUNNER_CAPABILITIES,sharedQualification:1}]};
+    const requests=[];
+    let final;
+    f.svc.runSandbox=async(_job,r)=>{
+      requests.push(r);
+      return {validation:{samplesPassed:1,sampleInputsPassed:1},qualification:{
+        ...(r.sharedQualification && mode!=='old-completion' ? {sharedQualification:1,cohort:aiContractDigest(r.quality.fuzzCases)} : {}),
+        baselines:[],candidates:r.quality.challenges.map(c=>c.id),fuzzPassed:r.quality.fuzzCases.length},
+        operation:{key:aiContractDigest(r)},execution:{runtime:{arch:'x64'}}};
+    };
+    f.svc.runGenerationSandbox=async(_job,_config,_problem,_snapshot,r)=>{final=r; throw new Error('FIXTURE_STOP');};
+    await f.run();
+    assert.deepEqual(requests.map(r=>r.quality.challenges.length),mode==='shared'?[2]:mode==='old-completion'?[2,1,1]:[1,1]);
+    if(mode!=='legacy') assert.equal(Object.keys(f.job.state.dependencies.qualifications).length,2);
+    assert.equal(final.sharedQualification,mode==='shared'?1:undefined);
+    if(mode==='shared') {
+      assert.equal(requests[0].buildDependencies,aiContractDigest({}));
+      assert(!requests[0].quality.fuzzCases.some(p=>final.quality.fuzzCases.some(q=>q.subtask===p.subtask && q.seed===p.seed)));
+      const original=f.job.state.sharedQualificationOffset;
+      await f.run();
+      assert.equal(f.job.state.sharedQualificationOffset,original);
+      assert.deepEqual(requests[1].quality.fuzzCases,requests[0].quality.fuzzCases);
+    }
+  }
+});

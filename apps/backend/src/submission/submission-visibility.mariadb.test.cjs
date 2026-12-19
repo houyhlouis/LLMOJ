@@ -295,12 +295,7 @@ test(
               else if (transition === "Fake") assert.equal(await mutations.fakeSubmission(current, 9), true);
               else if (transition === "Hacked") {
                 const detail = await writer.getRepository(SubmissionDetailEntity).findOneByOrFail({ submissionId: 3 });
-                const fingerprint = crypto
-                  .createHash("sha256")
-                  .update(
-                    JSON.stringify([current.id, current.submitTime, current.status, current.score, detail.content])
-                  )
-                  .digest("hex");
+                const fingerprint = require("./submission-fingerprint.ts").hackTargetFingerprint(current, detail);
                 assert.equal(await mutations.markSubmissionHacked(current, 9, 12, fingerprint), true);
               } else await judging.rejudgeSubmission(current, { id: 9, isAdmin: true });
             });

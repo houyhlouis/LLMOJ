@@ -40,7 +40,7 @@ const { qualityState, qualityReceipt } = require("./ai-quality.fixture.cjs");
 const { AiJobEntity } = backendRequire("./ai.entity.ts");
 const { UserEntity } = backendRequire("../user/user.entity.ts");
 const { TeamResourceEntity } = backendRequire("../team/team.entity.ts");
-const { bareProblemServices } = backendRequire("../problem/problem-test-services.cjs");
+const { bareProblemServices, beforeJudgeSettingsTransaction } = backendRequire("../problem/problem-test-services.cjs");
 const { ProblemEntity } = backendRequire("../problem/problem.entity.ts");
 const { ProblemJudgeInfoEntity } = backendRequire("../problem/problem-judge-info.entity.ts");
 const { ProblemSampleEntity } = backendRequire("../problem/problem-sample.entity.ts");
@@ -370,7 +370,7 @@ test(
           f.service.putFile = async () => {};
           f.service.cleanupSandbox = async () => {};
           f.service.execute = () => f.service.testdata(f.job, f.user, f.problem, {}, f.snapshot, 0, 100);
-          f.problems.getProblemFiles = async () => {
+          beforeJudgeSettingsTransaction(f.problems, async () => {
             if (mode === "object-ACL")
               await db
                 .getRepository(PermissionForUserEntity)
@@ -380,8 +380,7 @@ test(
             timeline.push("permission or ACL revocation committed");
             await assert.rejects(f.service.assertJob(f.job), /PERMISSION_DENIED/);
             timeline.push("actual assertJob now rejects PERMISSION_DENIED");
-            return [];
-          };
+          });
           try {
             await f.service.runJob(f.job);
             const stored = await db.getRepository(AiJobEntity).findOneBy({ id: f.job.id });
@@ -620,14 +619,13 @@ test(
           f.problems.permissionService.groupService.getGroupIdsByUserId = async () => [7];
           Object.assign(f.snapshot, await f.service.snapshot(f.problem));
           await f.service.assertSnapshot(f.job, f.snapshot);
-          f.problems.getProblemFiles = async () => {
+          beforeJudgeSettingsTransaction(f.problems, async () => {
             if (mode === "group-ACL")
               await db
                 .getRepository(PermissionForGroupEntity)
                 .delete({ groupId: 7, objectId: f.problem.id, objectType: PermissionObjectType.Problem });
             else await db.getRepository(GroupMembershipEntity).delete({ id: membership.id });
-            return [];
-          };
+          });
           await assert.rejects(f.publish(), /PERMISSION_DENIED/);
           assert.deepEqual(await f.read(), original());
           await db.getRepository(GroupMembershipEntity).delete({ userId: 99 });
@@ -641,10 +639,9 @@ test(
           .getRepository(UserPermissionRuleEntity)
           .update({ userId: 99, permission: "UseAi" }, { allowed: false });
         await f.service.assertSnapshot(f.job, f.snapshot);
-        f.problems.getProblemFiles = async () => {
+        beforeJudgeSettingsTransaction(f.problems, async () => {
           await db.getRepository(UserEntity).update({ id: f.user.id }, { isAdmin: false });
-          return [];
-        };
+        });
         await assert.rejects(f.publish(), /PERMISSION_DENIED/);
         assert.deepEqual(await f.read(), original());
         assert.equal(f.user.isAdmin, true);

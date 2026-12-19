@@ -40,6 +40,10 @@ return {
         "The sum of all subtasks' points is {1}, exceeding the full points 100.",
       POINTS_SUM_UP_TO_LARGER_THAN_100_TESTCASES:
         "The sum of subtask {1}'s all testcases' points is {2}, exceeding the full points 100.",
+      POINTS_SUM_UP_TO_LESS_THAN_100_SUBTASKS:
+        "The scores of all subtasks add up to {1}, not 100. Change them, or leave one empty to give it the rest.",
+      POINTS_SUM_UP_TO_LESS_THAN_100_TESTCASES:
+        "The scores of subtask {1}'s testcases add up to {2}, not 100. Change them, or leave one empty to give it the rest.",
       INVALID_DEPENDENCY: "Subtask {1}'s dependency subtask ID {2} is invalid",
       NO_SUCH_INPUT_FILE: "Input file {3} referenced by subtask {1}'s testcase {2} doesn't exist.",
       NO_SUCH_OUTPUT_FILE: "Output file {3} referenced by subtask {1}'s testcase {2} doesn't exist.",
@@ -72,8 +76,31 @@ return {
       INVALID_EXTRA_SOURCE_FILES_DST: "Extra source files {3}'s destination filename is invalid.",
       NO_SUCH_EXTRA_SOURCE_FILES_SRC: "Extra source files {3} doesn't exist.",
       CYCLICAL_SUBTASK_DEPENDENCY: "Cyclical subtask dependency.",
-      TOO_MANY_TESTCASES: "Too many testcases, please contact the admin."
+      TOO_MANY_TESTCASES: "Too many testcases, please contact the admin.",
+      AMBIGUOUS_TESTCASE_FILES:
+        "The file {1} can be paired in more than one way ({2}). Choose which files belong together below, then submit again."
     }
+  },
+  conflict: {
+    header: "The problem changed while you were editing",
+    description: "Your settings weren't saved. Since you opened this page:",
+    changed: {
+      type: "The problem type was changed. It's now {type}.",
+      judgeInfo: "The judge settings were changed.",
+      submittable: "Whether the problem accepts submissions was changed.",
+      files: "The testdata files were changed."
+    },
+    type_changed:
+      "Your settings are for the old problem type, so they can't be saved. Copy what you still need before reloading.",
+    saved_now: "Saved now",
+    yours: "Your settings",
+    loading: "Loading the saved settings",
+    load_failed: "Couldn't load the saved settings: {message}",
+    retry: "Retry",
+    keep_editing: "Back to Editing",
+    reload: "Reload",
+    confirm_reload: "Discard my settings and reload",
+    save_yours: "Save Mine Instead"
   },
   edit_raw: {
     edit_raw: "Edit Raw",
@@ -158,9 +185,27 @@ return {
   },
   subtasks: {
     auto_testcases:
-      "Detect testcases from testdata files (Match <code>.in</code> and <code>.out</code> files automatically)",
+      "Detect testcases from testdata files (Match <code>.in</code> files with <code>.out</code> or <code>.ans</code> files automatically)",
     auto_testcases_no_output: "Detect testcases from testdata files (Match <code>.in</code> files automatically)",
     cannot_detect_testcases_from_testdata: "Cannot detect testcases from testdata",
+    ambiguous: {
+      header: "Some files can be paired in more than one way",
+      description:
+        "Choose which files belong together. The testcases are then listed one by one, so files uploaded later don't change them.",
+      choose_for_all: "Use the {extension} files for all",
+      choose: "The file that belongs to {file}",
+      placeholder: "Choose a file",
+      leave_out: "Leave this testcase out",
+      use: "Use These Testcases"
+    },
+    allocation: {
+      subtasks_over: "The scores of the subtasks add up to {sum}%. They can't exceed 100%.",
+      subtasks_under:
+        "The scores of the subtasks add up to {sum}%, not 100%. Change them, or leave one empty to give it the rest.",
+      testcases_over: "The scores of this subtask's testcases add up to {sum}%. They can't exceed 100%.",
+      testcases_under:
+        "The scores of this subtask's testcases add up to {sum}%, not 100%. Change them, or leave one empty to give it the rest."
+    },
     subtask: "Subtask",
     single_subtask: "Single Subtask",
     subtask_testcases_count: "{count} Cases",
@@ -195,6 +240,9 @@ return {
         "The number of capturing groups doesn't match. There're {countInInputFilename} in the regex for input file while {countInOutputFilename} in the regex for output file.",
       empty_regex: "Enter regexes to match the filenames.",
       matches_count: "{count} testcases matched.",
+      ambiguous: "These files match in more than one way, so they aren't added. Make the regexes more specific.",
+      ambiguous_file: "{input}: {outputs}",
+      ambiguous_more: "And {count} more",
       column_input_file: "Input file",
       column_output_file: "Output file",
       close: "Close",

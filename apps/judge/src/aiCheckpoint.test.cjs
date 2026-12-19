@@ -167,7 +167,8 @@ test("what's kept goes a day after its last use, never while a run holds the job
     await new JobBuilds(job).keep(buildKey(inputs()), Buffer.from("binary"));
     await new GeneratorInputs(job, KEY, RUNTIME).keep("make", 1, 1, Buffer.from("1\n"));
   }
-  for (const id of [task, activeTask]) fs.mkdirSync(path.join(root, "ai-work", id, "output"), { recursive: true });
+  for (const id of [task, activeTask, task+"-aB123z", activeTask+"-abcdef"])
+    fs.mkdirSync(path.join(root, "ai-work", id, "output"), { recursive: true });
   fs.mkdirSync(path.join(root, "ai-work", "not-a-task"), { recursive: true });
   const day = 24 * 60 * 60 * 1000;
   const later = Date.now() + day + 60000;
@@ -180,10 +181,95 @@ test("what's kept goes a day after its last use, never while a run holds the job
   });
   assert(!exists("ai-builds", old) && !exists("ai-corpus", old), "a day after its last use");
   assert(!exists("ai-work", task), "a workspace a restart left behind");
+  assert(!exists("ai-work", task+"-aB123z"), "an interrupted invocation's workspace");
+  assert(exists("ai-work", activeTask+"-abcdef"), "a leased invocation's workspace");
   assert(exists("ai-work", activeTask) && exists("ai-work", "not-a-task"), "a running task's, and nothing else");
   await pruneAiCheckpoints(new Set(), Date.now());
   assert(exists("ai-builds", JOB), "not before a day");
   await discardJob(JOB);
   assert(!exists("ai-builds", JOB) && !exists("ai-corpus", JOB));
   await discardJob("../x");
+});
+
+test("versioned build checkpoints reject corruption and intact binary envelopes from a different build or job", async t => {
+  const { JobBuilds, buildKey, root } = load(t);
+  const execution = { role: "std", profile: { timeLimitMs: 1000 }, contract: 9 };
+  const key = buildKey(inputs(), execution);
+  for (const changed of [{ role: "oracle" }, { profile: { timeLimitMs: 2000 } }, { contract: 10 }])
+    assert.notEqual(buildKey(inputs(), { ...execution, ...changed }), key);
+  assert.notEqual(buildKey(inputs()), key, "legacy layout");
+  const builds = new JobBuilds(JOB, true);
+  const legacy = new JobBuilds(JOB);
+  const file = (jobId, k) => path.join(root, "ai-builds", jobId, "v2-" + k);
+  await legacy.keep(key, Buffer.from("legacy program"));
+  assert.equal(await builds.take(key), null);
+  const content = Buffer.from("benign dummy build");
+  await builds.keep(key, content);
+  assert.deepEqual(await builds.take(key), content);
+  const other = buildKey(inputs({ source: "different program" }), execution);
+  await fs.promises.copyFile(file(JOB, key), file(JOB, other));
+  assert.equal(await builds.take(other), null);
+  const peer = "ff6c1d2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f";
+  const otherJob = new JobBuilds(peer, true);
+  await otherJob.keep(key, content);
+  await fs.promises.chmod(file(peer, key), 0o600);
+  await fs.promises.copyFile(file(JOB, key), file(peer, key));
+  assert.equal(await otherJob.take(key), null);
+  const corrupted = await fs.promises.readFile(file(JOB, key));
+  corrupted[corrupted.length - 1] ^= 1;
+  await fs.promises.chmod(file(JOB, key), 0o600);
+  await fs.promises.writeFile(file(JOB, key), corrupted);
+  assert.equal(await builds.take(key), null);
+  assert.equal(builds.reused, 1);
+  assert.equal((await legacy.take(key)).toString(), "legacy program");
+  await builds.keep(key, content);
+  assert.deepEqual(await builds.take(key), content, "a fresh successful compile replaces the damaged entry");
+});
+
+test("generated inputs bind job, generator, runtime, cohort, role, subtask and index to accepted bytes", async t => {
+  const { GeneratorInputs, root } = load(t);
+  const create = (runtime = RUNTIME, cohort = "shared-preflight", generator = KEY) =>
+    new GeneratorInputs(JOB, generator, runtime, undefined, cohort);
+  const generator = create();
+  const get = object => object.take("quality-small-make", 1, 5);
+  const input = Buffer.from("2 3\n");
+  await generator.keep("quality-small-make", 1, 5, input);
+  assert.deepEqual(await get(generator), input);
+  const jobDir = path.join(root, "ai-corpus", JOB);
+  const sourceDirectory = path.join(jobDir, fs.readdirSync(jobDir)[0]);
+  const original = path.join(sourceDirectory, "quality-small-make-1-5.in");
+  for (const [role, subtask, index] of [
+    ["make", 1, 5],
+    ["quality-small-make", 2, 5],
+    ["quality-small-make", 1, 6]
+  ]) {
+    await fs.promises.copyFile(original, path.join(sourceDirectory, `${role}-${subtask}-${index}.in`));
+    assert.equal(await generator.take(role, subtask, index), null);
+  }
+  for (const scope of [
+    create(RUNTIME, "shared-final"),
+    create({ ...RUNTIME, arch: "arm64" }),
+    create(RUNTIME, "shared-preflight", "d".repeat(64))
+  ]) {
+    const before = new Set(fs.readdirSync(jobDir));
+    await scope.keep("quality-small-make", 1, 5, input);
+    const dir = fs.readdirSync(jobDir).find(x => !before.has(x));
+    const target = path.join(jobDir, dir, path.basename(original));
+    await fs.promises.chmod(target, 0o600);
+    await fs.promises.copyFile(original, target);
+    assert.equal(await get(scope), null, "a copied intact envelope belongs to the original identity");
+    assert.equal(scope.reused, 0);
+  }
+  const legacy = new GeneratorInputs(JOB, KEY, RUNTIME);
+  assert.equal(await get(legacy), null);
+  await legacy.keep("quality-small-make", 1, 5, Buffer.from("legacy"));
+  await fs.promises.chmod(original, 0o600);
+  const raw = await fs.promises.readFile(original);
+  raw[0] ^= 1;
+  await fs.promises.writeFile(original, raw);
+  assert.equal(await get(generator), null);
+  assert.equal(generator.reused, 1);
+  assert.equal((await get(legacy)).toString(), "legacy");
+  await generator.keep("quality-small-make", 1, 5, input);
+  assert.deepEqual(await get(generator), input);
 });

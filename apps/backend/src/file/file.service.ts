@@ -11,11 +11,15 @@ import { Repository, EntityManager, In, IsNull, MoreThan } from "typeorm";
 import { v4 as UUID } from "uuid";
 import { Client as MinioClient, ClientOptions, CopyDestinationOptions, CopySourceOptions } from "minio";
 
+import { isAiManifestObject } from "./ai-manifest-object";
 import { FileEntity } from "./file.entity";
+import { archiveUploadPrefix, archiveUploadPartName, uploadPartCount, uploadPartSize } from "./multipart-upload";
 
 import { FileUploadInfoDto, SignedFileUploadRequestDto } from "./dto";
 
+import { AiManifestFileEntity } from "../ai/ai-testdata-manifest.entity";
 import { TeamFileUploadEntity } from "../team/team.entity";
+import { ProblemArchiveUploadEntity } from "../problem/problem-archive-upload.entity";
 import { logger } from "../logger";
 import { ConfigService } from "../config/config.service";
 import { assertLockLeasesCurrent, assertLockLeasesHeld, LockLeaseLostError } from "../redis/lock-lease";
@@ -83,7 +87,7 @@ const hashing = (hash: Hash) =>
     }
   });
 
-async function hashLocalFile(path: string): Promise<string> {
+export async function hashLocalFile(path: string): Promise<string> {
   const hash = createHash("sha256");
   await pipeline(fs.createReadStream(path), hashing(hash), new Writable({ write: (chunk, encoding, done) => done() }));
   return hash.digest("hex");
@@ -253,15 +257,19 @@ export class FileService implements OnModuleInit {
   }
 
   /** Reads a stored object to compute its SHA-256. */
-  async hashStoredObject(uuid: string): Promise<{ sha256: string; size: number }> {
+  async hashStoredObject(uuid: string, maximumBytes = Infinity): Promise<{ sha256: string; size: number }> {
     const hash = createHash("sha256");
     let size = 0;
     await pipeline(
       await this.minioClient.getObject(this.bucket, uuid),
       new Writable({
         write(chunk: Buffer, encoding, callback) {
-          hash.update(chunk);
           size += chunk.length;
+          if (size > maximumBytes) {
+            callback(new Error("FILE_SIZE_LIMIT"));
+            return;
+          }
+          hash.update(chunk);
           callback();
         }
       })
@@ -270,10 +278,11 @@ export class FileService implements OnModuleInit {
   }
 
   /** The recorded SHA-256 of the given files, by UUID; files without one are left out. */
-  async getContentHashes(uuids: string[]): Promise<Record<string, string>> {
+  async getContentHashes(uuids: string[], manager?: EntityManager): Promise<Record<string, string>> {
     const unique = [...new Set(uuids.filter(uuid => typeof uuid === "string"))];
     if (unique.length === 0) return {};
-    const files = await this.fileRepository.find({ select: ["uuid", "sha256"], where: { uuid: In(unique) } });
+    const repository = manager ? manager.getRepository(FileEntity) : this.fileRepository;
+    const files = await repository.find({ select: ["uuid", "sha256"], where: { uuid: In(unique) } });
     return Object.fromEntries(
       files.filter(file => SHA256_PATTERN.test(file.sha256 ?? "")).map(file => [file.uuid, file.sha256])
     );
@@ -503,7 +512,7 @@ export class FileService implements OnModuleInit {
     uploadUuid: string,
     recordedUpload = false
   ): Promise<{ name: string; size: number; etag: string }> {
-    if (typeof uploadUuid !== "string" || !UUID_PATTERN.test(uploadUuid)) return null;
+    if (typeof uploadUuid !== "string" || !UUID_PATTERN.test(uploadUuid) || isAiManifestObject(uploadUuid)) return null;
     for (const [name, legacy] of [
       [stagingObject(uploadUuid), false],
       [uploadUuid, true]
@@ -543,13 +552,31 @@ export class FileService implements OnModuleInit {
     return await this.sealObjects(uploadUuid, size, found, recordContentHash);
   }
 
+  /** Copy a judge's still-rewritable form target to a reserved private manifest UUID. Only the
+   * immutable destination is hashed. No form, including the judge's old one, can write it. */
+  async sealAiGeneration(taskId: string, filename: string, uuid: string, size: number) {
+    if (
+      !UUID_PATTERN.test(taskId) ||
+      !/^[1-9]\d{0,3}\.(in|out)$/.test(filename) ||
+      !isAiManifestObject(uuid) ||
+      !Number.isSafeInteger(size) ||
+      size < 0 ||
+      size > 16 * 1024 * 1024
+    )
+      throw new BadRequestException("INVALID_SANDBOX_FILE");
+    const name = `${TEMPORARY_OBJECT_PREFIX}ai-execution/${taskId}/files/${filename}`;
+    const source = await this.minioClient.statObject(this.bucket, name);
+    if (!source.etag || source.size !== size) throw new BadRequestException("FILE_SIZE_MISMATCH");
+    return await this.sealObjects(taskId, size, [{ name, etag: source.etag }], true, uuid);
+  }
+
   private async sealObjects(
     uploadUuid: string,
     size: number,
     sources: { name: string; etag: string }[],
-    recordContentHash: boolean
+    recordContentHash: boolean,
+    uuid = UUID()
   ): Promise<SealedUpload> {
-    const uuid = UUID();
     assertLockLeasesHeld();
     try {
       // A single source is copied only if it's still what was measured (If-Match). minio-js composes several
@@ -598,6 +625,18 @@ export class FileService implements OnModuleInit {
     return file;
   }
 
+  /** Remove a batch of private, server-generated objects after their owning attempt has irreversibly closed. */
+  async discardUnregisteredObjects(uuids: string[]) {
+    if (!uuids.length) return;
+    const registered = new Set(
+      (await this.fileRepository.find({ select: ["uuid"], where: { uuid: In(uuids) } })).map(file => file.uuid)
+    );
+    const unused = uuids.filter(uuid => !registered.has(uuid));
+    if (!unused.length) return;
+    const errors = await writeWithCurrentLease(() => this.minioClient.removeObjects(this.bucket, unused));
+    if (errors?.length) throw new Error("Could not remove abandoned private objects");
+  }
+
   /** Deletes a sealed copy that wasn't registered. One that was (its transaction committed after all) stays. */
   async discardSealedUpload(sealed: Pick<SealedUpload, "uuid">): Promise<void> {
     try {
@@ -627,7 +666,8 @@ export class FileService implements OnModuleInit {
     uploadUuid = UUID(),
     expiresAt = new Date(Date.now() + FILE_UPLOAD_EXPIRE_TIME * 1000),
     signFor = MinioSignFor.UserUpload,
-    objectName = stagingObject(uploadUuid)
+    objectName = stagingObject(uploadUuid),
+    formId?: string
   ): Promise<SignedFileUploadRequestDto> {
     const signer = this.minioSigner[signFor];
     const uuid = uploadUuid;
@@ -635,6 +675,7 @@ export class FileService implements OnModuleInit {
     policy.setBucket(this.bucket);
     policy.setKey(objectName);
     policy.setExpires(expiresAt);
+    if (formId) policy.setUserMetaData({ "form-id": formId });
     if (minSize != null || maxSize != null) {
       policy.setContentLengthRange(minSize || 0, maxSize || 0);
     }
@@ -733,13 +774,74 @@ export class FileService implements OnModuleInit {
       await this.minioClient.removeObjects(this.bucket, names.slice(i, i + 1000));
   }
 
-  async signTeamUploadPart(uuid: string, size: number, expiresAt: Date): Promise<SignedFileUploadRequestDto> {
+  async signUploadPart(
+    uuid: string,
+    size: number,
+    expiresAt: Date,
+    objectName?: string
+  ): Promise<SignedFileUploadRequestDto> {
     return await this.signUploadRequest(
       size,
       size,
       uuid,
-      new Date(Math.min(+expiresAt, Date.now() + FILE_UPLOAD_EXPIRE_TIME * 1000))
+      new Date(Math.min(+expiresAt, Date.now() + FILE_UPLOAD_EXPIRE_TIME * 1000)),
+      MinioSignFor.UserUpload,
+      objectName,
+      objectName ? UUID() : undefined
     );
+  }
+
+  async signTeamUploadPart(uuid: string, size: number, expiresAt: Date): Promise<SignedFileUploadRequestDto> {
+    return await this.signUploadPart(uuid, size, expiresAt);
+  }
+
+  /** List only this reservation's signed keys. A browser never chooses a source or destination key. */
+  async uploadedArchiveParts(uuid: string, size: number): Promise<{ part: number; name: string; etag: string }[]> {
+    const prefix = archiveUploadPrefix(uuid);
+    const count = uploadPartCount(size) || 1;
+    const parts: { part: number; name: string; etag: string }[] = [];
+    for await (const item of this.minioClient.listObjectsV2(this.bucket, prefix, true)) {
+      if (!item.name) continue;
+      const part = Number(item.name.slice(prefix.length));
+      if (!Number.isInteger(part) || part < 1 || part > count || item.name !== archiveUploadPartName(uuid, part))
+        continue;
+      if (item.size !== uploadPartSize(size, part)) throw new BadRequestException("FILE_SIZE_MISMATCH");
+      parts.push({ part, name: item.name, etag: item.etag });
+    }
+    return parts.sort((a, b) => a.part - b.part);
+  }
+
+  async sealArchiveUpload(
+    uuid: string,
+    size: number,
+    destinationUuid: string
+  ): Promise<SealedUpload | "FILE_NOT_UPLOADED"> {
+    const parts = await this.uploadedArchiveParts(uuid, size);
+    if (parts.length !== (uploadPartCount(size) || 1)) return "FILE_NOT_UPLOADED";
+    return await this.sealObjects(uuid, size, parts, true, destinationUuid);
+  }
+
+  async archiveObjectSize(uuid: string): Promise<number | null> {
+    try {
+      return (await this.minioClient.statObject(this.bucket, uuid)).size;
+    } catch (error) {
+      if (isMissingObject(error)) return null;
+      throw error;
+    }
+  }
+
+  async discardArchiveParts(uuid: string, size: number): Promise<void> {
+    const names = Array.from({ length: uploadPartCount(size) || 1 }, (_, i) => archiveUploadPartName(uuid, i + 1));
+    const errors = await writeWithCurrentLease(() => this.minioClient.removeObjects(this.bucket, names));
+    if (errors?.length) throw new Error("Failed to remove archive upload parts");
+  }
+
+  /** A crashed compose may have left an S3 multipart upload at its private, server-assigned destination. */
+  async discardArchiveCandidate(uuid: string): Promise<void> {
+    if (await this.fileRepository.countBy({ uuid })) return;
+    const uploadId = await this.minioClient.findUploadId(this.bucket, uuid);
+    if (uploadId) await writeWithCurrentLease(() => this.minioClient.abortMultipartUpload(this.bucket, uuid, uploadId));
+    await writeWithCurrentLease(() => this.minioClient.removeObject(this.bucket, uuid));
   }
 
   /**
@@ -747,7 +849,9 @@ export class FileService implements OnModuleInit {
    * the uploads are completed, cancelled or expired. Never a registered file.
    */
   async discardUploads(uploadUuids: string[]): Promise<void> {
-    const uuids = uploadUuids.filter(uuid => typeof uuid === "string" && UUID_PATTERN.test(uuid));
+    const uuids = uploadUuids.filter(
+      uuid => typeof uuid === "string" && UUID_PATTERN.test(uuid) && !isAiManifestObject(uuid)
+    );
     if (!uuids.length) return;
     const registered = await this.fileRepository.findBy({ uuid: In(uuids) });
     const retained = new Set(registered.map(file => file.uuid));
@@ -784,7 +888,10 @@ export class FileService implements OnModuleInit {
     this.discardSealedUpload({ uuid }).catch(e => logger.error(`Failed to discard unfinished upload ${uuid}: ${e}`));
   }
 
-  async getFileSizes(uuids: string[], transcationalEntityManager: EntityManager): Promise<number[]> {
+  async getFileSizes(
+    uuids: string[],
+    transcationalEntityManager: EntityManager = this.fileRepository.manager
+  ): Promise<number[]> {
     if (uuids.length === 0) return [];
     const uniqueUuids = Array.from(new Set(uuids));
     const files = await transcationalEntityManager.findBy(FileEntity, {
@@ -853,6 +960,39 @@ export class FileService implements OnModuleInit {
       const used = new Set(
         (await this.fileRepository.find({ select: ["uuid"], where: { uuid: In(names) } })).map(file => file.uuid)
       );
+      // An archive may take days, while each form lasts ten minutes. Recheck the sessions for this
+      // batch immediately before deleting old parts. The immutable destination is protected while sealing.
+      const archivePart = /^staging\/archive\/([0-9a-f-]{36})\/\d+$/i;
+      const owners = names.flatMap(name => archivePart.exec(name)?.[1] ?? []);
+      const candidates = names.filter(name => !used.has(name) && UUID_PATTERN.test(name));
+      if (owners.length || candidates.length) {
+        const until = MoreThan(new Date());
+        const rows = await this.fileRepository.manager.find(ProblemArchiveUploadEntity, {
+          select: ["uuid", "sealedUuid"],
+          where: [
+            ...(owners.length ? [{ uuid: In(owners), state: "uploading" as const, expiresAt: until }] : []),
+            ...(candidates.length ? [{ sealedUuid: In(candidates) }] : [])
+          ]
+        });
+        const active = new Set(rows.map(row => row.uuid));
+        for (const row of rows) if (row.sealedUuid) used.add(row.sealedUuid);
+        for (const name of names) if (active.has(archivePart.exec(name)?.[1])) used.add(name);
+      }
+      const manifestObjects = candidates.filter(isAiManifestObject);
+      if (process.env.LLMOJ_AI_TESTDATA_MANIFEST === "0") {
+        for (const uuid of manifestObjects) used.add(uuid);
+      } else if (manifestObjects.length) {
+        const staged = await this.fileRepository.manager.find(AiManifestFileEntity, {
+          select: ["uuid"],
+          where: { uuid: In(manifestObjects) }
+        });
+        for (const file of staged) used.add(file.uuid);
+        // A reviewed manifest may have been installed and retired between the two ownership reads.
+        const remaining = manifestObjects.filter(uuid => !used.has(uuid));
+        if (remaining.length)
+          for (const file of await this.fileRepository.find({ select: ["uuid"], where: { uuid: In(remaining) } }))
+            used.add(file.uuid);
+      }
       const unused = names.filter(name => !used.has(name));
       if (unused.length) {
         await writeWithCurrentLease(() => this.minioClient.removeObjects(this.bucket, unused));
@@ -860,7 +1000,7 @@ export class FileService implements OnModuleInit {
       deleted += unused.length;
     };
     // The listing waits while a batch is checked.
-    for await (const object of this.minioClient.listObjectsV2(this.bucket) as AsyncIterable<{
+    for await (const object of this.minioClient.listObjectsV2(this.bucket, "", true) as AsyncIterable<{
       name?: string;
       lastModified: Date;
     }>) {

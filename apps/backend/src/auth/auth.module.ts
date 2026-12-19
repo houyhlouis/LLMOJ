@@ -6,6 +6,7 @@ import { RegistrationApplicationEntity } from "./registration-application.entity
 import { RegistrationReviewEntity } from "./registration-review.entity";
 import { RegistrationReviewService } from "./registration-review.service";
 
+import { SessionRevocationEntity } from "./session-revocation.entity";
 import { UserAuthEntity } from "./user-auth.entity";
 
 import { AuthService } from "./auth.service";
@@ -35,6 +36,7 @@ import { JudgeModule } from "../judge/judge.module";
   imports: [
     TypeOrmModule.forFeature([
       UserAuthEntity,
+      SessionRevocationEntity,
       RegistrationReviewEntity,
       RegistrationApplicationEntity,
       UserTwoFactorEntity,

@@ -192,7 +192,7 @@ test("the job's programs as it has them now, and whether they're the ones that f
   assert.equal(replayRevision({}, { std: "std" }), "unknown");
 });
 
-// The replay service with stand-ins: its failure, the job's runs, Redis and the audit
+// The replay service with stand-ins: its failure, the job's runs, the reservation and the audit
 function replayFixture({ job: jobChanges = {}, paused = false, run } = {}) {
   const row = {
     id: crypto.randomUUID(),
@@ -237,17 +237,28 @@ function replayFixture({ job: jobChanges = {}, paused = false, run } = {}) {
       return run ? await run(...args) : undefined;
     }
   };
-  const redis = {
-    takeTurn: async key => (locks.has(key) ? false : (locks.set(key, true), true)),
-    cacheGet: async key => (locks.has(key) ? "1" : null),
-    cacheDelete: async key => locks.delete(key)
-  };
+  const problem = { id: 1, type: "Traditional" };
   const coordinator = {
     policy: async () => ({ paused }),
-    recordAiAudit: async (...args) => audits.push(args)
+    recordAiAudit: async (...args) => audits.push(args),
+    admitJobAction: async (user, current, _kind, work) => {
+      const jobKey = "job:" + current.id, userKey = "user:" + user.id;
+      if (locks.has(jobKey) || locks.has(userKey)) throw new AiError("AI_REPLAY_BUSY");
+      const token = crypto.randomUUID();
+      const value = await work({}, current, problem, token);
+      locks.set(jobKey, token);
+      locks.set(userKey, token);
+      return value;
+    },
+    finishReplay: async (id, token, work) => {
+      if (locks.get("job:" + id) !== token) return;
+      await work({});
+      locks.delete("job:" + id);
+      locks.delete("user:1");
+    }
   };
-  const service = new AiReplayService(coordinator, evidence, execution, workflow, redis);
-  return { service, row, job, replays, locks, audits, sent };
+  const service = new AiReplayService(coordinator, evidence, execution, workflow);
+  return { service, row, job, problem, replays, locks, audits, sent };
 }
 
 const record = {
@@ -282,9 +293,9 @@ test("a replay sends the failure's kept bytes, runs in the background, and is ke
     [started.status, started.check, started.revision, started.profiles, started.userId],
     ["running", "compare", "same", "unknown", 1]
   );
-  assert(await f.service.running("job"), "the job isn't retried meanwhile");
+  assert(f.locks.has("job:job"), "the job isn't retried meanwhile");
   await until(() => f.replays[0].status !== "running" && !f.locks.size);
-  assert.equal(await f.service.running("job"), false);
+  assert.equal(f.locks.has("job:job"), false);
   assert.deepEqual(f.replays[0].runs, runs);
   assert.deepEqual([f.replays[0].status, f.replays[0].origin, f.replays[0].runtime], ["reproduced", "judge", record.runtime]);
   const [[, , transfers]] = f.sent;
@@ -310,16 +321,18 @@ test("a replay is refused while its job runs, while AI is paused, while another 
   f = replayFixture();
   await assert.rejects(f.service.start({ id: 1 }, f.job, problem, "unknown"), /NO_SUCH_OBSERVATION/);
   await assert.rejects(f.service.start({ id: 1 }, f.job, null, f.row.id), /AI_REPLAY_UNSUPPORTED: NO_PROBLEM/);
-  await assert.rejects(f.service.start({ id: 1 }, f.job, { type: "Interaction" }, f.row.id), /AI_REPLAY_UNSUPPORTED: PROTOCOL/);
+  f.problem.type = "Interaction";
+  await assert.rejects(f.service.start({ id: 1 }, f.job, f.problem, f.row.id), /AI_REPLAY_UNSUPPORTED: PROTOCOL/);
+  f.problem.type = "Traditional";
   f.row.expiresAt = new Date(Date.now() - 1);
   await assert.rejects(f.service.start({ id: 1 }, f.job, problem, f.row.id), /EVIDENCE_MISSING/);
   // One at a time, for the job and for its owner
   f = replayFixture({ run: () => new Promise(() => {}) });
   await f.service.start({ id: 1 }, f.job, problem, f.row.id);
   await assert.rejects(f.service.start({ id: 1 }, f.job, problem, f.row.id), /AI_REPLAY_BUSY/);
-  f.locks.delete("ai-replay:job:job");
+  f.locks.delete("job:job");
   await assert.rejects(f.service.start({ id: 1 }, f.job, problem, f.row.id), /AI_REPLAY_BUSY/);
-  assert.equal(f.locks.has("ai-replay:job:job"), false, "the job's lock is released when the owner's isn't free");
+  assert.equal(f.locks.has("job:job"), false, "the job's lock is released when the owner's isn't free");
 });
 
 test("a replay that fails itself is kept as failed, and one its backend stopped running as interrupted", async () => {
@@ -411,4 +424,58 @@ test("a replay's request: the job's programs now, compared as its plan compares,
     service.replayRequest({ ...job, state: { ...job.state, qualityArtifacts: {} } }, { type: "Traditional" }, plan),
     /AI_REPLAY_UNSUPPORTED: PROGRAM_MISSING/
   );
+});
+
+test("retry and replay share admission even when each original request has already observed the failed job", async () => {
+  const { AiService } = require("./ai.service.ts");
+  const { AiJobCoordinator } = require("./ai-job-coordinator.service.ts");
+  for (const first of ["retry", "replay"]) {
+    const f = replayFixture({ run: () => new Promise(() => {}) });
+    const job = { ...f.job, action: "difficulty", revision: 1, problemId: 1, error: "RESPONSE_RECOVERY_INTERRUPTED" };
+    const user = { id: 1 }, reservations = new Map();
+    const observed = Promise.withResolvers(), proceed = Promise.withResolvers();
+    const jobs = {
+      findOneBy: async where => where.status ? null : { ...job },
+      countBy: async () => 0,
+      update: async (_where, changes) => { Object.assign(job, changes, { revision: job.revision + 1 }); return { affected: 1 }; }
+    };
+    const actions = {
+      delete: async where => { if (where.token === reservations.get(where.jobId)?.token) reservations.delete(where.jobId); },
+      findOneBy: async where => reservations.get(where.jobId),
+      existsBy: async () => reservations.size > 0,
+      insert: async row => { assert(!reservations.has(row.jobId)); reservations.set(row.jobId, row); }
+    };
+    const manager = {
+      findOne: async entity => ({ UserEntity: user, ProblemEntity: f.problem, AiJobEntity: { ...job } })[entity.name],
+      getRepository: entity => entity.name === "AiJobActionEntity" ? actions : jobs,
+      query: async () => [{ seconds: Date.now() / 1000 }]
+    };
+    const db = { getRepository: manager.getRepository, transaction: async (_isolation, work) => {
+      const snapshot = new Map(reservations);
+      try { return await work(manager); } catch (error) {
+        reservations.clear(); for (const [key, row] of snapshot) reservations.set(key, row); throw error;
+      }
+    } };
+    const coordinator = new AiJobCoordinator(db, jobs, { userHasPrivilege: async () => true },
+      { findProblemById: async () => f.problem }, { userHasPermission: async () => true }, {});
+    coordinator.wake = () => {};
+    const admit = coordinator.admitJobAction.bind(coordinator);
+    coordinator.admitJobAction = async (...args) => {
+      if (args[2] !== first) { observed.resolve(); await proceed.promise; }
+      return admit(...args);
+    };
+    f.service.coordinator = coordinator;
+    const ai = Object.assign(Object.create(AiService.prototype), { coordinator, jobs, replays: f.service,
+      workflow: { retryState: () => ({}) } });
+    const contenders = { retry: () => ai.retry(user, job.id),
+      replay: () => f.service.start(user, { ...job }, f.problem, f.row.id) };
+    const loser = assert.rejects(contenders[first === "retry" ? "replay" : "retry"](), /AI_JOB_BUSY/);
+    await observed.promise;
+    await contenders[first]();
+    proceed.resolve();
+    await loser;
+    assert.equal(job.status, first === "retry" ? "queued" : "failed");
+    assert.equal(f.sent.length, Number(first === "replay"));
+    assert.equal(reservations.size, Number(first === "replay"));
+  }
 });

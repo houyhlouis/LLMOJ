@@ -38,7 +38,7 @@ const server = http.createServer(async (req, res) => {
     };
     if (prompt.startsWith("Estimate Codeforces")) {
       calls++;
-      held.push(() => respond({ difficulty: 2800, rationale: "Delayed fixture response" }));
+      held.push(() => respond({ difficulty: 2800 }));
       return;
     }
     assert(generationFixture, "Unexpected inference while cached code should be reused");

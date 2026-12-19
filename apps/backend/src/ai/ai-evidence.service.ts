@@ -4,7 +4,7 @@ import { constants, promises as fs } from "fs";
 import { Injectable } from "@nestjs/common";
 import { InjectDataSource } from "@nestjs/typeorm";
 
-import { DataSource, In, LessThan, Not } from "typeorm";
+import { DataSource, EntityManager, In, LessThan, Not } from "typeorm";
 
 import {
   AI_EVIDENCE_FILE,
@@ -250,26 +250,42 @@ export class AiEvidenceService {
   }
 
   /** A job's observation as it's kept. */
-  async observation(job: Pick<AiJobEntity, "id">, id: string): Promise<AiObservationEntity> {
-    const row = await this.repository.findOneBy({ id, jobId: job.id });
+  async observation(job: Pick<AiJobEntity, "id">, id: string, manager?: EntityManager): Promise<AiObservationEntity> {
+    const row = manager
+      ? await manager.findOne(AiObservationEntity, {
+          where: { id, jobId: job.id },
+          lock: { mode: "pessimistic_write" }
+        })
+      : await this.repository.findOneBy({ id, jobId: job.id });
     if (!row) throw new AiError("NO_SUCH_OBSERVATION");
     return row;
   }
 
   /** Adds a replay to an observation; its REPLAYS latest are kept. */
-  async addReplay(id: string, replay: AiReplayRecord): Promise<void> {
-    await this.changeReplays(id, replays => [...replays, replay].slice(-REPLAYS));
+  async addReplay(id: string, replay: AiReplayRecord, manager?: EntityManager): Promise<void> {
+    await this.changeReplays(id, replays => [...replays, replay].slice(-REPLAYS), manager);
   }
 
   /** Records how a replay went. */
-  async updateReplay(id: string, replayId: string, changes: Partial<AiReplayRecord>): Promise<void> {
-    await this.changeReplays(id, replays =>
-      replays.map(replay => (replay.id === replayId ? { ...replay, ...changes } : replay))
+  async updateReplay(
+    id: string,
+    replayId: string,
+    changes: Partial<AiReplayRecord>,
+    manager?: EntityManager
+  ): Promise<void> {
+    await this.changeReplays(
+      id,
+      replays => replays.map(replay => (replay.id === replayId ? { ...replay, ...changes } : replay)),
+      manager
     );
   }
 
-  private async changeReplays(id: string, change: (replays: AiReplayRecord[]) => AiReplayRecord[]) {
-    await this.connection.transaction(async manager => {
+  private async changeReplays(
+    id: string,
+    change: (replays: AiReplayRecord[]) => AiReplayRecord[],
+    transaction?: EntityManager
+  ) {
+    const write = async (manager: EntityManager) => {
       const row = await manager.findOne(AiObservationEntity, { where: { id }, lock: { mode: "pessimistic_write" } });
       if (!row) return;
       await manager.update(
@@ -278,7 +294,9 @@ export class AiEvidenceService {
         { observation: { ...row.observation, replays: change(row.observation.replays || []) } }
       );
       await manager.increment(AiJobEntity, { id: row.jobId }, "revision", 1);
-    });
+    };
+    if (transaction) await write(transaction);
+    else await this.connection.transaction(write);
   }
 
   /** A job's observations, latest first, as its owner sees them. */

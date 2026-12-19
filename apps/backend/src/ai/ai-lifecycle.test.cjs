@@ -447,6 +447,43 @@ test(
       );
       assert.equal(attentionPage.jobs[0].attention.code, "source_unverified");
       assert.equal((await service.summaries({ id: 1 }, { section: "history" })).total, 61);
+      // Walk a tied set while the cursor row disappears and new jobs finish at the head.
+      const walk = async (section, total, status) => {
+        const owner = { id: 7 };
+        const ids = Array.from({ length: total }, () => crypto.randomUUID()).sort().reverse();
+        await jobs.insert(ids.map(id => ({ ...base, id, ownerId: owner.id, status })));
+        await db.query(`UPDATE \`${db.getMetadata(AiJobEntity).tableName}\` SET createdAt='2026-01-17 07:00:00.123456' WHERE ownerId=?`, [owner.id]);
+        const first = await service.summaries(owner, { section, limit: 50 });
+        assert(first.jobs.every(row => row.createdAt.endsWith(".123456Z")));
+        assert.deepEqual(first.jobs.map(row => row.id), ids.slice(0, 50));
+        await assert.rejects(service.summaries({ id: 1 }, { section, cursor: first.nextCursor }), /INVALID_JOB_CURSOR/);
+        await jobs.delete({ id: first.jobs.at(-1).id });
+        const newcomer = await jobs.save({ ...base, id: crypto.randomUUID(), ownerId: owner.id, status: "running",
+          createdAt: new Date("2027-01-01") });
+        await jobs.update({ id: newcomer.id }, { status });
+        const seen = first.jobs.map(row => row.id);
+        let cursor = first.nextCursor;
+        while (cursor) {
+          const page = await service.summaries(owner, { section, limit: 50, cursor });
+          assert(page.jobs.length <= 50);
+          seen.push(...page.jobs.map(row => row.id));
+          cursor = page.nextCursor;
+        }
+        assert.deepEqual(seen, ids);
+        assert.equal((await service.summaries(owner, { section, limit: 1 })).jobs[0].id, newcomer.id);
+        await jobs.delete({ ownerId: owner.id });
+      };
+      await walk("history", 137, "completed");
+      await walk("attention", 111, "failed");
+      const commonTime = new Date("2026-01-17T00:00:00Z");
+      const accountJob = ownerId => ({ ...base, id: crypto.randomUUID(), ownerId, status: "completed",
+        createdAt: commonTime, updatedAt: commonTime });
+      const [a, b] = [accountJob(7), accountJob(8)];
+      await jobs.insert([a, b]);
+      const previousAccount = await service.summaries({ id: 7 }, { section: "history" });
+      const switched = await service.summaries({ id: 8 }, { section: "history", ifVersion: previousAccount.version });
+      assert.equal(switched.unchanged, false);
+      assert.deepEqual(switched.jobs.map(row => row.id), [b.id]);
       const unchanged = await service.detail({ id: 1 }, { id: active.id, ifRevision: active.revision });
       assert.equal(unchanged.unchanged, true);
       await jobs.update({ id: active.id }, { progress: 2, status: "failed", error: "PROVIDER_HTTP_ERROR: 400" });
@@ -965,5 +1002,62 @@ test("generated public headers verify stored bytes against qualified hashes befo
     assert.equal(discarded.length, 1);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("summary SQL visits 137 tied history rows and 111 attention rows by value after a deletion, finish and account change", async t => {
+  const { DataSource } = require("typeorm");
+  const { DatabaseSync } = require("node:sqlite");
+  const { AiJobEntity } = require("./ai.entity.ts");
+  const { AiJobViewService } = require("./ai-job-view.service.ts");
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE ai_job(id TEXT PRIMARY KEY, ownerId INTEGER, problemId INTEGER, action TEXT,
+    status TEXT, step TEXT, error TEXT, stageStartedAt TEXT, stageEndedAt TEXT, updatedAt TEXT,
+    createdAt TEXT, revision INTEGER, projection TEXT)`);
+  const timestamp = "2026-05-03 01:02:03.123456";
+  db.function("DATE_FORMAT", (at, format) => { assert.equal(format, "%Y-%m-%d %H:%i:%s.%f"); return at; });
+  const insert = db.prepare("INSERT INTO ai_job(id, ownerId, action, status, step, createdAt, updatedAt, revision) " +
+    "VALUES(?,?,'metadata',?,'done',?,?,1)");
+  const ds = new DataSource({ type: "mariadb", database: "llmoj_test_summaries", timezone: "Z", entities: [AiJobEntity] });
+  await ds.buildMetadatas();
+  // Use the service's actual MariaDB SQL, bindings and TypeORM entity hydration on the portable fixture.
+  const nativeRunner = ds.createQueryRunner.bind(ds);
+  ds.createQueryRunner = () => {
+    const runner = nativeRunner();
+    runner.query = async (sql, params, structured) => {
+      const rows = db.prepare(sql).all(...params);
+      return structured ? { records: rows, raw: rows } : rows;
+    };
+    runner.release = async () => {};
+    return runner;
+  };
+  const service = new AiJobViewService(ds, { policy: async () => ({ paused: false }) });
+  function populate(owner, count, status) {
+    const ids = Array.from({ length: count }, () => require("node:crypto").randomUUID()).sort().reverse();
+    for (const id of ids) insert.run(id, owner, status, timestamp, timestamp);
+    return ids;
+  }
+  for (const [section, status, total] of [["history", "completed", 137], ["attention", "failed", 111]]) {
+    const ids = populate(1, total, status), otherIds = populate(2, total, status);
+    const read = (userId, options = {}) => service.summaries({ id: userId }, { section, limit: 50, ...options });
+    const head = await read(1), switched = await read(2, { ifVersion: head.version });
+    assert.deepEqual(switched.jobs.map(row => row.id), otherIds.slice(0, 50));
+    assert(head.jobs.every(row => row.createdAt === "2026-05-03T01:02:03.123456Z"));
+    await assert.rejects(read(2, { cursor: head.nextCursor }), /INVALID_JOB_CURSOR/);
+    db.prepare("DELETE FROM ai_job WHERE id=?").run(head.jobs.at(-1).id);
+    const newId = require("node:crypto").randomUUID(), later = "2026-06-03 01:02:03.123999";
+    insert.run(newId, 1, "running", later, later);
+    db.prepare("UPDATE ai_job SET status=? WHERE id=?").run(status, newId);
+    let cursor = head.nextCursor;
+    const visited = head.jobs.map(row => row.id);
+    while (cursor) {
+      const page = await read(1, { cursor });
+      visited.push(...page.jobs.map(row => row.id));
+      cursor = page.nextCursor;
+    }
+    assert.deepEqual(visited, ids);
+    assert.equal((await read(1)).jobs[0].id, newId);
+    db.exec("DELETE FROM ai_job");
   }
 });

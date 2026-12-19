@@ -12,7 +12,8 @@
     ],
     "assets": [
       "**/*.ejs",
-      "**/*.lua"
+      "**/*.lua",
+      "database/backend-capabilities.json"
     ]
   }
 }

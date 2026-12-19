@@ -1,14 +1,15 @@
-import { randomUUID } from "crypto";
-
 import { Injectable } from "@nestjs/common";
 
 import { aiContractDigest, parseAiReplayRuns } from "@libreoj/judge-protocol";
 
+import { AI_JOB_ACTION_TTL } from "./ai-job-action.entity";
 import { AiJobEntity } from "./ai.entity";
 import { AiError } from "./ai.types";
 import { AiEvidenceService, AiObservationView, evidenceObject } from "./ai-evidence.service";
 import { AiExecutionService, AiReplayTransfer } from "./ai-execution.service";
 import { AiJobCoordinator } from "./ai-job-coordinator.service";
+import { projectJob } from "./ai-job-view";
+import { recordExecutionWork, recordObjectBytes } from "./ai-job-metrics";
 import { currentExecution } from "./ai-operation";
 import {
   AiReplayPlan,
@@ -24,13 +25,7 @@ import { AiObservationEntity } from "./ai-observation.entity";
 
 import { logger } from "../logger";
 import { ProblemEntity, ProblemType } from "../problem/problem.entity";
-import { RedisService } from "../redis/redis.service";
 import { UserEntity } from "../user/user.entity";
-
-// One replay of a job at a time, and of a user's jobs; a replay still running after this is shown as interrupted
-const REPLAY_LOCK = 30 * 60 * 1000;
-const jobLock = (jobId: string) => `ai-replay:job:${jobId}`;
-const userLock = (userId: number) => `ai-replay:user:${userId}`;
 
 /** Whether a failure can be replayed now, and why not. */
 export type AiReplayAvailability =
@@ -48,14 +43,8 @@ export class AiReplayService {
     private readonly coordinator: AiJobCoordinator,
     private readonly evidence: AiEvidenceService,
     private readonly execution: AiExecutionService,
-    private readonly workflow: AiWorkflowService,
-    private readonly redisService: RedisService
+    private readonly workflow: AiWorkflowService
   ) {}
-
-  /** Whether a replay of the job runs now (the job isn't retried meanwhile). */
-  async running(jobId: string): Promise<boolean> {
-    return !!(await this.redisService.cacheGet(jobLock(jobId)));
-  }
 
   private plan(
     job: AiJobEntity,
@@ -86,7 +75,7 @@ export class AiReplayService {
         ...failure,
         // One its backend stopped running (e.g. it restarted) is shown as such
         replays: (failure.replays || []).map(record =>
-          record.status === "running" && now - Date.parse(record.startedAt) > REPLAY_LOCK
+          record.status === "running" && now - Date.parse(record.startedAt) > AI_JOB_ACTION_TTL
             ? { ...record, status: "failed" as const, error: "REPLAY_INTERRUPTED" }
             : record
         ),
@@ -100,51 +89,53 @@ export class AiReplayService {
     if (job.status === "queued" || job.status === "running") throw new AiError("AI_JOB_ACTIVE");
     if ((await this.coordinator.policy()).paused) throw new AiError("AI_PAUSED");
     if (!problem) throw new AiError("AI_REPLAY_UNSUPPORTED", "NO_PROBLEM");
-    const row = await this.evidence.observation(job, id);
-    const planned = this.plan(job, problem.type, row.observation);
-    if ("unsupported" in planned) throw new AiError("AI_REPLAY_UNSUPPORTED", planned.unsupported);
-    const { plan } = planned;
-    if (plan.artifacts.length && (row.evidence === "expired" || row.expiresAt <= new Date()))
-      throw new AiError("AI_REPLAY_UNSUPPORTED", "EVIDENCE_MISSING");
-    const { request, programs, profiles } = await this.workflow.replayRequest(
+    const admitted = await this.coordinator.admitJobAction(
+      user,
       job,
-      problem,
-      plan,
-      row.observation.profile?.executionProfiles
+      "replay",
+      async (manager, current, currentProblem, token) => {
+        if (!currentProblem) throw new AiError("AI_REPLAY_UNSUPPORTED", "NO_PROBLEM");
+        const row = await this.evidence.observation(current, id, manager);
+        const planned = this.plan(current, currentProblem.type, row.observation);
+        if ("unsupported" in planned) throw new AiError("AI_REPLAY_UNSUPPORTED", planned.unsupported);
+        const { plan } = planned;
+        if (plan.artifacts.length && (row.evidence === "expired" || row.expiresAt <= new Date()))
+          throw new AiError("AI_REPLAY_UNSUPPORTED", "EVIDENCE_MISSING");
+        const { request, programs, profiles } = await this.workflow.replayRequest(
+          current,
+          currentProblem,
+          plan,
+          row.observation.profile?.executionProfiles,
+          manager
+        );
+        const record: AiReplayRecord = {
+          id: token,
+          status: "running",
+          startedAt: new Date().toISOString(),
+          userId: user.id,
+          check: plan.check,
+          revision: replayRevision(row.observation, programs),
+          profiles
+        };
+        await this.evidence.addReplay(row.id, record, manager);
+        await this.coordinator.recordAiAudit(
+          user,
+          "evidence.replay",
+          job,
+          {
+            observationId: row.id,
+            replayId: record.id,
+            check: plan.check
+          },
+          manager
+        );
+        return { row, plan, request, record, admittedJob: current };
+      }
     );
-    if (!(await this.redisService.takeTurn(jobLock(job.id), REPLAY_LOCK))) throw new AiError("AI_REPLAY_BUSY");
-    if (!(await this.redisService.takeTurn(userLock(user.id), REPLAY_LOCK))) {
-      await this.redisService.cacheDelete(jobLock(job.id));
-      throw new AiError("AI_REPLAY_BUSY");
-    }
-    const unlock = async () => {
-      await this.redisService.cacheDelete(jobLock(job.id)).catch(() => undefined);
-      await this.redisService.cacheDelete(userLock(user.id)).catch(() => undefined);
-    };
-    let record: AiReplayRecord;
-    try {
-      record = {
-        id: randomUUID(),
-        status: "running",
-        startedAt: new Date().toISOString(),
-        userId: user.id,
-        check: plan.check,
-        revision: replayRevision(row.observation, programs),
-        profiles
-      };
-      await this.evidence.addReplay(row.id, record);
-      await this.coordinator.recordAiAudit(user, "evidence.replay", job, {
-        observationId: row.id,
-        replayId: record.id,
-        check: plan.check
-      });
-    } catch (error) {
-      await unlock();
-      throw error;
-    }
-    this.run(job, row, plan, request, record.id)
-      .catch(error => logger.error(`AI replay ${record.id} of job ${job.id} couldn't be recorded: ${error}`))
-      .finally(unlock);
+    const { row, plan, request, record, admittedJob } = admitted;
+    this.run(admittedJob, row, plan, request, record.id).catch(error =>
+      logger.error(`AI replay ${record.id} of job ${job.id} couldn't be recorded: ${error}`)
+    );
     return record;
   }
 
@@ -157,6 +148,8 @@ export class AiReplayService {
     replayId: string
   ) {
     let changes: Partial<AiReplayRecord>;
+    let measured: ReturnType<typeof currentExecution>;
+    const initialBytes = job.state.measuredWork?.objectBytes || 0;
     try {
       // The exact bytes kept with the failure, checked against their hashes where they're run
       const transfers: AiReplayTransfer[] = plan.artifacts.map(role => {
@@ -173,6 +166,7 @@ export class AiReplayService {
       const runs = parseAiReplayRuns(message?.replay?.runs, plan.repeat);
       if (message?.validation?.profiles !== aiContractDigest(request.profiles) || !execution || !runs)
         throw new AiError("INVALID_SANDBOX_RESPONSE");
+      measured = execution;
       changes = {
         status: replayStatus(row.observation.kind, runs),
         runs,
@@ -183,6 +177,18 @@ export class AiReplayService {
       logger.error(`AI replay ${replayId} of job ${job.id} failed: ${error}`);
       changes = { status: "failed", error: error instanceof AiError ? error.message.slice(0, 2000) : "INTERNAL_ERROR" };
     }
-    await this.evidence.updateReplay(row.id, replayId, { ...changes, finishedAt: new Date().toISOString() });
+    await this.coordinator.finishReplay(job.id, replayId, async (manager, current) => {
+      await this.evidence.updateReplay(row.id, replayId, { ...changes, finishedAt: new Date().toISOString() }, manager);
+      if (current?.input?.features?.dispatch === 1 && measured) {
+        recordExecutionWork(current, measured);
+        const transferred = (job.state.measuredWork?.objectBytes || 0) - initialBytes;
+        if (transferred > 0) recordObjectBytes(current, transferred);
+        await manager.update(
+          AiJobEntity,
+          { id: current.id },
+          { state: current.state, projection: projectJob(current) }
+        );
+      }
+    });
   }
 }

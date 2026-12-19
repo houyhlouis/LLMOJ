@@ -11,6 +11,7 @@ export default {
       "/submissions": getRoute(() => import("./ContestPage"), "submissions"),
       "/hacks": lazy(() => import("../hack/HacksPage")),
       "/summary": lazy(() => import("./ContestSummaryPage")),
+      "/clarifications": lazy(() => import("./ContestClarificationsPage")),
       "/problem/:problemId": lazy(() => import("./ContestProblemPage")),
       "/submission/:submissionId": lazy(() => import("./ContestSubmissionPage"))
     })

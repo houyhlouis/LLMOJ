@@ -6,6 +6,7 @@ import { AiUsageEntity, AiResponseCheckpointEntity } from "./ai-usage.entity";
 import { AiUsageService } from "./ai-usage.service";
 import { AiAdmissionService } from "./ai-admission.service";
 import { AiReservationEntity } from "./ai-reservation.entity";
+import { AiJobActionEntity } from "./ai-job-action.entity";
 import { AiJobViewService } from "./ai-job-view.service";
 import { AiService } from "./ai.service";
 import { AiConfigurationService } from "./ai-configuration.service";
@@ -17,6 +18,9 @@ import { AiExecutionService } from "./ai-execution.service";
 import { AiObservationEntity } from "./ai-observation.entity";
 import { AiEvidenceService } from "./ai-evidence.service";
 import { AiReplayService } from "./ai-replay.service";
+import { AiTestdataManifestService } from "./ai-testdata-manifest.service";
+import { AiCandidateScoreService } from "./ai-candidate-score.service";
+import { AiCandidateScoreEntity, AiTestdataManifestEntity, AiManifestFileEntity } from "./ai-testdata-manifest.entity";
 import { AiController } from "./ai.controller";
 
 import { AuditModule } from "../audit/audit.module";
@@ -27,6 +31,8 @@ import { DiscussionModule } from "../discussion/discussion.module";
 import { SettingsModule } from "../settings/settings.module";
 import { MetricsModule } from "../metrics/metrics.module";
 import { JudgeModule } from "../judge/judge.module";
+import { SubmissionModule } from "../submission/submission.module";
+import { ProblemTypeModule } from "../problem-type/problem-type.module";
 import { RedisModule } from "../redis/redis.module";
 
 @Module({
@@ -37,17 +43,23 @@ import { RedisModule } from "../redis/redis.module";
     TypeOrmModule.forFeature([
       AiConfigurationEntity,
       AiJobEntity,
+      AiJobActionEntity,
       AiUsageEntity,
       AiResponseCheckpointEntity,
       AiReservationEntity,
       AiExecutionEntity,
-      AiObservationEntity
+      AiObservationEntity,
+      AiTestdataManifestEntity,
+      AiManifestFileEntity,
+      AiCandidateScoreEntity
     ]),
     forwardRef(() => ProblemModule),
     forwardRef(() => UserModule),
     forwardRef(() => FileModule),
     forwardRef(() => DiscussionModule),
     forwardRef(() => JudgeModule),
+    forwardRef(() => SubmissionModule),
+    ProblemTypeModule,
     RedisModule
   ],
   providers: [
@@ -61,7 +73,9 @@ import { RedisModule } from "../redis/redis.module";
     AiAdmissionService,
     AiExecutionService,
     AiEvidenceService,
-    AiReplayService
+    AiReplayService,
+    AiTestdataManifestService,
+    AiCandidateScoreService
   ],
   controllers: [AiController],
   exports: [AiService]

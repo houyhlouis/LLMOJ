@@ -17,7 +17,7 @@ export type TeamMemberStatus = "member" | "applicant" | "blocked";
 export type TeamResourceKind = "problem" | "contest" | "discussion" | "assignment";
 export type TeamResourceVisibility = "private" | "public" | "invite";
 export const TEAM_FILE_QUOTA = 10 * 1024 * 1024 * 1024;
-export const TEAM_FILE_PART_SIZE = 32 * 1024 * 1024;
+export { UPLOAD_PART_SIZE as TEAM_FILE_PART_SIZE } from "../file/multipart-upload";
 
 @Entity("team")
 export class TeamEntity {

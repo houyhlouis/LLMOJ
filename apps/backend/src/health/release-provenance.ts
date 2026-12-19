@@ -1,4 +1,6 @@
 import { createHash } from "crypto";
+import fs from "fs";
+import path from "path";
 
 export const isDigest = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 const isCommit = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
@@ -73,6 +75,23 @@ export function releaseManifest(value: unknown): ReleaseManifest | null {
   )
     return null;
   return { schemaVersion: 1, builtAt, source, artifacts: { backend, judgeProgram: judgeProgram as string, frontend } };
+}
+
+export function readReleaseManifest(root: string): { manifest: ReleaseManifest | null; reason: string | null } {
+  const file = path.join(root, "deploy/release-manifest.json");
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 4096) return { manifest: null, reason: "invalid_manifest" };
+    const manifest = releaseManifest(JSON.parse(fs.readFileSync(file, "utf8")));
+    return { manifest, reason: manifest ? null : "invalid_manifest" };
+  } catch (error) {
+    return { manifest: null, reason: error.code === "ENOENT" ? "no_manifest" : "unverifiable_manifest" };
+  }
+}
+
+/** A digest of the validated manifest projection, safe to compare without publishing its source attribution. */
+export function releaseManifestBinding(manifest: ReleaseManifest): string {
+  return createHash("sha256").update(JSON.stringify(manifest)).digest("hex");
 }
 
 export function verifyArtifact(

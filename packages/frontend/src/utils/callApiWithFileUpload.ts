@@ -6,11 +6,13 @@ export interface ApiResponseWithUploadResult<T extends { error?: string }> {
   uploadCancelled?: boolean;
   uploadError?: any;
   requestError?: ApiResponse<T>["requestError"];
+  requestErrorStatus?: number;
   response?: Omit<T, "signedUploadRequest">;
 }
 
 export interface FileUploadApiProgress {
-  status: "Requesting" | "Uploading" | "Retrying";
+  // "Finalizing": the whole file is on the server, which is checking and storing it: there's nothing left to cancel
+  status: "Requesting" | "Uploading" | "Retrying" | "Finalizing";
   progress: number;
 }
 
@@ -42,9 +44,11 @@ export async function callApiWithFileUpload<
   const cancelTokenSource = Axios.CancelToken.source();
   let isCancelled = false;
   let finished = false;
+  // From the moment the finishing request is sent, the server may already have the file
+  let committing = false;
   let cancelRetryDelay: (() => void) | undefined;
   const cancel = () => {
-    if (isCancelled || finished) return;
+    if (isCancelled || finished || committing) return;
     isCancelled = true;
     cancelTokenSource.cancel();
     cancelRetryDelay?.();
@@ -125,7 +129,8 @@ export async function callApiWithFileUpload<
       }
     }
     if (isCancelled) return { uploadCancelled: true };
-    progress({ status: "Requesting", progress: 0 });
+    committing = true;
+    progress({ status: "Finalizing", progress: 1 });
     if (isCancelled) return { uploadCancelled: true };
     const completionResult = await options.api({
       ...options.request,

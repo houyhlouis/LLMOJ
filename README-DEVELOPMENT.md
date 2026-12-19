@@ -73,9 +73,42 @@ The judge's sandbox image is built with Docker, and submissions run in the nativ
 pnpm test
 ```
 
-runs every suite, through [deploy/test/run-tests.mjs](deploy/test/run-tests.mjs), and ends with a summary. Name groups to run only those, for example `pnpm test backend frontend`: `ai`, `judge`, `backend`, `frontend`, `deploy` and `wiki`. Build first (`pnpm build`): the schema and API contract suites read the built backend. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the same groups with `--ci`.
+runs the six portable default groups through [deploy/test/run-tests.mjs](deploy/test/run-tests.mjs) — `ai`, `judge`, `backend`, `frontend`, `deploy` and `wiki` — and ends with a summary. Name groups to run only those, for example `pnpm test backend frontend`, or pass `native` (`node deploy/test/run-tests.mjs --ci native`) for the explicit seven-suite native plan described under [Judge and sandbox](#judge-and-sandbox). Build first (`pnpm build`): the schema and API contract suites read the built backend. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the six portable groups in **Code** with `--ci` and the `native` plan in **Native** on `amd64` and `arm64`.
 
-Before any suite starts, the runner checks that every test file in the repository belongs to exactly one group or to an exclusion with a written reason ([deploy/test/suite-inventory.mjs](deploy/test/suite-inventory.mjs)): a new test file that isn't registered, or one registered twice, stops the run. Register a new suite in `deploy/test/run-tests.mjs` (a MariaDB suite also needs its database in `deploy/test/setup-community-ci.mjs`). The deployment suites are classified there, each with its reason: portable ones run as a normal user, those that need root run through `sudo` (in CI too), and host acceptance tests that need a real installation or a separately prepared fixture stay out of CI. With `--ci`, any fixture CI promises that is missing (the database variables, `redis-server`, the socket-only MariaDB fixtures `LLMOJ_REGISTRATION_TEST_DATABASE` and `LIBREOJ_ADMIN_TEST_SOCKET`, an executable `LLMOJ_MINIO_BINARY`, or root/`sudo` for `deploy`) stops the run before suites start, and any skipped case (or zero executed cases) in the five promised service suites (`registration-review.mariadb.test.cjs`, `registration-settings.mariadb.test.cjs`, `file-sealing.minio.test.cjs`, `bootstrap-admin.test.mjs` and `verify-backup.test.py`) fails the run instead of skipping. The summary lists, for each suite, how many cases ran and were skipped, and why.
+Before any suite starts, the runner checks that every test file in the repository belongs to exactly one group or to an exclusion with a written reason ([deploy/test/suite-inventory.mjs](deploy/test/suite-inventory.mjs)): a new test file that isn't registered, or one registered twice, stops the run. Register a new suite in `deploy/test/run-tests.mjs` (a MariaDB suite also needs its database in `deploy/test/setup-community-ci.mjs`). The deployment suites are classified there, each with its reason: portable ones run as a normal user, those that need root run through `sudo` (in CI too), and host acceptance tests that need a real installation or a separately prepared fixture stay out of CI.
+
+Local runs allow `NODE_OPTIONS` test filters (`--test-name-pattern`, `--test-skip-pattern`, `--test-only`) even when a filter selects zero cases. With `--ci`, the runner:
+- refuses inherited `--test-name-pattern`, `--test-skip-pattern` and `--test-only` flags (including underscore forms) in `NODE_OPTIONS` during preflight, before service checks, writing an incomplete zero-case report for each requested group;
+- stops before suites start if any fixture CI promises is missing (the database variables, `redis-server`, the socket-only MariaDB fixtures `LLMOJ_REGISTRATION_TEST_DATABASE` and `LIBREOJ_ADMIN_TEST_SOCKET`, an executable `LLMOJ_MINIO_BINARY`, or root/`sudo` for `deploy` and `native`);
+- fails any of the five promised service suites (`registration-review.mariadb.test.cjs`, `registration-settings.mariadb.test.cjs`, `file-sealing.minio.test.cjs`, `bootstrap-admin.test.mjs` and `verify-backup.test.py`) if a case or Python subtest is skipped, or if zero cases ran;
+- requires at least one executed case (`executed > 0`) independently for every requested group after its suites finish, enforced both by the runner and by CI's post-step check.
+
+### Run evidence and supervision
+
+`deploy/test/run-tests.mjs` and [deploy/test/suite-report.mjs](deploy/test/suite-report.mjs) write one JSON file per group (`<group>.json`) under `deploy/verification/test-runs/` (or `LLMOJ_TEST_REPORT_DIR`), atomically after each suite. Each file records `group`, `job` (`GITHUB_JOB` or `local`), `node`, `platform`, `arch`, `sha` (`GITHUB_SHA`, local `HEAD`, or `unknown` when Git metadata is unavailable), `cwd`, the runner's `command`, `plannedSuites`, `complete`, group-level `counts` (`executed`, `passed`, `failed`, `skipped`) and optional Python `subtests` totals, optional `error`, and each suite's `file`, `format`, measured `command` vector, `durationMs`, process `exitStatus`, `outcome` (`passed`, `failed` or `excluded`), case counts, `countsComplete`, optional `subtests`, `error`, and every named skip with its reason in `skips` (Python subtest skips carry `scope: "subtest"`).
+
+- A suite whose process exited with status `0` still records `outcome: "failed"` (and fails the run) when its evidence has a failed case or subtest, or incomplete counts. Conversely, a suite whose failure was fully counted still has `countsComplete: true`, and a group where every planned suite returned complete counts without a setup or runner error has `complete: true`.
+- Suites excluded by policy (such as `host-acceptance` under `--ci`) record `outcome: "excluded"`, `command: null` and their written reason.
+- Preflight or setup failures before execution write incomplete zero-case reports (`complete: false`). In CI, an `always()` system-Python step fills any group file still missing — even if checkout or Node setup failed — with zero counts, `complete: false`, `command: null` and `blockedBy` (`{ step, outcome }`), while preserving group reports already written on disk.
+- GitHub Actions uploads `test-evidence-code` (all six Code group `.json` files), `test-evidence-native-amd64` (`native.json`) and `test-evidence-native-arm64` (`native.json`), pinned to `actions/upload-artifact` v4.6.2.
+
+Human console output keeps each suite's configured reporter while outcomes are collected separately:
+
+- **Node (`node:test`):** a prefix preload ([deploy/test/node-test-preload.cjs](deploy/test/node-test-preload.cjs); `node-test-report.mjs` and `node-test-worker.mjs` remain compatible with earlier recorded commands) writes typed JSONL events synchronously to an absolute private sidecar file (`LLMOJ_NODE_TEST_EVENTS`), scoped to the launched Node process (or `SYSTEMD_EXEC_PID` in `systemd-run`) and its authorized isolated file workers. Top-level `node --test` file placeholders and nested `node:test` runs or child processes cannot supply required case names or inflate counts; cancelled cases count as failures. Completed cases and named skips survive abrupt exit or interruption, with `countsComplete: false`. Because the preload hooks into pinned Node.js 24.21.0 internals, recheck the ownership, isolated-worker and interruption tests in `deploy/test/suite-report.test.mjs` whenever `.node-version` changes.
+- **Python (`unittest`):** [deploy/test/unittest-report.py](deploy/test/unittest-report.py) keeps the human log on standard error and emits outer test methods and class/module fixture errors or skips separately from `subTest` counts and subtest skip reasons, ignoring nested `TextTestRunner` runs.
+- **Standalone scripts:** the two legacy backend harnesses (`apps/backend/src/access/access-permissions.test.cjs` and `apps/backend/src/contest/contest-scoring.test.cjs`) require their `… assertions passed.` line plus exit status `0` (silent scripts supply no evidence and fail); `deploy/test/upgrade-migration.integration.mjs` reports each of its individual cases (or `SKIP: …`).
+- **Linux supervision:** [deploy/test/suite-process.mjs](deploy/test/suite-process.mjs) and [deploy/test/suite-process.py](deploy/test/suite-process.py) run `/usr/bin/python3` (standard library only, as a child subreaper inside the suite's privilege boundary) to kill the suite's process group and reap any detached descendants before private report files are removed. Suite timeouts fail the suite (`ETIMEDOUT`). `SIGINT` and `SIGTERM` clean up the active suite, write the partial group report and stop scheduling further suites. For privileged `sudo` and `systemd-run` suites, the JSON artifact's `command` keeps the actual supervisor invocation too.
+
+### Portable baseline cases
+
+Seven backend and judge suites include 22 portable `defect baseline` regression cases that run in memory or temporary directories without accounts or external services (`node --test --test-isolation=none --test-reporter=tap --test-name-pattern='defect baseline' …`). Originally added as pre-fix baselines, they now assert the corrected behavior alongside passing controls:
+
+- `apps/backend/src/submission/submission-data-version.mariadb.test.cjs` (3 portable cases outside its MariaDB test): a failed version lookup during submission creation aborts with retryable HTTP 503 `DATA_VERSION_UNAVAILABLE` without committing a `null` pin; a dangling explicit version fails closed (`System Error`) instead of silently reading edited problem data; and the valid-pin control dispatches the original pinned version.
+- `apps/backend/src/problem-type/judge-info-defaults.test.cjs` (3 cases) and `apps/judge/src/task/submission/testcaseResources.test.cjs` (4 cases): Traditional validation rejects an explicit 80-point subtask or an explicit 80-point `Sum` testcase (`SUM_OF_POINTS_NOT_100`) and scoring refuses misconfigured totals instead of crashing; a 50-point `Sum` subtask earning `0.1` points (`0.2%`) satisfies unrounded positive subtask dependencies (`score > 0`) and evaluates the dependent 50-point subtask (`50.1` total); the explicit 100-point control finishes `Accepted`/100; and converting an unsubmitted problem resets stale incompatible judge settings unless `expectedType` matches (`PROBLEM_TYPE_MISMATCH`).
+- `apps/judge/src/checkers/score.test.cjs` (5 cases alongside the `testlib` exit control): `domjudge` exit `42` scores `100` (`Accepted`) and exit `43` scores `0` (`WrongAnswer`), `qduoj` and `hustoj` exit `0` score `100` and exit `1` score `0` (`WrongAnswer`), `testlib` exit `1` scores `0` with its diagnostic, and unexpected checker exits remain `JudgementFailed`.
+- `apps/backend/src/hack/hack-reference.test.cjs` (3 cases): creating a practice or contest Hack and copying a submission with **Use as problem STD** read the target submission's pinned data version (file I/O settings and custom checker files) alongside the independent reference and validator.
+- `apps/backend/src/judge/judge-gateway-scope.test.cjs` (2 cases): simultaneous `JudgeGateway` task claims on one judge serialize capacity checks, lease claims and active-task registration so live-contest thread reservations and AI slot caps cannot be overrun.
+- `apps/backend/src/archive/safe-zip.test.cjs` (2 cases): both the backend and editor auto-matchers sort filenames in deterministic code-point order and reject ambiguous `x.ans`/`x.out` pairs with `AMBIGUOUS_ZIP_PAIR` regardless of enumeration order.
 
 Suites that need something this machine lacks skip those cases, and the summary says what was missing:
 
@@ -90,7 +123,7 @@ These use temporary directories and simulated services: they don't replace tryin
 
 ### Database tests
 
-Tests named `*.mariadb.test.*` (and a few others) use a real MariaDB. Each is skipped unless its variable names a private YAML file with a `services.database` section, or for registration a JSON file. A skipped test proves nothing.
+Tests named `*.mariadb.test.*` (and a few others) use a real MariaDB. Each skips its database cases unless its variable names a private YAML file with a `services.database` section, or for registration a JSON file (`submission/submission-data-version.mariadb.test.cjs` still runs its portable content-addressing and baseline cases without its variable). A skipped test proves nothing.
 
 **Only ever point them at a disposable database**: they create and drop tables, and some require an empty database. Never use a production database, data or sessions. Run suites that share a database one after another.
 
@@ -110,6 +143,15 @@ Tests named `*.mariadb.test.*` (and a few others) use a real MariaDB. Each is sk
 | `LLMOJ_JUDGE_QUEUE_TEST_DB_CONFIG` | `judge/judge-queue.test.cjs` |
 | `LLMOJ_DATA_VERSION_TEST_DB_CONFIG` | `submission/submission-data-version.mariadb.test.cjs` |
 | `LLMOJ_AI_BUDGET_TEST_DB_CONFIG` | `ai/ai-budget.mariadb.test.cjs` (empty database) |
+| `LLMOJ_AI_JOB_ACTION_TEST_DB_CONFIG` | `ai/ai-job-action.mariadb.test.cjs` (durable AI job action reservations; database `llmoj_test_ai_job_action`, empty) |
+| `LLMOJ_AI_SCHEDULER_TEST_DB_CONFIG` | `ai/ai-scheduler.mariadb.test.cjs`, `deploy/benchmark/polled-reads.mjs --mariadb` (lightweight AI queue scans; database `llmoj_test_ai_scheduler`, empty) |
+| `LLMOJ_AI_MANIFEST_TEST_DB_CONFIG` | `ai/ai-manifest.mariadb.test.cjs` (staged AI test-data manifests and shadow score comparisons; database `llmoj_test_ai_manifest`, empty) |
+| `LLMOJ_AI_LIFECYCLE_SCHEMA_TEST_DB_CONFIG` | `deploy/test/ai-lifecycle-schema.mariadb.test.mjs` (incremental AI and review-publication schema migration; database `llmoj_test_ai_lifecycle_schema`, empty) |
+| `LLMOJ_CONTEST_REJUDGE_TEST_DB_CONFIG` | `contest/contest-rejudge.mariadb.test.cjs` (durable and reviewed candidate contest rejudges; database `llmoj_test_contest_rejudge`, empty; also needs `redis-server`) |
+| `LLMOJ_CONTEST_CLARIFICATION_TEST_DB_CONFIG` | `contest/contest-clarification.mariadb.test.cjs` (contest questions, bilingual answers and announcements; database `llmoj_test_contest_clarification`, empty) |
+| `LLMOJ_PROBLEM_ARCHIVE_PLAN_TEST_DB_CONFIG` | `problem/problem-archive-plan.mariadb.test.cjs` (stored test-data ZIP check/apply plans; database `llmoj_test_problem_archive_plan`, empty) |
+| `LLMOJ_PROBLEM_ARCHIVE_UPLOAD_TEST_DB_CONFIG` | `problem/problem-archive-upload.mariadb.test.cjs` (resumable archive upload state machine; database `llmoj_test_problem_archive_upload`, empty) |
+| `LLMOJ_PROBLEM_PACKAGE_TEST_DB_CONFIG` | `problem/problem-package.mariadb.test.cjs` (portable problem package export, inspect and draft import; database `llmoj_test_problem_package`, empty) |
 | `LLMOJ_ACCESS_MATRIX_TEST_DB_CONFIG` | `access/permission-matrix.mariadb.test.cjs` (empty database) |
 | `LLMOJ_OPERATIONS_TEST_DB_CONFIG` | `metrics/operational-metrics.mariadb.test.cjs`, `contest/contest-score-revision.mariadb.test.cjs`, `ai/ai-execution.mariadb.test.cjs` (drops all its tables) |
 | `LLMOJ_JUDGE_INFO_CACHE_TEST_DB_CONFIG` | `problem/problem-judge-info-cache.mariadb.test.cjs` (cached judge settings after a type change; also needs `redis-server`) |
@@ -123,7 +165,7 @@ Tests named `*.mariadb.test.*` (and a few others) use a real MariaDB. Each is sk
 
 Paths under `apps/backend/src/` are shortened. `LLMOJ_REGISTRATION_TEST_DATABASE` names a JSON file with `socketPath`, `database`, `username` and optionally `password`; the socket must match `/tmp/llmoj-registration-*/data/mariadb/mysql.sock` or `/var/tmp/llmoj-registration-*/mariadb/mysql.sock`, and the database name must start with `llmoj_registration_test` or `test_registration_v2`.
 
-Some suites also accept an output file for their results (`HYHOJ_DISCUSSION_TEST_EVIDENCE`, `HYHOJ_COUNT_TEST_RESULTS`, `HYHOJ_SUBMISSION_TEST_OUTPUT`, `HYHOJ_PROBLEM_TEST_REPORT`, `LLMOJ_TEAM_TEST_REPORT`, `HYHOJ_AI_TEST_RESULTS`), whose directory must already exist, or a baseline source file to compare against (`HYHOJ_COUNT_TEST_SERVICE_BASELINE`, `HYHOJ_SUBMISSION_TEST_BASELINE`, `HYHOJ_PROBLEM_TEST_BASELINE`). Other test-only variables: `TEST_JUDGE_GATEWAY_SOURCE` and `TEST_JUDGE_GATEWAY_RESULTS` (judge gateway test), `HYHOJ_TEST_CHECKER_BINARY` (native checker test: another built `builtin_checker` program), `HYHOJ_TEST_EVIDENCE_DIR` (AI browser test screenshots), `LIBREOJ_ADMIN_TEST_SOCKET` and `LIBREOJ_TEST_NODE` (administrator script tests), `LLMOJ_MARIADB_BINARY` (the `mariadb` client used by the Fake migration test), and `ENTRY_FIXTURE`, `TEST_DOCKER_FAILURE` and `TEST_DOCKER_EXPORT` (installer test fixtures).
+Some suites also accept an output file for their results (`HYHOJ_DISCUSSION_TEST_EVIDENCE`, `HYHOJ_COUNT_TEST_RESULTS`, `HYHOJ_SUBMISSION_TEST_OUTPUT`, `HYHOJ_PROBLEM_TEST_REPORT`, `LLMOJ_TEAM_TEST_REPORT`, `HYHOJ_AI_TEST_RESULTS`), whose directory must already exist, or a baseline source file to compare against (`HYHOJ_COUNT_TEST_SERVICE_BASELINE`, `HYHOJ_SUBMISSION_TEST_BASELINE`, `HYHOJ_PROBLEM_TEST_BASELINE`). Other test-only variables: `LLMOJ_TEST_REPORT_DIR` (directory for the runner's per-group `<group>.json` files, `deploy/verification/test-runs` by default), `LLMOJ_REQUIRE_NATIVE` (`1` turns missing built-checker, Linux `/proc/self/fd`, `g++` and `libfmt` skips into failures; `run-tests.mjs` sets it for `native`), `TEST_JUDGE_GATEWAY_SOURCE` and `TEST_JUDGE_GATEWAY_RESULTS` (judge gateway test), `HYHOJ_TEST_CHECKER_BINARY` (native checker test: another built `builtin_checker` program), `HYHOJ_TEST_EVIDENCE_DIR` (AI browser test screenshots), `LIBREOJ_ADMIN_TEST_SOCKET` and `LIBREOJ_TEST_NODE` (administrator script tests), `LLMOJ_MARIADB_BINARY` (the `mariadb` client used by the Fake migration test), and `ENTRY_FIXTURE`, `TEST_DOCKER_FAILURE` and `TEST_DOCKER_EXPORT` (installer test fixtures).
 
 In CI, a disposable MariaDB service runs on port 3307 and `deploy/test/setup-community-ci.mjs` creates a separate database and restricted account for each suite, writing their configuration under `RUNNER_TEMP`. It refuses to run outside CI; locally, create your own disposable databases.
 
@@ -140,19 +182,28 @@ python3 -B deploy/test/with-service-fixture.py registration -- node deploy/test/
 python3 -B deploy/test/with-service-fixture.py admin -- node deploy/test/run-tests.mjs --ci deploy
 ```
 
-### Upgrade migration test
+### Upgrade migration and restore rehearsals
 
-`deploy/test/upgrade-migration.integration.mjs` tests the registration data migration on a real database. It remains a release-host acceptance test rather than a CI suite because no trusted pristine pre-registration SQL dump is tracked in the repository, and reversing today's TypeORM entities would assume today's column types, indexes and relations instead of testing a real historical schema.
+Two rehearsals verify database upgrades on a private socket-only MariaDB created by `deploy/test/with-service-fixture.py`:
 
-Build the backend, obtain a trusted synthetic pre-registration single-database SQL dump (containing a synthetic administrator), record its SHA-256 digest, and run it through the wrapper as an ordinary account:
+1. **Audited-tree migration (`--audited migration`).** `deploy/test/upgrade-audited.mjs` checks upgrades from the audited baseline commit (`efd20690c1b68b8207629aca13a087bb8b9b067f`, Git tree `cb8d5281d72d8cbb27813f8eb1d23e42c124e440`: 66 historical tables plus 14 additive tables across 24 allowlisted DDL statements). Run the offline allowlist check anywhere, or the live MariaDB clone-rehearsal, adjacent migration, unknown-column refusal, interrupted autocommit DDL recovery, official result/pin preservation and downgrade-refusal checks with `mariadb-server`:
 
-```bash
-BASELINE=/var/tmp/llmoj-registration-fixture/baseline.sql
-sha256sum "$BASELINE"
-python3 -B deploy/test/with-service-fixture.py --baseline "$BASELINE" migration
-```
+   ```bash
+   node deploy/test/upgrade-audited.mjs --metadata-only
+   python3 -B deploy/test/with-service-fixture.py --audited migration
+   ```
 
-The wrapper creates a fresh private socket-only MariaDB matching the `llmoj-registration-*` layout, sets `UPGRADE_TEST_MARIADB_SOCKET`, `UPGRADE_TEST_ALLOW_DATABASE_CREATION=1` and `UPGRADE_TEST_BASELINE_SQL`, runs `upgrade-migration.integration.mjs` (16 cases, including the upgrader's file-size normalization), and tears the server down afterwards. Dumps that switch databases or run client commands are refused. It creates and drops databases named `libreoj_upgrade_<16 hex digits>`. Running `upgrade-migration.integration.mjs` directly without its variables prints SKIP.
+2. **Pre-registration SQL dump migration (`--baseline DUMP migration`).** `deploy/test/upgrade-migration.integration.mjs` tests the historical registration data migration on a real database (run it by hand: no pre-registration dump is tracked in Git):
+
+   ```bash
+   BASELINE=/var/tmp/llmoj-registration-fixture/baseline.sql
+   sha256sum "$BASELINE"
+   python3 -B deploy/test/with-service-fixture.py --baseline "$BASELINE" migration
+   ```
+
+   The wrapper creates a fresh private socket-only MariaDB matching the `llmoj-registration-*` layout, sets `UPGRADE_TEST_MARIADB_SOCKET`, `UPGRADE_TEST_ALLOW_DATABASE_CREATION=1` and `UPGRADE_TEST_BASELINE_SQL`, runs `upgrade-migration.integration.mjs` (16 cases, including file-size normalization), and tears the server down afterwards. Dumps that switch databases or run client commands are refused. It creates and drops databases named `libreoj_upgrade_<16 hex digits>`. Running `upgrade-migration.integration.mjs` directly without its variables prints SKIP.
+
+For a **disposable full-site restore smoke check** on a loopback `hyhoj_test_*` stack (`HYHOJ_TEST_CONFIG`, `HYHOJ_TEST_STATE`, `HYHOJ_TEST_BASE`, `HYHOJ_AI_FIXTURE_USER`), run `node apps/backend/src/ai/ai-integration.test.mjs`, capture preserved state with `node deploy/rehearse-site.mjs [--remote] --before "$OUT/preserved.json"`, restore the disposable database and object storage from a backup, and verify login, TOTP, team file SHA-256, AI configuration usability and post-restore submission judging with `node deploy/rehearse-site.mjs [--remote] --after "$OUT/preserved.json"`. Never run `rehearse-site.mjs` against a real site.
 
 ### Judge and sandbox
 
@@ -161,18 +212,24 @@ pnpm --filter @libreoj/judge test:native
 node --test packages/simple-sandbox/test/cgroup-events.test.mjs
 ```
 
-The second builds a small C++ program around the sandbox's cgroup event waiter and checks that it closes its descriptors, also when the events file is malformed (it needs g++ and libfmt, and skips without them). The judge group of `pnpm test` runs it too, with `packages/simple-sandbox/test/sandbox-process.test.cjs`, which checks the sandbox's cleanup when its native calls fail.
+`test:native` runs `apps/judge/native/builtin_checkers/smoke-test.mjs` (3 built-in checker smoke cases plus 18 `tokens`, `lines` and `floats` comparisons in `tokens.test.mjs`: 21 `node:test` cases). The second checks readable Linux procfs at `/proc/self/fd`, then builds a small C++ program around the sandbox's cgroup event waiter with `g++` and `libfmt` and checks that it closes its descriptors, also when the events file is malformed. In ordinary and **Code** runs, a missing built `builtin_checker` executable (for the two `required native:` probes in `apps/judge/src/checkers/builtin.test.cjs`), missing Linux procfs or unreadable `/proc/self/fd`, or missing `g++` or `libfmt` produces an explained skip; with `LLMOJ_REQUIRE_NATIVE=1`, each of those fails the required native probe instead. The `judge` group of `pnpm test` runs `builtin.test.cjs` and `cgroup-events.test.mjs` alongside `packages/simple-sandbox/test/sandbox-process.test.cjs`, which checks the sandbox's cleanup when its native calls fail.
 
-To run the sandbox's own checks, and the judge self-test against an installation:
+After building `simple-sandbox` and the native add-ons (`pnpm --filter simple-sandbox build && pnpm build:native`), on a Linux machine with systemd cgroup v2 delegation and root or passwordless `sudo` (and `LLMOJ_TEST_NO_SUDO` unset), run the full native plan, the sandbox demo directly, or the judge self-test against an installation:
 
 ```bash
+node deploy/test/run-tests.mjs --ci native
 sudo systemd-run --wait --pipe --collect --property="Delegate=cpu memory pids" \
   --property=DelegateSubgroup=supervisor --property=OOMPolicy=continue \
   --working-directory="$PWD" "$(command -v node)" packages/simple-sandbox/demo/demo.js
 sudo bash /opt/LLMOJ/deploy/sandbox/self-test.sh
+sudo bash /opt/LLMOJ/deploy/qualify.sh --prefix /opt/LLMOJ
 ```
 
-CI runs the native tests and the demo whenever native code changes.
+`deploy/qualify.sh` (`node deploy/qualify.mjs --prefix /opt/LLMOJ [--json] [--ci]`) runs the 68-case verdict corpus (`deploy/qualification-corpus.mjs`, `apps/judge/qualify.mjs`: 64 portable expectations across all checker protocols, built-in checkers, scoring types, languages, task types and error limits, plus 4 x86 32-bit `-m32` cases) in an isolated delegated systemd unit (`libreoj-judge-qualification`) without writing to live problems or object storage.
+
+`node deploy/test/run-tests.mjs --ci native` sets `LLMOJ_REQUIRE_NATIVE=1` and runs the explicit seven-suite native plan in [deploy/test/suite-inventory.mjs](deploy/test/suite-inventory.mjs): `packages/simple-sandbox/test/cgroup-events.test.mjs`, `packages/simple-sandbox/test/io-redirection.test.mjs`, `apps/judge/native/builtin_checkers/smoke-test.mjs`, `apps/judge/src/checkers/builtin.test.cjs`, `apps/judge/src/architecture.test.cjs`, and, in delegated `systemd-run` units as root, `packages/simple-sandbox/demo/demo.js` and `apps/judge/test/launcher-server.root.cjs`. It verifies all 43 mandatory case names by passing identity (including the 21 checker smoke comparisons and both `required native:` wrapper probes in `builtin.test.cjs`). Only `optional (prlimit): a check without descriptors rejects and cleans up` in `builtin.test.cjs` may skip in **Native** (when `prlimit` is absent).
+
+In CI, the `native-inputs` job pipes Git's NUL-delimited `git diff --name-status -z --find-renames` change list (comparing before and after on pushes, and the merge base to `HEAD` on pull requests, checking both paths of renames and copies) into [deploy/test/native-inputs.mjs](deploy/test/native-inputs.mjs). Only changes limited to recognized Markdown documentation (`wiki/**.md`, root `README*.md`, `THIRD_PARTY_NOTICES.md`, `deploy/*.md`, `deploy/sandbox/README.md` and `apps/backend/src/ai/README.md`) skip the `Native (amd64)` and `Native (arm64)` matrix; unknown paths, unusable or empty diffs, selector errors and manual `workflow_dispatch` runs select both architectures.
 
 ### AI
 

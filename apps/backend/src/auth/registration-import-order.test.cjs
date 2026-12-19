@@ -1,7 +1,9 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const fs = require("node:fs/promises");
+const os = require("node:os");
+const execFile = require("node:util").promisify(require("node:child_process").execFile);
 
 // Each case starts a fresh Node process and enters through main, so no test helper
 // preloads UserService and accidentally changes CommonJS cycle evaluation order.
@@ -54,22 +56,24 @@ for (const module of Object.values(require.cache)) {
     });
   }
 }
-process.stdout.write(JSON.stringify({ entrySuppressed, mutationApplied, checkedClasses: inspected.size, missing }));
+fs.writeFileSync(process.argv[2], JSON.stringify({ entrySuppressed, mutationApplied, checkedClasses: inspected.size, missing }), { flag: "wx" });
 `;
 
-function inspectFreshProcess(mode) {
-  const result = spawnSync(process.execPath, ["-e", inspect, mode], {
-    cwd: path.resolve(__dirname, "../.."),
-    encoding: "utf8",
-    timeout: 60000,
-    maxBuffer: 1024 * 1024
-  });
-  assert.equal(result.error, undefined, result.error?.message);
-  assert.equal(result.status, 0, result.stderr);
-  const report = JSON.parse(result.stdout);
-  assert.equal(report.entrySuppressed, true);
-  assert.ok(report.checkedClasses >= 60, "must inspect the complete application import graph");
-  return report;
+async function inspectFreshProcess(mode) {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "llmoj-import-order-"));
+  try {
+    const reportFile = path.join(directory, "report.json");
+    await execFile(process.execPath, ["-e", inspect, mode, reportFile], {
+      cwd: path.resolve(__dirname, "../.."),
+      timeout: 60000
+    });
+    const report = JSON.parse(await fs.readFile(reportFile, "utf8"));
+    assert.equal(report.entrySuppressed, true);
+    assert.ok(report.checkedClasses >= 60, "must inspect the complete application import graph");
+    return report;
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
 }
 
 // Use the emitted production graph: transpileModule can mask a missing cyclic
@@ -77,12 +81,12 @@ function inspectFreshProcess(mode) {
 const requiresBuild = {
   skip: !require("node:fs").existsSync(path.resolve(__dirname, "../../dist/main.js")) && "needs the compiled backend (pnpm build)"
 };
-test("main-first production build imports resolve every constructor dependency", requiresBuild, () => {
-  assert.deepEqual(inspectFreshProcess("compiled").missing, []);
+test("main-first production build imports resolve every constructor dependency", requiresBuild, async () => {
+  assert.deepEqual((await inspectFreshProcess("compiled")).missing, []);
 });
 
-test("main-first production regression detects the omitted gateway forwardRef", requiresBuild, () => {
-  const report = inspectFreshProcess("without-forward-ref");
+test("main-first production regression detects the omitted gateway forwardRef", requiresBuild, async () => {
+  const report = await inspectFreshProcess("without-forward-ref");
   assert.equal(report.mutationApplied, true);
   assert.deepEqual(report.missing, [{ component: "SubmissionProgressGateway", index: 1 }]);
 });

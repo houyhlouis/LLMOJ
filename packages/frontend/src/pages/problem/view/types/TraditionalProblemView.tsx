@@ -1,12 +1,12 @@
 import React from "react";
-import { Icon, Label, Popup } from "semantic-ui-react";
+import { Icon, Label } from "semantic-ui-react";
 import { observer } from "mobx-react";
 
 import style from "./TraditionalProblemView.module.less";
 
 import { useLocalizer } from "@/utils/hooks";
 import { CodeLanguage } from "@/interfaces/CodeLanguage";
-import CodeEditor from "@/components/LazyCodeEditor";
+import SourceEditor from "@/components/SourceEditor";
 
 import { JudgeInfoTraditional } from "../../judge-settings/types/TraditionalProblemEditor";
 import { ProblemTypeLabelsProps, ProblemTypeSubmitViewProps, ProblemTypeView } from "../common/interface";
@@ -39,35 +39,11 @@ const TraditionalProblemLabels: React.FC<TraditionalProblemLabelsProps> = React.
         </Label>
       )}
       {fileIo && (
-        <Popup
-          trigger={
-            <Label size={props.size} color="orange">
-              <Icon name="file" />
-              {_(`.fileio.fileio`)}
-            </Label>
-          }
-          content={
-            <table className={style.fileIo}>
-              <tbody>
-                <tr>
-                  <td align="right" className={style.fileIoName}>
-                    <strong>{_(`.fileio.input`)}</strong>
-                  </td>
-                  <td>{fileIo.inputFilename}</td>
-                </tr>
-                <tr>
-                  <td align="right" className={style.fileIoName}>
-                    <strong>{_(`.fileio.output`)}</strong>
-                  </td>
-                  <td>{fileIo.outputFilename}</td>
-                </tr>
-              </tbody>
-            </table>
-          }
-          hoverable
-          on="hover"
-          position="bottom center"
-        />
+        // The file names a statement may not mention: shown in full, since a phone has no hover to reveal them
+        <Label size={props.size} color="orange" className={style.fileIo}>
+          <Icon name="file" />
+          {_(`.fileio.fileio`)}: <code>{fileIo.inputFilename}</code> / <code>{fileIo.outputFilename}</code>
+        </Label>
       )}
     </>
   );
@@ -90,7 +66,7 @@ let TraditionalProblemSubmitView: React.FC<TraditionalProblemSubmitViewProps> = 
         showSkipSamples={props.judgeInfo.runSamples}
         mainContent={
           <SubmitViewFrame.EditorWrapper>
-            <CodeEditor
+            <SourceEditor
               language={props.submissionContent.language}
               value={props.submissionContent.code}
               onChange={newValue => props.onUpdateSubmissionContent("code", newValue)}

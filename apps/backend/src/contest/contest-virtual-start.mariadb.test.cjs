@@ -128,7 +128,7 @@ test("virtual contest transactions and replay queries in MariaDB", {
       validateSubmissionContent: async () => [], shouldUploadAnswerFile: () => false,
       getCodeLanguageAndAnswerSizeFromSubmissionContentAndFile: async () => ({ language: "cpp", answerSize: null })
     }) },
-    submissionJudgingService: { dataVersionToPin: async () => null, queueJudgeTask: async () => {},
+    submissionJudgingService: { dataVersionToPin: async () => ({ id: 1 }), queueJudgeTask: async () => {},
       lockSubmission: async (s, _lockProblem, callback) => callback(await db.getRepository(SubmissionEntity).findOneBy({ id: s.id })) },
     statisticsOutboxService: { record: async () => [], apply: async () => {} }, judgeQueueService: { notifyJobsAvailable() {} },
     submissionStatisticsService: { onSubmissionUpdated: async () => {} }
@@ -148,6 +148,77 @@ test("virtual contest transactions and replay queries in MariaDB", {
     });
     return { entry, slot };
   }
+
+  await t.test("hidden and personal overview reads, visible rows and CSV match the full Strict IOI scorer", async () => {
+    const { entry, slot } = await contest("strictioi");
+    const actors = [await user(), await user()];
+    wallNow = +entry.startTime + 20 * SECOND;
+    for (const actor of actors) {
+      for (const [i, subtasks] of [[0, [40, 0]], [1, [0, 60]]]) {
+        const row = await db.manager.save(SubmissionEntity, {
+          contestId: entry.id, contestProblemId: slot.id, problemId: problem.id, submitterId: actor.id,
+          isPublic: true, submitTime: new Date(+entry.startTime + (10 + i) * SECOND), status: "PartiallyCorrect",
+          score: subtasks[i], problemDataVersionId: 1
+        });
+        await db.manager.save(SubmissionDetailEntity, { submissionId: row.id, content, result: {
+          subtasks: subtasks.map((score, index) => ({ score, fullScore: [40, 60][index] }))
+        } });
+      }
+    }
+    const reads = [];
+    const observer = { beforeQuery(event) {
+      if (/^SELECT .+ FROM `submission(?:_detail)?`/i.test(event.query)) reads.push(event);
+    } };
+    db.subscribers.push(observer);
+    try {
+      const golden = await scores.contestScores(entry, [slot]);
+      assert.equal(golden.length, 2);
+      let revision = "0", revisionReads = 0;
+      scores.scoreRevisions = { revision: async () => { revisionReads++; return revision; } };
+      reads.length = 0;
+      for (let n = 0; n < 2; n++) {
+        const hidden = await contests.detail(null, entry.id);
+        assert.equal(hidden.problemStats[slot.id], null);
+        assert.equal(hidden.ownResults[slot.id], null);
+        assert.equal(reads.length, 0, "even a cold guest request has no score reads");
+      }
+      assert.equal(revisionReads, 0, "a hidden guest does not even consult the revision cache");
+      for (const actor of actors) {
+        reads.length = 0;
+        const own = await contests.detail(actor, entry.id);
+        assert.deepEqual(own.ownResults[slot.id], golden.find(row => row.userId === actor.id).problems[slot.id]);
+        assert.equal(reads.length, 2);
+        assert.match(reads[0].query, /`s`\.`submitterId` = \?/);
+        assert.equal(reads[0].parameters.at(-1), actor.id);
+        assert.equal(reads[1].parameters.length, 2, "own history only");
+        await contests.detail(actor, entry.id);
+        assert.equal(reads.length, 2, "warm personal cache");
+      }
+      const accepted = await contests.detail(admin, entry.id);
+      assert.equal(accepted.problemStats[slot.id].accepted, 2);
+      const ranked = await contests.ranklist(admin, entry.id);
+      assert.deepEqual(ranked.rows.map(({ username, ...row }) => row), golden);
+      const { csvDocument } = require("../common/csv.ts");
+      assert.equal((await contests.export(admin, entry.id)).csv, csvDocument([
+        ["Rank", "User", "Score", "Time (seconds)", slot.title],
+        ...golden.map(row => [row.rank, actors.find(u => u.id === row.userId).username,
+          row.score, row.penalty, row.problems[slot.id].score])
+      ]));
+      for (const status of ["Fake", "Pending", "Accepted"]) {
+        await db.manager.update(SubmissionEntity, { id: golden[0].problems[slot.id].subtasks[1].submissionId }, { status });
+        revision = String(Number(revision) + 1);
+        const current = await new ContestScoreService(db).contestScores(entry, [slot]);
+        const detail = await contests.detail(actors[0], entry.id);
+        assert.deepEqual(detail.ownResults[slot.id], current.find(row => row.userId === actors[0].id).problems[slot.id]);
+      }
+      await db.manager.update(ContestEntity, entry.id, { rule: "ioi" });
+      const visible = await contests.detail(null, entry.id);
+      assert.deepEqual(visible.problemStats[slot.id], { attempted: 2, accepted: 1, partially: 2 });
+    } finally {
+      scores.scoreRevisions = undefined;
+      db.subscribers.splice(db.subscribers.indexOf(observer), 1);
+    }
+  });
 
   await t.test("concurrent starts produce exactly one stored, audited run; user and contest deletions cascade", async () => {
     const { entry } = await contest();

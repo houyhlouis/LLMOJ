@@ -24,7 +24,7 @@ The judge reads the file named by `LIBREOJ_JUDGE_CONFIG_FILE` and won't start wi
 
 | Setting | Example | Meaning |
 | --- | --- | --- |
-| `dataStore` | `/root/judge/data` | Cache of downloaded test data. The installer writes `<root>/data/judge/testdata`. Its size isn't limited, so watch the free disk space. |
+| `dataStore` | `/root/judge/data` | Cache of downloaded test data. The installer writes `<root>/data/judge/testdata`. Each download streams to a temporary file while checking its SHA-256 before atomic rename, and in-memory hash checks bind to `(device, inode, size, mtime, ctime)` (waiting past a 1-second timestamp tick before caching a freshly written inode, checking metadata only on unchanged warm hits, and redownloading any modified local copy). Its size isn't limited, so watch the free disk space. |
 | `binaryCacheStore` | `/root/judge/cache` | Cache of compiled programs, emptied when the judge starts. The installer writes `<root>/data/judge/cache`. Never point it at a directory holding anything else. |
 | `binaryCacheMaxSize` | `536870912` (512 MiB) | Size of that cache in bytes. It must be at least the site's `limit.outputSize`, or the judge stops after connecting. |
 

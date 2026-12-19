@@ -1,11 +1,13 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { InjectDataSource } from "@nestjs/typeorm";
 
-import { DataSource } from "typeorm";
+import { DataSource, EntityManager } from "typeorm";
 
+import { candidateMode } from "./contest-rejudge-candidate.entity";
 import { ContestEntity } from "./contest.entity";
 import { ContestProblemEntity } from "./contest-problem.entity";
 import { ContestAccessService } from "./contest-access.service";
+import { ContestRejudgeService } from "./contest-rejudge.service";
 import { contestSubmissionFeedback } from "./contest-feedback";
 import { contestViewerTime } from "./contest-virtual";
 import { applyContestElapsedCutoff } from "./contest-virtual-timeline";
@@ -41,7 +43,8 @@ export class ContestSubmissionService {
     private readonly problemLocks: ProblemLockService,
     private readonly submissions: SubmissionService,
     private readonly submissionAccess: SubmissionAccessService,
-    private readonly submissionJudging: SubmissionJudgingService
+    private readonly submissionJudging: SubmissionJudgingService,
+    private readonly rejudges: ContestRejudgeService
   ) {}
 
   async submit(user: UserEntity, id: number, slotId: number, data: ContestRequestData, prepare = false) {
@@ -112,18 +115,24 @@ export class ContestSubmissionService {
   async submissionDetail(user: UserEntity, id: number, submissionId: number) {
     const { contest, manager, virtualRun, now } = await this.access.get(user, id, true);
     if (!Number.isSafeInteger(submissionId) || submissionId < 1) throw new BadRequestException();
-    const repository = this.db.getRepository(SubmissionEntity);
-    const s = virtualRun
-      ? await applyContestElapsedCutoff(
-          repository.createQueryBuilder("s").where("s.contestId = :id AND s.id = :submissionId", { id, submissionId }),
-          contest,
-          now - +contest.startTime
-        ).getOne()
-      : await repository.findOneBy({ id: submissionId, contestId: id });
-    if (!s) throw new NotFoundException();
-    const see = contestSubmissionVisibility(contest, s, { manager, userId: user?.id }, now);
-    if (!see.visible) throw new ForbiddenException();
-    const detail = await this.submissions.getSubmissionDetail(s);
+    const read = async (snapshot?: EntityManager) => {
+      const repository = (snapshot ?? this.db).getRepository(SubmissionEntity);
+      const s = virtualRun
+        ? await applyContestElapsedCutoff(
+            repository
+              .createQueryBuilder("s")
+              .where("s.contestId = :id AND s.id = :submissionId", { id, submissionId }),
+            contest,
+            now - +contest.startTime
+          ).getOne()
+        : await repository.findOneBy({ id: submissionId, contestId: id });
+      if (!s) throw new NotFoundException();
+      const see = contestSubmissionVisibility(contest, s, { manager, userId: user?.id }, now);
+      if (!see.visible) throw new ForbiddenException();
+      const detail = await this.submissions.getSubmissionDetail(s, snapshot);
+      return { s, detail, see };
+    };
+    const { s, detail, see } = candidateMode() ? await this.db.transaction("REPEATABLE READ", read) : await read();
     // Full judge results contain filenames and checker output, which are never public contest metadata.
     const { result } = detail;
     const subtasks = see.results
@@ -149,34 +158,17 @@ export class ContestSubmissionService {
   }
 
   async rejudge(user: UserEntity, id: number, submissionId?: number) {
+    if (submissionId == null) return await this.rejudges.legacy(user, id);
     if (!(await this.access.get(user, id)).manager || !(await this.access.canRejudge(user)))
       throw new ForbiddenException();
-    const rows = await this.db
-      .getRepository(SubmissionEntity)
-      .findBy(submissionId ? { contestId: id, id: submissionId } : { contestId: id });
-    let count = 0;
-    for (const s of rows) {
-      if (["Fake", "Hacked"].includes(s.status)) {
-        if (!submissionId) continue;
-        // eslint-disable-next-line no-await-in-loop
-        if (!(await this.submissionAccess.userHasPermission(user, s, SubmissionPermissionType.Rejudge)))
-          throw new ForbiddenException();
-      }
-      try {
-        // eslint-disable-next-line no-await-in-loop
-        await this.submissionJudging.rejudgeSubmission(s, user);
-      } catch (error) {
-        // Concurrent invalidation must remain in effect during a mass rejudge.
-        let isInvalidated = false;
-        if (!submissionId && error instanceof ForbiddenException) {
-          // eslint-disable-next-line no-await-in-loop -- Recheck the raced record before deciding to skip it.
-          isInvalidated = ["Fake", "Hacked"].includes((await this.submissions.findSubmissionById(s.id))?.status);
-        }
-        if (isInvalidated) continue;
-        throw error;
-      }
-      count++;
-    }
-    return { count };
+    const submission = await this.db.getRepository(SubmissionEntity).findOneBy({ contestId: id, id: submissionId });
+    if (!submission) return { count: 0 };
+    if (
+      ["Fake", "Hacked"].includes(submission.status) &&
+      !(await this.submissionAccess.userHasPermission(user, submission, SubmissionPermissionType.Rejudge))
+    )
+      throw new ForbiddenException();
+    await this.submissionJudging.rejudgeSubmission(submission, user);
+    return { count: 1 };
   }
 }

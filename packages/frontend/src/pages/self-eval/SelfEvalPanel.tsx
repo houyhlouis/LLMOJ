@@ -4,6 +4,7 @@ import { Button, Form, Header, Label, Loader, Message, Pagination, Table } from 
 import { extensionApi } from "@/utils/extensionApi";
 import { appState } from "@/appState";
 import CodeEditor from "@/components/LazyCodeEditor";
+import SourceEditor from "@/components/SourceEditor";
 import AiJobs from "@/pages/ai/AiJobs";
 import { aiCall } from "@/pages/ai/api";
 import CodeLanguageAndOptions from "@/components/CodeLanguageAndOptions";
@@ -337,7 +338,12 @@ export default observer(function SelfEvalPanel({
                   onUpdateCompileAndRunOptions={setOptions}
                 />
                 <div className={style.editor}>
-                  <CodeEditor language={language} value={code} onChange={setCode} />
+                  <SourceEditor
+                    language={language}
+                    value={code}
+                    onChange={setCode}
+                    label={tr("源代码", "Source code")}
+                  />
                 </div>
                 <Button
                   primary

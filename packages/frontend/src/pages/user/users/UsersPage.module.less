@@ -58,6 +58,22 @@
     display: none !important;
   }
 
+  // Each column as wide as it must be, and long names in the rest, on several lines
+  .table {
+    .columnRank, .columnAcceptedProblemCount, .columnRating {
+      width: 1px;
+    }
+
+    .columnUsername {
+      width: auto;
+    }
+
+    td:not(.bio) {
+      overflow-wrap: anywhere;
+      white-space: normal;
+    }
+  }
+
   .searchContainer {
     margin-bottom: 11px;
   }

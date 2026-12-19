@@ -41,6 +41,18 @@ LLMOJ 在原版 LibreOJ 之外增加的功能，例如团队、题解、Fake 处
 
 **内容哈希与评测环境：** `judge_runtime` 表，以及可空的 `file.sha256`、`judge_job_attempt.judgeRuntimeId`、`submission.judgeRuntimeId` 和 `submission_result_history.judgeRuntimeId`。升级后，已有文件的哈希在后台计算。
 
+**虚拟参赛：** `contest_virtual_participation` 表。
+
+**会话吊销重试与 AI 任务操作租约：** `session_revocation` 和 `ai_job_action` 两张表。
+
+**持久化与待确认比赛重测：** `contest_rejudge_batch`、`contest_rejudge_item`、`contest_rejudge_candidate` 和 `contest_rejudge_candidate_result` 四张表。
+
+**断点续传归档上传与检查计划：** `problem_archive_upload` 和 `problem_archive_plan` 两张表（同时用于题目测试数据 ZIP 和作用域 `0` 的题目包）。
+
+**AI 测试数据清单与候选预览：** `ai_testdata_manifest`、`ai_manifest_file` 和 `ai_candidate_score` 三张表。
+
+**比赛提问与公告：** `contest_clarification`、`contest_clarification_answer` 和 `contest_clarification_read` 三张表。
+
 已有的编号、回复、账号、题目和提交的代码永远不会被修改。MariaDB 在已知修改前后重建索引时，升级器会先检查索引定义，并且从不删除任何内容。
 
 ### 评测机的修改
@@ -89,6 +101,7 @@ LLMOJ 在原版 LibreOJ 之外增加的功能，例如团队、题解、Fake 处
 - 团队、题解、处罚、标准代码、Hack、自测、严格 IOI 或新权限的数据；
 - 使用独立输入输出文件名的标准代码（旧代码会改用比赛的文件名）；
 - 10 GiB 团队空间或正在进行的上传（旧的上传代码无法处理）；请先完成或取消上传；
-- 大于 2 GiB 的文件（旧的文件大小列无法保存）。
+- 大于 2 GiB 的文件（旧的文件大小列无法保存）；
+- 尚未排空的 `session_revocation` 会话撤销记录、未过期的 `ai_job_action` 任务操作预留、正在运行的比赛重测批次或已派发的重测项、待处理或尚未完成的待确认比赛重测候选、进行中的测试数据 ZIP 或题目包断点续传上传、未过期且尚未应用的归档或题目包检查计划，或者暂存/待确认的 AI 测试数据清单、待完成的评测设置缓存失效及进行中的候选影子分数对比（请先完成、取消或丢弃这些工作，并等待待处理的会话撤销与租约排空）。
 
 请修复新版本。旧的数据库备份不会被导入覆盖当前数据，阻止后端修改数据库的设置也会保留。

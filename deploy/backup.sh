@@ -68,28 +68,79 @@ for libreoj_backup_unit in libreoj-nginx.service libreoj-judge.service libreoj-b
     if libreoj_backup_installed "$libreoj_backup_unit"; then libreoj_backup_units+=("$libreoj_backup_unit"); fi
 done
 ((${#libreoj_backup_units[@]})) || { printf 'No LLMOJ services are installed\n' >&2; exit 1; }
-# Afterwards, start only what was running before: a stopped instance stays stopped.
-libreoj_backup_target=0
-if libreoj_backup_installed libreoj.target && systemctl is-active --quiet libreoj.target; then libreoj_backup_target=1; fi
+# Keep the target in its original state. Starting it would pull every Wants= service back in.
+# Queue the stop/start halves together: an operator's later stop cancels a pending start, even if
+# the service is already quiescent. The ordering unit holds the start halves until the archive is closed.
 libreoj_backup_active=()
+libreoj_backup_masked=()
 for libreoj_backup_unit in "${libreoj_backup_units[@]}"; do
-    if systemctl is-active --quiet "$libreoj_backup_unit"; then libreoj_backup_active+=("$libreoj_backup_unit"); fi
+    if systemctl is-active --quiet "$libreoj_backup_unit"; then
+        libreoj_backup_unit_state="$(systemctl show "$libreoj_backup_unit" --property=UnitFileState --value)"
+        case "$libreoj_backup_unit_state" in
+            masked*) libreoj_backup_masked+=("$libreoj_backup_unit") ;;
+            *)       libreoj_backup_active+=("$libreoj_backup_unit") ;;
+        esac
+    fi
 done
+libreoj_backup_gate_file="$(mktemp /run/libreoj-installer/backup-gate.XXXXXXXX)"
+libreoj_backup_gate="libreoj-backup-${libreoj_backup_gate_file##*.}.service"
+exec 8>"$libreoj_backup_gate_file"
+flock -x 8
 libreoj_backup_restored=0
 libreoj_backup_restore() {
     ((libreoj_backup_restored)) && return 0
     libreoj_backup_restored=1
-    if ((libreoj_backup_target)); then systemctl start libreoj.target; fi
-    if ((${#libreoj_backup_active[@]})); then systemctl start "${libreoj_backup_active[@]}"; fi
+    # The lock is also released by the kernel if the backup processes exit unexpectedly.
+    flock -u 8
+    exec 8>&-
+    local pending
+    while true; do
+        pending="$(systemctl list-jobs --no-legend --no-pager --plain "$libreoj_backup_gate" "${libreoj_backup_units[@]}")" || return 1
+        [[ -n "$pending" ]] || break
+        sleep 0.2
+    done
+    rm -f -- "$libreoj_backup_gate_file"
+    local unit
+    for unit in "${libreoj_backup_active[@]}"; do
+        if systemctl is-failed --quiet "$unit"; then
+            printf 'Failed to restore %s after the backup\n' "$unit" >&2
+            return 1
+        fi
+    done
 }
 libreoj_backup_finish() {
     libreoj_backup_restore
     [[ -z "$libreoj_backup_gnupg" ]] || rm -rf "$libreoj_backup_gnupg"
 }
 trap libreoj_backup_finish EXIT
-if ((libreoj_backup_target)); then systemctl stop libreoj.target; fi
-# A target stop can finish before its PartOf services have stopped. Wait for all.
-systemctl stop "${libreoj_backup_units[@]}"
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+systemd-run --quiet --no-block --collect --unit="$libreoj_backup_gate" --property=Type=oneshot \
+    --property=TimeoutStartSec=infinity --property="Before=${libreoj_backup_units[*]}" \
+    /usr/bin/flock --shared "$libreoj_backup_gate_file" /usr/bin/true
+while [[ "$(systemctl show "$libreoj_backup_gate" --property=ActiveState --value)" != activating ]]; do
+    libreoj_backup_pending="$(systemctl list-jobs --no-legend --no-pager --plain "$libreoj_backup_gate")"
+    [[ -n "$libreoj_backup_pending" ]] || { printf 'Could not establish the backup ordering unit\n' >&2; exit 1; }
+    sleep 0.2
+done
+# Do not pull in requirements that the operator deliberately stopped. Normal Before=/After= ordering
+# is retained. try-restart also respects a service stopped between the snapshot and this transaction.
+if ((${#libreoj_backup_active[@]})); then
+    systemctl try-restart --no-block --job-mode=ignore-requirements "${libreoj_backup_active[@]}"
+fi
+if ((${#libreoj_backup_masked[@]})); then systemctl stop "${libreoj_backup_masked[@]}"; fi
+while true; do
+    libreoj_backup_states="$(systemctl show "${libreoj_backup_units[@]}" --property=ActiveState --value)"
+    if [[ -n "$libreoj_backup_states" ]] && ! grep -qvE '^(inactive|failed|)$' <<<"$libreoj_backup_states"; then break; fi
+    libreoj_backup_pending="$(systemctl list-jobs --no-legend --no-pager --plain "${libreoj_backup_units[@]}")"
+    [[ -n "$libreoj_backup_pending" ]] || { printf 'Could not quiesce every LLMOJ service\n' >&2; exit 1; }
+    sleep 0.2
+done
+[[ "$(systemctl show "$libreoj_backup_gate" --property=ActiveState --value)" == activating ]] || {
+    printf 'The backup ordering unit did not hold the services\n' >&2
+    exit 1
+}
 libreoj_backup_archive() {
     tar --numeric-owner -cz \
      --exclude='data/judge' --exclude='data/tmp' --exclude='data/nginx' --exclude='data/ai-generated' \

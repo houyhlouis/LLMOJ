@@ -1,4 +1,4 @@
-import { Injectable, Inject, forwardRef, ForbiddenException } from "@nestjs/common";
+import { Injectable, Inject, forwardRef, ForbiddenException, ServiceUnavailableException } from "@nestjs/common";
 import { InjectRepository, InjectDataSource } from "@nestjs/typeorm";
 
 import { Repository, DataSource, QueryBuilder, EntityManager } from "typeorm";
@@ -12,6 +12,7 @@ import {
   SubmissionProgressType
 } from "./submission-progress.interface";
 
+import type { ShadowSubmissionHandler } from "./shadow-submission";
 import { SubmissionContent } from "./submission-content.interface";
 import { makeSubmissionPriority } from "./submission-priority";
 
@@ -39,21 +40,23 @@ import {
   JudgeTaskExtraInfo,
   judgeTaskPriorityTypeOf
 } from "../judge/judge-queue.service";
-import { JudgeTaskCompletion, JudgeTaskService } from "../judge/judge-task-service.interface";
+import { JudgeTaskCompletion, JudgeTaskService, MissingJudgeDataError } from "../judge/judge-task-service.interface";
 import { ProblemFileType } from "../problem/problem-file.entity";
 import { ProblemDataVersionService } from "../problem/problem-data-version.service";
 import { ProblemDataVersionEntity, ProblemDataVersionFile } from "../problem/problem-data-version.entity";
 import { ProblemJudgeInfo } from "../problem/problem-judge-info.interface";
 import { ProblemSampleData } from "../problem/problem-sample-data.interface";
 import { LockService } from "../redis/lock.service";
+import { LockLeaseLostError } from "../redis/lock-lease";
 import { JudgeGateway } from "../judge/judge.gateway";
+import { JudgeJobEntity, JudgeJobState } from "../judge/judge-job.entity";
 import { ProblemTypeFactoryService } from "../problem-type/problem-type-factory.service";
 import { MinioSignFor, FileService, JUDGE_FILE_DOWNLOAD_EXPIRE_TIME } from "../file/file.service";
 import { ConfigService } from "../config/config.service";
 
 import { MetricsService } from "../metrics/metrics.service";
 
-interface SubmissionTaskExtraInfo extends JudgeTaskExtraInfo {
+export interface SubmissionTaskExtraInfo extends JudgeTaskExtraInfo {
   problemType: ProblemType;
   judgeInfo: ProblemJudgeInfo;
   samples?: (ProblemSampleData[number] | { inputFileUuid: string; outputFileUuid: string; hidden: true })[];
@@ -63,6 +66,27 @@ interface SubmissionTaskExtraInfo extends JudgeTaskExtraInfo {
     uuid: string;
     url: string;
   };
+}
+
+/** Contest I/O and scoring are captured on the submission. Private comparisons use exactly the same slot rules. */
+export function submissionJudgeInfo(base: ProblemJudgeInfoTraditional, submission: SubmissionEntity) {
+  return submission.contestId
+    ? {
+        ...base,
+        ...(submission.contestSubtaskAllOrNothing
+          ? {
+              subtasks: base.subtasks?.map(subtask => ({
+                ...subtask,
+                scoringType: "GroupMin" as const,
+                allOrNothing: true
+              }))
+            }
+          : {}),
+        fileIo: submission.contestInputFilename
+          ? { inputFilename: submission.contestInputFilename, outputFilename: submission.contestOutputFilename }
+          : null
+      }
+    : base;
 }
 
 // The judge task's lease ended before its result was stored: the result is discarded.
@@ -105,6 +129,17 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
     this.judgeQueueService.registerTaskType(JudgeTaskType.Submission, this);
   }
 
+  private shadowHandlers: Map<string, ShadowSubmissionHandler>;
+
+  registerShadowHandler(prefix: string, handler: ShadowSubmissionHandler) {
+    this.shadowHandlers ??= new Map();
+    this.shadowHandlers.set(prefix, handler);
+  }
+
+  private shadowHandler(taskId: string) {
+    return taskId?.[14] === "8" ? this.shadowHandlers?.get(taskId.slice(0, 8)) : undefined;
+  }
+
   private readonly metricSubmissionJudgeTime = this.metricsService.histogram(
     "libreoj_submission_judge_time_seconds",
     this.metricsService.histogram.BUCKETS_TIME_10M_30
@@ -129,38 +164,112 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
    */
   async judgeSubmission(
     submission: SubmissionEntity,
-    isRejudge?: boolean,
-    problem?: ProblemEntity,
+    isRejudge: boolean,
+    problem: ProblemEntity,
     actingUserId?: number
   ): Promise<void> {
-    const oldSubmission = { ...submission };
-
-    const dataVersion = problem ? await this.dataVersionToPin(problem) : null;
-
-    let countChanges: number[] = [];
-    await this.connection.transaction("READ COMMITTED", async transactionalEntityManager => {
-      submission.problemDataVersionId = dataVersion?.id ?? null;
-      // Writes the submission first, so that its history row's foreign key check finds it locked by this transaction
-      await this.queueJudgeTask(submission, isRejudge, transactionalEntityManager);
-      if (isRejudge) await this.retainResult(transactionalEntityManager, oldSubmission, actingUserId);
-      countChanges = await this.statisticsOutboxService.record(transactionalEntityManager, oldSubmission, submission);
+    const afterCommit = await this.connection.transaction("READ COMMITTED", async manager => {
+      const pin = await this.dataVersionToPin(problem, manager);
+      return await this.queuePinnedSubmission(manager, submission, pin.id, isRejudge, actingUserId);
     });
-    await this.submissionStatisticsService.onSubmissionUpdated(oldSubmission, submission);
-    if (oldSubmission.taskId) await this.judgeGateway.cancelTask(oldSubmission.taskId);
-    this.judgeQueueService.notifyJobsAvailable();
-    await this.statisticsOutboxService.apply(countChanges);
+    await afterCommit();
   }
 
-  /**
-   * The problem's current data version to judge a submission with, or `null` (judged with the current data when its
-   * task is sent, as before data versions) if it can't be taken.
-   */
-  async dataVersionToPin(problem: ProblemEntity): Promise<ProblemDataVersionEntity> {
+  /** Caller holds the submission lock. The returned notifications run only once its transaction commits. */
+  async queuePinnedSubmission(
+    manager: EntityManager,
+    submission: SubmissionEntity,
+    dataVersionId: number,
+    isRejudge: boolean,
+    actingUserId?: number,
+    retryTaskId?: string
+  ): Promise<() => Promise<void>> {
+    const oldSubmission = { ...submission };
+    submission.problemDataVersionId = dataVersionId;
+    // On explicit retry the original operation already kept the old result. Reuse its durable job and fence sequence.
+    await this.queueJudgeTask(submission, isRejudge, manager, retryTaskId);
+    if (isRejudge && !retryTaskId) await this.retainResult(manager, oldSubmission, actingUserId);
+    if (retryTaskId) await manager.update(SubmissionDetailEntity, { submissionId: submission.id }, { result: null });
+    const countChanges = await this.statisticsOutboxService.record(manager, oldSubmission, submission);
+    return async () => {
+      await this.submissionStatisticsService.onSubmissionUpdated(oldSubmission, submission);
+      if (oldSubmission.taskId && oldSubmission.taskId !== retryTaskId)
+        await this.judgeGateway.cancelTask(oldSubmission.taskId);
+      this.judgeQueueService.notifyJobsAvailable();
+      await this.statisticsOutboxService.apply(countChanges);
+    };
+  }
+
+  /** Candidate review and rollback must order against fakes, hacks and replacements which read under this lock. */
+  async withPublicationLocks<T>(problemIds: number[], publish: () => Promise<T>): Promise<T> {
+    const ordered = [...new Set(problemIds)].sort((a, b) => a - b);
+    const lock = (index: number): Promise<T> =>
+      index === ordered.length
+        ? publish()
+        : this.problemLocks.lockProblemById(ordered[index], "Write", () => lock(index + 1));
+    return await lock(0);
+  }
+
+  async enqueueShadow(manager: EntityManager, id: number, taskId: string, retry: boolean) {
+    if (retry) await this.judgeQueueService.retryFailedJob(manager, taskId);
+    else
+      await this.judgeQueueService.enqueue(
+        taskId,
+        JudgeTaskType.Submission,
+        makeSubmissionPriority(id, 0, 0, 0, 0, JudgeTaskPriorityType.Low),
+        manager
+      );
+    return async () => this.judgeQueueService.notifyJobsAvailable();
+  }
+
+  async cancelShadow(manager: EntityManager, taskId: string) {
+    await this.judgeQueueService.cancel(taskId, manager);
+  }
+
+  async publishContestResult(
+    manager: EntityManager,
+    submission: SubmissionEntity,
+    image: Pick<
+      SubmissionEntity,
+      "status" | "score" | "timeUsed" | "memoryUsed" | "totalOccupiedTime" | "problemDataVersionId" | "judgeRuntimeId"
+    > &
+      Pick<SubmissionDetailEntity, "result">,
+    actorId: number
+  ) {
+    const old = { ...submission };
+    await this.retainResult(manager, submission, actorId);
+    const { result, ...columns } = image;
+    await manager.update(SubmissionEntity, submission.id, columns);
+    await manager.update(SubmissionDetailEntity, submission.id, { result });
+    // Contest grades have no practice counters. record coalesces score-revision invalidation by contest and audience.
+    await this.statisticsOutboxService.record(manager, old, { ...old, ...columns });
+  }
+
+  async hasCurrentPin(manager: EntityManager, problemId: number, dataVersionId: number) {
+    const version = await manager.findOneBy(ProblemDataVersionEntity, { id: dataVersionId, problemId });
+    return (
+      !!version &&
+      (await this.problemDataVersionService.isCurrent(
+        manager.create(ProblemEntity, { id: problemId }),
+        version,
+        manager
+      ))
+    );
+  }
+
+  /** Every new submission and rejudge must have a pin before its transaction may replace any result. */
+  async dataVersionToPin(problem: ProblemEntity, manager: EntityManager): Promise<ProblemDataVersionEntity> {
     try {
-      return await this.problemDataVersionService.current(problem);
-    } catch (e) {
-      logger.error(`Couldn't take the data version of problem ${problem.id}: ${e}`);
-      return null;
+      const version = await this.problemDataVersionService.current(problem, manager);
+      if (!version?.id) throw new Error("No current data version");
+      return version;
+    } catch (error) {
+      if (error instanceof LockLeaseLostError) throw error;
+      logger.error(`Couldn't take the data version of problem ${problem.id}: ${error}`);
+      throw new ServiceUnavailableException({
+        error: "DATA_VERSION_UNAVAILABLE",
+        message: "The problem's judging data is temporarily unavailable. Retry the request."
+      });
     }
   }
 
@@ -215,15 +324,21 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
   async queueJudgeTask(
     submission: SubmissionEntity,
     isRejudge: boolean,
-    transactionalEntityManager: EntityManager
+    transactionalEntityManager: EntityManager,
+    retryTaskId?: string
   ): Promise<void> {
-    submission.taskId = uuid();
+    submission.taskId = retryTaskId ?? uuid();
     submission.score = null;
     submission.status = SubmissionStatus.Pending;
     submission.timeUsed = null;
     submission.memoryUsed = null;
     submission.judgeRuntimeId = null;
     await transactionalEntityManager.save(submission);
+
+    if (retryTaskId) {
+      await this.judgeQueueService.retryFailedJob(transactionalEntityManager, retryTaskId);
+      return;
+    }
 
     const [
       userPendingCount,
@@ -374,22 +489,9 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
     const oldSubmission = { ...submission };
 
     const submissionDetail = await this.getSubmissionDetail(submission);
-    submissionDetail.result = {
-      ...progress,
-      completion: { judgedAt: new Date().toISOString(), judgeMachineId: completion?.judgeClientId ?? null }
-    };
-
-    submission.taskId = null;
-    submission.status = progress.status;
-    submission.score = progress.score;
-    submission.totalOccupiedTime = progress.totalOccupiedTime;
-    submission.judgeRuntimeId = completion?.judgeRuntimeId ?? null;
-
-    const timeAndMemory = this.problemTypeFactoryService
-      .type(problem.type)
-      .getTimeAndMemoryUsedFromFinishedSubmissionProgress(submissionDetail.result);
-    submission.timeUsed = timeAndMemory.timeUsed;
-    submission.memoryUsed = timeAndMemory.memoryUsed;
+    const { result, ...fields } = this.finishedVerdict(problem.type, submission.taskId, progress, completion);
+    submissionDetail.result = result;
+    Object.assign(submission, fields, { taskId: null });
 
     let countChanges: number[] = [];
     try {
@@ -413,6 +515,34 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
     return true;
   }
 
+  finishedVerdict(
+    type: ProblemType,
+    taskId: string,
+    progress: SubmissionFinishedProgress,
+    completion?: JudgeTaskCompletion
+  ) {
+    const result = {
+      ...progress,
+      completion: {
+        judgedAt: new Date().toISOString(),
+        judgeMachineId: completion?.judgeClientId ?? null,
+        taskId
+      }
+    };
+    const { timeUsed, memoryUsed } = this.problemTypeFactoryService
+      .type(type)
+      .getTimeAndMemoryUsedFromFinishedSubmissionProgress(result);
+    return {
+      result,
+      status: progress.status,
+      score: progress.score,
+      totalOccupiedTime: progress.totalOccupiedTime,
+      judgeRuntimeId: completion?.judgeRuntimeId ?? null,
+      timeUsed: timeUsed ?? null,
+      memoryUsed: memoryUsed ?? null
+    };
+  }
+
   /**
    * @return `false` means the task is canceled.
    */
@@ -421,6 +551,8 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
     progress: SubmissionProgress,
     completion?: JudgeTaskCompletion
   ): Promise<boolean> {
+    const shadow = this.shadowHandler(taskId);
+    if (shadow) return await shadow.progress(taskId, progress, completion);
     const submission = await this.findSubmissionByTaskId(taskId);
     if (!submission) {
       logger.warn(`Invalid task Id ${taskId} of task progress, maybe there's a too-early rejudge?`);
@@ -449,10 +581,46 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
     return accepted;
   }
 
+  /** Only historical null pins use live data. A contest slot overlays its saved I/O and scoring policy. */
+  async resolveJudgingData(submission: SubmissionEntity, problem: ProblemEntity) {
+    const pin = submission.problemDataVersionId;
+    const version = pin == null ? null : await this.problemDataVersionService.findById(pin);
+    if (pin != null && (!version || version.problemId !== problem.id))
+      throw new MissingJudgeDataError(
+        `Pinned data version ${pin} is missing for problem ${problem.id}, submission ${submission.id}`
+      );
+
+    const base = version
+      ? (version.judgeInfo as ProblemJudgeInfoTraditional)
+      : ((await this.problemService.getProblemPreprocessedJudgeInfo(problem))[0] as ProblemJudgeInfoTraditional);
+    const judgeInfo = submissionJudgeInfo(base, submission);
+    const testData: ProblemDataVersionFile[] = version
+      ? version.testData
+      : await this.problemFiles.getProblemFiles(problem, ProblemFileType.TestData);
+    const samples = judgeInfo?.runSamples
+      ? [
+          ...(version
+            ? ((version.samples as ProblemSampleData) ?? [])
+            : (await this.problemService.getProblemSamples(problem)).slice(
+                0,
+                this.configService.config.resourceLimit.problemSamplesToRun
+              )),
+          ...(judgeInfo.hiddenSamples || []).map(sample => ({
+            inputFileUuid: testData.find(file => file.filename === sample.inputFile)?.uuid,
+            outputFileUuid: testData.find(file => file.filename === sample.outputFile)?.uuid,
+            hidden: true as const
+          }))
+        ]
+      : null;
+    return { problemType: (version?.problemType as ProblemType) ?? problem.type, judgeInfo, testData, samples };
+  }
+
   /**
    * Returns `null` if the task no longer exists. Other errors are thrown, so the judge queue retries the task.
    */
   async getTaskToBeSentToJudgeByTaskId(taskId: string, priotity: number): Promise<JudgeTask<SubmissionTaskExtraInfo>> {
+    const shadow = this.shadowHandler(taskId);
+    if (shadow) return await shadow.prepare(taskId, priotity);
     try {
       const submission = await this.findSubmissionByTaskId(taskId);
       if (!submission) return null;
@@ -464,87 +632,54 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
         logger.warn(`Problem ${submission.problemId} of judge task ${taskId} no longer exists`);
         return null;
       }
-      // Judged with the data version it's pinned to; submissions from before data versions with the current data
-      const dataVersion = await this.problemDataVersionService.findById(submission.problemDataVersionId);
-      if (submission.problemDataVersionId && !dataVersion)
-        logger.warn(`Data version ${submission.problemDataVersionId} of submission ${submission.id} no longer exists`);
-      const problemType = (dataVersion?.problemType as ProblemType) ?? problem.type;
-      const baseJudgeInfo = dataVersion
-        ? (dataVersion.judgeInfo as ProblemJudgeInfo)
-        : (await this.problemService.getProblemPreprocessedJudgeInfo(problem))[0];
-      const preprocessedJudgeInfo = submission.contestId
-        ? {
-            ...baseJudgeInfo,
-            ...(submission.contestSubtaskAllOrNothing
-              ? {
-                  subtasks: (baseJudgeInfo as ProblemJudgeInfoTraditional).subtasks?.map(subtask => ({
-                    ...subtask,
-                    scoringType: "GroupMin",
-                    allOrNothing: true
-                  }))
-                }
-              : {}),
-            fileIo: submission.contestInputFilename
-              ? { inputFilename: submission.contestInputFilename, outputFilename: submission.contestOutputFilename }
-              : null
-          }
-        : baseJudgeInfo;
-      const testData: ProblemDataVersionFile[] = dataVersion
-        ? dataVersion.testData
-        : await this.problemFiles.getProblemFiles(problem, ProblemFileType.TestData);
-
-      const problemTypeService = this.problemTypeFactoryService.type(problemType);
-
-      const task = new JudgeTask<SubmissionTaskExtraInfo>(
-        submission.taskId,
-        JudgeTaskType.Submission,
-        judgeTaskPriorityTypeOf(priotity),
+      return await this.buildSubmissionTask(
+        taskId,
         priotity,
-        {
-          problemType,
-          judgeInfo: preprocessedJudgeInfo,
-          samples:
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            preprocessedJudgeInfo && (preprocessedJudgeInfo as ProblemJudgeInfoTraditional).runSamples
-              ? [
-                  ...(dataVersion
-                    ? ((dataVersion.samples as ProblemSampleData) ?? [])
-                    : (await this.problemService.getProblemSamples(problem)).slice(
-                        0,
-                        this.configService.config.resourceLimit.problemSamplesToRun
-                      )),
-                  ...((preprocessedJudgeInfo as ProblemJudgeInfoTraditional).hiddenSamples || []).map(sample => ({
-                    inputFileUuid: testData.find(file => file.filename === sample.inputFile)?.uuid,
-                    outputFileUuid: testData.find(file => file.filename === sample.outputFile)?.uuid,
-                    hidden: true as const
-                  }))
-                ]
-              : null,
-          testData: Object.fromEntries(testData.map(problemFile => [problemFile.filename, problemFile.uuid])),
-          submissionContent: submissionDetail.content,
-          file: problemTypeService.shouldUploadAnswerFile()
-            ? {
-                uuid: submissionDetail.fileUuid,
-                url: problemTypeService.shouldUploadAnswerFile()
-                  ? await this.fileService.signDownloadLink({
-                      uuid: submissionDetail.fileUuid,
-                      downloadFilename: null,
-                      expiresSeconds: JUDGE_FILE_DOWNLOAD_EXPIRE_TIME,
-                      signFor: MinioSignFor.Judge
-                    })
-                  : null
-              }
-            : null
-        }
+        submissionDetail,
+        await this.resolveJudgingData(submission, problem)
       );
-      // The content its data version recorded; the queue adds the recorded hashes of the other files
-      const pinnedHashes = testData.filter(file => file.sha256).map(file => [file.uuid, file.sha256]);
-      if (pinnedHashes.length !== 0) task.fileHashes = Object.fromEntries(pinnedHashes);
-      return task;
     } catch (e) {
       logger.error(`Error in getTaskById("${taskId}"): ${e}`);
       throw e;
     }
+  }
+
+  async buildSubmissionTask(
+    taskId: string,
+    priority: number,
+    submissionDetail: Pick<SubmissionDetailEntity, "content" | "fileUuid">,
+    { problemType, judgeInfo, testData, samples }: Awaited<ReturnType<SubmissionJudgingService["resolveJudgingData"]>>
+  ) {
+    const problemTypeService = this.problemTypeFactoryService.type(problemType);
+
+    const task = new JudgeTask<SubmissionTaskExtraInfo>(
+      taskId,
+      JudgeTaskType.Submission,
+      judgeTaskPriorityTypeOf(priority),
+      priority,
+      {
+        problemType,
+        judgeInfo,
+        samples,
+        testData: Object.fromEntries(testData.map(problemFile => [problemFile.filename, problemFile.uuid])),
+        submissionContent: submissionDetail.content,
+        file: problemTypeService.shouldUploadAnswerFile()
+          ? {
+              uuid: submissionDetail.fileUuid,
+              url: await this.fileService.signDownloadLink({
+                uuid: submissionDetail.fileUuid,
+                downloadFilename: null,
+                expiresSeconds: JUDGE_FILE_DOWNLOAD_EXPIRE_TIME,
+                signFor: MinioSignFor.Judge
+              })
+            }
+          : null
+      }
+    );
+    // The content its data version recorded; the queue adds the recorded hashes of the other files
+    const pinnedHashes = testData.filter(file => file.sha256).map(file => [file.uuid, file.sha256]);
+    if (pinnedHashes.length !== 0) task.fileHashes = Object.fromEntries(pinnedHashes);
+    return task;
   }
 
   async listActiveTasks(): Promise<{ taskId: string; priority: number }[]> {
@@ -553,21 +688,34 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
       .select(["id", "taskId"])
       .where("taskId IS NOT NULL")
       .getRawMany<{ id: number; taskId: string }>();
-    return submissions.map(({ id, taskId }) => ({
+    const official = submissions.map(({ id, taskId }) => ({
       taskId,
       priority: makeSubmissionPriority(id, 0, 0, 0, 0, JudgeTaskPriorityType.Medium)
     }));
+    const shadows = await Promise.all([...(this.shadowHandlers?.values() ?? [])].map(handler => handler.active()));
+    return official.concat(...shadows);
   }
 
   /**
    * The judge queue gave up on the submission's task: show a system error, which can be rejudged.
    */
   async onTaskFailed(taskId: string, message: string): Promise<void> {
+    const shadow = this.shadowHandler(taskId);
+    if (shadow) {
+      await shadow.failed?.(taskId, message);
+      return;
+    }
     const submission = await this.findSubmissionByTaskId(taskId);
     if (!submission) return;
     // eslint-disable-next-line @typescript-eslint/no-shadow
     await this.lockSubmission(submission, true, async submission => {
       if (!submission || submission.taskId !== taskId) return;
+      // A delayed failure notification can survive an explicit retry of the same batch task. The submission
+      // lock orders retry and failure; a queued or leased job now belongs to the new attempt.
+      if (this.connection.hasMetadata?.(JudgeJobEntity)) {
+        const job = await this.connection.manager.findOne(JudgeJobEntity, { where: { taskId }, select: ["state"] });
+        if (job?.state === JudgeJobState.Queued || job?.state === JudgeJobState.Leased) return;
+      }
       const oldSubmission = { ...submission };
       const submissionDetail = await this.getSubmissionDetail(submission);
       const result: SubmissionFinishedProgress = {
@@ -577,7 +725,10 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
         totalOccupiedTime: 0,
         systemMessage: message
       };
-      submissionDetail.result = { ...result, completion: { judgedAt: new Date().toISOString(), judgeMachineId: null } };
+      submissionDetail.result = {
+        ...result,
+        completion: { judgedAt: new Date().toISOString(), judgeMachineId: null, taskId }
+      };
       submission.taskId = null;
       submission.status = SubmissionStatus.SystemError;
       submission.score = 0;
@@ -602,7 +753,7 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
    * Lock a submission and its problem (optionally). Ensure the submission's `taskId` is not changed and its problem exists.
    */
   async lockSubmission<T>(
-    submission: SubmissionEntity,
+    submission: Pick<SubmissionEntity, "id" | "problemId">,
     lockProblem: boolean,
     callback: (submission: SubmissionEntity, problem?: ProblemEntity) => Promise<T>
   ): Promise<T> {

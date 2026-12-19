@@ -6,6 +6,7 @@ import { JudgeTaskType, SubmissionStatus } from "@libreoj/judge-protocol";
 
 import { BuildProvenanceDto, WorkerProvenanceDto } from "../health/build-provenance.dto";
 import { REGISTRATION_MODES, RegistrationMode } from "../settings/registration-settings.service";
+import { AiJobMetricsDto } from "../ai/ai-job-view.dto";
 import { AI_JOB_STATUSES } from "../ai/ai.entity";
 
 export const SELECTION_LIMIT = 50;
@@ -178,6 +179,8 @@ class DiagnosticErrorsDto {
 
 @ApiSchema(model)
 export class DiagnosticJobDto {
+  @ApiProperty({ required: false }) metricsOmitted?: boolean;
+  @ApiProperty({ type: AiJobMetricsDto, required: false }) metrics?: AiJobMetricsDto;
   @ApiProperty(uuid) id: string;
   @ApiProperty(nullableNumber) problemId: number | null;
   @ApiProperty() revision: number;

@@ -89,21 +89,40 @@
   .queryForm :global(.field) {
     padding-right: 0.8em !important;
   }
+}
 
-  .queryInputSubmitter input {
-    width: 130px !important;
+// Below the desktop width the controls wrap: the two text fields, then the two selectors, then the buttons. Every one
+// of them stays available at every width.
+@media only screen and (max-width: 1023px) {
+  .queryGroup {
+    flex-wrap: wrap !important;
+    row-gap: 0.6em;
   }
 
-  .queryInputCodeLanguage div[role=listbox] {
-    width: 140px !important;
+  .queryInputProblemId,
+  .queryInputSubmitter,
+  .queryInputCodeLanguage,
+  .queryInputStatus {
+    flex: 1 1 120px;
+    min-width: 0;
+  }
+
+  .queryInputProblemId input,
+  .queryInputSubmitter input,
+  .queryInputCodeLanguage div[role=listbox],
+  .queryInputStatus div[role=listbox] {
+    width: 100% !important;
+  }
+
+  // The buttons use the remaining rows
+  .queryButton,
+  .mySubmissions {
+    flex: 1 1 auto;
+    margin-left: 0 !important;
   }
 }
 
 @media only screen and (max-width: 767px) {
-  .queryInputStatus {
-    display: none;
-  }
-
   .table {
     margin-bottom: -14px !important;
   }
@@ -118,36 +137,18 @@
   }
 }
 
-@media only screen and (max-width: 559px) {
-  .queryInputProblemId input {
-    width: 95px !important;
-  }
-
-  .queryInputSubmitter input {
-    width: 120px !important;
-  }
-
-  .queryInputCodeLanguage div[role=listbox] {
-    width: 120px !important;
-  }
+// What the list is filtered by, with a way to remove each
+.activeFilters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4em;
+  margin: -0.6em 0 1em;
 }
 
-@media only screen and (max-width: 491px) {
-  .queryInputCodeLanguage {
-    display: none;
-  }
-}
-
-@media only screen and (max-width: 375px) {
-  .queryButton {
-    display: none !important;
-  }
-
-  .queryInputProblemId input {
-    width: 90px !important;
-  }
-
-  .queryInputSubmitter input {
-    width: 105px !important;
-  }
+.activeFilter {
+  cursor: pointer;
+  // Semantic's label is an element: a button label keeps its look and is reachable by keyboard
+  border: none;
+  font: inherit;
 }

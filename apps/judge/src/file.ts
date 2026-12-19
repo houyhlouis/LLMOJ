@@ -1,5 +1,6 @@
 import fs from "fs";
 import crypto from "crypto";
+import { setTimeout as delay } from "timers/promises";
 
 import Queue from "promise-queue";
 import winston from "winston";
@@ -46,14 +47,20 @@ export function fileContentMismatch(description: string, expected: string, actua
   );
 }
 
-/**
- * We use SHA256 to distinguish different input/output files for a testcase
- * It's cached in a LRU cache.
- */
-const fileHashCache = new LRUCache<string, Promise<string>>({
-  // One file's SHA256 cache costs very little, so we can cache very much results.
-  max: 1024 * 1024
-});
+// BigInt stat keeps nanoseconds that a Number timestamp would round away.
+function fileIdentity(stat: fs.BigIntStats) {
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+// A coarse filesystem can give two same-size writes exactly the same timestamps. Do not retain a
+// digest observed during an open timestamp tick. Old files, and all certified hits, need only stat.
+function openTimestampTick(stat: fs.BigIntStats) {
+  // Linux filesystems can use a coarse clock whose tick has a non-round nanosecond value. A second
+  // covers both that clock and second-resolution filesystems. Only newly changed files can wait.
+  return Math.max(0, Math.min(1001, Number(stat.ctimeNs / 1_000_000n) + 1001 - Date.now()));
+}
+
+const fileHashCache = new LRUCache<string, { identity: string; digest: Promise<string> }>({ max: 1024 * 1024 });
 
 async function downloadFile(url: string, fileUuid: string, expectedHash?: string) {
   winston.info(`Downloading file ${fileUuid} from server`);
@@ -62,20 +69,14 @@ async function downloadFile(url: string, fileUuid: string, expectedHash?: string
 
   const tempFilename = safelyJoinPath(tempDir, fileUuid);
 
-  await download(url, tempFilename, `testdata file ${fileUuid}`);
-
-  // Only a file with the recorded content is kept
-  if (expectedHash) {
-    const actualHash = await hashFileAtPath(tempFilename);
-    if (actualHash !== expectedHash) {
-      await fs.promises.rm(tempFilename, { force: true });
-      throw fileContentMismatch(`Test data file ${fileUuid}`, expectedHash, actualHash);
-    }
+  const digest = await download(url, tempFilename, `testdata file ${fileUuid}`, !!expectedHash);
+  if (expectedHash && digest !== expectedHash) {
+    await fs.promises.rm(tempFilename, { force: true });
+    throw fileContentMismatch(`Test data file ${fileUuid}`, expectedHash, digest);
   }
-
-  const persistFilename = safelyJoinPath(config.dataStore, fileUuid);
   fileHashCache.delete(fileUuid);
-  await fs.promises.rename(tempFilename, persistFilename);
+  await fs.promises.rename(tempFilename, getFile(fileUuid));
+  // The verified transfer used the temporary path. The first reader certifies the installed inode.
 }
 
 /**
@@ -87,56 +88,51 @@ export async function ensureFiles(fileUuids: string[], expectedHashes?: Record<s
   const expectedHashOf = (fileUuid: string) =>
     expectedHashes && Object.prototype.hasOwnProperty.call(expectedHashes, fileUuid) ? expectedHashes[fileUuid] : null;
 
-  const nonExists: string[] = [];
-  await Promise.all(
-    fileUuids.map(async fileUuid => {
-      if (!(await fileExists(fileUuid))) {
-        nonExists.push(fileUuid);
-        return;
-      }
-      // A kept copy that's damaged, or kept from before its stored file was changed
-      const expectedHash = expectedHashOf(fileUuid);
-      if (!expectedHash || downloadingFiles.has(fileUuid) || (await getFileHash(fileUuid)) === expectedHash) return;
-      winston.warn(`Kept file ${fileUuid} doesn't match its recorded SHA-256, downloading it again`);
-      fileHashCache.delete(fileUuid);
-      await fs.promises.rm(getFile(fileUuid), { force: true });
-      nonExists.push(fileUuid);
-    })
-  );
+  const missing = (
+    await Promise.all(
+      fileUuids.map(async uuid => {
+        if (downloadingFiles.has(uuid)) return uuid;
+        if (!(await fileExists(uuid))) return uuid;
+        const expected = expectedHashOf(uuid);
+        if (!expected || (await getFileHash(uuid)) === expected) return null;
+        winston.warn(`Kept file ${uuid} doesn't match its recorded SHA-256, downloading it again`);
+        return uuid;
+      })
+    )
+  ).filter(uuid => uuid != null);
 
-  winston.verbose(`ensureFiles: ${fileUuids.length - nonExists.length} files already exists`);
-  winston.verbose(`ensureFiles: ${nonExists.length} files to download`);
-
-  if (nonExists.length !== 0) {
-    const alreadyDownloading: Promise<void>[] = nonExists
-      .map(fileUuid => downloadingFiles.get(fileUuid))
-      .filter(x => x);
-    const notDownloading: string[] = nonExists.filter(fileUuid => !downloadingFiles.has(fileUuid));
-
-    winston.verbose(`ensureFiles: ${alreadyDownloading.length} files already downloading`);
-
-    let newDownloading: Promise<void>[] = [];
-    if (notDownloading.length === 0) {
-      winston.verbose(`ensureFiles: no files to request`);
-    } else {
-      winston.verbose(`ensureFiles: requesting ${notDownloading.length} files`);
-
-      const fetchFiles = rpc.requestFiles(notDownloading);
-      newDownloading = notDownloading.map((fileUuid, i) => {
-        const promise = queue
-          .add(async () => {
-            const urlList = await fetchFiles;
-            await downloadFile(urlList[i], fileUuid, expectedHashOf(fileUuid));
-          })
-          .finally(() => downloadingFiles.delete(fileUuid));
-
-        downloadingFiles.set(fileUuid, promise);
-        return promise;
-      });
-    }
-
-    await Promise.all([...alreadyDownloading, ...newDownloading]);
+  const newFiles = missing.filter(uuid => !downloadingFiles.has(uuid));
+  if (newFiles.length) {
+    const urls = rpc.requestFiles(newFiles);
+    newFiles.forEach((uuid, index) => {
+      const expected = expectedHashOf(uuid);
+      const transfer = queue
+        .add(async () => {
+          const url = (await urls)[index];
+          if (expected && (await fileExists(uuid))) {
+            // A concurrent caller may have finished repairing this file after our first check.
+            if ((await getFileHash(uuid)) === expected) return;
+            fileHashCache.delete(uuid);
+            await fs.promises.rm(getFile(uuid), { force: true });
+          }
+          await downloadFile(url, uuid, expected);
+        })
+        .then(async () => {
+          // Release the network slot before certifying newly installed disk content. Other readers
+          // of this UUID still wait for this verification, including readers with no expected hash.
+          if (!expected) return;
+          const digest = await getFileHash(uuid);
+          if (digest !== expected) {
+            fileHashCache.delete(uuid);
+            await fs.promises.rm(getFile(uuid), { force: true });
+            throw fileContentMismatch(`Test data file ${uuid}`, expected, digest);
+          }
+        })
+        .finally(() => downloadingFiles.delete(uuid));
+      downloadingFiles.set(uuid, transfer);
+    });
   }
+  await Promise.all(missing.map(uuid => downloadingFiles.get(uuid)));
 
   // Also the files another task downloaded meanwhile
   await Promise.all(
@@ -159,14 +155,37 @@ const emptyDataHash = crypto.createHash("sha256").update("").digest("hex");
 export async function getFileHash(fileUuid: string) {
   if (!fileUuid) return emptyDataHash;
 
-  if (fileHashCache.has(fileUuid)) return await fileHashCache.get(fileUuid);
+  const filename = getFile(fileUuid);
+  let identity: string;
+  try {
+    let stat = await fs.promises.stat(filename, { bigint: true });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const wait = openTimestampTick(stat);
+      if (!wait) break;
+      // eslint-disable-next-line no-await-in-loop -- Wait for this inode's timestamp tick before verifying its bytes.
+      await delay(wait);
+      // eslint-disable-next-line no-await-in-loop -- The file may have been replaced during the wait.
+      stat = await fs.promises.stat(filename, { bigint: true });
+    }
+    identity = fileIdentity(stat);
+  } catch (error) {
+    fileHashCache.delete(fileUuid);
+    throw error;
+  }
+  const cached = fileHashCache.get(fileUuid);
+  if (cached?.identity === identity) return await cached.digest;
 
-  const promise = hashFileAtPath(getFile(fileUuid));
-  fileHashCache.set(fileUuid, promise);
-  // A failure (e.g. a missing file) isn't kept
-  promise.catch(() => {
-    if (fileHashCache.get(fileUuid) === promise) fileHashCache.delete(fileUuid);
+  const digest = hashFileAtPath(filename).then(async hash => {
+    const verified = await fs.promises.stat(filename, { bigint: true });
+    if (openTimestampTick(verified) || fileIdentity(verified) !== identity)
+      throw new FileContentError(`Test data file ${fileUuid} changed while it was being hashed`);
+    return hash;
   });
-
-  return await promise;
+  fileHashCache.set(fileUuid, { identity, digest });
+  try {
+    return await digest;
+  } catch (error) {
+    if (fileHashCache.peek(fileUuid)?.digest === digest) fileHashCache.delete(fileUuid);
+    throw error;
+  }
 }

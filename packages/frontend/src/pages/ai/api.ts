@@ -314,6 +314,14 @@ const errors: Record<string, [string, string]> = {
     "无法重放此失败：所需的程序或保存的证据已不存在，或者这类失败无法按单个输入重放。",
     "This failure can't be replayed: a program or the kept evidence it needs is gone, or it isn't a failure of one input."
   ],
+  AI_JOB_BUSY: [
+    "另一个操作刚刚处理了这个任务，或者它的状态已经改变。请刷新后再试。",
+    "Another action just took this job, or its state changed. Refresh it and try again."
+  ],
+  INVALID_JOB_CURSOR: [
+    "任务列表已过期，请刷新页面从头查看。",
+    "The job list is out of date. Reload the page to see it from the start."
+  ],
   AI_REPLAY_BUSY: [
     "已有一次重放在运行（每个任务、每位用户同时只能运行一次重放），请等它结束。",
     "A replay is already running (one at a time for each job and each user). Wait for it to finish."
@@ -1214,6 +1222,8 @@ export interface AiJobSummary {
   stage: { kind: AiStageKind; step: string; startedAt: string | null; elapsedMs: number | null };
   attention: AiAttention | null;
   relevantAction: { kind: "cancel" | "retry" | "details"; jobId: string };
+  // In microseconds: the list's order, newest first (by ID among equals)
+  createdAt: string;
   updatedAt: string;
   revision: number;
 }
@@ -1298,6 +1308,8 @@ export interface AiProviderGeneration {
   identityStatus: "linked" | "legacy_unlinked";
 }
 export interface AiJobDetail {
+  /** What the job used (models, requests, phases); null for jobs from before usage was recorded */
+  metrics?: import("./AiJobMetrics").AiJobMetricsData | null;
   unchanged: false;
   id: string;
   revision: number;

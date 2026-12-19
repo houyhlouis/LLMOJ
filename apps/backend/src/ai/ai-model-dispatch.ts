@@ -13,6 +13,10 @@ export interface AiModelDispatch {
   /** A lifetime-budgeted repair may only resume its original generation. */
   requiredGenerationId?: string;
   output?: AiModelOutput;
+  /** Versioned logical input, independent of the caller's current model selection. */
+  operationKey?: string;
+  /** Set from the original ledger row when resuming. */
+  model?: string;
   /** Called after the durable identity is claimed/recovered and before transport. */
   bindIdentity?: (identity: AiResponseCheckpoint) => Promise<void>;
 }

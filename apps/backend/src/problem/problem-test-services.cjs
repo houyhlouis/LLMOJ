@@ -60,4 +60,14 @@ function bareProblemServices() {
   );
 }
 
-module.exports = { bareProblemServices };
+// Pause just before settings validation acquires its database locks. A second writer can commit here.
+function beforeJudgeSettingsTransaction(problems, change) {
+  const save = problems.saveProblemJudgeInfo;
+  problems.saveProblemJudgeInfo = async (...args) => {
+    problems.saveProblemJudgeInfo = save;
+    await change();
+    return await save(...args);
+  };
+}
+
+module.exports = { bareProblemServices, beforeJudgeSettingsTransaction };

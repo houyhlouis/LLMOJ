@@ -2,6 +2,7 @@ import fs from "fs";
 import path from "path";
 
 import * as unzipper from "unzipper";
+import { pairTestcaseFiles, PairingOptions } from "@libreoj/judge-protocol";
 import { ArchiveError, extractZipEntry, inspectZipDirectory, safeZipEntryPath } from "@libreoj/judge-protocol/archive";
 
 // Shared with the judge, which reads submitted answer archives by the same rules
@@ -27,20 +28,25 @@ const fail = (code: string): never => {
   throw new ArchiveError(code);
 };
 
-export function detectArchivePairs(files: Pick<ExtractedArchiveFile, "filename">[]): ArchivePair[] {
-  const byName = new Map(files.map(file => [file.filename.toLowerCase(), file.filename]));
-  return files
-    .filter(file => /\.in$/i.test(file.filename))
-    .flatMap(file => {
-      const stem = file.filename.slice(0, -3).toLowerCase();
-      const outputs = [byName.get(`${stem}.out`), byName.get(`${stem}.ans`)].filter(Boolean);
-      if (outputs.length > 1) fail("AMBIGUOUS_ZIP_PAIR");
-      return outputs.length ? [{ inputFile: file.filename, outputFile: outputs[0] }] : [];
-    })
-    .sort((a, b) => a.inputFile.localeCompare(b.inputFile, "en", { numeric: true }));
+export function detectArchivePairs(
+  files: Pick<ExtractedArchiveFile, "filename">[],
+  options: PairingOptions = { direction: "inputToOutput" }
+) {
+  const result = pairTestcaseFiles(
+    files.map(file => file.filename),
+    options
+  );
+  if (result.ambiguous.length) fail("AMBIGUOUS_ZIP_PAIR");
+  return result.pairs;
 }
 
-export async function extractSafeZip(filename: string, destination: string, limits: Partial<typeof ZIP_LIMITS> = {}) {
+export async function extractSafeZip(
+  filename: string,
+  destination: string,
+  limits: Partial<typeof ZIP_LIMITS> = {},
+  options: PairingOptions = { direction: "inputToOutput" },
+  pairing: "requireUnambiguous" | "review" = "requireUnambiguous"
+) {
   const bound = { ...ZIP_LIMITS, ...limits };
   for (const [key, value] of Object.entries(bound))
     if (!Number.isSafeInteger(value) || value <= 0 || value > ZIP_LIMITS[key]) fail("INVALID_ZIP_LIMIT");
@@ -101,7 +107,7 @@ export async function extractSafeZip(filename: string, destination: string, limi
       const size = await extractZipEntry(item.entry, output, budget, { fileBytes: bound.fileBytes, entryTime: 120000 });
       files.push({ archivePath: item.archivePath, filename: item.filename, path: output, size });
     }
-    return { files, pairs: detectArchivePairs(files), skippedFiles };
+    return { files, pairs: pairing === "review" ? [] : detectArchivePairs(files, options), skippedFiles };
   } catch (error) {
     await Promise.all(created.map(file => fs.promises.unlink(file).catch(() => undefined)));
     throw error;

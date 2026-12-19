@@ -23,6 +23,7 @@ export interface AiRunnerCapabilities {
   scoring: string[];
   compileLink: boolean;
   qualification: boolean;
+  sharedQualification?: 1;
   receipts: boolean;
 }
 /** No persistent duplex or cross-case communication-length reducer is implemented. */
@@ -33,6 +34,7 @@ export const AI_RUNNER_CAPABILITIES: AiRunnerCapabilities = {
   scoring: ["case:binary"],
   compileLink: true,
   qualification: true,
+  sharedQualification: 1,
   receipts: true
 };
 export function taskCapabilityGaps(contract: AiTaskContract, available?: AiRunnerCapabilities): string[] {

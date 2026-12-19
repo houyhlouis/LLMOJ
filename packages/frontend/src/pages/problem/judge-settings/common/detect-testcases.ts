@@ -1,61 +1,45 @@
-// Match the backend: staged generated data and attached samples are activated explicitly.
-const isAutomaticallyScoredFile = (file: ApiTypes.ProblemFileDto) =>
-  !/^ai-managed-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-[1-9]\d*\.(?:in|out)$/i.test(
-    file.filename
-  ) && !/^sample-managed-[0-9a-f-]{36}-/i.test(file.filename);
+import {
+  compareTestcaseFilenames,
+  pairTestcaseFiles,
+  PairingOptions,
+  TestcaseFilePair,
+  TestcasePairing
+} from "@judge-protocol/testcase-pairing";
 
-export function detectTestcasesByMatchingInputToOutput(testData: ApiTypes.ProblemFileDto[], outputOptional?: boolean) {
-  testData = testData.filter(isAutomaticallyScoredFile);
-  return testData
-    .filter(file => file.filename.toLowerCase().endsWith(".in"))
-    .map<[ApiTypes.ProblemFileDto, ApiTypes.ProblemFileDto, number[]]>(input => [
-      input,
-      testData.find(file =>
-        [".out", ".ans"]
-          .map(ext => input.filename.slice(0, -3).toLowerCase() + ext)
-          .includes(file.filename.toLowerCase())
-      ),
-      (input.filename.match(/\d+/g) || []).map(Number)
-    ])
-    .filter(([, outputFile]) => (outputOptional ? true : outputFile))
-    .sort(([inputA, , numbersA], [inputB, , numbersB]) => {
-      const firstNonEqualIndex = [...Array(Math.max(numbersA.length, numbersB.length)).keys()].findIndex(
-        i => numbersA[i] !== numbersB[i]
-      );
-      return firstNonEqualIndex === -1
-        ? inputA.filename < inputB.filename
-          ? -1
-          : 1
-        : numbersA[firstNonEqualIndex] - numbersB[firstNonEqualIndex];
-    })
-    .map(([input, output]) => ({
-      inputFile: input.filename,
-      outputFile: output?.filename
-    }));
+interface DetectionOptions {
+  enableInputFile: boolean | "optional";
+  enableOutputFile: boolean | "optional";
 }
 
-export function detectTestcasesByMatchingOutputToInput(testData: ApiTypes.ProblemFileDto[], inputOptional?: boolean) {
-  testData = testData.filter(isAutomaticallyScoredFile);
-  return testData
-    .filter(file => ((str: string) => str.endsWith(".out") || str.endsWith(".ans"))(file.filename.toLowerCase()))
-    .map<[ApiTypes.ProblemFileDto, ApiTypes.ProblemFileDto, number[]]>(input => [
-      input,
-      testData.find(file => `${input.filename.slice(0, -4).toLowerCase()}.in` === file.filename.toLowerCase()),
-      (input.filename.match(/\d+/g) || []).map(Number)
-    ])
-    .filter(([, inputFile]) => (inputOptional ? true : inputFile))
-    .sort(([outputA, , numbersA], [outputB, , numbersB]) => {
-      const firstNonEqualIndex = [...Array(Math.max(numbersA.length, numbersB.length)).keys()].findIndex(
-        i => numbersA[i] !== numbersB[i]
-      );
-      return firstNonEqualIndex === -1
-        ? outputA.filename < outputB.filename
-          ? -1
-          : 1
-        : numbersA[firstNonEqualIndex] - numbersB[firstNonEqualIndex];
-    })
-    .map(([output, input]) => ({
-      inputFile: input?.filename,
-      outputFile: output.filename
-    }));
+export interface DetectedTestcases {
+  pairing: TestcasePairing;
+  options: PairingOptions;
+  /** The same for the same files in any order */
+  key: string;
+}
+
+// The test cases that the server finds in the test data when the settings list none
+export function detectTestcases(testData: ApiTypes.ProblemFileDto[], options: DetectionOptions): DetectedTestcases {
+  const pairingOptions: PairingOptions =
+    options.enableInputFile === true || (options.enableInputFile === "optional" && options.enableOutputFile !== true)
+      ? { direction: "inputToOutput", counterpartOptional: options.enableOutputFile !== true }
+      : { direction: "outputToInput", counterpartOptional: true };
+  const filenames = testData
+    .map(file => file.filename)
+    // Outputs that the problem type doesn't use leave nothing to choose
+    .filter(filename => options.enableOutputFile || !/\.(?:out|ans)$/i.test(filename));
+  return {
+    pairing: pairTestcaseFiles(filenames, pairingOptions),
+    options: pairingOptions,
+    key: [...filenames].sort().join("/")
+  };
+}
+
+// Test cases in the order of automatic detection; those without files come last
+export function sortByFilename<T extends TestcaseFilePair>(testcases: T[]): T[] {
+  return [...testcases].sort((a, b) => {
+    const x = a.inputFile || a.outputFile,
+      y = b.inputFile || b.outputFile;
+    return x && y ? compareTestcaseFilenames(x, y) : Number(!x) - Number(!y);
+  });
 }

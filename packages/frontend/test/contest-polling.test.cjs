@@ -41,6 +41,8 @@ function contestPage(tab = "submissions") {
       },
       "./ContestFrame": { __esModule: true, default: stub("ContestFrame") },
       "@/markdown/MarkdownContent": { __esModule: true, default: stub("MarkdownContent") },
+      "@/components/Explain": { __esModule: true, default: stub("Explain") },
+      "@/utils/formatElapsed": { __esModule: true, default: seconds => `${seconds} s` },
       "./contest-rules": { ruleDescription: () => "" },
       "@/pages/submission/SubmissionPreview": {
         SubmissionPreviewLink: stub("SubmissionPreviewLink"),

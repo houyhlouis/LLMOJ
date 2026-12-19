@@ -1,7 +1,8 @@
 import fs from "fs";
 
 import { v4 as uuid } from "uuid";
-import { SandboxStatus } from "simple-sandbox";
+
+import { checkerExit } from "./process-exit";
 
 import { safelyJoinPath, readFileLimited } from "../../utils";
 import { readFileOmitted } from "../../omittableString";
@@ -29,11 +30,10 @@ export const checker: CustomChecker = {
       fs.promises.writeFile(safelyJoinPath(workingDirectory.outside, "code"), code || "")
     ]);
 
-    const sandboxResult = await runSandboxForCustomChecker(null, stdoutFile.inside, stderrFile.inside);
+    const exit = await checkerExit(runSandboxForCustomChecker(null, stdoutFile.inside, stderrFile.inside));
 
-    if (sandboxResult.status !== SandboxStatus.OK) {
-      return `Custom checker encountered a ${SandboxStatus[sandboxResult.status]}`;
-    }
+    if (typeof exit === "string") return exit;
+    if (exit !== 0) return `Legacy checker exited with code ${exit}`;
 
     const SCORE_LENGTH_LIMIT = 10;
     const scoreText = await readFileLimited(stdoutFile.outside, SCORE_LENGTH_LIMIT);

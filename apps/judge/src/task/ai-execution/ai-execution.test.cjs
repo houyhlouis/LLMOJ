@@ -330,3 +330,39 @@ test("a replay's kept files are downloaded from the links sent and checked befor
     assert.match(calls.progress.at(-1).message, error);
   }
 });
+
+test("overlapping deliveries of one task ID cannot erase a sibling's operation files", {timeout:10000}, async t => {
+  const started = Promise.withResolvers();
+  const stop = Promise.withResolvers();
+  let first = true;
+  const { run, calls, root } = fixture(t, async (_request, emit, layout) => {
+    if (first) {
+      first = false;
+      started.resolve(layout.sampleDirectory);
+      await stop.promise;
+    }
+    emit({ type: "complete", files: [] });
+  });
+  const original = run(extraInfo);
+  const directory = await started.promise;
+  try {
+    await run(extraInfo);
+    assert.notEqual(calls.layouts[1].sampleDirectory, directory);
+    assert.equal(fs.readFileSync(path.join(directory, "1.in"), "utf8"), "5 6\n");
+    assert(!fs.existsSync(calls.layouts[1].sampleDirectory));
+  } finally {
+    stop.resolve();
+    await original;
+  }
+  assert.deepEqual(fs.readdirSync(path.join(root, "data", "ai-work")), []);
+});
+
+test("a remote sample snapshot cannot override the queue's registered file hash", async t => {
+  const { run, calls } = fixture(t, async () => assert.fail("conflicting samples reached the runner"));
+  const sampleSnapshot = { id: crypto.randomUUID(), hashes: { "1.in": sha256("wrong"), "1.out": sha256("11\n") } };
+  await run({ ...extraInfo, request: { ...extraInfo.request, sampleSnapshot } });
+  assert.equal(calls.progress.at(-1).status, "Failed");
+  assert.match(calls.progress.at(-1).message, /Sample digest mismatch/);
+  assert.deepEqual(calls.ensured, []);
+  assert.deepEqual(calls.layouts, []);
+});

@@ -42,6 +42,13 @@ export interface AiReceiptCounts {
   fresh: number;
   reusedTiming: number;
 }
+
+/** A job attempt's private sample set. Keys are canonical file names, independent of local transport paths. */
+export interface AiSampleSnapshot {
+  id: string;
+  hashes: Record<string, string>;
+}
+
 export function parseAiReceiptCounts(value: unknown): AiReceiptCounts | null {
   if (
     !isObject(value) ||
@@ -72,6 +79,8 @@ export interface AiExecutionRecord {
   // Programs taken from the job's earlier builds instead of compiled again (same source, options, headers and
   // runtime), and inputs taken from an interrupted attempt of the same operation instead of generated again
   reuse: { builds: number; inputs: number };
+  /** Successful run's actual cache misses, paired with reuse above. Missing on older judges. */
+  work?: { freshBuilds: number; freshSeeds: number };
   receipts?: AiReceiptCounts;
 }
 
@@ -117,6 +126,9 @@ export function parseAiExecutionRecord(value: unknown): AiExecutionRecord | null
     startedAt: value.startedAt,
     finishedAt: value.finishedAt,
     reuse: { builds: reuse.builds, inputs: reuse.inputs },
+    ...(isObject(value.work) && isCount(value.work.freshBuilds, 1000) && isCount(value.work.freshSeeds)
+      ? { work: { freshBuilds: value.work.freshBuilds, freshSeeds: value.work.freshSeeds } }
+      : {}),
     ...(receipts ? { receipts } : {})
   };
 }

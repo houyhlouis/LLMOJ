@@ -1,0 +1,37 @@
+.part {
+  min-width: 0; // a long line scrolls inside its own box instead of widening the page
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5em;
+  margin: 0 0 4px;
+
+  :global(.ui.header) {
+    margin: 0 !important;
+  }
+}
+
+.data {
+  margin: 0 !important;
+  overflow: hidden;
+}
+
+// The text itself scrolls sideways, inside its own box, and can be selected
+.data pre {
+  margin: 0;
+  padding: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  white-space: pre;
+  user-select: text;
+  -webkit-user-select: text;
+  tab-size: 4;
+}
+
+.explanation {
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+}

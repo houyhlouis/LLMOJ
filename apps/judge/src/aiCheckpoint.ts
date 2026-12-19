@@ -50,7 +50,12 @@ export async function runtimeIdentity(): Promise<AiRuntimeIdentity> {
   };
 }
 
-async function readKept(filename: string): Promise<Buffer | null> {
+// V2 files contain the SHA-256 of their expected logical identity and bytes followed by the bounded payload.
+const DIGEST_BYTES = 32;
+const boundDigest = (binding: string, data: Buffer) =>
+  crypto.createHash("sha256").update(binding).update("\0").update(data).digest();
+
+async function readKept(filename: string, binding?: string): Promise<Buffer | null> {
   let file: fs.promises.FileHandle;
   try {
     // eslint-disable-next-line no-bitwise
@@ -60,19 +65,27 @@ async function readKept(filename: string): Promise<Buffer | null> {
   }
   try {
     const stat = await file.stat();
-    if (!stat.isFile() || stat.size > MAX_FILE) return null;
-    return await file.readFile();
+    if (!stat.isFile() || stat.size > MAX_FILE + (binding ? DIGEST_BYTES : 0)) return null;
+    const raw = await file.readFile();
+    if (!binding) return raw;
+    if (raw.length < DIGEST_BYTES || raw.length !== stat.size) return null;
+    const data = raw.subarray(DIGEST_BYTES);
+    return boundDigest(binding, data).equals(raw.subarray(0, DIGEST_BYTES)) ? data : null;
   } finally {
     await file.close();
   }
 }
 
 // Writes a kept file in one step: a reader sees all of it or none
-async function writeKept(directory: string, name: string, data: Buffer, mode: number) {
+async function writeKept(directory: string, name: string, data: Buffer, mode: number, binding?: string) {
+  if (binding && data.length > MAX_FILE) return;
   await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
   const temporary = path.join(directory, `.${name}.${crypto.randomUUID()}`);
   try {
-    await fs.promises.writeFile(temporary, data, { mode, flag: "wx" });
+    await fs.promises.writeFile(temporary, binding ? Buffer.concat([boundDigest(binding, data), data]) : data, {
+      mode,
+      flag: "wx"
+    });
     await fs.promises.rename(temporary, path.join(directory, name));
   } finally {
     await fs.promises.rm(temporary, { force: true });
@@ -97,16 +110,22 @@ export interface BuildInputs {
   runtime: AiRuntimeIdentity;
 }
 
-export const buildKey = (inputs: BuildInputs) => aiContractDigest({ version: 1, ...inputs });
+export const buildKey = (inputs: BuildInputs, execution?: { role: string; profile: unknown; contract: number }) =>
+  aiContractDigest(execution ? { version: 2, ...inputs, execution } : { version: 1, ...inputs });
 
 /** A job's compiled programs on this judge. */
 export class JobBuilds {
   private readonly directory: string;
 
+  fresh = 0;
+
   // Programs taken from here instead of compiled
   reused = 0;
 
-  constructor(jobId: string) {
+  constructor(
+    private readonly jobId: string,
+    readonly verified = false
+  ) {
     if (!UUID.test(jobId)) throw new Error("Invalid job UUID");
     this.directory = path.join(root(AI_BUILDS), jobId.toLowerCase());
   }
@@ -114,7 +133,9 @@ export class JobBuilds {
   /** The binary built from exactly these inputs before, or null. */
   async take(key: string): Promise<Buffer | null> {
     if (!KEY.test(key)) return null;
-    const binary = await readKept(path.join(this.directory, key));
+    const binary = this.verified
+      ? await readKept(path.join(this.directory, `v2-${key}`), `build:v2:${this.jobId.toLowerCase()}:${key}`)
+      : await readKept(path.join(this.directory, key));
     if (binary) {
       this.reused++;
       await touch(this.directory);
@@ -125,7 +146,9 @@ export class JobBuilds {
   async keep(key: string, binary: Buffer) {
     if (!KEY.test(key)) return;
     try {
-      await writeKept(this.directory, key, binary, 0o500);
+      if (this.verified)
+        await writeKept(this.directory, `v2-${key}`, binary, 0o400, `build:v2:${this.jobId.toLowerCase()}:${key}`);
+      else await writeKept(this.directory, key, binary, 0o500);
     } catch (error) {
       winston.warn(`Couldn't keep an AI build: ${String(error?.message || error)}`);
     }
@@ -139,6 +162,8 @@ export class JobBuilds {
 export class GeneratorInputs {
   private readonly directory: string;
 
+  private readonly binding?: string;
+
   // Inputs taken from here instead of generated
   reused = 0;
 
@@ -149,14 +174,15 @@ export class GeneratorInputs {
     jobId: string,
     generator: string,
     runtime: AiRuntimeIdentity,
-    private readonly limit = GENERATOR_INPUTS
+    private readonly limit = GENERATOR_INPUTS,
+    cohort?: "job" | "shared-preflight" | "shared-final"
   ) {
     if (!UUID.test(jobId) || !KEY.test(generator)) throw new Error("Invalid AI generator");
-    this.directory = path.join(
-      root(AI_CORPUS),
-      jobId.toLowerCase(),
-      aiContractDigest({ version: 2, generator, runtime })
-    );
+    const namespace = cohort
+      ? aiContractDigest({ version: 3, generator, runtime, cohort })
+      : aiContractDigest({ version: 2, generator, runtime });
+    this.directory = path.join(root(AI_CORPUS), jobId.toLowerCase(), namespace);
+    if (cohort) this.binding = `input:v3:${jobId.toLowerCase()}:${namespace}`;
   }
 
   private name(role: string, subtask: number, caseIndex: number) {
@@ -166,7 +192,8 @@ export class GeneratorInputs {
   }
 
   async take(role: string, subtask: number, caseIndex: number): Promise<Buffer | null> {
-    const input = await readKept(path.join(this.directory, this.name(role, subtask, caseIndex)));
+    const name = this.name(role, subtask, caseIndex);
+    const input = await readKept(path.join(this.directory, name), this.binding && `${this.binding}:${name}`);
     if (input) {
       this.reused++;
       // The job's directory is what's pruned
@@ -181,7 +208,8 @@ export class GeneratorInputs {
       const space = await (
         fs.promises as unknown as { statfs: (filename: string) => Promise<{ bavail: number; bsize: number }> }
       ).statfs(config.dataStore);
-      if (space.bavail * space.bsize < DISK_RESERVE + input.length) return;
+      const bytes = input.length + (this.binding ? DIGEST_BYTES : 0);
+      if (space.bavail * space.bsize < DISK_RESERVE + bytes) return;
       if (this.kept == null) {
         this.kept = 0;
         const names = await fs.promises.readdir(this.directory).catch((): string[] => []);
@@ -189,9 +217,9 @@ export class GeneratorInputs {
           // eslint-disable-next-line no-await-in-loop -- Once per run
           this.kept += (await fs.promises.lstat(path.join(this.directory, file)).catch(() => ({ size: 0 }))).size;
       }
-      if (this.kept + input.length > this.limit) return;
-      await writeKept(this.directory, name, input, 0o400);
-      this.kept += input.length;
+      if (this.kept + bytes > this.limit || input.length > MAX_FILE) return;
+      await writeKept(this.directory, name, input, 0o400, this.binding && `${this.binding}:${name}`);
+      this.kept += bytes;
       await touch(path.dirname(this.directory));
     } catch (error) {
       winston.warn(`Couldn't keep a generated AI input: ${String(error?.message || error)}`);
@@ -238,7 +266,9 @@ export async function pruneAiCheckpoints(active: { has(key: string): boolean }, 
       throw error;
     }
     for (const entry of entries) {
-      if (!UUID.test(entry.name) || !entry.isDirectory() || held.has(entry.name) || active.has(entry.name)) continue;
+      // New task workspaces carry mkdtemp's suffix. Old UUID-only workspaces also expire.
+      const id = name === AI_WORK ? entry.name.replace(/-[a-zA-Z0-9]{6}$/, "") : entry.name;
+      if (!UUID.test(id) || !entry.isDirectory() || held.has(id) || active.has(id)) continue;
       const directory = path.join(root(name), entry.name);
       // eslint-disable-next-line no-await-in-loop -- One at a time
       const stat = await fs.promises.lstat(directory).catch(() => null);

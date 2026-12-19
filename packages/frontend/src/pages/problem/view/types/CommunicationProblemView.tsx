@@ -4,7 +4,7 @@ import { observer } from "mobx-react";
 
 import { CodeLanguage, getPreferredCompileAndRunOptions } from "@/interfaces/CodeLanguage";
 import { useLocalizer } from "@/utils/hooks";
-import CodeEditor from "@/components/LazyCodeEditor";
+import SourceEditor from "@/components/SourceEditor";
 
 import { JudgeInfoCommunication } from "../../judge-settings/types/CommunicationProblemEditor";
 import { ProblemTypeLabelsProps, ProblemTypeSubmitViewProps, ProblemTypeView } from "../common/interface";
@@ -62,7 +62,7 @@ let CommunicationProblemSubmitView: React.FC<CommunicationProblemSubmitViewProps
         showSkipSamples={props.judgeInfo.runSamples}
         mainContent={
           <SubmitViewFrame.EditorWrapper>
-            <CodeEditor
+            <SourceEditor
               language={props.submissionContent.language}
               value={props.submissionContent.code}
               onChange={newValue => props.onUpdateSubmissionContent("code", newValue)}

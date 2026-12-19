@@ -3,6 +3,8 @@
  * Checks the complete source inventory before running the requested groups.
  *
  *   node deploy/test/run-tests.mjs [--ci] [GROUP...]      (groups: ai judge backend frontend deploy wiki)
+ *   node deploy/test/run-tests.mjs --ci native            (built binaries and delegated systemd units)
+ * JSON reports go to LLMOJ_TEST_REPORT_DIR or deploy/verification/test-runs/.
  *
  * CI requires its provisioned MariaDB fixtures, redis-server and root for the groups that use them.
  * Local runs report missing prerequisites alongside the affected cases.
@@ -20,8 +22,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { validateSuiteInventory, missingRequiredServices } from './suite-inventory.mjs';
-import { runSuite } from './suite-report.mjs';
+import { NATIVE_SUITES, validateSuiteInventory, missingRequiredServices } from './suite-inventory.mjs';
+import { nodeOptionWords, reportContext, runSuite, writeGroupReport } from './suite-report.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -41,6 +43,8 @@ const BACKEND_SUITES = [
   'apps/backend/src/event-report/*.test.cjs', 'apps/backend/src/cluster/cluster.service.test.cjs',
   'apps/backend/src/contest/*.test.cjs', 'apps/backend/src/problem/problem-statement.test.cjs',
   'apps/backend/src/problem/problem-batch-reads.test.cjs', 'apps/backend/src/problem/problem-boundaries.test.cjs',
+  'apps/backend/src/problem/problem-package*.test.cjs',
+  'apps/backend/src/problem/problem-archive-plan*.test.cjs', 'apps/backend/src/problem/problem-archive-upload*.test.cjs',
   'apps/backend/src/problem/problem-mutations.mariadb.test.cjs', 'apps/backend/src/problem/problem-judge-info-cache.mariadb.test.cjs',
   'apps/backend/src/judge/*.test.cjs',
   'apps/backend/src/submission/submission-priority.test.cjs', 'apps/backend/src/submission/submission-boundaries.test.cjs',
@@ -61,6 +65,7 @@ const JUDGE_SUITES = [
   'apps/judge/src/aiProtocolDiagnostics.test.cjs',
   'apps/judge/src/aiQuality.test.cjs', 'apps/judge/src/aiEvidence.test.cjs', 'apps/judge/src/aiProfile.test.cjs',
   'apps/judge/src/aiCheckpoint.test.cjs', 'apps/judge/src/aiReceipts.test.cjs', 'apps/judge/src/cancelScope.test.cjs',
+  'apps/judge/src/aiSamples.test.cjs',
   'apps/judge/src/task/hack/hack.test.cjs',
   'apps/judge/src/task/self-eval/self-eval.test.cjs',
   'apps/judge/src/rpc.test.cjs', 'apps/judge/src/executionScheduler.test.cjs', 'apps/judge/src/selfTestConfig.test.cjs',
@@ -105,6 +110,11 @@ const DEPLOYMENT_SUITES = {
   'deploy/test/ai-lifecycle-schema.mariadb.test.mjs': portable('Uses the disposable schema database and its isolated upgrade namespace.'),
   'deploy/test/ai-lifecycle-schema.test.mjs': portable('Validates the AI schema contract against synthetic plans and metadata.'),
   'deploy/test/release-manifest.test.mjs': portable('Checks clean, dirty and source-less builds and the GitHub release handoff.'),
+  'deploy/test/qualify.test.mjs': portable('Checks judge-only corpus cases, expected verdicts, evidence and launcher isolation.'),
+  'deploy/test/rehearse-site.test.mjs': portable('Exercises the guarded restore client with synthetic sessions and submissions.'),
+  'deploy/test/benchmark-compare.test.mjs': portable('Checks matched capacity comparisons and measured series.'),
+  'deploy/test/benchmark-ai-writes.test.mjs': portable('Measures coalesced generation progress writes with SQLite.'),
+  'deploy/test/benchmark-transfers.test.mjs': portable('Checks measured sample and generated-case transfers through activation.'),
   'deploy/test/backup-keys.test.mjs': portable('Verifies temporary key files against values encrypted by the backend.'),
   'deploy/test/benchmark-load.test.mjs': portable('Measures scheduled arrivals, page requests, errors and metrics with a simulated backend.'),
   'deploy/test/benchmark-seed.test.mjs': portable('Checks the deterministic SQL fixtures and disposable database guard.'),
@@ -112,11 +122,18 @@ const DEPLOYMENT_SUITES = {
   'deploy/test/bootstrap-admin.test.mjs': portable('Uses bcrypt and simulated transactions; one case requires a dedicated local administrator-test socket.'),
   'deploy/test/community-schema.mariadb.test.mjs': portable('Applies the schema contract to the disposable community database.'),
   'deploy/test/community-schema.test.mjs': portable('Checks the community schema allowlist with recorded SQL shapes.'),
+  'deploy/test/judge-inventory.test.mjs': portable('Checks read-only judge inventory findings and operator exit codes.'),
+  'deploy/test/job-session-state-schema.test.mjs': portable('Checks durable job admission and logout retry DDL against the compiled entities.'),
+  'deploy/test/review-publication-schema.test.mjs': portable('Checks AI publication, jury rejudge and clarification entities and incremental DDL.'),
+  'deploy/test/contest-rejudge-schema.test.mjs': portable('Checks the contest-rejudge entity and additive migration.'),
+  'deploy/test/problem-archive-plan-schema.test.mjs': portable('Checks the problem-archive-plan entity and additive migration.'),
+  'deploy/test/problem-archive-upload-schema.test.mjs': portable('Checks the problem-archive-upload entity and additive migration.'),
   'deploy/test/contest-virtual-schema.test.mjs': portable('Checks the compiled virtual participation entity and resumable MariaDB DDL contract.'),
   'deploy/test/dependency-audit.test.mjs': portable('Classifies synthetic audit reports and reads the repository toolchain pins.'),
   'deploy/test/dev-stack.test.mjs': portable('Checks local stack configuration, port conflicts and process ownership without starting services.'),
   'deploy/test/docs-contract.test.mjs': wiki('Checks bilingual documentation against the protocol constants and the testcase allocator.'),
   'deploy/test/initialize-schema.test.mjs': portable('Checks the initializer CLI and builds the current schema in a disposable database.'),
+  'deploy/test/native-inputs.test.mjs': portable('Checks native CI selection and runs the checker probes without a binary.'),
   'deploy/test/service-worker-retirement.test.mjs': {
     ...portable('Runs a headless browser against a temporary loopback site when Chrome or Chromium is available.'),
     timeout: 420000
@@ -126,7 +143,7 @@ const DEPLOYMENT_SUITES = {
   'deploy/test/team-storage.test.mjs': portable('Checks the storage migration with simulated queries.'),
   'deploy/test/upgrade-migration.integration.mjs': {
     group: 'deploy', classification: 'host-acceptance', format: 'script',
-    reason: 'Release acceptance uses a trusted pre-registration dump independent of current TypeORM entities. Run with-service-fixture.py --baseline DUMP migration on its dedicated MariaDB fixture.'
+    reason: 'Run with-service-fixture.py --audited migration and --baseline DUMP migration, each on a dedicated MariaDB fixture.'
   },
   'deploy/test/upgrade-registration.test.mjs': portable('Checks registration migration with simulated database metadata and rows.'),
   'deploy/test/upgrade-schema.test.mjs': portable('Checks exact SQL plans and privilege metadata against the upgrade allowlist.')
@@ -167,17 +184,55 @@ const requiredServiceSuites = new Set([
 // These predate node:test and report assertions through the process exit status.
 const scripts = new Set(['apps/backend/src/access/access-permissions.test.cjs', 'apps/backend/src/contest/contest-scoring.test.cjs']);
 
-function commandFor(file, ci) {
+function commandFor(file, ci, format = DEPLOYMENT_SUITES[file]?.format) {
   if (file.endsWith('.py'))
     return { program: ci ? '/usr/bin/python3' : 'python3', args: ['-B', file, '-v'], format: 'python' };
-  if (scripts.has(file) || DEPLOYMENT_SUITES[file]?.format === 'script')
+  if (scripts.has(file) || format === 'script')
     return { program: process.execPath, args: [file], format: 'script' };
   // Each suite already gets its own process. Report its individual cases directly.
   return { program: process.execPath, args: ['--test', '--test-isolation=none', '--test-reporter=tap', file], format: 'tap' };
 }
 
+function nativePlan({ file, delegatedDirectory, preload, requiredCases, optionalCases = [], minimumCases = 1 }) {
+  if (!requiredCases?.length) throw new Error(`Native suite has no required case names: ${file}`);
+  // --test synthesizes a passing file-level case for an empty suite. Launch each entry point directly so
+  // the reporter only counts cases the harness actually registered.
+  const command = { program: process.execPath, args: ['--test-reporter=tap', file], format: 'tap' };
+  if (delegatedDirectory) {
+    const cwd = path.resolve(root, delegatedDirectory);
+    command.args = ['--wait', '--pipe', '--collect', '--property=Delegate=cpu memory pids',
+      '--property=DelegateSubgroup=supervisor', '--property=OOMPolicy=continue', '--setenv=LLMOJ_REQUIRE_NATIVE=1',
+      '--working-directory=' + cwd, command.program, ...(preload ? ['-r', preload] : []),
+      ...command.args.slice(0, -1), path.relative(cwd, path.resolve(root, file))];
+    command.program = 'systemd-run';
+  }
+  return { group: 'native', file, ...command, minimumCases, requiredCases, optionalCases,
+    asRoot: Boolean(delegatedDirectory), delegatedDirectory };
+}
+
+export function nativeEvidenceError(suite, result, filtered = false) {
+  if (!result.countsComplete || (!filtered && !(result.executed >= suite.minimumCases)))
+    return `Expected complete native results for at least ${suite.minimumCases} cases, got ${result.executed} executed`;
+  if (result.executedNames?.length !== result.executed) return 'Expected a named outcome for every executed native case';
+  if (result.failed || result.reportedFailure || result.passedNames?.length !== result.passed)
+    return 'Required native cases must have passing outcomes';
+  if (result.skipped !== result.skips.length || result.skips.some(skip => !suite.optionalCases.includes(skip.name)))
+    return 'Required native cases must execute without skips';
+  if (filtered) return; // A local filter may legitimately omit any name or select no cases.
+  const passed = new Set(result.passedNames);
+  const missing = suite.requiredCases.filter(name => !passed.has(name));
+  if (missing.length) return `Missing required native cases: ${missing.join(', ')}`;
+}
+
+function inheritedTestSelection(options) {
+  for (const arg of nodeOptionWords(options)) {
+    const flag = arg.split('=', 1)[0].replaceAll('_', '-');
+    if (['--test-name-pattern', '--test-skip-pattern', '--test-only'].includes(flag)) return flag;
+  }
+}
+
 export function planSuites(registered, groups, ci) {
-  return groups.flatMap(group => registered[group].map(file => {
+  return groups.flatMap(group => group === 'native' ? NATIVE_SUITES.map(nativePlan) : registered[group].map(file => {
     const suite = DEPLOYMENT_SUITES[file];
     return {
       group, file, ...commandFor(file, ci), timeout: suite?.timeout,
@@ -190,68 +245,113 @@ export function planSuites(registered, groups, ci) {
 async function main(argv) {
   const ci = argv.includes('--ci');
   const requested = argv.filter(arg => arg !== '--ci');
-  const unknown = requested.filter(group => !Object.hasOwn(suiteGroups, group));
+  const unknown = requested.filter(group => group !== 'native' && !Object.hasOwn(suiteGroups, group));
   if (unknown.length) {
-    console.error(`Unknown group ${unknown.join(', ')}; the groups are ${Object.keys(suiteGroups).join(', ')}`);
+    console.error(`Unknown group ${unknown.join(', ')}; the groups are ${Object.keys(suiteGroups).join(', ')}, native`);
     return 2;
   }
   const groups = requested.length ? requested : Object.keys(suiteGroups);
-  const registered = validateSuiteInventory(root, suiteGroups);
-  const plan = planSuites(registered, groups, ci);
+  const directory = process.env.LLMOJ_TEST_REPORT_DIR || path.join(root, 'deploy/verification/test-runs');
+  const context = reportContext(root);
+  const results = [];
+  let plan;
+  const emptyGroups = new Set();
+  const report = (group, error) => {
+    const planned = plan?.filter(suite => suite.group === group).length ?? null;
+    const finished = results.filter(result => result.group === group);
+    if (ci && !error && finished.length === planned && !finished.some(suite => suite.executed > 0)) {
+      error = `Required CI group ${group} did not execute any test cases`;
+      emptyGroups.add(group);
+      console.error(error);
+    }
+    writeGroupReport(directory, context, group, finished, planned, error);
+  };
+  const selection = inheritedTestSelection(process.env.NODE_OPTIONS);
+  try {
+    plan = planSuites(validateSuiteInventory(root, suiteGroups), groups, ci);
+    if (ci && selection) throw new Error(`CI refuses the inherited test selection flag ${selection} in NODE_OPTIONS`);
+  } catch (error) {
+    for (const group of groups) report(group, error.message);
+    throw error;
+  }
   const missing = missingRequiredServices(groups);
   const needsRoot = plan.some(suite => suite.asRoot);
   const isRoot = process.getuid?.() === 0;
   const canSudo = needsRoot && !isRoot && process.env.LLMOJ_TEST_NO_SUDO !== '1' &&
     spawnSync('sudo', ['-n', 'true'], { stdio: 'ignore' }).status === 0;
-  if (needsRoot && !isRoot && !canSudo) missing.push('root or passwordless sudo');
-  if (ci && missing.length) {
-    console.error(`CI setup missing: ${missing.join(', ')}`);
+  const missingRoot = needsRoot && !isRoot && !canSudo;
+  if (missingRoot) missing.push('root or passwordless sudo');
+  if ((ci && missing.length) || (groups.includes('native') && missingRoot)) {
+    const message = `CI setup missing: ${missing.join(', ')}`;
+    console.error(message);
+    for (const group of groups) report(group, message);
     return 1;
   }
 
-  const results = [];
+  // Leave an explicitly incomplete report if a job stops partway through the group.
+  for (const group of groups) report(group);
   for (const suite of plan) {
     const { group, file, format, timeout } = suite;
     if (suite.exclusion) {
-      results.push({ file, excluded: true, executed: 0, skipped: 1, reasons: [suite.exclusion] });
+      results.push({ group, file, format, command: null, durationMs: 0, excluded: true, executed: 0, passed: 0,
+        failed: 0, skipped: 1, skips: [{ name: file, reason: suite.exclusion }], reasons: [suite.exclusion] });
+      report(group);
       continue;
     }
     let { program, args } = suite;
-    if (suite.asRoot && canSudo) {
+    if (suite.delegatedDirectory && canSudo) {
+      args = ['-n', program, ...args];
+      program = 'sudo';
+    } else if (suite.asRoot && canSudo) {
       // The root-owned fixtures need the pinned Node and must leave the checkout writable by the runner.
       const storage = file === 'deploy/test/verify-backup.test.py' && process.env.LLMOJ_MINIO_BINARY
         ? [`LLMOJ_MINIO_BINARY=${process.env.LLMOJ_MINIO_BINARY}`] : [];
       args = ['-n', 'env', ...storage, `PATH=${path.dirname(process.execPath)}:${process.env.PATH}`, 'PYTHONDONTWRITEBYTECODE=1', program, ...args];
       program = 'sudo';
     }
-    console.log(`\n▶ ${group}: ${file}`);
+    console.log(`\n▶ ${group === 'native' ? 'required native' : group}: ${file}`);
     const started = Date.now();
     const tmpdir = group === 'ai' && aiTemporaryDirectory();
     const env = { ...process.env };
+    if (group === 'native') env.LLMOJ_REQUIRE_NATIVE = '1';
     if (tmpdir) env.TMPDIR = tmpdir;
     if (format === 'python') env.PYTHONDONTWRITEBYTECODE = '1';
     const result = await runSuite(program, args, { cwd: root, env, format, timeout });
-    if (ci && result.ok && requiredServiceSuites.has(file) && (result.skipped || !result.executed)) {
+    if (ci && result.ok && requiredServiceSuites.has(file) && (result.skipped || result.subtests?.skipped || !result.executed)) {
       result.ok = false;
       result.error = new Error('Promised service cases must execute without skips');
     }
+    if (group === 'native' && result.ok) {
+      const error = nativeEvidenceError(suite, result, Boolean(selection));
+      if (error) {
+        result.ok = false;
+        result.error = new Error(error);
+      }
+    }
     if (!result.ok) console.error(`${file}: ${result.error?.message || `exited with ${result.status}`}`);
-    results.push({ ...result, file, seconds: Math.round((Date.now() - started) / 1000) });
+    results.push({ ...result, file, group, format, durationMs: Date.now() - started });
+    if (result.interrupted) {
+      report(group, `Runner interrupted by ${result.interrupted}`);
+      return 128 + os.constants.signals[result.interrupted];
+    }
+    report(group);
   }
 
   console.log('\nSummary');
   for (const result of results) {
     const status = result.excluded ? 'excluded' : result.ok ? 'pass' : 'FAIL';
-    const time = result.excluded ? '' : ` (${result.seconds} s)`;
+    const time = result.excluded ? '' : ` (${Math.round(result.durationMs / 1000)} s)`;
     const skipped = result.excluded ? '1 suite skipped' : `${result.skipped} skipped`;
     console.log(`  ${status}  ${result.file}  ${result.executed} executed, ${skipped}${time}`);
+    if (result.subtests?.executed || result.subtests?.skipped)
+      console.log(`         Subtests: ${result.subtests.passed} passed, ${result.subtests.failed} failed, ${result.subtests.skipped} skipped`);
     for (const reason of result.reasons) console.log(`         ${reason}`);
   }
   if (missing.length) console.log(`\nNot available here: ${missing.join(', ')}.`);
   const ran = results.filter(result => !result.excluded);
   const failed = ran.filter(result => !result.ok).length;
   console.log(`\n${ran.length - failed} suites passed, ${failed} failed, ${results.length - ran.length} excluded.`);
-  return failed ? 1 : 0;
+  return failed || emptyGroups.size ? 1 : 0;
 }
 
 if (import.meta.main) {

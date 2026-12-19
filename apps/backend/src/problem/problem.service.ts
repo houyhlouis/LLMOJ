@@ -1,8 +1,9 @@
-import { Injectable, forwardRef, Inject, BadRequestException } from "@nestjs/common";
+import { Injectable, forwardRef, Inject, BadRequestException, ConflictException } from "@nestjs/common";
 import { InjectDataSource, InjectRepository } from "@nestjs/typeorm";
 
 import { DataSource, Repository, EntityManager, Brackets } from "typeorm";
 
+import { judgeInfoRevision, changedJudgeInfoFields } from "./problem-judge-info-revision";
 import { normalizeProblemSource, problemSourceLabel } from "./problem-source";
 
 import { ProblemJudgeInfo } from "./problem-judge-info.interface";
@@ -28,7 +29,9 @@ import {
   ProblemStatementDto,
   UpdateProblemStatementRequestDto,
   ProblemLocalizedContentDto,
-  ProblemMetaDto
+  ProblemMetaDto,
+  UpdateProblemJudgeInfoResponseDto,
+  UpdateProblemJudgeInfoResponseError
 } from "./dto";
 
 import { UserEntity } from "../user/user.entity";
@@ -424,44 +427,120 @@ export class ProblemService {
     ignoreLimitsOnValidation: boolean,
     authorizeCommit?: (manager: EntityManager, currentProblem: ProblemEntity) => Promise<void>
   ): Promise<string[]> {
-    const testData = await this.problemFiles.getProblemFiles(problem, ProblemFileType.TestData);
-    try {
-      this.problemTypeFactoryService
-        .type(problem.type)
-        .validateAndFilterJudgeInfo(judgeInfo, testData, ignoreLimitsOnValidation);
-    } catch (e) {
-      if (Array.isArray(e)) return e;
-      throw e;
-    }
+    // AI and self-evaluation activation retain their existing validation-error return contract.
+    const result = await this.saveProblemJudgeInfo(problem, judgeInfo, submittable, async (manager, current) => {
+      await authorizeCommit?.(manager, current);
+      return ignoreLimitsOnValidation;
+    });
+    if (result.error === UpdateProblemJudgeInfoResponseError.NO_SUCH_PROBLEM)
+      throw new BadRequestException("Problem no longer exists");
+    return result.judgeInfoError ?? null;
+  }
 
-    if (authorizeCommit) {
-      // Keep the authorization, complete problem snapshot and actual save in one
-      // transaction. SERIALIZABLE also protects missing localized content/tag rows
-      // from appearing between the snapshot check and commit.
-      await this.connection.transaction("SERIALIZABLE", async manager => {
-        const currentProblem = await manager.findOne(ProblemEntity, {
-          where: { id: problem.id },
-          lock: { mode: "pessimistic_write" }
-        });
-        const problemJudgeInfo = await manager.findOne(ProblemJudgeInfoEntity, {
-          where: { problemId: problem.id },
-          lock: { mode: "pessimistic_write" }
-        });
-        await authorizeCommit(manager, currentProblem);
-        problemJudgeInfo.judgeInfo = judgeInfo;
-        problemJudgeInfo.submittable = submittable;
-        await manager.save(problemJudgeInfo);
+  async saveProblemJudgeInfo(
+    problem: ProblemEntity,
+    judgeInfo: ProblemJudgeInfo,
+    submittable: boolean,
+    authorizeValidation: (manager: EntityManager, currentProblem: ProblemEntity) => Promise<boolean>,
+    expectedRevision?: string
+  ): Promise<UpdateProblemJudgeInfoResponseDto> {
+    let inputsLocked = false;
+    const save = async (manager: EntityManager): Promise<UpdateProblemJudgeInfoResponseDto> => {
+      const current = await manager.findOne(ProblemEntity, {
+        where: { id: problem.id },
+        lock: { mode: "pessimistic_write" }
       });
-    } else {
-      const problemJudgeInfo = await this.problemJudgeInfoRepository.findOneBy({ problemId: problem.id });
-      problemJudgeInfo.judgeInfo = judgeInfo;
-      problemJudgeInfo.submittable = submittable;
-      await this.problemJudgeInfoRepository.save(problemJudgeInfo);
+      if (!current) return { error: UpdateProblemJudgeInfoResponseError.NO_SUCH_PROBLEM };
+      const settings = await manager.findOne(ProblemJudgeInfoEntity, {
+        where: { problemId: current.id },
+        lock: { mode: "pessimistic_write" }
+      });
+      const ignoreLimitsOnValidation = await authorizeValidation(manager, current);
+      const files = await this.problemFiles.getProblemFiles(current, ProblemFileType.TestData, manager);
+      inputsLocked = true;
+      if (expectedRevision != null) {
+        const currentRevision = judgeInfoRevision(current.type, settings, files);
+        if (currentRevision !== expectedRevision)
+          return {
+            error: UpdateProblemJudgeInfoResponseError.JUDGE_INFO_CONFLICT,
+            conflict: {
+              currentRevision,
+              currentType: current.type,
+              changed: changedJudgeInfoFields(expectedRevision, currentRevision)
+            }
+          };
+      }
+      try {
+        this.problemTypeFactoryService
+          .type(current.type)
+          .validateAndFilterJudgeInfo(judgeInfo, files, ignoreLimitsOnValidation);
+      } catch (error) {
+        if (Array.isArray(error))
+          return {
+            error: UpdateProblemJudgeInfoResponseError.INVALID_JUDGE_INFO,
+            judgeInfoError: error,
+            currentType: current.type
+          };
+        throw error;
+      }
+      settings.judgeInfo = judgeInfo;
+      settings.submittable = submittable;
+      await manager.save(settings);
+      return { judgeInfoRevision: judgeInfoRevision(current.type, settings, files) };
+    };
+    let result: UpdateProblemJudgeInfoResponseDto;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        // Keep the file range and permission reads protected through commit, including currently absent rows.
+        // eslint-disable-next-line no-await-in-loop -- A stale MariaDB snapshot needs a new transaction.
+        result = await this.connection.transaction("SERIALIZABLE", save);
+        break;
+      } catch (error) {
+        const cause = error?.driverError ?? error;
+        if (cause?.code !== "ER_CHECKREAD" && cause?.errno !== 1020) throw error;
+        // A writer committed while the locking read waited. Restart only the read/authorization phase, before
+        // the validator filters the caller's object or any settings are saved.
+        if (inputsLocked || attempt >= 3)
+          throw new ConflictException("Judge settings changed concurrently. Reload the problem and retry.");
+      }
     }
+    if (!result.error) await invalidatePreprocessedJudgeInfo(this.redisService.generationCache, problem.id);
+    return result;
+  }
 
-    await invalidatePreprocessedJudgeInfo(this.redisService.generationCache, problem.id);
+  /** Read each pinned input at the instant the file set is read, including while a setter is editing. */
+  async readJudgingInputs(problemId: number, manager: EntityManager) {
+    // The submission transaction uses READ COMMITTED. Shared locks hold the type, settings and optional samples
+    // stable while the file list is read in one statement. Its UUIDs name immutable objects.
+    const lock = { mode: "pessimistic_read" as const };
+    const problem = await manager.findOneOrFail(ProblemEntity, { where: { id: problemId }, lock });
+    const settings = await manager.findOneOrFail(ProblemJudgeInfoEntity, { where: { problemId }, lock });
+    const samples = (settings.judgeInfo as { runSamples?: boolean })?.runSamples
+      ? (await manager.findOneOrFail(ProblemSampleEntity, { where: { problemId }, lock })).data
+      : null;
+    const files = await this.problemFiles.getProblemFiles(problem, ProblemFileType.TestData, manager);
+    const judgeInfo = this.problemTypeFactoryService.type(problem.type).preprocessJudgeInfo(settings.judgeInfo, files);
+    return { problemType: problem.type, judgeInfo, files, samples };
+  }
 
-    return null;
+  /** Use one MVCC snapshot for the editor's fields, displayed files and revision. */
+  async getProblemJudgeSettings(problemId: number, preprocess = false, listFiles = false) {
+    return await this.connection.transaction("REPEATABLE READ", async manager => {
+      const current = await manager.findOneBy(ProblemEntity, { id: problemId });
+      if (!current) return null;
+      const settings = await manager.findOneBy(ProblemJudgeInfoEntity, { problemId });
+      const files = await this.problemFiles.getProblemFiles(current, ProblemFileType.TestData, manager);
+      const revision = judgeInfoRevision(current.type, settings, files);
+      return {
+        type: current.type,
+        judgeInfo: preprocess
+          ? this.problemTypeFactoryService.type(current.type).preprocessJudgeInfo(settings.judgeInfo, files)
+          : settings.judgeInfo,
+        submittable: settings.submittable,
+        judgeInfoRevision: revision,
+        ...(listFiles ? { testData: await this.problemFiles.describeProblemFiles(files, manager) } : {})
+      };
+    });
   }
 
   async getProblemLocalizedTitle(problem: ProblemEntity, locale: Locale): Promise<string> {

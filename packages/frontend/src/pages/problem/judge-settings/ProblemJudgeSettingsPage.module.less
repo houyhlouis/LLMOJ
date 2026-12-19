@@ -47,6 +47,21 @@
   height: calc(100vh - 350px) !important;
 }
 
+// The settings saved meanwhile and the form's, next to each other where there's room
+.versions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 14px;
+
+  > * {
+    min-width: 0;
+  }
+
+  .versionSegment pre {
+    max-height: 40vh;
+  }
+}
+
 :global(#root) .problemTypeForm {
   margin-bottom: 14px;
 
@@ -72,5 +87,47 @@
   .submittable {
     padding-right: 0;
     white-space: nowrap;
+  }
+}
+
+// On a phone the two columns stack (the grid is stackable), and the title and its buttons wrap. From there to the
+// desktop width, the type selector takes the width it needs instead of forcing one row.
+@media only screen and (max-width: 767px) {
+  .header {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+
+  .backButton {
+    margin-left: 0 !important;
+  }
+}
+
+@media only screen and (max-width: 1023px) {
+  :global(#root) .problemTypeForm {
+    > :global(.fields) {
+      flex-wrap: wrap;
+      row-gap: 8px;
+    }
+
+    .field {
+      flex-wrap: wrap;
+      row-gap: 8px;
+      white-space: normal;
+
+      .dropdown {
+        width: auto !important;
+        flex: 1 1 160px;
+        min-width: 0;
+      }
+
+      .switchButton {
+        margin-left: 0;
+      }
+    }
+
+    .submittable {
+      white-space: normal;
+    }
   }
 }

@@ -195,10 +195,15 @@ export class ProblemAccessService {
     return result;
   }
 
-  async userHasCreateProblemPermission(user: UserEntity, manager?: EntityManager): Promise<boolean> {
+  async userHasCreateProblemPermission(
+    user: UserEntity,
+    manager?: EntityManager,
+    purpose: "ordinary" | "package" = "ordinary"
+  ): Promise<boolean> {
     if (!user) return false;
+    // An uploader-only package has no problem ACL. Reserve it for managers and explicitly delegated setters.
     const fallback =
-      this.configService.config.preference.security.allowEveryoneCreateProblem ||
+      (purpose === "ordinary" && this.configService.config.preference.security.allowEveryoneCreateProblem) ||
       (await this.userPrivilegeService.userHasPrivilege(user, UserPrivilegeType.ManageProblem, manager));
     return await this.userPrivilegeService.permissionDecision(user, UserPrivilegeType.CreateProblem, fallback, manager);
   }

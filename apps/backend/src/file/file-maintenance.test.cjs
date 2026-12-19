@@ -92,3 +92,60 @@ test("an empty bucket needs no query", async () => {
   assert.deepEqual(await service.runMaintainceTasks(), { checked: 0, deleted: 0 });
   assert.deepEqual(calls.queries, []);
 });
+
+test("bucket maintenance rechecks old archive parts and in-flight seal destinations before deleting an orphan", async () => {
+  const { randomUUID } = require("node:crypto");
+  const live = randomUUID(), abandoned = randomUUID(), candidate = randomUUID(), stray = randomUUID();
+  const prefix = key => "staging/archive/" + key + "/1";
+  const objects = [prefix(live), prefix(abandoned), candidate, stray].map(name => ({name,lastModified:old}));
+  const { service, calls } = fixture({ objects, files:new Set() });
+  const seen = [];
+  service.fileRepository.manager.find = async (entity, options) => {
+    assert.equal(entity.name,"ProblemArchiveUploadEntity");
+    for (const branch of options.where) {
+      if (branch.uuid) {
+        assert.equal(branch.state,"uploading");
+        assert.equal(branch.expiresAt.type,"moreThan");
+      } else {
+        assert(!branch.state, "a compose registered between the file and reservation queries is also protected");
+      }
+      seen.push(...(branch.uuid ?? branch.sealedUuid).value);
+    }
+    return [{uuid:live,sealedUuid:candidate}];
+  };
+  assert.deepEqual(await service.runMaintainceTasks(),{checked:4,deleted:2});
+  assert.deepEqual(new Set(seen),new Set([live,abandoned,candidate,stray]));
+  assert.deepEqual(calls.removed,[prefix(abandoned),stray]);
+});
+
+test("bucket maintenance keeps staged AI and raced registrations, collects abandoned bytes and freezes them when disabled", async () => {
+  const { aiManifestObjectUuid } = require("./ai-manifest-object.ts");
+  const pending = aiManifestObjectUuid(), committed = aiManifestObjectUuid(), stray = aiManifestObjectUuid();
+  const stored = new Set();
+  const objects = [pending, committed, stray].map(name => ({ name, lastModified: old }));
+  const { service, calls } = fixture({ objects, files: stored });
+  let checks = 0;
+  service.fileRepository.manager.find = async entity => {
+    if (entity.name === "ProblemArchiveUploadEntity") return [];
+    assert.equal(entity.name, "AiManifestFileEntity");
+    checks++;
+    stored.add(committed);
+    return [{uuid: pending}];
+  };
+  const original = process.env.LLMOJ_AI_TESTDATA_MANIFEST;
+  try {
+    process.env.LLMOJ_AI_TESTDATA_MANIFEST="1";
+    assert.deepEqual(await service.runMaintainceTasks(),{checked:3,deleted:1});
+    assert.deepEqual(calls.removed,[stray]);
+    assert.equal(checks,1);
+    process.env.LLMOJ_AI_TESTDATA_MANIFEST="0";
+    assert.deepEqual(await service.runMaintainceTasks(),{checked:3,deleted:0});
+    assert.equal(checks,1,"the disabled store never consults the manifest tables");
+    assert.equal(await service.findUpload(pending,true),null);
+    await service.discardUploads([pending]);
+    assert.deepEqual(calls.removed,[stray]);
+  } finally {
+    if(original===undefined) delete process.env.LLMOJ_AI_TESTDATA_MANIFEST;
+    else process.env.LLMOJ_AI_TESTDATA_MANIFEST=original;
+  }
+});

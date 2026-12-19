@@ -30,16 +30,11 @@ export class AppState {
   @observable
   title: string = "";
 
-  // Some pages doesn't support responsive layout, set this to false to display PC page on mobile
-  @observable
-  responsiveLayout: boolean = true;
-
   @observable
   activeNavButton: NavButtonName;
 
-  enterNewPage(title: string, activeNavButton: NavButtonName = null, responsiveLayout: boolean = true) {
+  enterNewPage(title: string, activeNavButton: NavButtonName = null) {
     this.title = title;
-    this.responsiveLayout = responsiveLayout;
     this.activeNavButton = activeNavButton;
   }
 

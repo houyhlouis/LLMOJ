@@ -5,6 +5,23 @@ import { ContestService } from "./contest.service";
 import { ContestProblemService } from "./contest-problem.service";
 import { ContestSubmissionService } from "./contest-submission.service";
 import { ContestStatementService } from "./contest-statement.service";
+import { ContestRejudgeService } from "./contest-rejudge.service";
+import { ContestClarificationService } from "./contest-clarification.service";
+import {
+  AnnounceDto,
+  AnswerClarificationDto,
+  AskClarificationDto,
+  ListClarificationsDto,
+  SetClarificationHiddenDto
+} from "./contest-clarification.dto";
+import {
+  ApplyRejudgeDto,
+  RejudgeCandidatePageDto,
+  RejudgeContestDto,
+  RejudgeBatchDto,
+  RejudgePageDto,
+  StartRejudgeDto
+} from "./contest-rejudge.dto";
 import { ContestRequestDto } from "./contest-request.dto";
 import { StartVirtualRequestDto, StartVirtualResponseDto } from "./contest-virtual.dto";
 
@@ -21,7 +38,9 @@ export class ContestController {
     private readonly service: ContestService,
     private readonly contestProblems: ContestProblemService,
     private readonly contestSubmissions: ContestSubmissionService,
-    private readonly statements: ContestStatementService
+    private readonly statements: ContestStatementService,
+    private readonly rejudges: ContestRejudgeService,
+    private readonly clarificationService: ContestClarificationService
   ) {}
 
   @Post("list") list(@CurrentUser() u: UserEntity, @Body() r: ContestRequestDto) {
@@ -112,6 +131,65 @@ export class ContestController {
 
   @Post("rejudge") rejudge(@CurrentUser() u: UserEntity, @Body() r: ContestRequestDto) {
     return this.contestSubmissions.rejudge(u, r.id, r.submissionId);
+  }
+
+  @Post("startRejudge") startRejudge(@CurrentUser() u: UserEntity, @Body() r: StartRejudgeDto) {
+    return this.rejudges.start(u, r.id, r.operationId, r.problemIds, r.mode);
+  }
+
+  @Post("rejudgeBatches") rejudgeBatches(@CurrentUser() u: UserEntity, @Body() r: RejudgeContestDto) {
+    return this.rejudges.list(u, r.id);
+  }
+
+  @Post("rejudgeBatch") rejudgeBatch(@CurrentUser() u: UserEntity, @Body() r: RejudgePageDto) {
+    return this.rejudges.page(u, r.id, r.batchId, r.status, r.cursor);
+  }
+
+  @Post("resumeRejudge") resumeRejudge(@CurrentUser() u: UserEntity, @Body() r: RejudgeBatchDto) {
+    return this.rejudges.change(u, r.id, r.batchId, "resume");
+  }
+
+  @Post("cancelRejudge") cancelRejudge(@CurrentUser() u: UserEntity, @Body() r: RejudgeBatchDto) {
+    return this.rejudges.change(u, r.id, r.batchId, "cancel");
+  }
+
+  @Post("rejudgeCandidate") rejudgeCandidate(@CurrentUser() u: UserEntity, @Body() r: RejudgeCandidatePageDto) {
+    return this.rejudges.candidatePage(u, r.id, r.batchId, r.cursor);
+  }
+
+  @Post("applyRejudge") applyRejudge(@CurrentUser() u: UserEntity, @Body() r: ApplyRejudgeDto) {
+    return this.rejudges.decide(u, r.id, r.batchId, "apply", r.digest, r.confirm);
+  }
+
+  @Post("discardRejudge") discardRejudge(@CurrentUser() u: UserEntity, @Body() r: RejudgeBatchDto) {
+    return this.rejudges.decide(u, r.id, r.batchId, "discard");
+  }
+
+  @Post("revertRejudge") revertRejudge(@CurrentUser() u: UserEntity, @Body() r: RejudgeBatchDto) {
+    return this.rejudges.decide(u, r.id, r.batchId, "revert");
+  }
+
+  @Post("clarifications") clarifications(@CurrentUser() u: UserEntity, @Body() r: ListClarificationsDto) {
+    return this.clarificationService.list(u, r.id, r.cursor, r.locale);
+  }
+
+  @Post("ask") ask(@CurrentUser() u: UserEntity, @Body() r: AskClarificationDto) {
+    return this.clarificationService.ask(u, r);
+  }
+
+  @Post("answerClarification") answerClarification(@CurrentUser() u: UserEntity, @Body() r: AnswerClarificationDto) {
+    return this.clarificationService.answer(u, r);
+  }
+
+  @Post("announce") announce(@CurrentUser() u: UserEntity, @Body() r: AnnounceDto) {
+    return this.clarificationService.announce(u, r);
+  }
+
+  @Post("setClarificationHidden") setClarificationHidden(
+    @CurrentUser() u: UserEntity,
+    @Body() r: SetClarificationHiddenDto
+  ) {
+    return this.clarificationService.setHidden(u, r);
   }
 
   @Post("summary") summary(@CurrentUser() u: UserEntity, @Body() r: ContestRequestDto) {

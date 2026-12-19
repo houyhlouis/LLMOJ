@@ -1,6 +1,7 @@
 /* eslint-disable no-throw-literal */
 
 import toposort from "toposort";
+import { judgeInfoAllocationError, pairTestcaseFiles } from "@libreoj/judge-protocol";
 
 import { restrictProperties } from "./restrict-properties";
 
@@ -93,6 +94,17 @@ export function validateMetaAndSubtasks(
       throw ["INVALID_FILEIO_FILENAME", judgeInfo.fileIo.outputFilename];
   }
   if (judgeInfo.subtasks && !judgeInfo.subtasks.length) throw ["NO_TESTCASES"];
+
+  if (!judgeInfo.subtasks && (options.enableInputFile || options.enableOutputFile)) {
+    const { ambiguous } = pairTestcaseFiles(
+      testData.map(file => file.filename),
+      {
+        direction: options.enableInputFile === "optional" ? "outputToInput" : "inputToOutput",
+        counterpartOptional: !options.enableOutputFile || options.enableInputFile === "optional"
+      }
+    );
+    if (ambiguous.length) throw ["AMBIGUOUS_TESTCASE_FILES", ambiguous[0].file, ambiguous[0].candidates.join(", ")];
+  }
 
   // Used to check duplicated user output filenames
   const userOutputFilenames: [filename: string, subtaskIndex: number, testcaseIndex: number][] = [];
@@ -194,17 +206,9 @@ export function validateMetaAndSubtasks(
         "points"
       ]);
     });
-
-    // eslint-disable-next-line @typescript-eslint/no-shadow
-    const sum = testcases.reduce((s, { points }) => (points ? s + points : s), 0);
-    if (sum > 100) {
-      throw ["POINTS_SUM_UP_TO_LARGER_THAN_100_TESTCASES", i + 1, sum];
-    }
   });
-  const sum = (judgeInfo.subtasks || []).reduce((s, { points }) => (points ? s + points : s), 0);
-  if (sum > 100) {
-    throw ["POINTS_SUM_UP_TO_LARGER_THAN_100_SUBTASKS", sum];
-  }
+  const error = judgeInfoAllocationError(judgeInfo.subtasks || []);
+  if (error) throw error;
 
   try {
     toposort.array(

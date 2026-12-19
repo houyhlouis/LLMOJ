@@ -41,6 +41,18 @@ The upgrader accepts only these changes, each in its exact expected form. Anythi
 
 **Content hashes and judge runtimes:** the table `judge_runtime`, and the nullable `file.sha256`, `judge_job_attempt.judgeRuntimeId`, `submission.judgeRuntimeId` and `submission_result_history.judgeRuntimeId`. Existing files get their hashes in the background after the upgrade.
 
+**Virtual contest runs:** the table `contest_virtual_participation`.
+
+**Session revocations and AI job action leases:** the tables `session_revocation` and `ai_job_action`.
+
+**Durable and reviewed contest rejudges:** the tables `contest_rejudge_batch`, `contest_rejudge_item`, `contest_rejudge_candidate` and `contest_rejudge_candidate_result`.
+
+**Resumable archive uploads and inspection plans:** the tables `problem_archive_upload` and `problem_archive_plan` (used for both problem test-data ZIPs and scope-`0` problem packages).
+
+**AI test-data manifests and candidate previews:** the tables `ai_testdata_manifest`, `ai_manifest_file` and `ai_candidate_score`.
+
+**Contest questions and announcements:** the tables `contest_clarification`, `contest_clarification_answer` and `contest_clarification_read`.
+
 Existing IDs, replies, accounts, problems and submitted code are never changed. When MariaDB rebuilds an index around a known change, the upgrader checks the index's definition first and never drops anything.
 
 ### Judge changes
@@ -89,6 +101,7 @@ Rolling back to code without one of these features is refused while data that de
 - data for teams, solutions, moderation, reference code, hacks, Self Eval, Strict IOI or the new permissions;
 - reference code that uses its own input and output file names, which older code would replace with the contest's;
 - 10 GiB team space or uploads in progress, which the older upload code can't handle; finish or cancel uploads first;
-- files larger than 2 GiB, which don't fit the older file size columns.
+- files larger than 2 GiB, which don't fit the older file size columns;
+- pending `session_revocation` rows, unexpired `ai_job_action` reservations, running contest rejudge batches or dispatched rejudge items, pending or unfinished reviewed contest rejudge candidates, active resumable test-data ZIP or problem-package uploads, unexpired unapplied archive or package inspection plans, or staged/pending AI test-data manifests, pending judge-info cache invalidations or active candidate shadow comparisons (finish, cancel or discard that work and wait for pending revocations and leases to drain first).
 
 Repair the new version instead. Old database backups are never loaded over current data, and the setting that stops the backend changing the database stays in place.

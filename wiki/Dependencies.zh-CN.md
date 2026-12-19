@@ -26,7 +26,7 @@ LLMOJ 固定其工具链，并在 `pnpm-lock.yaml` 中锁定所用的全部软�
 - **NestJS 12** 只以 ES 模块发布，而后端构建为 CommonJS。需要先把后端迁移到 ES 模块。
 - **TypeORM 1** 是数据库层的大版本，改名并移除了一些 API，需要单独迁移并审查它生成的数据库结构。TypeORM 0.3.31 仍在维护，并已修复已知通告。
 - **TypeScript 7** 尚不受 typescript-eslint 支持（它支持 6.1 之前的 TypeScript），而且 NestJS 的构建工具使用 TypeScript 7 所替换的编译器 API。
-- **Node.js 26** 于 2026 年 10 月底成为长期支持版本，而 Node.js 24 支持到 2028 年 4 月。升级程序不会更换 Node.js。
+- **Node.js 26** 于 2026 年 10 月底成为长期支持版本，而 Node.js 24 支持到 2028 年 4 月。升级程序不会更换 Node.js。测试运行器的 `node:test` 预加载脚本（`deploy/test/node-test-preload.cjs`）还依赖 Node.js 24.21.0 内部的测试流与隔离工作进程派生机制；更换 `.node-version` 时请重新核验 `deploy/test/suite-report.test.mjs` 中的归属与中断测试。
 - **pnpm 12** 不改变任何软件包，可以等到更换 Node.js 时一并进行。
 - **ioredis 6** 和 **ejs 7** 是新的大版本；ioredis 5.11 和 ejs 3.1.10 仍在维护。
 - **React 19** 移除了 Semantic UI React（组件库）所用的 `findDOMNode`，而 Navi（路由）只声明支持 React 16 和 17。两者都没有更新的版本，因此换到 React 19 意味着替换它们，这会改变页面及其地址的处理方式：这是一个单独的版本，而不是软件包更新。**MobX 7** 也等到那一步。

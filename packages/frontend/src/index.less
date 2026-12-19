@@ -35,6 +35,12 @@ body {
   margin-bottom: 8px !important;
 }
 
+// fomantic-ui-css lets every element inherit its box sizing, which stops at the browser's own box around the contents of
+// a <details>
+details > * {
+  box-sizing: border-box;
+}
+
 // fomantic-ui-css set the .ui.selection.dropdown's padding-right too large
 // Let's change it back
 .ui.selection.dropdown {

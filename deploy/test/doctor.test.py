@@ -95,7 +95,7 @@ class FakeHost(d.Host):
             '/proc/4101/status': 'Name:\tnode\nUid:\t1004\t1004\t1004\t1004\n',
         }
         self.mounts = set()
-        self.clock = time.time()
+        self.clock = d.datetime.datetime(2026, 10, 17, 16, tzinfo=d.datetime.timezone.utc).timestamp()
         self.maintenance = False
         self.commands = []
         self.urls = []
@@ -454,7 +454,7 @@ class DoctorTests(unittest.TestCase):
         self.assertReported(report, d.WARN, r'data/ai/master\.key belongs to root:libreoj, expected libreoj:libreoj')
 
     def test_backups(self):
-        self.host.files[str(self.install.backup)].st_mtime = self.host.clock - 10 * 86400
+        self.host.clock += 10 * 86400 - 3600
         report, _ = self.run_doctor()
         self.assertReported(report, d.WARN, r'The latest backup is 10 d 0 h old')
         self.assertReported(report, d.INFO, r'verify-backup\.sh')
@@ -468,6 +468,55 @@ class DoctorTests(unittest.TestCase):
         self.host.disk.f_bavail = 4 * GIB // 4096
         report, _ = self.run_doctor()
         self.assertReported(report, d.WARN, r'1 upgrade backups use 1\.5 GiB')
+
+    def test_doctor_discovers_encrypted_plain_and_mixed_backups_by_creation_time(self):
+        root = self.install.root
+        later = root/'backups/libreoj-20261017T153000Z.tar.gz.gpg'
+        later.write_bytes(b'encrypted archive')
+        Path(str(later) + '.sha256').touch()
+        self.host.files[str(later)] = SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_uid=0, st_gid=0, st_mtime=0)
+        report, _ = self.run_doctor()
+        self.assertReported(report, d.OK, r'latest backup.*153000Z.tar.gz.gpg')
+        self.assertReported(report, d.INFO, r'1 encrypted and 1 plaintext backups')
+        self.assertReported(report, d.FAIL, r'153000Z.tar.gz.gpg can be read')
+        self.install.backup.unlink()
+        report, _ = self.run_doctor()
+        self.assertReported(report, d.INFO, r'1 encrypted and 0 plaintext backups')
+        self.assertReported(report, d.OK, r'latest backup.*153000Z.tar.gz.gpg')
+        newest = root/'backups/libreoj-20261017T154500Z.tar.gz'
+        newest.touch()
+        report, _ = self.run_doctor()
+        self.assertReported(report, d.WARN, r'latest backup.*154500Z.tar.gz.*checksum is missing')
+        self.assertReported(report, d.INFO, r'1 encrypted and 1 plaintext backups')
+
+    def test_cluster_workers_count_once_across_restart_unknown_workers_and_queue_readings(self):
+        doctor = d.Doctor(self.install.root, self.host)
+        doctor.load()
+        doctor.config['server']['clusters'] = 2
+        base = 'http://127.0.0.1:'
+        repeated = metrics(libreoj_judge_jobs='libreoj_judge_jobs{state="Queued"} 3')
+        self.host.answers[base + '2020/metrics'] = 200, repeated.encode()
+        def worker(slot, at=None, ready=1):
+            data = repeated.replace('state="accepting"} 1', 'state="accepting"} ' + str(ready))
+            data += f'libreoj_backend_scrape_time_seconds{{slot="{slot}"}} {self.host.now() if at is None else at}\n'
+            return 200, data.encode()
+        for slot in (1, 2):
+            self.host.answers[f'{base}{2020 + slot}/metrics'] = worker(slot)
+        def check():
+            doctor.report = d.Report()
+            self.host.urls.clear()
+            doctor.queues()
+            self.assertEqual(self.host.urls, [f'{base}{port}/metrics' for port in (2020, 2021, 2022)])
+            self.assertReported(doctor.report, d.OK, '3 submissions wait')
+            return doctor.report
+        self.assertReported(check(), d.OK, '2 judge machines take submissions')
+        for unavailable in ((503, b''), worker(2, self.host.now() - 300), worker(99)):
+            self.host.answers[base + '2022/metrics'] = unavailable
+            report = check()
+            self.assertReported(report, d.WARN, 'unknown on worker slots 2; answering workers report 1 accepting')
+            self.assertFalse(self.found(report, d.FAIL, 'No judge machine'))
+        self.host.answers[base + '2022/metrics'] = worker(2, ready=2)
+        self.assertReported(check(), d.OK, '3 judge machines take submissions')
 
     def test_interrupted_upgrade(self):
         directory = self.install.root/'backups/upgrade/20261017T160000Z-00000000'

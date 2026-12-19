@@ -9,7 +9,7 @@ It tests every database change on a copy of your database before touching the re
 ## What it supports
 
 - Installations made by the installer, with the `all` or `web` role, using the default service layout and the local MariaDB, Redis and MinIO.
-- Changes to the site's code, the judge and the sandbox. On an `all` installation, a changed sandbox or judge is rebuilt and tested before switching over (see [the judge self-test](Judge-Configuration.md#sandbox-syscall-filter-and-self-test)).
+- Changes to the site's code, the judge and the sandbox. On an `all` installation, a changed sandbox or judge is rebuilt and tested before switching over: changes under `apps/judge/native/` (including its built-in checker test harnesses), `apps/judge/CMakeLists.txt` or `apps/judge/vendor/` rebuild the judge's native add-ons and `builtin_checker` and run `test:native`, and changes anywhere under `packages/simple-sandbox/` (including its demo and tests) rebuild `simple-sandbox` and run the host sandbox check (`verify-installed.mjs`), alongside the judge regressions and [self-test](Judge-Configuration.md#sandbox-syscall-filter-and-self-test). Test-only scripts under `deploy/test/` need no new package or database migration.
 - Changes to dependencies and the lockfile: see [Dependency changes](#dependency-changes).
 - Changes to the sandbox image recipes that leave the recipe of the installed image (the server's architecture) as it is, such as the other architecture's (see [ARM64 servers](ARM64.md#upgrades)). The plan lists them under `rootfsRecipe`.
 - The database changes made by LLMOJ's own features, each checked against its exact expected form. See [Feature upgrades](Community-Upgrade.md) for the list.
@@ -55,6 +55,8 @@ The upgrader then:
 5. switches to the new files and applies the database changes;
 6. waits up to three minutes until the new backend is [ready](Operations-Configuration.md#liveness-and-readiness) (it reaches the database, Redis and object storage) and checks the local judge, then starts the services that were running before, Nginx last.
 
+After upgrading an older site, you can run `sudo bash /opt/LLMOJ/deploy/judge-inventory.sh --prefix /opt/LLMOJ` (`--json` for JSON; exits `0` when clean, `1` when findings exist, `2` when it couldn't run). It performs one read-only database check and lists `affectedProblemIds` for problems with invalid subtask point totals, ambiguous `subtasks: null` files, legacy null or missing data-version pins, `JudgementFailed` results on `domjudge`, `qduoj` or `hustoj` custom checkers, or broken hack targets, so you can fix settings and rejudge only those problems (see [Runbook](Runbook.md#judging)). Update and restart each [remote judge](Remote-Judge.md#updating-a-remote-judge) to match the server's active verified revision before resuming it.
+
 ## Following an upgrade
 
 After you type `UPGRADE`, the upgrader shows each of its 17 steps as it starts and finishes, with how long it took; a step this upgrade doesn't need shows as **not needed**. In a terminal, the running step counts its time. Without one (`--apply --drained` in a script, or output into a file), a long step says every minute that it's still running. The website keeps running until step 9, and the upgrader says when it goes offline and when it's back. For example:
@@ -91,6 +93,14 @@ Settings saved in the site, such as the [registration mode](Registration-Approva
 Both the installer and the upgrader generate `deploy/release-manifest.json` after building. It's a generated file, not tracked in Git or included in source archives (see [Publishing](Publishing.md#starting-a-new-repository-from-a-source-archive)). During an upgrade, the upgrader writes it in the staged copy before switching, so it switches in together with the code; a rollback (automatic or with `--rollback`) brings back the previous release's manifest, or removes it when rolling back to a release that didn't have one.
 
 The manifest records the build time, the source attribution — the GitHub repository, source commit, archive SHA-256 and source tree SHA-256 when downloaded from GitHub (or the commit and tree SHA-256 for a clean Git checkout, the tree SHA-256 alone for a trusted local source upgrade, and `dirty` or `unknown` for modified, overlaid or unattributed trees) — and the SHA-256 digests of the built artifacts (the backend, the deployed frontend's offline manifest, and the judge program on `all` installations; `web`-only installations record `null` for the judge program). It contains no secrets, credentials or file paths. The backend reads it once at startup to verify the loaded files for [diagnostics](Runbook.md#collecting-a-diagnostic-bundle).
+
+To check the server's currently active verified revision on either an `all` or a `web` installation, run:
+
+```bash
+sudo /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/active-revision.mjs --prefix /opt/LLMOJ --json
+```
+
+It checks `deploy/release-manifest.json`, the source tree SHA-256, the built backend digest, `public/offline-manifest.json` and every listed published file's size and SHA-256, the local judge program digest (`null` on `web`), and live `/api/health/identity` including the running backend's startup `releaseBindingSha256`. It prints `{status, reason, commit, treeSha256, backendSha256, judgeProgramSha256}` and exits with `0` when `status` is `"verified"`, `1` when `"unknown"` (all identity fields `null`, with `reason` such as `no_manifest`, `locally_modified`, `unverifiable_source`, `unverifiable_artifacts`, `manifest_mismatch`, `unverifiable_running_backend` on older running backends that predate startup release binding, `running_release_mismatch`, `release_changed_during_verification` or `unverifiable`), or `2` on invalid arguments. Unlike `config/install-complete.json` — which is written once at initial installation on `all` (`rootfsId` set) and `web` (`rootfsId: null`) servers, never rewritten by upgrades or rollbacks, and absent on standalone remote judges — `active-revision.mjs` checks what is actually deployed and running now.
 
 ## The database at startup
 
@@ -145,6 +155,7 @@ The upgrader refuses to roll back to a version that can't handle data you now ha
 
 - If a registration mode is saved in **Site management** and the old version doesn't have that page, first click **Restore server configuration** and check that the mode in `backend.yaml` is what you want.
 - While there are pending or rejected registration applications, an old version could let those people sign in without approval, so rollback is refused. If the upgrade moved old pending or rejected accounts into applications, rollback stays refused even after they're approved.
+- While in-flight work remains that the target version can't recover or clean up — pending `session_revocation` rows (older backends wouldn't enforce pending logouts), unexpired 30-minute `ai_job_action` reservations, running contest rejudge batches or dispatched rejudge items, pending or unfinished reviewed contest rejudge candidates, active resumable test-data ZIP or problem-package uploads, unexpired unapplied archive or package inspection plans, or staged/pending AI test-data manifests, pending judge-info cache invalidations or active candidate score comparisons — rollback is refused until that work finishes, is cancelled or discarded, and drains. Automatic rollback after a failed cutover (including lockfile-only dependency upgrades) also keeps services that were stopped or masked before the upgrade stopped.
 
 ## Redis locks
 

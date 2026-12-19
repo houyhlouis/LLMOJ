@@ -48,6 +48,7 @@ const submissionStatisticsFields: Record<SubmissionStatisticsType, SubmissionSta
 type SubmissionStatisticsCache = [submissionId: number, submitterId: number, fieldValue: number];
 const STATISTICS_CACHE_SECONDS = 60;
 const SCORE_HISTOGRAM = "scores";
+const rankingField = (type: SubmissionStatisticsType) => `rank-v3:${type}`;
 const statisticsCacheKey = (problemId: number) => `v2:practice-submission-statistics:${problemId}`;
 
 // Only top 100 users' submissions will be in the statistics
@@ -76,7 +77,7 @@ export class SubmissionStatisticsService {
       const aggregateFunction = sort === "ASC" ? "MIN" : "MAX";
       const queryResult: { submissionId: number; submitterId: number; fieldValue: unknown }[] = await this.connection
         .createQueryBuilder()
-        .select("submission.id", "submissionId")
+        .select("MIN(submission.id)", "submissionId")
         .addSelect("submission.submitterId", "submitterId")
         .addSelect("statistics.fieldValue", "fieldValue")
         .from(
@@ -88,8 +89,10 @@ export class SubmissionStatisticsService {
               .andWhere("status = :status", { status: SubmissionStatus.Accepted })
               .andWhere("problemId = :problemId", { problemId: problem.id })
               .andWhere("contestId IS NULL")
+              .andWhere(`${field} IS NOT NULL`)
               .groupBy("submitterId")
               .orderBy("fieldValue", sort)
+              .addOrderBy("submitterId", "ASC")
               .limit(SUBMISSION_STATISTICS_TOP_COUNT),
           "statistics"
         )
@@ -103,13 +106,15 @@ export class SubmissionStatisticsService {
           }
         )
         .groupBy("submission.submitterId")
-        .orderBy("fieldValue", sort)
+        .addGroupBy("statistics.fieldValue")
+        .orderBy("statistics.fieldValue", sort)
+        .addOrderBy("submission.submitterId", "ASC")
         .getRawMany();
       return queryResult.map(result => [result.submissionId, result.submitterId, Number(result.fieldValue)]);
     };
 
     const cache = this.redisService.generationCache;
-    let tuples = await cache.read(key, statisticsType, STATISTICS_CACHE_SECONDS, load);
+    let tuples = await cache.read(key, rankingField(statisticsType), STATISTICS_CACHE_SECONDS, load);
 
     const query = async () => {
       const ids = tuples.filter((_, i) => i >= skipCount && i < skipCount + takeCount).map(([id]) => id);
@@ -118,7 +123,7 @@ export class SubmissionStatisticsService {
 
     let submissions = await query();
     if (submissions.some(submission => !submission)) {
-      tuples = await cache.read(key, statisticsType, STATISTICS_CACHE_SECONDS, load, true);
+      tuples = await cache.read(key, rankingField(statisticsType), STATISTICS_CACHE_SECONDS, load, true);
       submissions = await query();
     }
 
@@ -177,7 +182,7 @@ export class SubmissionStatisticsService {
 
     // An empty cache can have a ranking query in flight. Fence it even if no current tuple names this submission.
     if (oldSubmission.status === SubmissionStatus.Accepted || submission?.status === SubmissionStatus.Accepted)
-      fields.push(...Object.values(SubmissionStatisticsType));
+      fields.push(...Object.values(SubmissionStatisticsType).map(rankingField));
 
     if (fields.length)
       await this.redisService.generationCache.invalidate(
@@ -190,7 +195,7 @@ export class SubmissionStatisticsService {
   async onProblemDeleted(problemId: number): Promise<void> {
     await this.redisService.generationCache.invalidate(
       statisticsCacheKey(problemId),
-      [SCORE_HISTOGRAM, ...Object.values(SubmissionStatisticsType)],
+      [SCORE_HISTOGRAM, ...Object.values(SubmissionStatisticsType).map(rankingField)],
       STATISTICS_CACHE_SECONDS
     );
   }

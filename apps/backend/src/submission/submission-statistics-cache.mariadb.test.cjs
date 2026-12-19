@@ -52,6 +52,13 @@ const { SubmissionService } = require("./submission.service.ts");
 const configPath = process.env.LLMOJ_STATISTICS_CACHE_TEST_DB_CONFIG;
 const rankings = Object.values(SubmissionStatisticsType);
 
+function previousRankingSql(sql) {
+  return sql.replace(/MIN\((`submission`\.`id`)\)/, "$1")
+    .replace(/, submitterId ASC/, "").replace(/, `statistics`\.`fieldValue` ORDER BY/, " ORDER BY")
+    .replace(/, `submission`\.`submitterId` ASC$/, "")
+    .replace(/ AND \w+ IS NOT NULL/, "");
+}
+
 // Intercept only completed aggregate SELECTs. No MariaDB connection or transaction is held while the caller waits.
 function measureSql(db) {
   return {
@@ -189,7 +196,7 @@ test(
     const judging = Object.assign(Object.create(SubmissionJudgingService.prototype), shared, {
       configService: { config: { preference: { serverSideOnly: { dynamicTaskPriority: false } } } },
       judgeQueueService: { enqueue: async () => {}, notifyJobsAvailable() {} },
-      problemDataVersionService: { current: async () => null },
+      problemDataVersionService: { current: async () => ({ id: 1 }) },
       problemTypeFactoryService: { type: () => new ProblemTypeTraditionalService() },
       metricSubmissionJudgeTime: { observe() {} }
     });
@@ -295,6 +302,70 @@ test(
       });
     }
 
+    await t.test("all four practice rankings keep the smallest equally best attempt and the same 100 users in both SQL modes", async t => {
+      const { problem } = await fixture(false);
+      const contestants = await users.save(Array.from({ length: 101 }, (_, n) => ({
+        username: `tie-${n}`, email: `tie-${n}@example.invalid`, nickname: "", bio: "", avatarInfo: "",
+        publicEmail: false, isAdmin: false, acceptedProblemCount: 0, submissionCount: 0, rating: 0
+      })));
+      const best = new Map();
+      const ranked = contestants.map(u => u.id).sort((a, b) => a - b);
+      const at = new Date("2026-05-01T12:00:00Z");
+      // Largest user ID inserted first to distinguish a stable cutoff from LIMIT on insertion order.
+      for (const submitterId of [...ranked].reverse()) {
+        const row = { submitterId, problemId: problem.id, isPublic: true, status: "Accepted",
+          score: 100, timeUsed: 10, memoryUsed: 20, answerSize: 30, submitTime: at };
+        await submissions.insert({ ...row, contestId: 42, timeUsed: 1, memoryUsed: 1, answerSize: 1, submitTime: new Date(+at - 1000) });
+        await submissions.insert({ ...row, timeUsed: 11, memoryUsed: 21, answerSize: 31, submitTime: new Date(+at + 1000) });
+        const inserted = await submissions.insert([row, { ...row }]);
+        best.set(submitterId, Number(inserted.identifiers[0].id));
+      }
+      const runner = db.createQueryRunner();
+      await runner.connect();
+      const [{ mode }] = await runner.query("SELECT @@SESSION.sql_mode AS mode");
+      const modes = mode.split(",").filter(value => value && value !== "ONLY_FULL_GROUP_BY");
+      let executed;
+      const measured = {
+        createQueryBuilder() {
+          const qb = runner.manager.createQueryBuilder();
+          const execute = qb.getRawMany.bind(qb);
+          qb.getRawMany = async () => {
+            executed = qb.getQueryAndParameters();
+            return execute();
+          };
+          return qb;
+        }
+      };
+      const stats = new SubmissionStatisticsService(measured, submissionService, writerRedis);
+      try {
+        for (const strict of [false, true]) {
+          await runner.query("SET SESSION sql_mode = ?", [[...modes, ...(strict ? ["ONLY_FULL_GROUP_BY"] : [])].join(",")]);
+          await stats.onProblemDeleted(problem.id);
+          for (const type of rankings) {
+            const [rows, total] = await stats.querySubmissionStatisticsAndCount(problem, type, 0, 100);
+            assert.equal(total, 100);
+            assert.deepEqual(rows.map(row => [row.submitterId, row.id]),
+              ranked.slice(0, 100).map(id => [id, best.get(id)]), `${type} strict=${strict}`);
+            const [sql, params] = executed;
+            if (!strict) {
+              const prior = previousRankingSql(sql);
+              assert.notEqual(prior, sql);
+              const plan = async query => (await runner.query("EXPLAIN " + query, params))
+                .map(({ select_type, table, type, key, rows, Extra }) => ({ select_type, table, type, key, rows, Extra }));
+              t.diagnostic(JSON.stringify({ type, before: await plan(prior), after: await plan(sql) }));
+            }
+            executed = null;
+            const [last] = await stats.querySubmissionStatisticsAndCount(problem, type, 99, 1);
+            assert.deepEqual(last.map(row => row.id), [best.get(ranked[99])]);
+            assert.equal(executed, null, "a cache hit uses the same cutoff");
+          }
+        }
+      } finally {
+        await runner.query("SET SESSION sql_mode = ?", [mode]);
+        await runner.release();
+      }
+    });
+
     await t.test(
       "SQL fallback during a cache outage and regeneration after reconnect preserve the verdict",
       async () => {
@@ -325,3 +396,43 @@ test(
     );
   }
 );
+
+test("executed practice ranking SQL picks the same ordered representatives for all four statistics", async t => {
+  const { DatabaseSync } = require("node:sqlite");
+  const ds = new DataSource({ type: "mariadb", database: "ranking_fixture", entities: [
+    SubmissionEntity, SubmissionDetailEntity, UserEntity, UserAuthEntity, ProblemEntity, ProblemSampleEntity, ProblemJudgeInfoEntity
+  ] });
+  await ds.buildMetadatas();
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE submission (id INTEGER PRIMARY KEY, submitterId INT, problemId INT, status TEXT, contestId INT, timeUsed INT, memoryUsed INT, answerSize INT, submitTime INT);
+    CREATE INDEX practice_problem_user ON submission(problemId,submitterId)`);
+  const insert = db.prepare("INSERT INTO submission VALUES (?,?,?,?,?,?,?,?,?)");
+  const representatives = [];
+  let id = 0;
+  for (let u = 101; u > 0; u--) {
+    for (const [status, contest, value] of [["Accepted", 1, 0], ["Fake", null, 0], ["Accepted", null, 3], ["Accepted", null, 1], ["Accepted", null, 1]]) {
+      insert.run(++id, u, 21, status, contest, value, value, value, value);
+      if (value === 1 && representatives[u] == null) representatives[u] = id;
+    }
+  }
+  const runner = ds.createQueryRunner();
+  let query, args;
+  runner.query = async (sql, params) => {
+    query = sql; args = params;
+    return { records: db.prepare(sql).all(...params) };
+  };
+  const stats = new SubmissionStatisticsService(runner.manager,
+    { findSubmissionsByExistingIds: ids => Promise.resolve(ids.map(id => ({ id }))) },
+    { generationCache: { read: (_key, _field, _ttl, load) => load() } });
+  for (const kind of rankings) {
+    const [rows, count] = await stats.querySubmissionStatisticsAndCount({ id: 21 }, kind, 0, 100);
+    assert.equal(count, 100);
+    assert.deepEqual(rows.map(row => row.id), representatives.slice(1,101));
+    if (kind === "Fastest") {
+      const old = previousRankingSql(query);
+      const plan = statement => db.prepare("EXPLAIN QUERY PLAN " + statement).all(...args).map(row => row.detail);
+      t.diagnostic(JSON.stringify({ engine: "SQLite", previous: plan(old), current: plan(query) }));
+    }
+  }
+});

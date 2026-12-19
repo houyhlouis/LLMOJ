@@ -1,5 +1,5 @@
 /** Compare complete source links, including known alternate URLs for the same contest problem. */
-function sourceIdentity(value: string): string | undefined {
+export function sourceIdentity(value: string): string | undefined {
   if (typeof value !== "string" || !value || value.length > 2048) return undefined;
   let url: URL;
   try {

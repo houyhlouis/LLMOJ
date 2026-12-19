@@ -24,7 +24,9 @@ vm.runInNewContext(
   ts.transpileModule(
     `export class Gateway {
       async skippedArchitectures(state: any) ${methodBody("skippedArchitectures")}
-      async claimOptions(state: any) ${methodBody("claimOptions")}
+      async releaseForClient(client: any, state: any, taskId: string, release: any) ${methodBody("releaseForClient")}
+      async tryAssign(client: any, state: any, threadId: number) ${methodBody("tryAssign")}
+      async claimOptions(state: any, active: any[]) ${methodBody("claimOptions")}
       async onConsumeTask(client: any, threadId: number) ${methodBody("onConsumeTask")}
       onTaskAcknowledged(client: any, state: any, assignment: any) ${methodBody("onTaskAcknowledged")}
       onCancelTask(taskId: string) ${methodBody("onCancelTask")}
@@ -59,7 +61,7 @@ const { Gateway } = moduleObject.exports;
 const plain = value => JSON.parse(JSON.stringify(value));
 const evidence = {
   scope:
-    "Actual claimOptions, onConsumeTask, onTaskAcknowledged and onCancelTask method bodies extracted by TypeScript AST; mocked sockets and queue. No live judge/database interruption.",
+    "Actual claimOptions, tryAssign, onConsumeTask, onTaskAcknowledged and onCancelTask method bodies extracted by TypeScript AST; mocked sockets and queue. No live judge/database interruption.",
   sourceSha256: crypto.createHash("sha256").update(source).digest("hex"),
   cases: []
 };
@@ -76,7 +78,7 @@ function fixture() {
   const events = [];
   const acknowledgements = new Map();
   const socket = id => ({
-    id,
+    id, connected: true,
     emit(event, ...args) {
       events.push({ socket: id, event, taskId: event === "cancel" ? args[0] : args[1].taskId });
       if (event === "task") acknowledgements.set(id, args[2]);
@@ -84,8 +86,8 @@ function fixture() {
   });
   const oldSocket = socket("old");
   const healthySocket = socket("healthy");
-  const oldState = { judgeClient: { id: 1, name: "old" }, assignedTasks: new Map() };
-  const healthyState = { judgeClient: { id: 2, name: "healthy" }, assignedTasks: new Map() };
+  const oldState = { judgeClient: { id: 1, name: "old" }, assignedTasks: new Map(), claimFinished: Promise.resolve(), pendingReleases: new Map() };
+  const healthyState = { judgeClient: { id: 2, name: "healthy" }, assignedTasks: new Map(), claimFinished: Promise.resolve(), pendingReleases: new Map() };
   gateway.mapSessionIdToJudgeClient = new Map([
     [oldSocket.id, oldState],
     [healthySocket.id, healthyState]

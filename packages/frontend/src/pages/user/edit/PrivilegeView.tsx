@@ -97,7 +97,7 @@ const PrevilegeView: React.FC<PrevilegeViewProps> = props => {
   const _ = useLocalizer("user_edit.privilege");
 
   useEffect(() => {
-    appState.enterNewPage(`${_(`.title`)} - ${props.meta.username}`, null, false);
+    appState.enterNewPage(`${_(`.title`)} - ${props.meta.username}`, null);
   }, [appState.locale, props.meta]);
 
   const [, setModified] = useConfirmNavigation();

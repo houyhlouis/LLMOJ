@@ -10,8 +10,8 @@
 
 ### Problems, contests and community
 
-- Chinese and English interfaces and an in-browser code editor; problem management, study lists, discussions and submission history.
-- [Contest rules](wiki/Contest-Rules.md): NOI / OI, IOI, ICPC and Strict IOI (each subtask counts the best of all submissions), with scoreboards and rejudging. After a contest, those who missed it can take it as a [virtual run](wiki/Contest-Rules.md#virtual-participation); contest problem pages keep your code as a draft in the browser.
+- Chinese and English interfaces, an in-browser code editor (with a native plain-text editor on mobile screens), problem management, resumable test-data ZIP and [problem package](wiki/Problem-Authoring.md#7-export-or-import-a-problem-package) uploads, study lists, discussions and submission history.
+- [Contest rules](wiki/Contest-Rules.md): NOI / OI, IOI, ICPC and Strict IOI (each subtask counts the best of all submissions), with scoreboards, durable and opt-in [reviewed contest rejudges](wiki/Contest-Rules.md#reviewed-contest-rejudges), and opt-in built-in [questions and announcements](wiki/Contest-Rules.md#questions-and-announcements). After a contest, those who missed it can take it as a [virtual run](wiki/Contest-Rules.md#virtual-participation); contest problem pages keep your code as a draft in the browser.
 - Users, groups and fine-grained permissions: problems and discussions can be shared individually, and contest and administration rights are granted separately.
 - [Private teams](wiki/Teams.md): join a team by its ID under **My teams** on your profile; there is no public team list. Teams have groups and roles, problems, contests, assignments, discussions and shared files (10 GiB in total; large files upload in parts).
 - [Solutions](wiki/Solutions.md): read and write them on the problem page, or have AI draft one.
@@ -32,8 +32,8 @@
 
 - **Statements and solutions:** tidy up imported statements, translate them, suggest tags and difficulty, and draft solutions.
 - **Finding sources:** combine search results with semantic comparison to help find a problem's original source.
-- **Test data:** for traditional problems, at least 64 small cases are first checked against an independent reference algorithm, then all the data is cross-checked with a second correct solution, and prepared wrong or too-slow programs must actually fail on it. Only then is the data installed, together with a validation report. Interactive and communication problems are checked by simulating their protocol.
-- **Job management:** follow progress, cancel or retry; before writing to a problem, AI jobs check the permissions again and whether the problem has changed.
+- **Test data:** for traditional problems, at least 64 small cases are first checked against an independent reference algorithm, then all the data is cross-checked with a second correct solution, and prepared wrong or too-slow programs must actually fail on it. Validated data is staged atomically and can be held for [owner review](wiki/AI.md#reviewing-generated-test-data) with private shadow score comparisons before activation. Interactive and communication problems are checked by simulating their protocol.
+- **Job management:** confirm imports before any model call, preview retries, inspect per-role usage metrics, follow progress, cancel or retry; before writing to a problem, AI jobs check the permissions again and whether the problem has changed.
 - **Your own services:** each user enters their own model and search services (Tavily / MCP); API keys are stored encrypted. Site administrators approve the addresses accounts may use under **Site management** → **AI addresses**, and can allow only approved ones; private-network and local addresses need their approval (or, on the server, `HYHOJ_AI_PRIVATE_HOSTS`).
 - **Site limits:** administrators can pause AI for the whole site, and limit each account's tokens and requests per 24 hours, each job's requests, and how many AI requests run at once. Every request is checked before it's sent.
 

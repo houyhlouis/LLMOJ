@@ -235,10 +235,14 @@ export function latestDraftLanguage(owner: DraftOwner, languages: string[], now 
 
 // Writing drafts
 
-/** Removes the drafts changed longest ago, except `keep`; false when there was none to remove. */
-function removeOldest(store: Storage, count: number, keep: string): boolean {
+/** Only a full storage is made room for: a storage that refuses to write for another reason would lose every draft. */
+const isQuotaError = (error: unknown) =>
+  ["QuotaExceededError", "NS_ERROR_DOM_QUOTA_REACHED"].includes((error as { name?: string })?.name);
+
+/** Removes the drafts changed longest ago, except those in `keep`; false when there was none to remove. */
+function removeOldest(store: Storage, count: number, keep: ReadonlySet<string>): boolean {
   const drafts = storedKeys(store)
-    .filter(stored => stored.key !== keep)
+    .filter(stored => !keep.has(stored.key))
     .map(stored => ({ key: stored.key, savedAt: read(store, stored.key)?.savedAt ?? -Infinity }))
     .sort((a, b) => a.savedAt - b.savedAt)
     .slice(0, count);
@@ -258,12 +262,15 @@ export function saveDraft(
   language: string,
   code: string,
   options: Record<string, unknown>,
-  now = Date.now()
+  now = Date.now(),
+  /** Languages of the same problem whose drafts must not be dropped to make room (moveDraft's source) */
+  protectedLanguages: readonly string[] = []
 ): DraftSaveResult {
   const store = storage();
   if (!store || !owner) return "not-kept";
   if (!inSession(store, owner)) return "ended";
   const key = draftKey(owner, language);
+  const keep = new Set([key, ...protectedLanguages.map(name => draftKey(owner, name))]);
   if (!code) {
     remove(store, key);
     return "removed";
@@ -279,8 +286,8 @@ export function saveDraft(
     try {
       store.setItem(key, value);
       break;
-    } catch {
-      if (!removeOldest(store, 1, key)) {
+    } catch (error) {
+      if (!isQuotaError(error) || !removeOldest(store, 1, keep)) {
         remove(store, key);
         return "not-kept";
       }
@@ -292,8 +299,26 @@ export function saveDraft(
     return "ended";
   }
   const count = storedKeys(store).length;
-  if (count > MAX_DRAFTS) removeOldest(store, count - MAX_DRAFTS, key);
+  if (count > MAX_DRAFTS) removeOldest(store, count - MAX_DRAFTS, keep);
   return "saved";
+}
+
+/**
+ * Choosing another language moves the code's draft there. The destination is written first, and only when it is
+ * really saved does the source's draft go: a browser that can't store the destination (full, or storage blocked)
+ * keeps the source's draft as it was. The source's draft is never dropped to make room for the destination.
+ */
+export function moveDraft(
+  owner: DraftOwner,
+  from: string,
+  to: string,
+  code: string,
+  options: Record<string, unknown>,
+  now = Date.now()
+): DraftSaveResult {
+  const result = saveDraft(owner, to, code, options, now, [from]);
+  if (result === "saved" && from !== to) removeDraft(owner, from);
+  return result;
 }
 
 /** Deletes this language's draft, unless the page's draft session has ended (whatever it had is gone already) */
@@ -341,8 +366,8 @@ export function keepOnlyDraftsOf(userId: number, now = Date.now()) {
 export interface DraftWriter {
   /** The code changed: it becomes the draft once typing pauses for DRAFT_SAVE_DELAY */
   keep(language: string, code: string, options: Record<string, unknown>): void;
-  /** Saves this as the draft now (code moving to another language's draft) */
-  save(language: string, code: string, options: Record<string, unknown>): void;
+  /** Moves the code's draft to another language's, now: the source's draft goes only once the new one is saved */
+  move(from: string, to: string, code: string, options: Record<string, unknown>): void;
   /** Saves what's waiting now: before choosing another language, after submitting */
   flush(): void;
   /** Deleting the draft: drops what's waiting and deletes this language's draft */
@@ -404,8 +429,13 @@ export function createDraftWriter(owner: DraftOwner | null, onResult: (result: D
     keep(language, code, options) {
       if (wait(language, code, options)) timer = setTimeout(flush, DRAFT_SAVE_DELAY);
     },
-    save(language, code, options) {
-      if (wait(language, code, options)) flush();
+    move(from, to, code, options) {
+      if (!owner || ended || closed) return;
+      stopTimer();
+      waiting = null;
+      const result = moveDraft(owner, from, to, code, options);
+      if (result === "ended") end();
+      else onResult(result);
     },
     flush,
     discard(language) {

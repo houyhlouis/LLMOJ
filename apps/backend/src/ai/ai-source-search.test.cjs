@@ -542,3 +542,90 @@ test("cancelled search and model calls stop source discovery without retries or 
     if (stage === "search") assert.equal(checked.calls.model.length, 0);
   }
 });
+
+test('bounded v2 source reviews retain a late official link in an eight-query UTF-8 stress corpus', async () => {
+  for (const found of [false, true]) {
+    const noise = '长长的无关片段 '.repeat(700);
+    const {run, calls} = fixture({
+      search(_query, state) {
+        const round = state.search.length;
+        const results = Array.from({length:8}, (_, index) => ({ url: `https://example.org/${round}/${index}`, title:'Unrelated', content:noise }));
+        if (found && round === 8) results[7] = {...page, content: 'noise. '.repeat(700) + excerpt};
+        return JSON.stringify({results});
+      },
+      model(prompt) {
+        if (prompt.startsWith('Independently verify')) return confirmation;
+        return prompt.includes(official) && prompt.includes('5000') ? candidate : {candidates:[], queries:Array.from({length:8},(_,i)=>'distinct query '+i)};
+      }
+    }, {boundedReviews:true, reviewBytes:16384, systemBytes:1100});
+    const result = await run();
+    assert.equal(calls.search.length, 8);
+    assert.equal(calls.model.filter(p=>p.startsWith('Identify')).length, 3);
+    assert(calls.model.every(p => Buffer.byteLength(p) + 1100 <= 16384));
+    assert.equal(result.status, found ? 'verified' : 'not_found');
+    assert.equal(result.url, found ? official : undefined);
+  }
+});
+
+test('labelled source fixtures preserve verified translations, reject conflicts and deduplicate canonical review URLs', async () => {
+  const alias = 'https://qoj.ac/contest/99/problem/19013';
+  for (const conflict of [false, true]) {
+    const foreign = {...page, title:'Translated title', url:alias, content: conflict ? 'A reply occurs before the send. Incompatible domain: n <= 90.' : 'Translated title. ' + excerpt};
+    for (const boundedReviews of [false, true]) {
+      const {run,calls} = fixture({
+        search:()=>JSON.stringify({results:[page,foreign]}),
+        model: p => p.startsWith('Identify') ? candidate :
+          conflict ? {...confirmation, contradictions:['Opposite event order.']} : confirmation
+      }, {boundedReviews});
+      const result=await run();
+      assert.equal(result.status, conflict ? 'not_found' : 'verified');
+      if (boundedReviews) {
+        const review=calls.model[0].split('Search result evidence: ')[1].split('\nAlready searched:')[0];
+        assert.equal(JSON.parse(review).length, 1);
+        const verification=calls.model.find(p=>p.startsWith('Independently'));
+        assert(verification.includes(page.content));
+        assert(verification.includes(foreign.content));
+        if (conflict) {
+          assert(result.trace.rejected.some(item=>item.reason==='insufficient_or_conflicting_evidence'));
+          assert(calls.model.at(-1).includes('Rejected candidates:'));
+        }
+      }
+    }
+  }
+});
+
+test('bounded resume preserves the exact in-flight prompt under a changed rollout configuration', async () => {
+  let saved, previous;
+  const first=fixture({
+    model(prompt){ previous=prompt; throw new AiError('SIMULATED_RESTART'); },
+    onProgress(progress){saved=clone(progress.trace);}
+  }, {boundedReviews:true,reviewBytes:16384});
+  await assert.rejects(first.run(), /SIMULATED_RESTART/);
+  const next=fixture({}, {boundedReviews:false,reviewBytes:65536,initialTrace:saved});
+  const result=await next.run();
+  assert.equal(next.calls.model[0], previous);
+  assert.equal(result.trace.reviewBytes, 16384);
+  assert.equal(result.trace.modelCount, 2);
+});
+
+test('oversized conflicting verification evidence is kept in the trace and never silently truncated for attribution', async () => {
+  const changed=clone(snapshot);
+  changed.statements[0].contentSections[0].text += '规则'.repeat(1900);
+  const {run,calls}=fixture({}, {boundedReviews:true, reviewBytes:8192}, changed);
+  const result=await run();
+  assert.equal(result.status,'not_found');
+  assert(result.trace.rejected.some(x=>x.reason==='verification_exceeds_envelope'));
+  assert(result.trace.searches.some(s=>s.documents.some(d=>d.content===excerpt)));
+  assert(calls.model.every(p=>!p.startsWith('Independently') && Buffer.byteLength(p)<=8192));
+});
+
+test('a rejected URL hypothesis is reconsidered only after new original-page evidence arrives', async () => {
+  const {run,calls}=fixture({
+    search:(_query,state)=>state.search.length>=8 ? refs : '[]',
+    model:prompt=>prompt.startsWith('Independently') ? confirmation : {...candidate,queries:Array.from({length:7},(_,i)=>'refinement '+i)}
+  }, {boundedReviews:true});
+  const result=await run();
+  assert.equal(result.url,official);
+  assert.equal(calls.search.length,8);
+  assert.equal(calls.model.filter(p=>p.startsWith('Independently')).length,1);
+});

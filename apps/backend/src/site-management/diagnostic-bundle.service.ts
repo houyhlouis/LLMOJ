@@ -23,6 +23,7 @@ import {
 
 import { stageKind } from "../ai/ai-job-view";
 import { defaultAiExecutionMode } from "../ai/ai-execution-mode";
+import { diagnosticMetrics } from "../ai/ai-job-metrics";
 import { diagnosticJobIdentity, redactDiagnostic } from "../ai/ai-diagnostic-export";
 import { AI_JOB_STATUSES, AiJobEntity } from "../ai/ai.entity";
 import { AuditService } from "../audit/audit.service";
@@ -246,13 +247,15 @@ type JobRow = Pick<
   | "updatedAt"
   | "stageStartedAt"
   | "stageEndedAt"
-> & { errorCode: string | null; role: string | null };
+> & { errorCode: string | null; role: string | null; metrics?: unknown };
 
 function diagnosticJob(row: JobRow): DiagnosticJobDto {
   const role =
     oneOf(row.role, [...AI_PROFILE_ROLES, "make", "quality-small-make", "quality-oracle"]) ??
     match(row.role, /^quality-(?:alt|challenge)-\d{1,5}$/);
+  const metrics = diagnosticMetrics(row.metrics);
   return {
+    ...(metrics ? { metrics } : {}),
     ...diagnosticJobIdentity(row, row.id.toLowerCase()),
     problemId: numberOrNull(row.problemId),
     stage: stageKind(row.step),
@@ -312,8 +315,27 @@ function safeString(_key: string, value: unknown) {
 
 /** Account for the complete redacted UTF-8 envelope, then add cases in request order until it is full. */
 function finishBundle(bundle: DiagnosticBundleResponseDto, rows: CaseRow[]): DiagnosticBundleResponseDto {
+  // Reserve room for every requested identity. Selected jobs take precedence over the recent-failures summary.
+  const candidates = [...(bundle.selected?.aiJobs || []), ...bundle.ai.recentFailed]
+    .filter(job => job.metrics)
+    .map(job => {
+      const { metrics } = job;
+      delete job.metrics;
+      job.metricsOmitted = true;
+      return { job, metrics };
+    });
   let bytes = Buffer.byteLength(JSON.stringify(bundle, safeString));
   if (bytes > BUNDLE_BYTE_LIMIT) throw new Error("Diagnostic metadata exceeds the bundle byte limit");
+  for (const { job, metrics } of candidates) {
+    const extra =
+      Buffer.byteLength(JSON.stringify({ metrics }, safeString)) -
+      Buffer.byteLength(JSON.stringify({ metricsOmitted: true }));
+    if (bytes + extra <= BUNDLE_BYTE_LIMIT) {
+      delete job.metricsOmitted;
+      job.metrics = metrics;
+      bytes += extra;
+    }
+  }
   const submissions = new Map(bundle.selected?.submissions.map(row => [row.id, row]));
   for (const row of rows) {
     const submission = submissions.get(row.submissionId);
@@ -513,7 +535,7 @@ export class DiagnosticBundleService {
     // observation or error message. The failure role belongs to this attempt, just as in the job detail view.
     const rows = await this.db.query<JobRow[]>(
       `SELECT j.id, j.problemId, j.revision, j.action, j.status, j.step, j.attempt, j.createdAt, j.updatedAt,
-         j.stageStartedAt, j.stageEndedAt, LEFT(SUBSTRING_INDEX(j.error, ':', 1), 81) AS errorCode,
+         j.stageStartedAt, j.stageEndedAt, JSON_EXTRACT(j.projection, '$.metrics') AS metrics, LEFT(SUBSTRING_INDEX(j.error, ':', 1), 81) AS errorCode,
          (SELECT JSON_UNQUOTE(JSON_EXTRACT(o.observation, '$.role')) FROM ai_observation o
           WHERE o.jobId = j.id AND o.fatal = 1 AND o.runToken <=> j.runToken ORDER BY o.createdAt DESC, o.id DESC LIMIT 1) AS role
        FROM ai_job j WHERE ${ids ? "j.id IN (?)" : `j.status = 'failed' ORDER BY j.updatedAt DESC, j.id DESC LIMIT ${FAILED_JOB_LIMIT}`}`,

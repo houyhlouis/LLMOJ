@@ -1,4 +1,5 @@
 import DifficultyRating from "@/components/DifficultyRating";
+import { ImportPackageDialog } from "../package/ImportPackageDialog";
 import React, { useEffect, useState, useRef, useMemo } from "react";
 import { Search, Checkbox, Table, Label, Button, Header, Menu, Segment, Loader, Icon, Input } from "semantic-ui-react";
 import { observer } from "mobx-react";
@@ -520,6 +521,20 @@ let ProblemSetPage: React.FC<ProblemSetPageProps> = props => {
           href="/ai/import"
           icon="magic"
           content={appState.locale === "zh_CN" ? "AI 一键导入" : "AI Import"}
+        />
+      )}
+      {props.response.permissions.createProblem && (
+        <ImportPackageDialog
+          localize={_}
+          onImported={problemId => (window.location.href = `/p/id/${problemId}`)}
+          trigger={open => (
+            <Button
+              className="labeled icon"
+              icon="archive"
+              content={appState.locale === "zh_CN" ? "导入题目包" : "Import package"}
+              onClick={open}
+            />
+          )}
         />
       )}
       {props.response.permissions.createProblem && (

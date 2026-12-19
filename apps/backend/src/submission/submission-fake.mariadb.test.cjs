@@ -85,7 +85,7 @@ test("fake retains evidence, updates statistics and resists judge races (real Ma
       submissionProgressService: { emitSubmissionEvent: async (...args) => events.push(args) }, auditService: { log: async (...args) => audits.push(args) },
       configService: { config: { preference: { serverSideOnly: { dynamicTaskPriority: false } } } },
       problemTypeFactoryService: { type: () => ({ getTimeAndMemoryUsedFromFinishedSubmissionProgress: () => ({ timeUsed: 4, memoryUsed: 8 }) }) },
-      metricSubmissionJudgeTime: { observe: () => {} }, problemDataVersionService: { current: async () => null, findById: async () => null },
+      metricSubmissionJudgeTime: { observe: () => {} }, problemDataVersionService: { current: async () => ({ id: 1 }), findById: async () => null },
       statisticsOutboxService: Object.assign(Object.create(StatisticsOutboxService.prototype), { connection: db }),
       userPrivilegeService: {
         userHasPrivilege: async (u, p) => !!u && (u.isAdmin || ["ViewContest", "ViewSubmission"].includes(p)),

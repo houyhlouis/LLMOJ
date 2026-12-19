@@ -81,7 +81,7 @@ const FIXTURES = {
     memoryLimit: 256,
     subtasks: [
       { points: 40, timeLimit: 1000, scoringType: "GroupMin", testcases: old(1, 2) },
-      { memoryLimit: 256, scoringType: "GroupMin", testcases: old(2, 1, { points: 30 }) },
+      { memoryLimit: 256, scoringType: "GroupMin", testcases: [{ ...testcase(2, 0), points: 30 }, testcase(2, 1)] },
       { scoringType: "GroupMin", testcases: old(3, 1) }
     ]
   }
@@ -246,4 +246,12 @@ test("whether samples are judged first is part of the policy and kept", () => {
   const a = existingScoring({ subtasks: [{ testcases: old(1, 1) }, { testcases: old(2, 1) }, { dependencies: [1, 0], testcases: old(3, 1) }] });
   const b = existingScoring({ subtasks: [{ testcases: old(1, 1) }, { testcases: old(2, 1) }, { dependencies: [0, 1], testcases: old(3, 1) }] });
   assert.equal(a.digest, b.digest);
+});
+
+test("AI import preflight refuses a stored allocation that cannot award full credit", () => {
+  for (const [subtask, points, scope] of [[80,100,"POINTS_SUM_UP_TO_LESS_THAN_100_SUBTASKS"], [100,80,"POINTS_SUM_UP_TO_LESS_THAN_100_TESTCASES, 1"]]) {
+    assert.throws(() => existingScoring({subtasks:[{points:subtask, testcases:[{points}]}]}), {
+      code:"INVALID_JUDGE_INFO", message:`INVALID_JUDGE_INFO: ${scope}, 80`
+    });
+  }
 });

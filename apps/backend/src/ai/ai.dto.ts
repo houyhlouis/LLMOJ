@@ -1,5 +1,8 @@
 import {
   IsString,
+  IsArray,
+  ArrayMaxSize,
+  ArrayUnique,
   IsOptional,
   IsInt,
   Min,
@@ -72,6 +75,15 @@ export class SaveAiConfigurationDto {
   @IsOptional() @IsBoolean() clearSearchKey?: boolean;
 }
 export class StartAiJobDto {
+  @IsOptional() @IsBoolean() candidatePreview?: boolean;
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(10)
+  @ArrayUnique()
+  @IsInt({ each: true })
+  @Min(1, { each: true })
+  candidateSubmissionIds?: number[];
+
   @IsOptional() @IsIn(["default", "qualify_first", "metadata_only"]) workflow?:
     "default" | "qualify_first" | "metadata_only";
   @IsOptional() @IsIn(["private", "summaries", "model_visible"]) corpusPolicy?:
@@ -121,6 +133,9 @@ export class AiRetryJobDto extends AiJobIdDto {
 
 export class AiFailuresDto {
   @IsString() @Length(36, 36) jobId: string;
+}
+export class AiCandidateApprovalDto extends AiFailuresDto {
+  @IsString() @Matches(/^[a-f0-9]{64}$/) digest: string;
 }
 export class AiFailureArtifactDto extends AiFailuresDto {
   // The observation

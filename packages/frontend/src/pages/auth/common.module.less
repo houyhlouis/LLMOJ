@@ -5,8 +5,13 @@
   :global(.error.field) {
     position: relative;
 
+    // The error message wraps to the field's width (at 12.5px a long rule is wider than a phone), and its ID, role and
+    // relation to the input stay as they are
     :global(.ui.label) {
-      white-space: nowrap;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      max-width: 100%;
+      line-height: 1.4;
       text-align: left;
       position: static;
       margin-left: 0;

@@ -309,3 +309,171 @@ test("legacy parsing remains separate from strict current execution acceptance",
     );
   }
 });
+
+test('shared runner rejects a baseline after sample and independent checks, before any private differential work', async t=>{
+  const fixture=runnerFixture(t), request=requestFor('qualify');
+  request.sharedQualification=1;
+  request.samples=[{input:'12\n',output:'24\n'}];
+  const result=await consume(fixture,request);
+  assert.equal(result.qualification.sharedQualification,1);
+  assert.equal(result.qualification.cohort,protocol.aiContractDigest(request.quality.fuzzCases));
+  assert.equal(result.qualification.fuzzPassed,0);
+  assert.deepEqual(result.qualification.baselines,[{id:'boundary',sample:1,corpus:'public_example',verdict:'WA'}]);
+  assert(fixture.calls.executed.includes('std') && fixture.calls.executed.includes('quality-alt-0'));
+  assert(!fixture.calls.executed.includes('quality-oracle'));
+  const calls=fixture.calls.executed.length;
+  assert.equal((await consume(fixture,request)).operation.result,'collected-again');
+  assert.equal(fixture.calls.executed.length,calls);
+  const saved=path.join(fixture.root,'ai-receipts',request.jobId,'shared-preflight.json');
+  const corrupt=JSON.parse(fs.readFileSync(saved,'utf8'));
+  corrupt.result.qualification.baselines=[];
+  fs.chmodSync(saved,0o600);
+  fs.writeFileSync(saved,JSON.stringify(corrupt));
+  const replay=await consume(fixture,request);
+  assert.equal(replay.operation.result,'new');
+  assert.equal(replay.qualification.baselines.length,1,'wrong result digest forces new evaluation');
+  assert(fixture.calls.executed.length>calls);
+  request.checkerCode=source('custom');
+  assert.throws(()=>fixture.runner.validate(request),/Unsupported shared qualification/);
+});
+
+test('shared runner interruption reuses its private inputs and evaluates surviving challenges on one cohort', async t=>{
+  const fixture=runnerFixture(t), request=requestFor('qualify');
+  request.sharedQualification=1;
+  request.samples=[{input:'12\n',output:'24\n'}];
+  request.quality.challenges.push({...request.quality.challenges[0],id:'sibling',code:source('sibling')});
+  request.quality.fuzzCases=request.quality.fuzzCases.map(item=>({...item,seed:item.seed+4096}));
+  const interrupted={...request,operationKey:'e'.repeat(64)};
+  fixture.runner.validate(interrupted);
+  let canceled=false;
+  await assert.rejects(fixture.runner.runGeneration(interrupted,event=>{
+    if(event.phase==='quality-differential' && event.completed===5)canceled=true;
+  },()=>canceled,fixture.layout),/Generation canceled/);
+  const shared=await consume(fixture,request);
+  assert.equal(shared.qualification.fuzzPassed,64);
+  assert.equal(shared.qualification.baselines.length,1);
+  assert.deepEqual(shared.qualification.candidates,['boundary','sibling']);
+  assert.equal(shared.execution.reuse.inputs,5);
+  assert.equal(fixture.calls.executed.filter(name=>name==='quality-small-make').length,64);
+  assert.equal(fixture.calls.executed.filter(name=>name==='quality-challenge-0').length,2,'baseline only evaluated on samples');
+});
+
+test("a slow local socket holds at most one in-flight frame plus the latest counters until the final flush", async t => {
+  const { runner } = runnerFixture(t);
+  const { EventEmitter } = require("node:events");
+  for (const terminal of [{ type: "complete", files: [] }, { type: "error", message: "mismatch" }]) {
+    const socket = new EventEmitter();
+    const frames = [], callbacks = [];
+    socket.write = (line, callback) => {
+      frames.push(JSON.parse(line));
+      if (callback) callbacks.push(callback);
+      return false;
+    };
+    const send = runner.localRunnerEmitter(socket);
+    for (let i = 1; i <= 64; i++)
+      send({ type: "progress", phase: "quality-differential", completed: i, total: 64 });
+    for (let i = 1; i <= 20; i++) {
+      send({ type: "progress", phase: "quality-adversarial", completed: Math.floor(i / 5), total: 4 });
+      send({ type: "progress", phase: "generate", completed: i, total: 20 });
+    }
+    assert.equal(frames.length, 1, "the first write callback is blocked");
+    send(terminal);
+    assert.deepEqual(frames.map(frame => frame.completed ?? frame.type), [1, 64, 4, 20, terminal.type]);
+    assert.deepEqual(frames.at(-1), terminal);
+    for (const callback of callbacks) callback();
+    await new Promise(setImmediate);
+    assert.equal(frames.length, 5, "no late counter writes");
+  }
+});
+
+for (const remote of [false,true]) {
+  test(`the ${remote?"remote task":"local runner"} uses one private sample snapshot across qualification and final generation`,async t=>{
+    const { acquireSamples, releaseSamples } = require("./ai-sample-snapshot.ts");
+    const fixture = runnerFixture(t);
+    const job={id:crypto.randomUUID(),runToken:crypto.randomUUID()};
+    const before=process.env.HYHOJ_AI_SAMPLE_INPUTS_DIR;
+    process.env.HYHOJ_AI_SAMPLE_INPUTS_DIR=fixture.layout.sampleDirectory;
+    t.after(async()=>{
+      if (before===undefined) delete process.env.HYHOJ_AI_SAMPLE_INPUTS_DIR;
+      else process.env.HYHOJ_AI_SAMPLE_INPUTS_DIR=before;
+      await releaseSamples(job);
+    });
+    const registered=[{filename:"official.in",uuid:crypto.randomUUID()},{filename:"official.out",uuid:crypto.randomUUID()}];
+    const pairs=[{inputFile:registered[0].filename,outputFile:registered[1].filename}];
+    const sides=new Map([[registered[0].uuid,"3\n"],[registered[1].uuid,"6\n"]]);
+    const hash=data=>crypto.createHash("sha256").update(data).digest("hex");
+    const hashes=Object.fromEntries([...sides].map(([id,value])=>[id,hash(value)]));
+    let downloaded=0,ensured=0,opened=0;
+    const store={
+      async getFileSizes(ids){return ids.map(id=>sides.get(id).length);},
+      async getContentHashes(){return hashes;},
+      async downloadFileToPath(id,file){
+        downloaded++;
+        fs.writeFileSync(file,sides.get(id),{flag:"wx"});
+        return Buffer.byteLength(sides.get(id));
+      }
+    };
+    const loadWorker=require("../../../judge/src/task/ai-execution/ai-execution-worker.fixture.cjs");
+    const worker=loadWorker({
+      winston:esm({error(){},warn(){}}),
+      "../../config":esm({dataStore:fixture.root}),
+      "../../rpc":esm({
+        ensureNotCanceled(){},isCanceled:()=>false,onCancel:()=>()=>{},
+        requestUploads:async ({files})=>files.map(({name})=>({name}))
+      }),
+      "../../error":{CanceledError:class CanceledError extends Error {}},
+      "../../aiRunner":fixture.runner,
+      "../../file":{
+        ensureFiles:async (ids,expected)=>{
+          ensured++;
+          assert.deepEqual(expected,hashes);
+          for(const id of ids) fs.writeFileSync(path.join(fixture.root,id),sides.get(id),{flag:"wx"});
+        },
+        getFile:id=>path.join(fixture.root,id),
+        hashFileAtPath:async file=>hash(fs.readFileSync(file))
+      },
+      "../../utils":{safelyJoinPath:path.join,uploadWithForm:async()=>{}}
+    });
+    const cache=path.join(remote?fixture.root:fixture.layout.outputRoot,"ai-samples");
+    fixture.layout.openSample=async name=>{
+      opened++;
+      assert.match(name,/^s-[a-f0-9-]{36}-1\.(in|out)$/);
+      return fs.openSync(path.join(fixture.layout.sampleDirectory,job.id,name),"r");
+    };
+    let binding;
+    for (const operation of ["qualify","generate"]) {
+      const lease=await acquireSamples(job,pairs,registered,store,remote,async()=>{});
+      try {
+        if(binding) assert.deepEqual(lease.snapshot,binding);
+        binding=lease.snapshot;
+        const request={...requestFor(operation),jobId:job.id,sampleFiles:lease.files,sampleSnapshot:binding};
+        let result;
+        if(remote) {
+          const reports=[];
+          const sampleFiles=lease.files.flatMap(({inputFile,inputUuid,outputFile,outputUuid})=>
+            [{name:inputFile,uuid:inputUuid},{name:outputFile,uuid:outputUuid}]);
+          request.sampleFiles=lease.files.map(({inputFile,outputFile})=>({inputFile,outputFile}));
+          await worker({taskId:crypto.randomUUID(),extraInfo:{request,sampleFiles},fileHashes:hashes,
+            reportProgressRaw:value=>reports.push(value)});
+          assert.equal(reports.at(-1).status,"Complete",reports.at(-1).message);
+          result=reports.at(-1).result;
+          assert.deepEqual(fs.readdirSync(path.join(fixture.root,"ai-work")),[]);
+        } else result=await consume(fixture,request);
+        assert.equal(result.validation.samplesPassed,2);
+        assert.equal(result.validation.sampleInputsPassed,2);
+        if(operation==="qualify") {
+          const entries=fs.readdirSync(cache);
+          assert.equal(entries.length,1);
+          assert.deepEqual(fs.readdirSync(path.join(cache,entries[0])).sort(),["1.in","1.out"]);
+        } else {
+          assert.equal(result.corpus.length,5);
+          assert.deepEqual(fs.readdirSync(cache),[],"no inputs remain after final generation");
+        }
+      } finally { await lease.release(); }
+    }
+    assert.equal(downloaded,remote?0:2);
+    assert.equal(opened,remote?0:2);
+    assert.equal(ensured,remote?1:0);
+    await releaseSamples(job);
+  });
+}

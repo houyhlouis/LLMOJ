@@ -15,12 +15,13 @@ import {
   SubmissionProgressType
 } from "@libreoj/judge-protocol";
 
-import { JudgeTaskCompletion, JudgeTaskService } from "./judge-task-service.interface";
+import { JudgeTaskCompletion, JudgeTaskService, MissingJudgeDataError } from "./judge-task-service.interface";
 import { JudgeTaskProgress } from "./judge-task-progress.interface";
 import { JudgeJobAttemptEntity, JudgeJobAttemptOutcome, JudgeJobEntity, JudgeJobState } from "./judge-job.entity";
 import { taskArchitectures } from "./judge-architecture";
 
 import { logger } from "../logger";
+import { ContestRejudgeItemEntity } from "../contest/contest-rejudge.entity";
 import { RedisService } from "../redis/redis.service";
 import { assertLockLeasesHeld, LockLeaseLostError } from "../redis/lock-lease";
 import { MetricsService, sharedReading } from "../metrics/metrics.service";
@@ -363,6 +364,24 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
     if (!manager) this.notifyJobsAvailable();
   }
 
+  /** Explicit batch retry. Preserve the job identity, its priority and the monotonically increasing fence. */
+  async retryFailedJob(manager: EntityManager, taskId: string): Promise<void> {
+    const change = await manager.update(
+      JudgeJobEntity,
+      { taskId, state: JudgeJobState.Failed },
+      {
+        state: JudgeJobState.Queued,
+        availableAt: () => "NOW(3)",
+        finishedAt: null,
+        preparationFailures: 0,
+        unfinishedLeases: 0,
+        lastError: null,
+        resultHash: null
+      }
+    );
+    if (change.affected !== 1) throw new Error("Rejudge job is no longer failed");
+  }
+
   /** Wakes up consumers waiting for jobs, in every backend process. */
   notifyJobsAvailable(): void {
     this.jobsAvailable.emit("available");
@@ -535,7 +554,13 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
       task = await taskService.getTaskToBeSentToJudgeByTaskId(job.taskId, Number(job.priority));
       if (task) await this.attachFileHashes(task);
     } catch (e) {
-      await this.retryPreparation(job, fence, owner, e);
+      if (e instanceof MissingJudgeDataError)
+        await this.fail(job.taskId, e.message.slice(0, 255), {
+          fence,
+          connectionId: owner.connectionId,
+          outcome: JudgeJobAttemptOutcome.NotPrepared
+        });
+      else await this.retryPreparation(job, fence, owner, e);
       return null;
     }
 
@@ -707,7 +732,7 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
    */
   async releaseEarlierLeases(judgeClientId: number, connectionId: string): Promise<void> {
     const leased: { taskId: string; fence: number; leaseOwner: string }[] = await this.connection.query(
-      "SELECT taskId, fence, leaseOwner FROM judge_job WHERE state = ? AND judgeClientId = ? AND leaseOwner <> ? LIMIT 1000",
+      "SELECT taskId, fence, leaseOwner FROM judge_job WHERE state = ? AND judgeClientId = ? AND leaseOwner <> ?",
       [JudgeJobState.Leased, judgeClientId, connectionId]
     );
     /* eslint-disable no-await-in-loop */
@@ -763,7 +788,20 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
     const { taskId, type } = taskMeta;
     const taskService = this.taskServices.get(type);
     if (!taskService) return false;
-    if (!isFinalProgress(progress)) return await taskService.onTaskProgress(taskId, progress);
+    if (!isFinalProgress(progress)) {
+      if (type !== JudgeTaskType.AiExecution) return await taskService.onTaskProgress(taskId, progress);
+      // Buffered progress can outlive a connection. Lock in the same order as
+      // completion so a reclaimed lease cannot overwrite the new owner's work.
+      return await this.connection.transaction("READ COMMITTED", async manager => {
+        const held = await manager.findOne(JudgeJobEntity, {
+          select: { taskId: true },
+          where: { taskId, type, state: JudgeJobState.Leased, fence: lease.fence, leaseOwner: lease.connectionId },
+          lock: { mode: "pessimistic_write" }
+        });
+        if (!held) return false;
+        return await taskService.onTaskProgress(taskId, progress, undefined, manager);
+      });
+    }
 
     const resultHash = sha256(JSON.stringify(progress));
     const [job]: Pick<JudgeJobEntity, "state" | "fence" | "leaseOwner" | "resultHash" | "judgeClientId">[] =
@@ -828,8 +866,8 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** Cancels a task's job, e.g. when its submission is rejudged or deleted. */
-  async cancel(taskId: string): Promise<void> {
-    await this.connection.transaction("READ COMMITTED", async manager => {
+  async cancel(taskId: string, transaction?: EntityManager): Promise<void> {
+    const cancel = async (manager: EntityManager) => {
       const [job]: { fence: number }[] = await manager.query(
         "SELECT fence FROM judge_job WHERE taskId = ? AND state IN (?, ?) FOR UPDATE",
         [taskId, JudgeJobState.Queued, JudgeJobState.Leased]
@@ -842,7 +880,9 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
         .where("taskId = :taskId", { taskId })
         .execute();
       await this.endAttempt(manager, taskId, Number(job.fence), JudgeJobAttemptOutcome.Canceled);
-    });
+    };
+    if (transaction) await cancel(transaction);
+    else await this.connection.transaction("READ COMMITTED", cancel);
   }
 
   /**
@@ -948,9 +988,14 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async deleteOldJobs(): Promise<void> {
+    // Recovery can be offline longer than the queue's retention. Preserve the terminal outcome and retry fence
+    // until its batch has recorded it; a failed job remains available for an explicit retry.
+    const keepBatchJob = this.connection.hasMetadata(ContestRejudgeItemEntity)
+      ? " AND NOT EXISTS (SELECT 1 FROM contest_rejudge_item i WHERE i.taskId = judge_job.taskId AND i.status IN ('queued','dispatched','failed'))"
+      : "";
     await this.connection.query(
       `DELETE FROM judge_job WHERE state IN (?, ?, ?)
-       AND finishedAt < NOW(3) - INTERVAL ${FINISHED_JOB_RETENTION_DAYS} DAY LIMIT 1000`,
+       AND finishedAt < NOW(3) - INTERVAL ${FINISHED_JOB_RETENTION_DAYS} DAY${keepBatchJob} LIMIT 1000`,
       [JudgeJobState.Finished, JudgeJobState.Canceled, JudgeJobState.Failed]
     );
     await this.connection.query(

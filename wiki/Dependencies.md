@@ -26,7 +26,7 @@ These newer releases need changes of their own. Each is a separate step, not par
 - **NestJS 12** is published only as ES modules, and the backend is built as CommonJS. Moving the backend to ES modules comes first.
 - **TypeORM 1** is a major release of the database layer, with renamed and removed APIs. It needs its own migration and a review of the schema it makes. TypeORM 0.3.31 is maintained and has the fixes for the known advisories.
 - **TypeScript 7** isn't supported by typescript-eslint yet (which supports TypeScript before 6.1), and the NestJS build tools use the compiler API that TypeScript 7 replaces.
-- **Node.js 26** becomes a long-term support release at the end of October 2026, while Node.js 24 is supported until April 2028. The upgrader doesn't change Node.js.
+- **Node.js 26** becomes a long-term support release at the end of October 2026, while Node.js 24 is supported until April 2028. The upgrader doesn't change Node.js. The test runner's `node:test` preload (`deploy/test/node-test-preload.cjs`) also relies on Node.js 24.21.0's internal test-stream and isolated-worker spawn hooks; recheck the ownership and interruption tests in `deploy/test/suite-report.test.mjs` when changing `.node-version`.
 - **pnpm 12** changes no package, so it can wait for a Node.js change.
 - **ioredis 6** and **ejs 7** are new major releases; ioredis 5.11 and ejs 3.1.10 are maintained.
 - **React 19** removes `findDOMNode`, which Semantic UI React (the component library) uses, and Navi (the router) declares support only for React 16 and 17. Neither has a newer release, so React 19 means replacing them, which changes the pages and how their addresses are handled: a release of its own, not a package update. **MobX 7** waits for that step too.

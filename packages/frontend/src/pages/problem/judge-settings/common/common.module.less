@@ -10,9 +10,20 @@
 @color_9: #e03997;
 @color_10: #a5673f;
 
+// A row's parts take as many lines as they need
 .menu {
+  flex-wrap: wrap;
   border-radius: 0 !important;
-  height: 43px;
+  min-height: 43px;
+
+  > :global(.right.menu) {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  > :global(.item), > :global(.right.menu) > :global(.item) {
+    min-height: 43px;
+  }
 
   > :global(.item) {
     border-radius: 0 !important;

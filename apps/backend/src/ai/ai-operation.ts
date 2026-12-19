@@ -39,6 +39,9 @@ export function aiOperationKey(jobId: string, request: RunnerRequest): string {
       requiredQualityPolicy: request.requiredQualityPolicy ?? AI_QUALITY_POLICY_VERSION,
       requiredReceiptVersion: request.requiredReceiptVersion ?? AI_RECEIPT_VERSION,
       operation: request.operation || "generate",
+      // The UUIDs in sampleFiles already identify immutable stored bytes. A replacement claim
+      // must still be able to attach to an old run, even if its local snapshot was lost.
+      sampleSnapshot: undefined,
       operationKey: undefined
     }
   });

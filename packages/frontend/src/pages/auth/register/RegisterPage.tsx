@@ -309,6 +309,9 @@ let RegisterPage: React.FC = () => {
                     aria-label={_(".email")}
                     value={email}
                     autoComplete="email"
+                    // An email keyboard where there is one; the server's validation is unchanged
+                    inputMode="email"
+                    autoCapitalize="none"
                     onChange={(e: React.ChangeEvent<HTMLInputElement>) => setEmail(e.target.value)}
                     onBlur={() => checkEmail()}
                     onKeyPress={onEnterPress(() => {

@@ -39,10 +39,12 @@ def check_server(socket, datadir, tmpdir, identity):
         raise ValueError('The connected server is not the new socket-only fixture')
 
 
-def run(kind, command, baseline=None):
+def run(kind, command, baseline=None, audited=False):
     if os.geteuid() == 0:
         raise ValueError('Start the private fixture as the ordinary test account')
-    if kind == 'migration' and (not baseline or not baseline.is_file()):
+    if audited and (kind != 'migration' or baseline):
+        raise ValueError('The audited tree is a separate migration fixture')
+    if kind == 'migration' and not audited and (not baseline or not baseline.is_file()):
         raise ValueError('Supply the trusted synthetic pre-registration single-database SQL dump')
     admin = kind == 'admin'
     with tempfile.TemporaryDirectory(prefix='libreoj-admin-test-' if admin else 'llmoj-registration-',
@@ -82,8 +84,13 @@ def run(kind, command, baseline=None):
             elif admin:
                 env['LIBREOJ_ADMIN_TEST_SOCKET'] = str(socket)
             else:
-                env.update(UPGRADE_TEST_MARIADB_SOCKET=str(socket), UPGRADE_TEST_ALLOW_DATABASE_CREATION='1',
-                           UPGRADE_TEST_BASELINE_SQL=str(baseline.resolve()))
+                env.update(UPGRADE_TEST_MARIADB_SOCKET=str(socket), UPGRADE_TEST_ALLOW_DATABASE_CREATION='1')
+                env.pop('UPGRADE_TEST_BASELINE_SQL', None)
+                env.pop('UPGRADE_TEST_AUDITED_TREE', None)
+                if audited:
+                    env['UPGRADE_TEST_AUDITED_TREE'] = '1'
+                else:
+                    env['UPGRADE_TEST_BASELINE_SQL'] = str(baseline.resolve())
             return subprocess.run(command, env=env).returncode
         finally:
             if server.poll() is None:
@@ -101,6 +108,7 @@ if __name__ == '__main__':
     signal.signal(signal.SIGTERM, terminate)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--baseline', type=Path, help='Trusted historical synthetic SQL dump for migration acceptance')
+    parser.add_argument('--audited', action='store_true', help='Build the audited source tree for the release rehearsal')
     parser.add_argument('kind', choices=['registration', 'admin', 'migration'])
     parser.add_argument('command', nargs='*')
     args = parser.parse_args()
@@ -108,4 +116,4 @@ if __name__ == '__main__':
         args.command = ['node', str(Path(__file__).resolve().with_name('upgrade-migration.integration.mjs'))]
     if not args.command:
         parser.error('Supply the test command after --')
-    raise SystemExit(run(args.kind, args.command, args.baseline))
+    raise SystemExit(run(args.kind, args.command, args.baseline, args.audited))

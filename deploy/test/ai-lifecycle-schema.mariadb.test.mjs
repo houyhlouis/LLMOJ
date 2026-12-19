@@ -14,7 +14,13 @@ import { AI_LIFECYCLE_COLUMNS, AI_LIFECYCLE_SQL, validateAiLifecycleSchema } fro
 
 import { CONTEST_VIRTUAL_SQL } from '../contest-virtual-schema.mjs';
 
-const expectedPlan = [...AI_LIFECYCLE_SQL, ...CONTEST_VIRTUAL_SQL];
+import { JOB_SESSION_STATE_SQL } from '../job-session-state-schema.mjs';
+import { CONTEST_REJUDGE_SQL } from '../contest-rejudge-schema.mjs';
+import { PROBLEM_ARCHIVE_PLAN_SQL } from '../problem-archive-plan-schema.mjs';
+import { PROBLEM_ARCHIVE_UPLOAD_SQL } from '../problem-archive-upload-schema.mjs';
+import { REVIEW_PUBLICATION_SQL, REVIEW_TABLES } from '../review-publication-schema.mjs';
+const expectedPlan = [...AI_LIFECYCLE_SQL, ...CONTEST_VIRTUAL_SQL, ...JOB_SESSION_STATE_SQL,
+  ...CONTEST_REJUDGE_SQL, ...PROBLEM_ARCHIVE_PLAN_SQL, ...PROBLEM_ARCHIVE_UPLOAD_SQL, ...REVIEW_PUBLICATION_SQL];
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const require = createRequire(path.join(root, 'apps/backend/package.json'));
 const configPath = process.env.LLMOJ_SCHEMA_TEST_DB_CONFIG;
@@ -24,7 +30,10 @@ async function prepareLegacySchema(ds) {
   assert.match(ds.options.database, /^libreoj_upgrade_[0-9a-f]{16}$/);
   await ds.synchronize(false);
   assert.deepEqual((await ds.driver.createSchemaBuilder().log()).upQueries, []);
-  await ds.query('DROP TABLE `contest_virtual_participation`');
+  for (const table of [...REVIEW_TABLES].reverse()) await ds.query('DROP TABLE `' + table + '`');
+  await ds.query('DROP TABLE `contest_rejudge_item`');
+  await ds.query('DROP TABLE `contest_rejudge_batch`, `problem_archive_plan`, `problem_archive_upload`');
+  await ds.query('DROP TABLE `session_revocation`, `ai_job_action`, `contest_virtual_participation`');
   await ds.query('DROP INDEX `IDX_ai_job_owner_status_created` ON `ai_job`');
   for (const [table, column] of AI_LIFECYCLE_COLUMNS)
     await ds.query(`ALTER TABLE \`${table}\` DROP COLUMN \`${column}\``);
@@ -113,13 +122,13 @@ for (const external of [false, true]) {
         assert.equal(Number((await ds.query(`SELECT COUNT(*) AS count FROM \`${table}\``))[0].count), 0, 'The fixture has no data');
 
       const proposed = (await ds.driver.createSchemaBuilder().log()).upQueries;
-      assert.equal(proposed.length, 22);
+      assert.equal(proposed.length, expectedPlan.length);
       // Compare every SQL byte, including default quoting; only statement order is immaterial.
       assert.deepEqual(proposed.map(query => query.query).sort(), [...expectedPlan].sort());
       assert(proposed.every(query => !query.parameters?.length));
       const audit = await auditSchema(ds);
       assert.equal(audit.compatible, true);
-      assert.equal(audit.queries.length, 22);
+      assert.equal(audit.queries.length, expectedPlan.length);
       assert.deepEqual(audit.queries, proposed.map(query => query.query));
       await validateAiLifecycleSchema(ds, proposed);
 
@@ -190,7 +199,7 @@ test('live/restored audit multisets agree across metadata order and each databas
       ds.entityMetadatas.sort((a, b) => (position.get(a.tableName) ?? tableOrder.length) - (position.get(b.tableName) ?? tableOrder.length));
       item.audit = await auditSchema(ds);
       assert.equal(item.audit.compatible, true);
-      assert.equal(item.audit.queries.length, 22);
+      assert.equal(item.audit.queries.length, expectedPlan.length);
       assert.deepEqual([...item.audit.queries].sort(), [...expectedPlan].sort());
     }
     const [restored, live] = databases.map(item => item.audit);
@@ -222,7 +231,7 @@ print(json.dumps({'status': fixture.manifest['status'], 'restored': fixture.mani
       assert.deepEqual(executed, audit.queries, 'Execute TypeORM order, never the clone order or a sorted plan');
       assert.deepEqual((await auditSchema(ds)).queries, []);
     }
-    t.diagnostic('Two different 22-statement TypeORM plans passed activate(); both applied in their original order');
+    t.diagnostic(`Two different ${expectedPlan.length}-statement TypeORM plans passed activate(); both applied in their original order`);
   } finally {
     const failures = [];
     for (const { database, ds } of databases.reverse()) {

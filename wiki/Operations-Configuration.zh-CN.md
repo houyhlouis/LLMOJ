@@ -103,12 +103,12 @@ sudo bash /opt/LLMOJ/deploy/doctor.sh
 | Redis | 数据能保存到磁盘；内存用量（用满后写入会失败）；从不淘汰键；连接数 |
 | 数据库、对象存储 | MariaDB 和 MinIO 有响应；网站数据的大小 |
 | 本机评测 | 沙箱镜像与配置一致；评测能限制 CPU、内存和进程；工作目录已挂载；AI 运行器套接字存在 |
-| 工作队列 | 已连接的评测机、等待中的提交及最早一个的等待时间、等待中的进行中比赛的提交、失去评测机的任务、失败的任务、题目和用户计数落后多少、等待中的 AI 任务、账号可以使用哪些 AI 地址、没有报告用量的 AI 请求。需要后端的[指标](#指标)，安装器默认开启。 |
+| 工作队列 | 已连接的评测机（设置了 `server.clusters` 时，从 `metrics.basePort` 读取一次全局队列指标，并在 `metrics.basePort + 槽位` 上分别读取各工作进程槽位 `1..N`，检查 `libreoj_backend_scrape_time_seconds{slot}` 在 30 秒以内；无响应或过期的槽位会单独列出，同时给出已响应工作进程的评测机小计）、等待中的提交及最早一个的等待时间、等待中的进行中比赛的提交、失去评测机的任务、失败的任务、题目和用户计数落后多少、等待中的 AI 任务、账号可以使用哪些 AI 地址、没有报告用量的 AI 请求。需要后端的[指标](#指标)，安装器默认开启。 |
 | 本服务器 | 磁盘剩余空间和 inode、可用内存、系统时间是否同步 |
-| 文件与权限 | 配置、密钥、数据目录和备份的所有者与安装器设置的一致，其他用户无法读取 |
-| 备份 | 最近一次 `backup.sh` 备份的时间；升级备份占用的空间 |
+| 文件与权限 | 配置（含 `config/install-complete.json`）、密钥、数据目录以及最近 10 份备份归档（`*.tar.gz` 与 `*.tar.gz.gpg`）的所有者与安装器设置的一致，其他用户无法读取 |
+| 备份 | `backup.sh` 生成的加密备份（`*.tar.gz.gpg`）和明文备份（`*.tar.gz`）数量（按 `libreoj-<UTC 时间>.tar.gz[.gpg]` 文件名中的 UTC 时间排序，改名或导入的副本退回文件修改时间）、最新一份归档的时长及是否有 `.sha256` 校验文件，以及升级备份占用的空间 |
 
-每行为 **正常**、**信息**、**警告** 或 **失败**；有失败项时命令以 1 退出，否则以 0 退出。[运维手册](Runbook.zh-CN.md)说明每项警告和失败该如何处理。`--json` 以 JSON 输出结果，便于监控；`--prefix` 检查其他安装目录。doctor 不在沙箱中运行程序，因为那会与评测争用资源：要深入检查沙箱和各语言，请运行 `sudo bash /opt/LLMOJ/deploy/sandbox/self-test.sh`。
+每行为 **正常**、**信息**、**警告** 或 **失败**；有失败项时命令以 `1` 退出，否则以 `0` 退出（未以 root 运行时以 `2` 退出）。[运维手册](Runbook.zh-CN.md)说明每项警告和失败该如何处理。`--json` 以 JSON 输出结果，便于监控；`--prefix` 检查其他安装目录。doctor 不在沙箱中运行程序，因为那会与评测争用资源：要深入检查沙箱和各语言，请运行 `sudo bash /opt/LLMOJ/deploy/sandbox/self-test.sh`。
 
 ### 存活与就绪检查
 
@@ -186,6 +186,7 @@ sudo bash /opt/LLMOJ/deploy/rebuild-statistics.sh --apply
 - `config/secrets.json` 记录安装时生成的密码和密钥（`database`、`redis`、`minioAccess`、`minioSecret`、`session`、`maintenance`、`judge`、`instanceId`）。修改这个文件不会改变任何地方的密码：要修改某一项，请在使用它的服务、`backend.yaml` 和评测机上分别修改。不要删除这个文件后重新安装。
 - `config/admin-credentials.json` 记录第一个管理员的密码；修改这个文件不会改变账号密码。
 - `config/install-state.json` 记录最初的安装参数和进度，不记录扩缩容等之后的修改。
+- `config/install-complete.json` 在完整站点（`all`）或仅网站（`web`）安装完成时写入一次（`root:root`，权限 `0600`），记录初始安装参数、服务器架构、沙箱 `rootfsId`（`web` 仅网站安装为 `null`）、`treeSha256`、`sourceRepository` 和 `sourceCommit`。独立的远程评测机（用 `deploy/configure-judge.py` 配置，不运行安装器）没有 `config/install-complete.json`。升级和回滚永远不会重写该文件；无论 `all` 还是 `web` 安装，要读取服务器当前生效的已验证提交，请运行 `sudo /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/active-revision.mjs --prefix /opt/LLMOJ --json`（见[升级](Upgrade.zh-CN.md#发布清单)和[远程评测机](Remote-Judge.zh-CN.md)）。
 - AI 状态目录中保存 AI 主密钥和 `two-factor.key`。它们用于解密数据库中用户的 AI 密钥（`ai_configuration.encrypted`）和身份验证器密钥（`user_two_factor`），因此数据库备份必须配合对应的密钥才能使用。移动该目录请见 [AI 环境](AI-Environment.zh-CN.md)。
 
 不要递归修改整个安装目录的所有者：沙箱镜像和评测目录需要特定的所有者和挂载。
@@ -199,16 +200,16 @@ sudo bash /opt/LLMOJ/deploy/backup.sh
 它备份 `/opt/LLMOJ`，或用 `--prefix`（或 `HYHOJ_ROOT`）指定的目录。它会：
 
 1. 在安装、升级或评测扩缩容进行时拒绝运行；
-2. 停止站点服务，因此备份期间网站不可用；
-3. 把 `config`、`data` 和 `deploy` 写入 `backups/libreoj-<UTC 时间>.tar.gz`，并生成 `.sha256` 校验文件；不包括 `data/judge`、`data/tmp`、`data/nginx` 和 `data/ai-generated`；
-4. 重新启动之前在运行的服务，即使备份失败也是如此；之前已停止的站点保持停止；
+2. 保持 `libreoj.target` 原有的状态（启动该 target 会通过 `Wants=` 把有意停止的服务重新拉起），建立一个排在已安装服务之前的临时 systemd 顺序单元（`libreoj-backup-*.service`），停止正在运行的服务（备份归档写入期间网站暂停访问），并对仍在运行的被屏蔽（masked）单元仅执行停止而不排队启动；
+3. 把 `config`、`data` 和 `deploy` 写入 `backups/libreoj-<UTC 时间>.tar.gz`（使用 `--encrypt-to` 时为 `.tar.gz.gpg`），并生成 `.sha256` 校验文件；不包括 `data/judge`、`data/tmp`、`data/nginx` 和 `data/ai-generated`；
+4. 在维护锁保护下释放顺序单元，仅对备份前处于运行状态且未被屏蔽的服务恢复启动（`systemctl try-restart --no-block --job-mode=ignore-requirements`），无论备份成功、失败还是收到 `SIGINT`/`SIGTERM` 都是如此。原本已停止或被屏蔽的服务保持停止；如果运维人员在备份期间对某个原本运行的服务执行了 `systemctl stop`，其待执行的恢复启动会被取消并保持停止；
 5. 使用下面的选项时，在网站恢复之后把备份复制到其他地方，并删除较旧的备份。
 
 | 选项 | 作用 |
 | --- | --- |
 | `--encrypt-to KEY.asc` | 在写入的同时用一个 OpenPGP 公钥文件加密备份：备份为 `libreoj-<UTC 时间>.tar.gz.gpg`，磁盘上从不出现未加密的副本。只有对应的私钥能读取它；请把私钥放在服务器之外，这样备份被盗或服务器被入侵都不会泄露网站的密钥。 |
 | `--copy-to 目标` | 用 `rsync` 把备份及其 `.sha256` 复制到一个目录（例如挂载的网络共享），或经 SSH 复制到 `user@host:目录`（使用 root 的 SSH 密钥）。复制失败时备份保留在原处，命令以 3 退出。 |
-| `--keep N` | 备份成功后，只保留 `backups/` 中最新的 `N` 个备份（`backups/upgrade` 中的升级备份不受影响）。复制到其他地方的副本需要你自己轮换。 |
+| `--keep N` | 备份成功后，只保留 `backups/` 中最新的 `N` 份备份归档（同时计入 `libreoj-*.tar.gz` 和 `libreoj-*.tar.gz.gpg` 及其 `.sha256` 文件；`backups/upgrade` 中的升级备份不受影响）。复制到其他地方的副本需要你自己轮换。 |
 
 `.sha256` 文件按文件名记录备份，因此无论副本在哪里，都可以用 `sha256sum -c libreoj-<UTC 时间>.tar.gz.sha256` 检查。
 
@@ -246,20 +247,35 @@ WantedBy=timers.target
 ### 检查备份
 
 ```bash
-sudo bash /opt/LLMOJ/deploy/verify-backup.zh-CN.sh /opt/LLMOJ/backups/libreoj-<UTC 时间>.tar.gz
+sudo bash /opt/LLMOJ/deploy/verify-backup.zh-CN.sh --strict /opt/LLMOJ/backups/libreoj-<UTC 时间>.tar.gz
 ```
 
-`verify-backup.sh` 以英文输出相同内容。它在网站继续运行的同时检查备份能否恢复：
+`verify-backup.sh` 以英文输出相同内容（内部调用 `deploy/verify-backup.py`），可传入 `.tar.gz` 或加密的 `.tar.gz.gpg` 归档。它在网站继续运行的同时检查备份能否恢复：
 
-1. 归档与其 `.sha256` 文件一致，并且只包含 `backup.sh` 写入的内容：没有指向归档以外的路径或链接，没有设备文件。加密的备份（`.tar.gz.gpg`）用 root 的 GnuPG 密钥环中的私钥解密：请先在进行检查的机器上导入私钥（`sudo gpg --import llmoj-backups-private.asc`），最好不是服务器本身；
+1. 归档与其 `.sha256` 文件一致，并且只包含 `backup.sh` 写入的内容：没有指向归档以外的路径或链接，没有设备文件。加密的备份（`.tar.gz.gpg`）用 root 的 GnuPG 密钥环中的私钥解密到私有工作目录中：请先在进行检查的机器上导入私钥（`sudo gpg --import llmoj-backups-private.asc`），最好不是服务器本身；
 2. 把归档解到 `/var/tmp` 中的私有临时目录。可用 `--work-dir` 指定其他有足够空间的目录；它必须位于 `/var/tmp` 或 `/tmp` 下，这是 AppArmor 允许 MariaDB 在其自身目录之外工作的仅有位置；
 3. 在该数据库副本上启动一个独立的 MariaDB（不联网、使用自己的套接字），并对每张数据表运行 `CHECK TABLE`；
 4. 检查数据库列出的每个文件都在备份的对象存储中；
-5. 在该存储副本上启动一个临时 MinIO（只监听本机接口，以无特权用户运行），读取数据库记录了内容哈希的每个文件，比较哈希和大小。`--no-contents` 跳过这一步（它会读取全部存储）；
-6. 用 `data/ai/master.key` 和 `data/ai/two-factor.key` 尝试解密它们保护的已保存 AI 设置和验证器密钥；
+5. 在该存储副本上启动一个临时 MinIO（只监听本机接口，以无特权用户运行），读取数据库记录了内容哈希的每个文件，比较哈希和大小。`--no-contents` 跳过内容读取；未记录哈希的文件（`sha256 IS NULL`，或早于内容哈希机制的备份）计入 `hashless` 和 `unchecked`；
+6. 用 `data/ai/master.key` 和 `data/ai/two-factor.key` 尝试解密它们保护的已保存 AI 设置（`ai_configuration.encrypted`）和验证器密钥（`user_two_factor.totpSecret`）：默认每把密钥最多抽样检查 20 行，`--strict` 则以每批 100 行检查全部加密记录；
 7. 停止临时服务并删除副本。`--keep` 保留副本以便检查；用完后请删除，因为其中含有密钥。
 
-它只输出数量，从不输出内容或密钥；备份无法直接恢复时以 1 退出。运行期间需要容纳解开副本的磁盘空间，以及临时 MariaDB 的少量内存（缓冲池为 64 MB）。它无法证明恢复后的网站能评测提交：为此请在备用机器上演练恢复。
+每次验证的结果状态为 `complete`、`partial` 或 `failed` 之一：
+
+- `complete`：没有任何错误或警告，数据库列出的所有文件都完成了内容哈希核对（`objects.unchecked == 0`；空的 `file` 表无需启动 MinIO），且所有 AI 与两步验证加密记录都成功解密（`checked == total` 且 `failed == 0`；空表无需密钥检查器）。
+- `partial`：未发现阻碍恢复的损坏，但覆盖不完整或有警告——例如默认浅层模式在超过 20 行加密记录时只抽检了 20 行、`--no-contents` 跳过了内容读取、旧文件没有记录 `sha256`、缺少 `.sha256` 校验文件，或缺少 MinIO / Node.js 密钥检查工具。
+- `failed`：归档、配置、数据表、存储文件或加密密钥未通过检查。
+
+`--json` 输出 `{status, objects: {seen, hashed, hashless, unchecked}, keys: {ai, twoFactor}, checks: [{level, message}]}`，不含任何文件内容或密钥。退出码取决于是否启用 `--strict`：
+
+| 退出码 | 默认（浅层） | `--strict` |
+| --- | --- | --- |
+| `0` | `complete` 或 `partial` | 仅 `complete` |
+| `1` | `failed` | `partial` 或 `failed` |
+| `2` | 验证工具无法执行（非 root 运行、备份路径不是文件、`.gpg` 缺少 `gpg`、缺少 `mariadbd`，或环境/清理失败） | 同左 |
+| `130` | 被中断（`SIGINT` 或 `SIGTERM`） | 同左 |
+
+自动化巡检和恢复演练请使用 `--strict --json`。运行期间需要容纳解开副本的磁盘空间，以及临时 MariaDB 的少量内存（缓冲池为 64 MB）。它无法证明恢复后的网站能评测提交：为此请在备用机器上演练恢复。
 
 ### 恢复备份
 
@@ -268,7 +284,7 @@ sudo bash /opt/LLMOJ/deploy/verify-backup.zh-CN.sh /opt/LLMOJ/backups/libreoj-<U
 加密的备份需先在私钥所在的地方解密：`gpg --output libreoj-<UTC 时间>.tar.gz --decrypt libreoj-<UTC 时间>.tar.gz.gpg`。然后：
 
 ```bash
-sudo bash /opt/LLMOJ/deploy/verify-backup.zh-CN.sh /path/to/libreoj-<UTC 时间>.tar.gz
+sudo bash /opt/LLMOJ/deploy/verify-backup.zh-CN.sh --strict /path/to/libreoj-<UTC 时间>.tar.gz
 sudo systemctl stop libreoj.target
 sudo systemctl stop libreoj-nginx libreoj-judge libreoj-backend libreoj-minio libreoj-redis libreoj-mariadb
 findmnt -rn -o TARGET | grep '^/opt/LLMOJ/data/'

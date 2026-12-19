@@ -251,13 +251,23 @@ export class ContestAccessService {
     return "hidden";
   }
 
+  async canParticipate(user: UserEntity, transaction?: EntityManager) {
+    return !!user && (await this.privileges.userHasPrivilege(user, UserPrivilegeType.ParticipateContest, transaction));
+  }
+
   /** Whether the user may submit in the contest now. */
-  async canSubmit(user: UserEntity, contest: ContestEntity, manager: boolean, now = Date.now()) {
+  async canSubmit(
+    user: UserEntity,
+    contest: ContestEntity,
+    manager: boolean,
+    now = Date.now(),
+    transaction?: EntityManager
+  ) {
     return (
       !!user &&
       contestSubmissionsOpen(contest, manager, now) &&
-      (await this.privileges.userHasPrivilege(user, UserPrivilegeType.ParticipateContest)) &&
-      (await this.privileges.userHasPrivilege(user, UserPrivilegeType.SubmitProblem))
+      (await this.canParticipate(user, transaction)) &&
+      (await this.privileges.userHasPrivilege(user, UserPrivilegeType.SubmitProblem, transaction))
     );
   }
 
@@ -275,8 +285,8 @@ export class ContestAccessService {
   }
 
   /** Whether a manager of the contest may rejudge its submissions. */
-  async canRejudge(user: UserEntity) {
-    return await this.privileges.permissionDecision(user, UserPrivilegeType.RejudgeSubmission, true);
+  async canRejudge(user: UserEntity, transaction?: EntityManager) {
+    return await this.privileges.permissionDecision(user, UserPrivilegeType.RejudgeSubmission, true, transaction);
   }
 
   async hackAccess(user: UserEntity, contest: ContestEntity): Promise<{ allowed: boolean; reason?: string }> {

@@ -27,7 +27,7 @@
 | 仅网站安装（`--role web`） | 没有单独的记录 | | |
 | 把备份恢复到服务器上 | 未记录。[`verify-backup.sh`](Operations-Configuration.zh-CN.md#检查备份) 会把备份恢复到临时服务中检查，它在上面的 arm64 机器上运行过。 | | |
 
-持续集成（CI）在 GitHub 的运行器上构建并测试每次修改：测试套件在 Ubuntu amd64（`ubuntu-latest`）上运行，原生沙箱在 amd64 和 arm64（`ubuntu-24.04-arm`）上各运行一次，每种架构的沙箱镜像在该架构的 Ubuntu 24.04 运行器上构建。CI 不运行安装器、升级或恢复。
+持续集成（CI）在 GitHub 的运行器上构建并测试改动：**Code** 在 Ubuntu amd64（`ubuntu-latest`）上运行六个可移植及带服务的测试组；除已识别的纯文档改动外（手动触发除外），**Native** 在 amd64（`ubuntu-latest`）和 arm64（`ubuntu-24.04-arm`）上构建并运行涵盖沙箱、内置校验器和启动器的七组原生测试计划（`node deploy/test/run-tests.mjs --ci native`），并将各分组 JSON 报告上传为 `test-evidence-code`、`test-evidence-native-amd64` 和 `test-evidence-native-arm64`；相关输入变化时，**RootFS** 在对应架构的 Ubuntu 24.04 运行器上构建该架构的沙箱镜像。CI 不运行安装器、升级或恢复。
 
 ## 安装
 
@@ -38,7 +38,7 @@ sudo bash /tmp/llmoj-install.zh-CN.sh --repository houyhlouis/LLMOJ
 
 如果没有 curl，先执行 `sudo apt-get update && sudo apt-get install -y curl ca-certificates`。需要英文提示时改用 `install.sh`。
 
-脚本会下载仓库的指定提交，并记录安装的仓库和提交。它不会登录 GitHub。私有仓库请自行下载源码，并在其中运行 `sudo bash deploy/install.zh-CN.sh`。
+脚本会下载仓库的指定提交，并在安装完成时一次性写入 `config/install-complete.json`（`--role all` 记录 `rootfsId`，`--role web` 记为 `null`；独立的远程评测机不运行安装器，因此没有 `config/install-complete.json`）。升级和回滚不会重写该文件；无论 `all` 还是 `web` 站点，要查看服务器当前生效的已验证提交，请运行 `sudo /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/active-revision.mjs --prefix /opt/LLMOJ --json`，见[远程评测机](Remote-Judge.zh-CN.md)。它不会登录 GitHub。私有仓库请自行下载源码，并在其中运行 `sudo bash deploy/install.zh-CN.sh`。
 
 安装器会询问：
 
@@ -55,7 +55,7 @@ sudo bash /tmp/llmoj-install.zh-CN.sh --repository houyhlouis/LLMOJ
 | `--repository OWNER/REPO` | 要安装的公开仓库（下载脚本必填） |
 | `--ref BRANCH_OR_TAG_OR_COMMIT` | 要安装的分支、标签或提交，默认 `main`（仅下载脚本） |
 | `--prefix PATH` | 安装目录，默认 `/opt/LLMOJ`；必须是不含空格和特殊字符的绝对路径。每台服务器只能安装一个站点 |
-| `--role all\|web` | `all`（默认）为完整站点；`web` 为不含评测和本机 AI 任务的网站 |
+| `--role all\|web` | `all`（默认）为完整站点；`web` 为不含评测和本机 AI 任务的网站。连接到任一模式站点的远程评测机都必须检出网站服务器上 `deploy/active-revision.mjs` 报告的已验证提交（见[远程评测机](Remote-Judge.zh-CN.md)） |
 | `--port NUMBER` | HTTP 端口，默认 `80`。2002、2020、13306、16379、19000 和 19001 为内部使用 |
 | `--listen ADDRESS` | `0.0.0.0`（默认，所有地址）或 `127.0.0.1`（仅本机，用于[反向代理](HTTPS.zh-CN.md)之后） |
 | `--public-url ORIGIN` | 用户访问的地址，例如 `https://oj.example.com`，不含路径。默认根据服务器 IP 和端口推测。它本身不会配置 HTTPS |
@@ -107,6 +107,14 @@ sudo systemctl stop libreoj.target
 sudo systemctl disable libreoj.target
 sudo journalctl -u libreoj-backend -u libreoj-judge -u libreoj-nginx -n 100 --no-pager
 ```
+
+在完整安装（`--role all`）的服务器上，可以运行包含 68 个用例的原生判题语料检验本机评测机与沙箱，无需创建账号，也不会向正式题库或对象存储写入数据（加 `--json` 输出 JSON；仅网站 `--role web` 服务器没有本机评测机和沙箱镜像，请在远程评测机上运行）：
+
+```bash
+sudo bash /opt/LLMOJ/deploy/qualify.sh --prefix /opt/LLMOJ
+```
+
+`qualify.sh` 在隔离的委派 systemd 单元（`libreoj-judge-qualification`，上限 15 分钟）中运行 `apps/judge/qualify.mjs`，覆盖 64 个跨架构通用预期（全部六种自定义校验器协议 `testlib`、`domjudge`、`hustoj`、`qduoj`、`lemon` 和 `legacy`，全部五种内置校验器 `integers`、`floats`、`tokens`、`lines` 和 `binary`，`Sum`/`GroupMin`/`GroupMul` 与不取整的部分分子任务依赖，全部受支持语言，交互题、`run-twice` 与 C++ `grader` 通信题、提交答案题，以及资源超限、编译、运行时和文件读写错误）加 4 个 x86 32 位（`-m32`）专用预期（在 `amd64` 上检验 32 位编译运行，在 `arm64` 上检验架构处理）。它要求当前部署版本已通过验证，分别记录 `rootfsId`（沙箱镜像配方 ID）与 `rootfsSha256`（`runtime/sandbox-archives/rootfs-<rootfsId>.tar.gz` 经校验后的 SHA-256，归档文件不存在时为 `null`）：68 个预期全部匹配时退出码为 `0`，结果不符或运行环境未验证时为 `1`，参数有误时为 `2`。
 
 之后修改设置请参阅[配置总览](Configuration.zh-CN.md)；服务、端口、邮件和存储见[安装后运维](Operations-Configuration.zh-CN.md)。安装新版本请使用[升级器](Upgrade.zh-CN.md)，而不是安装器。
 

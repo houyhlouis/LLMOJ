@@ -6,8 +6,15 @@
 
 .menuWrapper {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   margin-bottom: 14px;
+
+  // The types wrap on a narrow screen
+  :global(.ui.menu) {
+    flex-wrap: wrap;
+    min-width: 0;
+  }
 
   :global(.header) {
     margin-bottom: 0 !important;

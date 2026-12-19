@@ -234,7 +234,10 @@ function page({
       "@/appState": { appState: { currentUser: user, locale: "en_US", userPreference: {} } },
       "@/interfaces/CodeLanguage": codeLanguage,
       "@/utils/contestDrafts": drafts,
-      "@/components/LazyCodeEditor": { __esModule: true, default: { name: "CodeEditor" } },
+      "@/components/SourceEditor": { __esModule: true, default: { name: "CodeEditor" } },
+      "@/components/SampleView": { __esModule: true, default: { name: "SampleView" } },
+      "@/utils/submissionReply": load("utils/submissionReply.ts", {}, {}),
+      "@/utils/copyToClipboard": { __esModule: true, default: async () => true },
       "@/markdown/MarkdownContent": { __esModule: true, default: { name: "MarkdownContent" } },
       "@/utils/callApiWithFileUpload": { callApiWithFileUpload: async () => ({}) },
       "@/pages/self-eval/SelfEvalButton": { __esModule: true, default: { name: "SelfEvalButton" } },
@@ -328,6 +331,83 @@ test("each language has its own draft; a language without one takes the code alo
   assert.deepEqual(draftKeys(storage), [`${KEY}7:3:11:c`, `${KEY}7:3:11:python`], "its draft moved to C");
 });
 
+test("F26: moving a draft to another language keeps the old one until the new one is really saved", () => {
+  // Success: the source's draft goes, the destination has the code
+  const storage = fakeStorage();
+  const drafts = loadDrafts({ localStorage: storage });
+  drafts.saveDraft(owner, "cpp", "int main() {}", { std: "c++17" }, 1000);
+  assert.equal(drafts.moveDraft(owner, "cpp", "python", "int main() {}", { version: "3.10" }, 2000), "saved");
+  assert.equal(drafts.loadDraft(owner, "cpp", 2500), null);
+  assert.deepEqual(plain(drafts.loadDraft(owner, "python", 2500)), {
+    code: "int main() {}",
+    options: { version: "3.10" },
+    savedAt: 2000
+  });
+
+  // A browser without room for the destination keeps the source's draft exactly as it was. The source is never the
+  // one that makes room, not even when it is the only draft left
+  const code = "x".repeat(200);
+  const full = fakeStorage({ quota: 320 });
+  const tight = loadDrafts({ localStorage: full });
+  assert.equal(tight.saveDraft(owner, "cpp", code, {}, 1000), "saved");
+  const before = full.getItem(`${KEY}7:3:11:cpp`);
+  assert.equal(tight.moveDraft(owner, "cpp", "python", code, {}, 2000), "not-kept");
+  assert.equal(full.getItem(`${KEY}7:3:11:cpp`), before, "the source draft is untouched");
+  assert.equal(full.getItem(`${KEY}7:3:11:python`), null, "nothing is half-written for the destination");
+  assert.equal(tight.loadDraft(owner, "cpp", 3000).code, code, "reopening finds the code");
+
+  // Other drafts make room first, the moved draft's source never
+  const room = fakeStorage({ quota: 700 });
+  const roomy = loadDrafts({ localStorage: room });
+  roomy.saveDraft({ ...owner, problemId: 1 }, "cpp", "y".repeat(100), {}, 1);
+  roomy.saveDraft(owner, "cpp", code, {}, 1000);
+  assert.equal(roomy.moveDraft(owner, "cpp", "python", code, {}, 2000), "saved", "an older draft of another problem went");
+  assert.equal(draftKeys(room).length, 1);
+  assert.equal(roomy.loadDraft(owner, "python", 2500).code, code);
+
+  // A storage that refuses to write for any other reason loses no draft
+  const broken = fakeStorage({ initial: {} });
+  const unwritable = loadDrafts({ localStorage: broken });
+  unwritable.saveDraft(owner, "cpp", code, {}, 1000);
+  broken.setItem = () => {
+    throw new Error("The operation is not allowed");
+  };
+  assert.equal(unwritable.moveDraft(owner, "cpp", "python", code, {}, 2000), "not-kept");
+  assert.equal(unwritable.loadDraft(owner, "cpp", 2500).code, code);
+  // Nor does the one-language save drop other problems' drafts when the failure isn't a full storage
+  broken.setItem = () => {
+    throw new Error("The operation is not allowed");
+  };
+  assert.equal(unwritable.saveDraft({ ...owner, problemId: 2 }, "cpp", "z", {}, 3000), "not-kept");
+  assert.equal(unwritable.loadDraft(owner, "cpp", 3500).code, code);
+});
+
+test("F26: a language change on the page whose draft can't be stored keeps the old draft and offers to copy the code", async () => {
+  const code = "x".repeat(200);
+  // Room for the page's session and the source's draft, not for the destination's as well
+  const measured = fakeStorage();
+  loadDrafts({ localStorage: measured }).saveDraft(owner, "cpp", code, {}, Date.now() - 1000);
+  const used = [...measured.values].reduce((total, [key, value]) => total + key.length + value.length, 0);
+  const storage = fakeStorage({ quota: used + 150, initial: Object.fromEntries(measured.values) });
+  const view = page({ storage, languages: ["cpp", "python"] });
+  await view.h.settle();
+  assert.equal(view.select("Language").props.value, "cpp");
+  view.select("Language").props.onChange(null, { value: "python" });
+  await view.h.settle();
+  assert.equal(view.editor().props.value, code, "the code stays in the editor");
+  assert.equal(view.notice(), "not-kept");
+  assert.equal(JSON.parse(storage.getItem(`${KEY}7:3:11:cpp`)).code, code, "the C++ draft is still there");
+  assert.equal(storage.getItem(`${KEY}7:3:11:python`), null);
+  // The notice gets the code, so it can offer to copy it
+  assert.equal(view.h.all(node => node.type?.name === "DraftNotice")[0].props.code, code);
+  view.h.unmount();
+
+  const reopened = page({ storage, languages: ["cpp", "python"] });
+  await reopened.h.settle();
+  assert.equal(reopened.select("Language").props.value, "cpp", "reopening finds the kept draft");
+  assert.equal(reopened.editor().props.value, code);
+});
+
 test("a draft's options the contest no longer allows fall back to the contest's own", async () => {
   const storage = fakeStorage();
   loadDrafts({ localStorage: storage }).saveDraft(
@@ -376,13 +456,54 @@ test("submitting keeps the draft; discarding asks first, then deletes it and emp
   assert.deepEqual(draftKeys(storage), [], "a save already scheduled doesn't bring it back");
 });
 
+test("a submission whose reply is lost says it may have been received; a rejected one says why", async () => {
+  const lost = page({ storage: fakeStorage(), api: { submit: () => ({ requestError: () => "network" }) } });
+  await lost.h.settle();
+  lost.editor().props.onChange("int main() {}");
+  await lost.h.settle();
+  lost.h.find("Form", props => typeof props.onSubmit === "function").props.onSubmit();
+  await lost.h.settle();
+  const warning = lost.h.all(node => node.type?.name === "Message" && node.props.warning && node.props.role === "alert")[0];
+  assert.ok(warning, "not shown as a rejection");
+  const link = lost.h.all(node => node.type?.name === "Link")[0];
+  assert.equal(link.props.href, "/contest/3/submissions");
+  assert.equal(lost.h.all(node => node.type?.name === "Message" && node.props.negative).length, 0);
+  assert.equal(lost.calls.length, 1, "nothing is sent again by itself");
+
+  const rejected = page({
+    storage: fakeStorage(),
+    api: { submit: () => ({ requestError: () => "bad request", requestErrorStatus: 400 }) }
+  });
+  await rejected.h.settle();
+  rejected.editor().props.onChange("int main() {}");
+  await rejected.h.settle();
+  rejected.h.find("Form", props => typeof props.onSubmit === "function").props.onSubmit();
+  await rejected.h.settle();
+  assert.equal(rejected.h.all(node => node.type?.name === "Message" && node.props.negative).length, 1);
+  assert.equal(
+    rejected.h.all(node => node.type?.name === "Message" && node.props.warning && node.props.role === "alert").length,
+    0
+  );
+  // A gateway that gave up waiting for the server also leaves the outcome unknown
+  const gateway = page({ storage: fakeStorage(), api: { submit: () => ({ requestError: () => "x", requestErrorStatus: 504 }) } });
+  await gateway.h.settle();
+  gateway.editor().props.onChange("int main() {}");
+  await gateway.h.settle();
+  gateway.h.find("Form", props => typeof props.onSubmit === "function").props.onSubmit();
+  await gateway.h.settle();
+  assert.equal(
+    gateway.h.all(node => node.type?.name === "Message" && node.props.warning && node.props.role === "alert").length,
+    1
+  );
+});
+
 test("after submissions close, the draft can still be read and copied", async () => {
   const storage = fakeStorage();
   loadDrafts({ localStorage: storage }).saveDraft(owner, "cpp", "almost done", {}, Date.now());
   const view = page({ storage, submittable: false });
   await view.h.settle();
   assert.equal(view.editor().props.value, "almost done");
-  assert.equal(view.editor().props.options.readOnly, true);
+  assert.equal(view.editor().props.readOnly, true);
   assert.equal(view.editor().props.onChange, undefined);
 });
 
@@ -431,7 +552,7 @@ test("a session refresh for another account deletes the earlier account's drafts
 });
 
 // AppLayout's real onLogoutClick, with the sign-out API's outcome and the browser's reload given by the test
-function logoutHandler({ outcome, signOutDrafts, reload = () => {} }) {
+function logoutHandler({ outcome, signOutDrafts, reload = () => {}, keepSignOutNotice = () => {}, toasts = [] }) {
   const filename = path.join(src, "layouts/AppLayout.tsx");
   const ast = ts.createSourceFile(
     filename,
@@ -453,8 +574,17 @@ function logoutHandler({ outcome, signOutDrafts, reload = () => {} }) {
     "appState",
     "location",
     "signOutDrafts",
+    "keepSignOutNotice",
     `return (${ts.transpile(handler, { target: ts.ScriptTarget.ES2020 }).replace(/^"use strict";\s*/, "")})`
-  )({ auth: { logout: async () => outcome } }, { error() {} }, text => text, {}, { reload }, signOutDrafts);
+  )(
+    { auth: { logout: async () => outcome } },
+    { error: text => toasts.push(text) },
+    text => text,
+    {},
+    { reload },
+    signOutDrafts,
+    keepSignOutNotice
+  );
 }
 
 test("signing out deletes the drafts kept in this browser", async () => {
@@ -463,6 +593,87 @@ test("signing out deletes the drafts kept in this browser", async () => {
   assert.equal(removed.length, 0, "not while the server still has the session");
   await logoutHandler({ outcome: { response: {} }, signOutDrafts: () => removed.push(true) })();
   assert.equal(removed.length, 1);
+});
+
+// Roadmap F07: signing out always ends the session in this browser; when the server couldn't confirm that it
+// ended its own, the page after the reload says so
+async function signOut(response) {
+  const order = [];
+  await logoutHandler({
+    outcome: response,
+    signOutDrafts: () => order.push("drafts"),
+    keepSignOutNotice: () => order.push("notice"),
+    reload: () => order.push("reload"),
+    toasts: { push: text => order.push(text) }
+  })();
+  return order;
+}
+
+test("F07: an unconfirmed sign-out still signs out here and keeps a notice for the next page", async () => {
+  assert.deepEqual(await signOut({ response: { outcome: "pending" } }), ["drafts", "notice", "reload"]);
+});
+
+test("F07: a confirmed sign-out, one without a session and an older server's answer keep no notice", async () => {
+  for (const response of [{ outcome: "revoked" }, { outcome: "not_signed_in" }, {}])
+    assert.deepEqual(await signOut({ response }), ["drafts", "reload"]);
+});
+
+test("F07: a request that never reached the server leaves the session as it was", async () => {
+  assert.deepEqual(await signOut({ requestError: () => "offline" }), ["offline"]);
+});
+
+const notices = sessionStorage => load("utils/signOutNotice.ts", {}, { sessionStorage });
+
+test("F07: the notice survives one reload of the tab, and blocked storage only loses it", () => {
+  const storage = fakeStorage();
+  notices(storage).keepSignOutNotice();
+  const nextPage = notices(storage);
+  assert.equal(nextPage.hasSignOutNotice(), true);
+  nextPage.clearSignOutNotice();
+  assert.equal(notices(storage).hasSignOutNotice(), false, "the page after that has nothing to say");
+  assert.equal(notices(fakeStorage()).hasSignOutNotice(), false, "another tab has nothing to say");
+  const blocked = () => {
+    throw new Error("SecurityError");
+  };
+  const without = notices({ getItem: blocked, setItem: blocked, removeItem: blocked });
+  without.keepSignOutNotice();
+  assert.equal(without.hasSignOutNotice(), false);
+  without.clearSignOutNotice();
+});
+
+function notice(storage) {
+  return componentHarness("components/SignOutNotice.tsx", {
+    deps: { "@/utils/signOutNotice": notices(storage) }
+  });
+}
+const shown = h => h.all(node => node.type === h.widgets.Message).length === 1;
+
+test("F07: the notice shows once, can be dismissed and goes when someone signs in", async () => {
+  const storage = fakeStorage();
+  notices(storage).keepSignOutNotice();
+  const dismissed = notice(storage);
+  await dismissed.settle();
+  assert.equal(shown(dismissed), true);
+  assert.equal(shown(notice(storage)), false, "the next load of the page has no notice");
+  dismissed.find("Message").props.onDismiss();
+  await dismissed.settle();
+  assert.equal(shown(dismissed), false);
+
+  notices(storage).keepSignOutNotice();
+  const again = notice(storage);
+  // The user of the cached session info isn't a sign-in; a token is
+  again.state.currentUser = { id: 7 };
+  again.render();
+  await again.settle();
+  assert.equal(shown(again), true);
+  again.state.token = "cookie:8";
+  again.render();
+  await again.settle();
+  assert.equal(shown(again), false);
+  again.state.token = "";
+  again.render();
+  await again.settle();
+  assert.equal(shown(again), false, "a later session's end is another matter");
 });
 
 // Review 2026-11-20 RV-05: a save still waiting when the draft session ends

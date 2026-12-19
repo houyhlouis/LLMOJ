@@ -35,6 +35,10 @@ return {
       INVALID_POINTS_TESTCASE: "子任务 {1} 的测试点 {2} 的分值占比 {3} 无效。",
       POINTS_SUM_UP_TO_LARGER_THAN_100_SUBTASKS: "所有子任务的分值占比和为 {1}，超过了满分 100。",
       POINTS_SUM_UP_TO_LARGER_THAN_100_TESTCASES: "子任务 {1} 所有测试点的分值占比和为 {2}，超过了满分 100。",
+      POINTS_SUM_UP_TO_LESS_THAN_100_SUBTASKS:
+        "所有子任务的分值占比和为 {1}，不足满分 100。请修改分值，或将其中一项留空以获得剩余分值。",
+      POINTS_SUM_UP_TO_LESS_THAN_100_TESTCASES:
+        "子任务 {1} 所有测试点的分值占比和为 {2}，不足满分 100。请修改分值，或将其中一项留空以获得剩余分值。",
       INVALID_DEPENDENCY: "子任务 {1} 的依赖子任务编号 {2} 无效。",
       NO_SUCH_INPUT_FILE: "子任务 {1} 的测试点 {2} 所引用的输入文件 {3} 不存在。",
       NO_SUCH_OUTPUT_FILE: "子任务 {1} 的测试点 {2} 所引用的输出文件 {3} 不存在。",
@@ -66,8 +70,29 @@ return {
       INVALID_EXTRA_SOURCE_FILES_DST: "附加源文件 {3} 的目标文件名无效。",
       NO_SUCH_EXTRA_SOURCE_FILES_SRC: "附加源文件 {3} 不存在。",
       CYCLICAL_SUBTASK_DEPENDENCY: "子任务依赖存在环。",
-      TOO_MANY_TESTCASES: "测试点数量过多，请联系管理员。"
+      TOO_MANY_TESTCASES: "测试点数量过多，请联系管理员。",
+      AMBIGUOUS_TESTCASE_FILES: "文件 {1} 有多种匹配方式（{2}）。请在下方选择互相对应的文件，然后重新提交。"
     }
+  },
+  conflict: {
+    header: "编辑期间题目已被修改",
+    description: "您的设置未保存。在您打开此页面之后：",
+    changed: {
+      type: "题目类型已被更改，现为{type}。",
+      judgeInfo: "评测设置已被更改。",
+      submittable: "题目是否可提交已被更改。",
+      files: "测试数据文件已被更改。"
+    },
+    type_changed: "您的设置属于原来的题目类型，无法保存。请在刷新之前复制您仍需要的内容。",
+    saved_now: "当前已保存",
+    yours: "您的设置",
+    loading: "正在加载已保存的设置",
+    load_failed: "无法加载已保存的设置：{message}",
+    retry: "重试",
+    keep_editing: "返回编辑",
+    reload: "刷新",
+    confirm_reload: "放弃我的设置并刷新",
+    save_yours: "改用我的设置保存"
   },
   edit_raw: {
     edit_raw: "编辑源代码",
@@ -146,9 +171,25 @@ return {
     filename_no_file: "无文件"
   },
   subtasks: {
-    auto_testcases: "由数据文件自动检测测试点（自动匹配 <code>.in</code> 与 <code>.out</code> 文件）",
+    auto_testcases:
+      "由数据文件自动检测测试点（自动匹配 <code>.in</code> 与 <code>.out</code> 或 <code>.ans</code> 文件）",
     auto_testcases_no_output: "由数据文件自动检测测试点（自动匹配 <code>.in</code> 文件）",
     cannot_detect_testcases_from_testdata: "无法从测试数据中检测测试点",
+    ambiguous: {
+      header: "部分文件有多种匹配方式",
+      description: "请选择互相对应的文件。之后测试点将逐一列出，后来上传的文件不会改变它们。",
+      choose_for_all: "全部使用 {extension} 文件",
+      choose: "与 {file} 对应的文件",
+      placeholder: "选择文件",
+      leave_out: "不使用该测试点",
+      use: "使用这些测试点"
+    },
+    allocation: {
+      subtasks_over: "各子任务的分值占比和为 {sum}%，不能超过 100%。",
+      subtasks_under: "各子任务的分值占比和为 {sum}%，不足 100%。请修改分值，或将其中一项留空以获得剩余分值。",
+      testcases_over: "此子任务各测试点的分值占比和为 {sum}%，不能超过 100%。",
+      testcases_under: "此子任务各测试点的分值占比和为 {sum}%，不足 100%。请修改分值，或将其中一项留空以获得剩余分值。"
+    },
     subtask: "子任务",
     single_subtask: "单个子任务",
     subtask_testcases_count: "{count} 测试点",
@@ -181,6 +222,9 @@ return {
         "捕获组数量不匹配，在输入文件中有 {countInInputFilename} 个，但在输出文件中有 {countInOutputFilename} 个。",
       empty_regex: "输入正则表达式以进行匹配。",
       matches_count: "共匹配到 {count} 个测试点。",
+      ambiguous: "以下文件有多种匹配方式，因此不会添加。请使用更精确的正则表达式。",
+      ambiguous_file: "{input}：{outputs}",
+      ambiguous_more: "以及另外 {count} 个文件",
       column_input_file: "输入文件",
       column_output_file: "输出文件",
       close: "关闭",

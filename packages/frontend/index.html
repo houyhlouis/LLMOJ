@@ -302,6 +302,14 @@
       ]);
     };
 
+    // The server can't answer for a moment (it restarts, or can't look up the session): that signs nobody out
+    var handleUnavailable = () => {
+      fatalError([
+        "The site is temporarily unavailable. Please reload this page in a minute.",
+        "网站暂时不可用，请稍后刷新本页重试。"
+      ]);
+    };
+
     // Get session and server info
     var refreshSession = (token) => {
       var getSessionToken = () => {
@@ -336,6 +344,7 @@
             sessionInfo = JSON.parse(xhr.responseText);
           } catch (e) {}
           if (xhr.status === 200 && sessionInfo) deliver(sessionInfo);
+          else if (xhr.status >= 502 && xhr.status <= 504) handleUnavailable();
           else handleLoadingError();
         };
         xhr.onerror = handleLoadingError;

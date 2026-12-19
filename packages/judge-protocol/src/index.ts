@@ -6,8 +6,11 @@ export * from "./ai-observation";
 export * from "./ai-profile";
 // How a completed AI run was made (its contract, runtime and reuse) and its cases; replays of kept failures
 export * from "./ai-operation";
+export * from "./ai-progress";
 export * from "./ai-task-contract";
 export * from "./ai-abi";
+export * from "./testcase-pairing";
+export * from "./point-allocation";
 
 export enum JudgeTaskType {
   Submission = "Submission",

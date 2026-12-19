@@ -8,8 +8,8 @@ import { qualityPlanSchema } from "./ai-plan-definition";
 
 export const AI_PLAN_SCHEMA_VERSION = 2;
 export { qualityPlanSchema } from "./ai-plan-definition";
-export function qualityPlanInstructions(subtasks: { id: number }[]) {
-  return `Use this JSON Schema exactly: ${JSON.stringify(qualityPlanSchema(subtasks))}. The backend assigns opaque target ids and the version. Include at least one wrong target; correct methods must be distinct. A structurally independent implementation of the same algorithm is allowed when it is the only feasible algorithm: document the relationship and independent invariants in correctAlgorithms. Preserve all legal bounds and target obligations. Never claim to have seen private fixtures.`;
+export function qualityPlanInstructions(subtasks: { id: number }[], includeSchema = true) {
+  return `${includeSchema ? `Use this JSON Schema exactly: ${JSON.stringify(qualityPlanSchema(subtasks))}.` : "Follow the supplied response schema."} The backend assigns opaque target ids and the version. Include at least one wrong target; correct methods must be distinct. A structurally independent implementation of the same algorithm is allowed when it is the only feasible algorithm: document the relationship and independent invariants in correctAlgorithms. Preserve all legal bounds and target obligations. Never claim to have seen private fixtures.`;
 }
 export function preparePlanProposal(value: unknown): unknown {
   if (!value || typeof value !== "object" || Array.isArray(value)) return value;

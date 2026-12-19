@@ -80,7 +80,16 @@ export interface AiResponseCheckpoint {
   lifecycle?: "prepared" | "dispatching" | "pending" | "terminal" | "legacy";
   terminalStatus?: string;
 }
+export interface RetainedStageUsage {
+  generations: number;
+  searches: number;
+  polls: number;
+  input: number | null;
+  cachedInput: number | null;
+  output: number | null;
+}
 export interface AiRuntimeContext {
+  recoverStageUsage?: (stageId: string) => Promise<RetainedStageUsage | undefined>;
   ownerId: number;
   jobId?: string;
   signal?: AbortSignal;

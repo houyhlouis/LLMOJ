@@ -160,6 +160,12 @@ if ARGV[1] == "new" then
   return new_session(ARGV[2], ARGV[3], ARGV[4])
 elseif ARGV[1] == "access" then
   return access_session(tonumber(ARGV[2]), ARGV[3], ARGV[4], tonumber(ARGV[5]) or 0, tonumber(ARGV[6]) or 0)
+elseif ARGV[1] == "end" then
+  -- Check expiry and remove this session in one command; siblings are never touched.
+  if not access_session(tonumber(ARGV[2]), ARGV[3], ARGV[4], tonumber(ARGV[5]), tonumber(ARGV[6])) then
+    return false
+  end
+  return revoke_session(ARGV[3], ARGV[4])
 elseif ARGV[1] == "revoke" then
   return revoke_session(ARGV[2], ARGV[3])
 elseif ARGV[1] == "revoke_all_except" then

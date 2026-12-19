@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Button, Form, Header, Message, Progress } from "semantic-ui-react";
+import formatFileSize from "@/utils/formatFileSize";
 import { observer } from "mobx-react";
 import { appState } from "@/appState";
 import { defineRoute } from "@/AppRouter";
@@ -7,13 +8,108 @@ import { Link } from "@/utils/hooks";
 import { readBrowserFile } from "@/utils/readBrowserFile";
 import { aiCall, aiText, uploadAiAttachment } from "./api";
 import AiJobs from "./AiJobs";
-import AiStartOptions, { defaultStartOptions, startOptionFields } from "./AiStartOptions";
+import { AiImportPreflight, AiImportPreflightResult } from "./AiImportPreflight";
+import AiStartOptions, { defaultStartOptions, labelledBy, startOptionFields } from "./AiStartOptions";
 import style from "./Ai.module.less";
 
+interface ImportPhoto {
+  name: string;
+  size: number;
+  data: string;
+}
+
+/**
+ * Exactly what the import will be given, each with a way to take it back, before anything is paid for. Text from a file
+ * says so (and whether it was changed since), so a forgotten file can't quietly shape the job.
+ */
+function InputList(props: {
+  text: string;
+  textFile: { name: string; original: string };
+  photo: ImportPhoto;
+  attachment: File;
+  disabled: boolean;
+  onRemoveText: () => void;
+  onRemovePhoto: () => void;
+  onRemoveAttachment: () => void;
+}) {
+  const rows: { key: string; name: string; detail: React.ReactNode; onRemove: () => void }[] = [];
+  if (props.photo)
+    rows.push({
+      key: "photo",
+      name: aiText("题面图片", "Statement photo"),
+      detail: (
+        <>
+          {props.photo.name} ({formatFileSize(props.photo.size, 1)})
+          <img
+            className={style.inputPreview}
+            src={props.photo.data}
+            alt={aiText("所选题面图片的预览", "Preview of the chosen statement photo")}
+          />
+        </>
+      ),
+      onRemove: props.onRemovePhoto
+    });
+  if (props.text.trim())
+    rows.push({
+      key: "text",
+      name: !props.textFile
+        ? props.photo
+          ? aiText("你的文字说明", "Your typed notes")
+          : aiText("你填写的题面", "Your typed statement")
+        : props.text === props.textFile.original
+          ? aiText("题面文件", "Statement file")
+          : aiText("题面文件（已修改）", "Statement file (edited)"),
+      detail: (
+        <>
+          {props.textFile ? `${props.textFile.name}, ` : ""}
+          {aiText(`${props.text.length} 个字符`, `${props.text.length} characters`)}
+        </>
+      ),
+      onRemove: props.onRemoveText
+    });
+  if (props.attachment)
+    rows.push({
+      key: "attachment",
+      name: aiText("附加文件", "Attachment"),
+      detail: `${props.attachment.name} (${formatFileSize(props.attachment.size, 1)})`,
+      onRemove: props.onRemoveAttachment
+    });
+  return (
+    <section className={style.inputList} aria-label={aiText("此任务将使用的内容", "What this job will use")}>
+      <Header as="h4">{aiText("此任务将使用", "This job will use")}</Header>
+      {rows.length ? (
+        <ul>
+          {rows.map(row => (
+            <li key={row.key}>
+              <strong>{row.name}</strong>: {row.detail}{" "}
+              <Button
+                size="mini"
+                basic
+                type="button"
+                disabled={props.disabled}
+                aria-label={`${aiText("移除", "Remove")}: ${row.name}`}
+                onClick={row.onRemove}
+              >
+                {aiText("移除", "Remove")}
+              </Button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className={style.notes}>
+          {aiText("尚未选择题面或填写题面文字。", "No statement yet: choose a file or type one.")}
+        </p>
+      )}
+    </section>
+  );
+}
+
 export const AiImportPage = observer(function AiImportPage() {
-  const [markdown, setMarkdown] = useState(""),
-    [image, setImage] = useState(""),
-    [filename, setFilename] = useState("");
+  // The sources of the import, each shown and removable on its own. `text` is the statement or the notes; when it came
+  // from a file, `textFile` remembers the file and what it held, so edited text is told apart from the file's text.
+  const [text, setText] = useState(""),
+    [textFile, setTextFile] = useState<{ name: string; original: string }>(null),
+    [photo, setPhoto] = useState<{ name: string; size: number; data: string }>(null);
   const [attachment, setAttachment] = useState<File>(null),
     [attachmentToken, setAttachmentToken] = useState<string>(null),
     [uploadProgress, setUploadProgress] = useState<number>(null),
@@ -27,6 +123,9 @@ export const AiImportPage = observer(function AiImportPage() {
   const [readingStatement, setReadingStatement] = useState(false),
     [readingAttachment, setReadingAttachment] = useState(false);
   const mounted = useRef(false);
+  // The newest sources, for the reads that finish after the person has changed something
+  const latest = useRef({ text, textFile });
+  latest.current = { text, textFile };
   const reads = useRef<{ statement?: AbortController; attachment?: AbortController }>({});
   const activeImport = useRef<AbortController>(null);
   useEffect(() => {
@@ -56,8 +155,8 @@ export const AiImportPage = observer(function AiImportPage() {
     setError("");
     try {
       if (kind === "attachment") {
-        setAttachment(null);
-        setAttachmentToken(null);
+        // The last usable attachment stays until the replacement has been checked and read: a wrong choice, an
+        // unreadable file or a cancelled chooser loses nothing.
         if (!/\.zip$/i.test(file.name) || file.size > 64 * 1024 * 1024) {
           setError(aiText("请选择不超过 64 MiB 的 ZIP 压缩包。", "Select a ZIP archive no larger than 64 MiB."));
           return;
@@ -65,8 +164,10 @@ export const AiImportPage = observer(function AiImportPage() {
         // Keep the input mounted and unchanged until Firefox has read the File.
         // A memory-backed copy remains valid after clearing/replacing the input.
         const bytes = await readBrowserFile(file, "arrayBuffer", { signal: controller.signal });
-        if (isCurrent())
+        if (isCurrent()) {
           setAttachment(new File([bytes], file.name, { type: file.type, lastModified: file.lastModified }));
+          setAttachmentToken(null);
+        }
         return;
       }
       if (file.size > 10 * 1024 * 1024) {
@@ -74,11 +175,12 @@ export const AiImportPage = observer(function AiImportPage() {
         return;
       }
       if (/\.(md|markdown|txt)$/i.test(file.name)) {
-        const text = await readBrowserFile(file, "text", { signal: controller.signal });
+        const content = await readBrowserFile(file, "text", { signal: controller.signal });
         if (isCurrent()) {
-          setMarkdown(text);
-          setImage("");
-          setFilename(file.name);
+          // A text file replaces the statement, including a photo; it's shown as a file of its own
+          setText(content);
+          setTextFile({ name: file.name, original: content });
+          setPhoto(null);
         }
         return;
       }
@@ -93,8 +195,12 @@ export const AiImportPage = observer(function AiImportPage() {
       }
       const imageData = await readBrowserFile(file, "dataURL", { signal: controller.signal });
       if (isCurrent()) {
-        setImage(imageData);
-        setFilename(file.name);
+        setPhoto({ name: file.name, size: file.size, data: imageData });
+        // Text taken from a file that the photo now replaces goes with it; text written here (or changed after the
+        // file was read) stays, as notes
+        const { text: currentText, textFile: currentFile } = latest.current;
+        if (currentFile && currentText === currentFile.original) setText("");
+        setTextFile(null);
       }
     } catch {
       if (isCurrent())
@@ -109,7 +215,9 @@ export const AiImportPage = observer(function AiImportPage() {
     }
   };
   const [startOptions, setStartOptions] = useState(defaultStartOptions);
-  const start = async () => {
+  // What the import would do: shown before anything starts (and before anything is paid for)
+  const [preflight, setPreflight] = useState<{ fields: Record<string, unknown>; plan: AiImportPreflightResult }>(null);
+  const start = async (confirmed?: { fields: Record<string, unknown> }) => {
     // A ref also prevents a second click before React renders the loading state.
     if (activeImport.current || reads.current.statement || reads.current.attachment) return;
     const controller = new AbortController();
@@ -119,7 +227,7 @@ export const AiImportPage = observer(function AiImportPage() {
     setError("");
     try {
       let token = attachmentToken;
-      if (attachment && !token) {
+      if (!confirmed && attachment && !token) {
         token = await uploadAiAttachment(
           attachment,
           value => {
@@ -135,25 +243,31 @@ export const AiImportPage = observer(function AiImportPage() {
       }
       if (!isCurrent()) return;
       setUploadProgress(null);
-      await aiCall(
-        "start",
-        {
+      if (!confirmed) {
+        const fields = {
           action: "import",
-          markdown,
-          image: image || undefined,
+          markdown: text,
+          image: photo?.data,
           count,
           ...(problemType !== "auto" ? { problemType } : {}),
           ...(problemType === "Communication" && communicationMode !== "auto" ? { communicationMode } : {}),
           ...(token ? { attachmentToken: token } : {}),
           ...startOptionFields(startOptions)
-        },
-        { signal: controller.signal, timeout: 30000 }
-      );
+        };
+        const plan = await aiCall<AiImportPreflightResult>("importPreflight", fields, {
+          signal: controller.signal,
+          timeout: 30000
+        });
+        if (isCurrent()) setPreflight({ fields, plan });
+        return;
+      }
+      await aiCall("start", confirmed.fields, { signal: controller.signal, timeout: 30000 });
       if (!isCurrent()) return;
+      setPreflight(null);
       setRefreshKey(value => value + 1);
-      setMarkdown("");
-      setImage("");
-      setFilename("");
+      setText("");
+      setTextFile(null);
+      setPhoto(null);
       setAttachment(null);
       setAttachmentToken(null);
     } catch (error) {
@@ -181,6 +295,14 @@ export const AiImportPage = observer(function AiImportPage() {
         <Link href="/ai/configuration">{aiText("AI API 配置", "AI API Configuration")}</Link>
       </p>
       {error && <Message negative>{error}</Message>}
+      {preflight && (
+        <AiImportPreflight
+          plan={preflight.plan}
+          pending={pending}
+          onConfirm={() => start(preflight)}
+          onCancel={() => setPreflight(null)}
+        />
+      )}
       {(readingStatement || readingAttachment) && <Message info>{aiText("正在读取文件…", "Reading file…")}</Message>}
       {pending && uploadProgress != null && (
         <Button type="button" onClick={() => activeImport.current?.abort()}>
@@ -201,7 +323,7 @@ export const AiImportPage = observer(function AiImportPage() {
       )}
       <Form onSubmit={e => e.preventDefault()} loading={pending}>
         <Form.Select
-          label={aiText("题型", "Problem type")}
+          {...labelledBy("ai-import-type", aiText("题型", "Problem type"))}
           value={problemType}
           options={[
             { value: "auto", text: aiText("自动识别", "Detect automatically") },
@@ -213,7 +335,7 @@ export const AiImportPage = observer(function AiImportPage() {
         />
         {problemType === "Communication" && (
           <Form.Select
-            label={aiText("通信方式", "Communication mode")}
+            {...labelledBy("ai-import-communication", aiText("通信方式", "Communication mode"))}
             value={communicationMode}
             options={[
               { value: "auto", text: aiText("自动识别", "Detect automatically") },
@@ -234,32 +356,17 @@ export const AiImportPage = observer(function AiImportPage() {
         </p>
         <Form.Input
           type="file"
-          label={aiText("题面文件", "Statement file")}
+          {...labelledBy("ai-import-statement", aiText("题面文件", "Statement file"))}
           accept=".md,.markdown,.txt,image/png,image/jpeg,image/webp,image/gif"
           disabled={pending || readingStatement}
           onChange={event => void readFile(event.currentTarget, "statement")}
         />
-        {filename && (
-          <p>
-            {filename}{" "}
-            <Button
-              size="mini"
-              type="button"
-              onClick={() => {
-                setImage("");
-                setFilename("");
-              }}
-            >
-              {aiText("移除", "Remove")}
-            </Button>
-          </p>
-        )}
         <Form.TextArea
           rows={14}
           disabled={pending || readingStatement}
-          label={aiText("Markdown 题面", "Markdown statement")}
-          value={markdown}
-          onChange={(_e, { value }) => setMarkdown(String(value))}
+          {...labelledBy("ai-import-markdown", aiText("Markdown 题面", "Markdown statement"))}
+          value={text}
+          onChange={(_e, { value }) => setText(String(value))}
         />
         <p className={style.notes}>
           {aiText(
@@ -270,25 +377,13 @@ export const AiImportPage = observer(function AiImportPage() {
         <Form.Input
           type="file"
           accept=".zip,application/zip"
-          label={aiText("附加文件 ZIP（可选，最多 64 MiB）", "Attachment ZIP (optional, up to 64 MiB)")}
+          {...labelledBy(
+            "ai-import-attachment",
+            aiText("附加文件 ZIP（可选，最多 64 MiB）", "Attachment ZIP (optional, up to 64 MiB)")
+          )}
           disabled={pending || readingAttachment}
           onChange={event => void readFile(event.currentTarget, "attachment")}
         />
-        {attachment && (
-          <p>
-            {attachment.name}{" "}
-            <Button
-              size="mini"
-              type="button"
-              onClick={() => {
-                setAttachment(null);
-                setAttachmentToken(null);
-              }}
-            >
-              {aiText("移除", "Remove")}
-            </Button>
-          </p>
-        )}
         <p className={style.notes}>
           {aiText(
             "可包含官方评测程序、接口头文件和大样例。适用的样例会用于标程校验和提交时的样例评测，题面页面不会直接展开大样例。",
@@ -301,9 +396,25 @@ export const AiImportPage = observer(function AiImportPage() {
           type="number"
           min={5}
           max={1000}
-          label={aiText("测试数据组数（5–1000）", "Test cases (5–1000)")}
+          {...labelledBy("ai-import-count", aiText("测试数据组数（5–1000）", "Test cases (5–1000)"))}
           value={count}
           onChange={(_e, { value }) => setCount(Number(value))}
+        />
+        <InputList
+          text={text}
+          textFile={textFile}
+          photo={photo}
+          attachment={attachment}
+          disabled={pending || readingStatement || readingAttachment}
+          onRemoveText={() => {
+            setText("");
+            setTextFile(null);
+          }}
+          onRemovePhoto={() => setPhoto(null)}
+          onRemoveAttachment={() => {
+            setAttachment(null);
+            setAttachmentToken(null);
+          }}
         />
         <Button
           primary
@@ -312,12 +423,12 @@ export const AiImportPage = observer(function AiImportPage() {
             pending ||
             readingStatement ||
             readingAttachment ||
-            (!markdown.trim() && !image) ||
+            (!text.trim() && !photo) ||
             !Number.isInteger(count) ||
             count < 5 ||
             count > 1000
           }
-          onClick={start}
+          onClick={() => start()}
         >
           {aiText("导入并一键执行", "Import and run all")}
         </Button>

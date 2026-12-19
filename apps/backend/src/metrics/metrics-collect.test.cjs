@@ -64,3 +64,25 @@ test("a shared reading is read once for all the metrics that use it, and again a
   fail = false;
   assert.equal(await reading(), 4);
 });
+
+test("each metrics read reports the current clock and the worker's stable slot", async t => {
+  const cluster = require("node:cluster");
+  t.mock.property(cluster, "isPrimary", false);
+  const originalSlot = process.env.LLMOJ_WORKER_SLOT;
+  process.env.LLMOJ_WORKER_SLOT = "2";
+  t.after(() => {
+    if (originalSlot == null) delete process.env.LLMOJ_WORKER_SLOT;
+    else process.env.LLMOJ_WORKER_SLOT = originalSlot;
+  });
+  let port;
+  t.mock.method(require("node:http"), "createServer", () => ({ listen(value) { port = value; } }));
+  const metrics = new MetricsService({ config: { metrics: { basePort: 2020, hostname: "127.0.0.1" } } });
+  assert.equal(port, 2022);
+  const gauge = metrics.registry.getSingleMetric("libreoj_backend_scrape_time_seconds");
+  for (const instant of [100000, 190000]) {
+    const clock = t.mock.method(Date, "now", () => instant);
+    const reading = await gauge.get();
+    clock.mock.restore();
+    assert.deepEqual(reading.values.map(({ labels, value }) => [labels.slot, value]), [["2", instant / 1000]]);
+  }
+});

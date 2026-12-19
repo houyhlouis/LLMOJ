@@ -1,4 +1,7 @@
 import React, { useRef, useState } from "react";
+import { AiRetryPreview } from "./AiRetryPreview";
+import { AiJobMetrics } from "./AiJobMetrics";
+import { AiCandidatePanel } from "./AiCandidatePanel";
 import { Button, Header, Message, Table } from "semantic-ui-react";
 import { observer } from "mobx-react";
 import { appState } from "@/appState";
@@ -554,6 +557,9 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
     [id],
     3000
   );
+  // A retry shows first which steps repeat and why (ai/retryPreview); it starts only when confirmed
+  const [retryRequest, setRetryRequest] = useState<Record<string, unknown>>(null);
+  const askRetry = (body: Record<string, unknown>) => setRetryRequest(body);
   const act = async (method: string, body: object) => {
     setBusy(true);
     setError("");
@@ -635,6 +641,20 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
               {aiError(detail.errorCode)}
             </p>
           )}
+          {retryRequest && (
+            <AiRetryPreview
+              jobId={id}
+              body={retryRequest}
+              onCancel={() => setRetryRequest(null)}
+              onConfirm={() => {
+                const body = retryRequest;
+                setRetryRequest(null);
+                act("retry", body);
+              }}
+            />
+          )}
+          {detail.metrics && <AiJobMetrics metrics={detail.metrics} />}
+          <AiCandidatePanel jobId={id} refreshKey={summary.state} />
           <div className={style.jobPageActions}>
             {(isActive || remoteWork) && (
               <Button size="small" type="button" disabled={busy} onClick={() => act("cancel", {})}>
@@ -648,7 +668,7 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
             {summary.state === "failed" && !detail.allocationReview && (
               <>
                 {detail.retry.options.length === 0 && (
-                  <Button size="small" type="button" disabled={busy} onClick={() => act("retry", {})}>
+                  <Button size="small" type="button" disabled={busy} onClick={() => askRetry({})}>
                     {aiText("从失败步骤重试", "Retry failed step")}
                   </Button>
                 )}
@@ -661,13 +681,13 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
                       type="button"
                       primary={option === "replace-scoring"}
                       disabled={busy}
-                      onClick={() => act("retry", { retryFrom: option })}
+                      onClick={() => askRetry({ retryFrom: option })}
                     >
                       {retryLabel(option)}
                     </Button>
                   ))}
                 {detail.retry.options.includes("replace-scoring") && (
-                  <Button size="small" type="button" disabled={busy} onClick={() => act("retry", {})}>
+                  <Button size="small" type="button" disabled={busy} onClick={() => askRetry({})}>
                     {aiText("重试（已修改子任务）", "Retry (subtasks changed)")}
                   </Button>
                 )}
@@ -718,7 +738,7 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
           {detail.planIssues.length > 0 && !blocking && (
             <AiPlanIssues issues={detail.planIssues} rejections={detail.counters.rejectedPlans} />
           )}
-          {job && <AiRepairs job={job} busy={busy} onRetry={(retryFrom, role) => act("retry", { retryFrom, role })} />}
+          {job && <AiRepairs job={job} busy={busy} onRetry={(retryFrom, role) => askRetry({ retryFrom, role })} />}
           <Counters detail={detail} />
           <Cancellation detail={detail} />
           {job && <Results job={job} warnings={detail.warnings} />}

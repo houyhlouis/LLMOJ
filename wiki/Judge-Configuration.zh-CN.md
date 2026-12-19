@@ -24,7 +24,7 @@
 
 | 设置 | 示例 | 含义 |
 | --- | --- | --- |
-| `dataStore` | `/root/judge/data` | 已下载测试数据的缓存。安装器写入 `<root>/data/judge/testdata`。它的大小没有限制，请关注磁盘空间 |
+| `dataStore` | `/root/judge/data` | 已下载测试数据的缓存。安装器写入 `<root>/data/judge/testdata`。每次下载边流式写入临时文件边校验 SHA-256 后再原子重命名，内存中的哈希缓存与 `(device, inode, size, mtime, ctime)` 绑定（刚写入的文件等待跨过 1 秒时间戳刻度后再缓存哈希，未改动的命中仅检查元数据，本地文件有变动时自动重新下载修复）。它的大小没有限制，请关注磁盘空间 |
 | `binaryCacheStore` | `/root/judge/cache` | 编译结果的缓存，评测机启动时清空。安装器写入 `<root>/data/judge/cache`。不要指向保存其他内容的目录 |
 | `binaryCacheMaxSize` | `536870912`（512 MiB） | 编译缓存的大小（字节）。必须至少等于站点的 `limit.outputSize`，否则评测机连接后会停止 |
 

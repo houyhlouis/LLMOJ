@@ -27,11 +27,21 @@ function load(file, overrides) {
 }
 
 // The file cache with a server whose stored files are `stored` (by UUID)
-function fileCache() {
+function fileCache(max = 1024 * 1024) {
   const dataStore = fs.mkdtempSync(path.join(os.tmpdir(), "llmoj-judge-files-"));
   const stored = {};
   const downloads = [];
+  const hashes = [];
+  const io = Object.create(fs);
+  Object.defineProperty(io, "promises", { value: Object.create(fs.promises) });
+  io.createReadStream = (filename, ...args) => {
+    hashes.push(path.basename(filename));
+    return fs.createReadStream(filename, ...args);
+  };
+  const { LRUCache } = require("lru-cache");
   const file = load("file.ts", {
+    fs: io,
+    "lru-cache": { LRUCache: class extends LRUCache { constructor() { super({ max }); } } },
     "./config": { __esModule: true, default: { dataStore, maxConcurrentDownloads: 2 } },
     "./rpc": { __esModule: true, default: { requestFiles: async uuids => uuids.map(uuid => `http://minio/${uuid}`) } },
     "./fsNative": {
@@ -40,15 +50,16 @@ function fileCache() {
     },
     "./utils": {
       safelyJoinPath: (...parts) => path.join(...parts),
-      download: async (url, destination) => {
+      download: async (url, destination, _description, hashContent) => {
         const uuid = url.split("/").pop();
         downloads.push(uuid);
         fs.writeFileSync(destination, stored[uuid]);
+        if (hashContent) return sha256(stored[uuid]);
       }
     },
     winston: { __esModule: true, default: { info: noop, verbose: noop, warn: noop, error: noop } }
   });
-  return { file, dataStore, stored, downloads, kept: uuid => path.join(dataStore, uuid) };
+  return { file, dataStore, stored, downloads, hashes, io, kept: uuid => path.join(dataStore, uuid) };
 }
 
 const A = "11111111-1111-4111-8111-111111111111";
@@ -74,50 +85,71 @@ test("a file with its recorded content is downloaded and kept; one without is ne
   assert.deepEqual(downloads, [A, B]);
 });
 
-test("a kept copy that doesn't match is downloaded again, and used once it matches", async t => {
-  const { file, dataStore, stored, downloads, kept } = fileCache();
+test("warm hits share hashes and repair a same-size replacement or in-place edit with restored mtime", async t => {
+  const { file, dataStore, stored, downloads, hashes, kept } = fileCache();
   t.after(() => fs.rmSync(dataStore, { recursive: true, force: true }));
   stored[A] = "input\n";
-  const expected = { [A]: sha256("input\n") };
-  await file.ensureFiles([A], expected);
-  // Damaged on the judge's disk (the hash cache of a running judge is kept too)
-  fs.writeFileSync(kept(A), "inpu\n");
-  await file.ensureFiles([A], expected);
-  assert.deepEqual(downloads, [A], "the cached hash of the copy it checked is trusted");
+  const expected = { [A]: sha256(stored[A]) };
+  const readers = () => Promise.all(Array.from({ length: 12 }, () => file.ensureFiles([A], expected)));
+  await readers();
+  assert.equal(hashes.length, 1);
+  await readers();
+  assert.equal(hashes.length, 1, "healthy hits read metadata only");
+  await fs.promises.writeFile(kept(B), "other\n");
+  await fs.promises.rename(kept(B), kept(A));
+  await readers();
+  assert.equal(hashes.length, 3, "one hash of the changed copy and one of the replacement download");
+  const stamp = new Date("2026-01-01T12:00:00Z");
+  fs.utimesSync(kept(A), stamp, stamp);
+  assert.equal(await file.getFileHash(A), expected[A]);
+  fs.writeFileSync(kept(A), "local\n");
+  fs.utimesSync(kept(A), stamp, stamp);
+  await readers();
+  assert.deepEqual(downloads, [A, A, A]);
+  assert.equal(fs.readFileSync(kept(A), "utf8"), stored[A]);
 
-  // A new judge process doesn't trust the copy it finds
-  const restarted = load("file.ts", {
-    "./config": { __esModule: true, default: { dataStore, maxConcurrentDownloads: 2 } },
-    "./rpc": { __esModule: true, default: { requestFiles: async uuids => uuids.map(uuid => `http://minio/${uuid}`) } },
-    "./fsNative": { exists: async p => fs.existsSync(p), ensureDir: async p => fs.mkdirSync(p, { recursive: true }) },
-    "./utils": {
-      safelyJoinPath: (...parts) => path.join(...parts),
-      download: async (url, destination) => {
-        downloads.push(url.split("/").pop());
-        fs.writeFileSync(destination, stored[url.split("/").pop()]);
-      }
-    },
-    winston: { __esModule: true, default: { info: noop, verbose: noop, warn: noop, error: noop } }
-  });
-  await restarted.ensureFiles([A], expected);
-  assert.deepEqual(downloads, [A, A]);
-  assert.equal(fs.readFileSync(kept(A), "utf8"), "input\n");
-
-  // Changed in storage too: the task fails instead of judging with other data
-  fs.writeFileSync(kept(A), "other\n");
+  // A changed source object still fails the integrity check on a repair.
   stored[A] = "other\n";
-  const again = load("file.ts", {
-    "./config": { __esModule: true, default: { dataStore, maxConcurrentDownloads: 2 } },
-    "./rpc": { __esModule: true, default: { requestFiles: async uuids => uuids.map(uuid => `http://minio/${uuid}`) } },
-    "./fsNative": { exists: async p => fs.existsSync(p), ensureDir: async p => fs.mkdirSync(p, { recursive: true }) },
-    "./utils": {
-      safelyJoinPath: (...parts) => path.join(...parts),
-      download: async (url, destination) => fs.writeFileSync(destination, stored[url.split("/").pop()])
-    },
-    winston: { __esModule: true, default: { info: noop, verbose: noop, warn: noop, error: noop } }
-  });
-  await assert.rejects(again.ensureFiles([A], expected), again.FileContentError);
+  fs.writeFileSync(kept(A), stored[A]);
+  await assert.rejects(file.ensureFiles([A], expected), file.FileContentError);
   assert.equal(fs.existsSync(kept(A)), false);
+});
+
+test("cold files, LRU eviction, removal and read failures cannot supply an earlier digest", async t => {
+  const { file, dataStore, stored, kept, downloads, hashes, io } = fileCache(1);
+  t.after(() => fs.rmSync(dataStore, { recursive: true, force: true }));
+  fs.writeFileSync(kept(A), "one");
+  fs.writeFileSync(kept(B), "two");
+  await Promise.all([file.getFileHash(A), file.getFileHash(A)]);
+  await file.getFileHash(B);
+  assert.equal(await file.getFileHash(A), sha256("one"));
+  assert.deepEqual(hashes, [A, B, A]);
+  fs.unlinkSync(kept(A));
+  await assert.rejects(file.getFileHash(A), { code: "ENOENT" });
+  stored[A] = "new";
+  await file.ensureFiles([A], { [A]: sha256("new") });
+  assert.deepEqual(downloads, [A]);
+  fs.writeFileSync(kept(B), "longer");
+  const read = io.createReadStream;
+  io.createReadStream = () => { throw Object.assign(new Error("unreadable fixture"), { code: "EACCES" }); };
+  await assert.rejects(file.getFileHash(B), { code: "EACCES" });
+  io.createReadStream = read;
+  assert.equal(await file.getFileHash(B), sha256("longer"));
+});
+
+test("a repeated non-round timestamp during one filesystem tick cannot prime a stale hash", async t => {
+  const { file, dataStore, kept, io, hashes } = fileCache();
+  t.after(() => fs.rmSync(dataStore, { recursive: true, force: true }));
+  fs.writeFileSync(kept(A), "aa");
+  const now = Date.now();
+  const tick = BigInt(now) * 1_000_000n + 123_789n;
+  io.promises.stat = async (filename, options) => ({ ...await fs.promises.stat(filename, options), ctimeNs: tick, mtimeNs: tick });
+  const reading = file.getFileHash(A);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  fs.writeFileSync(kept(A), "bb");
+  assert.equal(await reading, sha256("bb"));
+  assert.equal(await file.getFileHash(A), sha256("bb"));
+  assert.equal(hashes.length, 1);
 });
 
 test("without recorded hashes (an older server, or files from before), files are used as before", async t => {
@@ -129,6 +161,31 @@ test("without recorded hashes (an older server, or files from before), files are
   await file.ensureFiles([A], { [B]: sha256("unrelated") });
   assert.deepEqual(downloads, [A]);
   assert.equal(fs.readFileSync(kept(A), "utf8"), "y\n");
+});
+
+test("a retried storage download hashes only the complete successful stream", async t => {
+  const { Readable } = require("node:stream");
+  const dataStore = fs.mkdtempSync(path.join(os.tmpdir(), "llmoj-transfer-"));
+  t.after(() => fs.rmSync(dataStore, { recursive: true, force: true }));
+  let tries = 0;
+  const request = async () => {
+    const mine = ++tries;
+    async function* chunks() {
+      yield Buffer.from(mine === 1 ? "partial" : "final");
+      if (mine === 1) throw Error("interrupted");
+      yield Buffer.from(" data");
+    }
+    return { data: Readable.from(chunks()) };
+  };
+  const { download } = load("utils.ts", {
+    axios: { __esModule: true, default: request },
+    "./config": { __esModule: true, default: { downloadRetry: 2, downloadTimeout: 1000 } },
+    "./safeFile": {}, "./fsNative": {}
+  });
+  const destination = path.join(dataStore, "download");
+  assert.equal(await download("http://storage.invalid/file", destination, "fixture", true), sha256("final data"));
+  assert.equal(fs.readFileSync(destination, "utf8"), "final data");
+  assert.equal(tries, 2);
 });
 
 test("the judge program digest covers its source files, not its tests, and is the same for the same sources", t => {

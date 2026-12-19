@@ -1,5 +1,5 @@
-import { createHash, randomUUID } from "crypto";
-import { constants, createReadStream, promises as fs } from "fs";
+import { randomUUID } from "crypto";
+import { constants, promises as fs } from "fs";
 import { createConnection } from "net";
 import os from "os";
 import path from "path";
@@ -8,7 +8,9 @@ import { forwardRef, Inject, Injectable, OnModuleDestroy, OnModuleInit, Optional
 import { InjectDataSource } from "@nestjs/typeorm";
 
 import {
-  parseAiReceiptCounts,
+  aiProgressCounter,
+  AiProgressWindow,
+  AI_PROGRESS_PHASE_LIMIT,
   AI_EVIDENCE_FILE,
   AI_EVIDENCE_LIMITS,
   AI_EXECUTION_PROTOCOL_VERSION,
@@ -29,8 +31,11 @@ import {
   type AiRunnerCapabilities
 } from "@libreoj/judge-protocol";
 
-import { DataSource, In, IsNull, LessThan, Not } from "typeorm";
+import { DataSource, EntityManager, In, IsNull, LessThan, Not } from "typeorm";
 
+import { recordExecutionWork, recordObjectBytes } from "./ai-job-metrics";
+import { localSampleName, pruneSampleInputs } from "./ai-sample-snapshot";
+import { promotionEnabled, PROMOTIONS, type PromotedCase } from "./ai-promotion";
 import { AiExecutionMode, defaultAiExecutionMode, localRunnerSocket } from "./ai-execution-mode";
 import { AiExecutionEntity, AiExecutionState } from "./ai-execution.entity";
 import { AiJobEntity } from "./ai.entity";
@@ -42,6 +47,7 @@ import { AI_RESULT_RETENTION, aiOperationKey, AiExecutionProvenance, currentExec
 import { logger } from "../logger";
 import {
   FileService,
+  hashLocalFile,
   JUDGE_FILE_DOWNLOAD_EXPIRE_TIME,
   MinioSignFor,
   TEMPORARY_OBJECT_PREFIX
@@ -154,12 +160,6 @@ export function aiExecutionBudget(request: RunnerRequest): number {
   );
 }
 
-async function hashLocalFile(filename: string): Promise<string> {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(filename)) hash.update(chunk);
-  return hash.digest("hex");
-}
-
 /**
  * Runs the programs of AI jobs (generators, reference solutions, validators, checkers) to make or check test data.
  * By default a job uses the local runner if its socket exists. Otherwise it queues an AiExecution task for a judge
@@ -201,6 +201,10 @@ export class AiExecutionService
   onModuleInit(): void {
     this.sweepTimer = setInterval(() => {
       this.sweepTurn().catch(e => logger.error(`Failed to clean up AI runs on judge machines: ${e}`));
+      // This host's input directory isn't shared with the backend that wins the distributed sweep.
+      pruneSampleInputs(id => this.connection.manager.existsBy(AiJobEntity, { id, status: "running" })).catch(e =>
+        logger.error(`Failed to clean up local AI samples: ${e}`)
+      );
     }, SWEEP_INTERVAL);
     this.sweepTimer.unref();
   }
@@ -287,7 +291,10 @@ export class AiExecutionService
             ...keyed,
             ...(request.sampleFiles
               ? {
-                  sampleFiles: request.sampleFiles.map(({ inputFile, outputFile }) => ({ inputFile, outputFile }))
+                  sampleFiles: request.sampleFiles.map(({ inputFile, outputFile }) => ({
+                    inputFile: localSampleName(request.sampleSnapshot, inputFile),
+                    outputFile: localSampleName(request.sampleSnapshot, outputFile)
+                  }))
                 }
               : {})
           },
@@ -295,9 +302,12 @@ export class AiExecutionService
           checkJob
         );
         const operation: RunnerOperation = { key, origin: "local", result: reused ? "collected-again" : "new" };
+        recordExecutionWork(job, currentExecution(message));
         return { ...message, operation };
       }
-      return await this.runQueued(job, keyed, report, checkJob);
+      const message = await this.runQueued(job, keyed, report, checkJob);
+      recordExecutionWork(job, currentExecution(message));
+      return message;
     } catch (error) {
       await this.observe(job, request, error, phase);
       throw error;
@@ -555,14 +565,23 @@ export class AiExecutionService
       const socket = createConnection(localRunnerSocket());
       let buffer = "";
       let settled = false;
-      let chain = Promise.resolve();
+      let finishing = false;
+      let cleanup: () => void;
       const fail = (error: Error) => {
-        if (!settled) {
-          settled = true;
-          socket.destroy();
-          reject(error);
-        }
+        if (settled) return;
+        cleanup();
+        socket.destroy();
+        reject(error);
       };
+      const counters = new AiProgressWindow(async value => {
+        try {
+          await progress({ type: "progress", ...value });
+          return true;
+        } catch (error) {
+          fail(error);
+          return false;
+        }
+      });
       const timer = setTimeout(() => fail(new AiError("SANDBOX_TIMEOUT")), aiExecutionBudget(request));
       const cancelTimer = setInterval(() => {
         checkJob().catch(fail);
@@ -572,76 +591,82 @@ export class AiExecutionService
       // A legacy local runner receives no source-bearing request before proving policy compatibility.
       let admitted = false;
       const handshakeTimer = setTimeout(() => fail(new AiError("AI_CAPABILITY_UNSUPPORTED")), 5000);
-      socket.once("close", () => clearTimeout(handshakeTimer));
+      cleanup = () => {
+        settled = true;
+        counters.cancel();
+        clearTimeout(handshakeTimer);
+        clearTimeout(timer);
+        clearInterval(cancelTimer);
+        signal?.removeEventListener("abort", abort);
+      };
+      const finish = async (message: RunnerMessage) => {
+        finishing = true;
+        if (!(await counters.finish()) || settled) return;
+        // A short run or a burst could otherwise finish between lease checks.
+        await checkJob();
+        if (settled) return;
+        if (message.type === "error") {
+          const error = new AiError("SANDBOX_GENERATION_FAILED", String(message.message || "").slice(0, 2000));
+          error.candidateFailure = message.candidateFailure === true;
+          // Keep the evidence before the job's output directory is cleaned up.
+          const failure = parseAiRunFailure(message.failure);
+          if (failure) {
+            this.reported.add(error);
+            [error.failure] = failure.observations;
+            error.observationId = await this.recordFailure(
+              job,
+              failure,
+              this.localEvidence(job.id),
+              this.recordOptions(job, request.operation, error.candidateFailure)
+            );
+          }
+          throw error;
+        }
+        cleanup();
+        socket.end();
+        resolve(message);
+      };
+      socket.setEncoding("utf8");
       socket.on("data", chunk => {
-        buffer += chunk.toString("utf8");
+        if (settled || finishing) return;
+        buffer += chunk;
         if (buffer.length > 1024 * 1024) {
           fail(new AiError("INVALID_SANDBOX_RESPONSE"));
           return;
         }
-        while (buffer.includes("\n")) {
+        // Decode on arrival, so an older runner's entire burst can share pending
+        // counters even when the first SQL update is still in flight.
+        while (!settled && !finishing && buffer.includes("\n")) {
           const at = buffer.indexOf("\n");
           const line = buffer.slice(0, at);
           buffer = buffer.slice(at + 1);
-          chain = chain
-            // eslint-disable-next-line no-loop-func -- This callback runs in an awaited serial chain; shared state is intentional.
-            .then(async () => {
-              let message: RunnerMessage;
-              try {
-                message = JSON.parse(line);
-              } catch {
-                throw new AiError("INVALID_SANDBOX_RESPONSE");
-              }
-              if (!admitted) {
-                if (
-                  message.type !== "capabilities" ||
-                  !(message.protocolVersion >= AI_EXECUTION_PROTOCOL_VERSION) ||
-                  !currentRunnerCapabilities(message.aiCapabilities) ||
-                  (request.taskContract && taskCapabilityGaps(request.taskContract, message.aiCapabilities).length) ||
-                  !message.aiQualityPolicyVersions?.includes(AI_QUALITY_POLICY_VERSION) ||
-                  !message.aiReceiptVersions?.includes(AI_RECEIPT_VERSION)
-                )
-                  throw new AiError("AI_CAPABILITY_UNSUPPORTED");
-                admitted = true;
-                clearTimeout(handshakeTimer);
-                socket.write(serialized);
-                return;
-              }
-              if (message.type === "progress") await progress(message);
-              else if (message.type === "error") {
-                const error = new AiError("SANDBOX_GENERATION_FAILED", String(message.message || "").slice(0, 2000));
-                error.candidateFailure = message.candidateFailure === true;
-                // Kept before the job's output directory, where the evidence is, is cleaned up
-                const failure = parseAiRunFailure(message.failure);
-                if (failure) {
-                  this.reported.add(error);
-                  [error.failure] = failure.observations;
-                }
-                if (failure)
-                  error.observationId = await this.recordFailure(
-                    job,
-                    failure,
-                    this.localEvidence(job.id),
-                    this.recordOptions(job, request.operation, error.candidateFailure)
-                  );
-                throw error;
-              } else if (message.type === "complete") {
-                settled = true;
-                socket.end();
-                resolve(message);
-              }
-            })
-            .catch(fail);
+          try {
+            const message = JSON.parse(line);
+            if (!admitted) {
+              if (
+                message.type !== "capabilities" ||
+                !(message.protocolVersion >= AI_EXECUTION_PROTOCOL_VERSION) ||
+                !currentRunnerCapabilities(message.aiCapabilities) ||
+                (request.taskContract && taskCapabilityGaps(request.taskContract, message.aiCapabilities).length) ||
+                !message.aiQualityPolicyVersions?.includes(AI_QUALITY_POLICY_VERSION) ||
+                !message.aiReceiptVersions?.includes(AI_RECEIPT_VERSION)
+              )
+                throw new AiError("AI_CAPABILITY_UNSUPPORTED");
+              admitted = true;
+              clearTimeout(handshakeTimer);
+              socket.write(serialized);
+            } else if (message.type === "progress") counters.push(message);
+            else if (message.type === "complete" || message.type === "error") finish(message).catch(fail);
+          } catch (error) {
+            fail(error instanceof AiError ? error : new AiError("INVALID_SANDBOX_RESPONSE"));
+          }
         }
       });
       socket.on("error", () => fail(new AiError("SANDBOX_UNAVAILABLE")));
       socket.on("close", () => {
-        clearTimeout(timer);
-        clearInterval(cancelTimer);
-        signal?.removeEventListener("abort", abort);
-        chain.then(() => {
-          if (!settled) fail(new AiError("SANDBOX_DISCONNECTED"));
-        });
+        // The runner ends its socket immediately after writing the terminal
+        // message. Keep cancellation and lease checks alive until it settles.
+        if (!finishing) fail(new AiError("SANDBOX_DISCONNECTED"));
       });
     });
   }
@@ -772,15 +797,22 @@ export class AiExecutionService
         // eslint-disable-next-line no-await-in-loop -- Polled in turn
         const execution = await this.repository.findOneBy({ taskId });
         if (!execution) throw new AiError("SANDBOX_DISCONNECTED");
-        if (execution.progress && JSON.stringify(execution.progress) !== reported) {
-          reported = JSON.stringify(execution.progress);
+        if (signal?.aborted) throw aiCancellationError(signal);
+        if (execution.state === AiExecutionState.Canceled) throw new AiError("SANDBOX_DISCONNECTED");
+        const counter = execution.progress && aiProgressCounter(execution.progress);
+        if (counter && JSON.stringify(counter) !== reported) {
+          reported = JSON.stringify(counter);
           // eslint-disable-next-line no-await-in-loop -- Reported in order
-          await progress({ type: "progress", ...execution.progress });
+          await progress({ type: "progress", ...counter });
         }
-        if (execution.state === AiExecutionState.Complete || execution.state === AiExecutionState.Failed)
+        if (signal?.aborted) throw aiCancellationError(signal);
+        if (execution.state === AiExecutionState.Complete || execution.state === AiExecutionState.Failed) {
+          // eslint-disable-next-line no-await-in-loop -- A new owner must collect this result instead.
+          await checkJob();
+          if (signal?.aborted) throw aiCancellationError(signal);
           // eslint-disable-next-line no-await-in-loop -- Once
           return await finished(execution);
-        if (execution.state === AiExecutionState.Canceled) throw new AiError("SANDBOX_DISCONNECTED");
+        }
         if (execution.state === AiExecutionState.Queued && Date.now() - started > QUEUE_WAIT_LIMIT)
           throw new AiError(
             "SANDBOX_UNAVAILABLE",
@@ -820,8 +852,8 @@ export class AiExecutionService
     throw error;
   }
 
-  // Downloads the files the judge generated and checks them against what it reported. The run stays until the job
-  // acknowledges it: a job that stops before (a restart, a failed publication) collects it again.
+  // The default transport downloads and checks all generated files. The pilot defers case bytes to the
+  // manifest's immutable copy and digest check. Either run stays until its job acknowledges publication.
   private async collect(
     job: AiJobEntity,
     request: RunnerRequest,
@@ -837,7 +869,11 @@ export class AiExecutionService
         !file ||
         !isGeneratedFile(file.name) ||
         names.has(file.name) ||
+        !Number.isSafeInteger(file.size) ||
+        file.size < 0 ||
+        file.size > MAX_FILE ||
         allowed.get(file.name) !== file.size ||
+        typeof file.sha256 !== "string" ||
         !SHA256.test(file.sha256)
       )
         throw new AiError("INVALID_SANDBOX_RESPONSE");
@@ -846,12 +882,48 @@ export class AiExecutionService
     }
     if (total > MAX_TOTAL) throw new AiError("TESTDATA_TOO_LARGE");
     const directory = this.outputDirectory(job.id);
-    await fs.rm(directory, { recursive: true, force: true });
-    await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+    const promotions =
+      promotionEnabled() && (request.operation || "generate") === "generate" ? new Map<string, PromotedCase>() : null;
+    if (promotions) {
+      if (
+        execution.jobId !== job.id ||
+        execution.operation !== "generate" ||
+        execution.operationKey !== request.operationKey ||
+        execution.state !== AiExecutionState.Complete ||
+        !job.runToken
+      )
+        throw new AiError("INVALID_SANDBOX_RESPONSE");
+    } else {
+      await fs.rm(directory, { recursive: true, force: true });
+      await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+    }
     for (const file of files) {
+      if (promotions) {
+        if (/^[1-9]\d{0,3}\.(in|out)$/.test(file.name)) {
+          promotions.set(file.name, {
+            taskId: execution.taskId,
+            operationKey: execution.operationKey,
+            name: file.name,
+            size: file.size,
+            sha256: file.sha256
+          });
+        } else {
+          // Source files come from the workflow's own admitted source. Still verify the judge's copy.
+          // eslint-disable-next-line no-await-in-loop -- One streaming digest at a time.
+          const stored = await this.fileService.hashStoredObject(fileObject(execution.taskId, file.name), file.size);
+          recordObjectBytes(job, stored.size);
+          if (stored.size !== file.size || stored.sha256 !== file.sha256) throw new AiError("INVALID_SANDBOX_FILE");
+        }
+        continue;
+      }
       const target = path.join(directory, file.name);
       // eslint-disable-next-line no-await-in-loop -- One at a time
-      await this.fileService.downloadFileToPath(fileObject(execution.taskId, file.name), target, file.size);
+      const size = await this.fileService.downloadFileToPath(
+        fileObject(execution.taskId, file.name),
+        target,
+        file.size
+      );
+      recordObjectBytes(job, size);
       // eslint-disable-next-line no-await-in-loop -- One at a time
       if ((await fs.stat(target)).size !== file.size || (await hashLocalFile(target)) !== file.sha256)
         throw new AiError("INVALID_SANDBOX_FILE");
@@ -871,6 +943,7 @@ export class AiExecutionService
       ...execution.result.result,
       type: "complete",
       ...(request.operation === "validate-reference" ? {} : { directory }),
+      ...(promotions ? { [PROMOTIONS]: promotions } : {}),
       files: files.map(file => file.name),
       operation
     };
@@ -902,7 +975,7 @@ export class AiExecutionService
           // eslint-disable-next-line no-await-in-loop -- At most three
           await fs.rm(target, { force: true });
           // eslint-disable-next-line no-await-in-loop -- At most three
-          await this.fileService.downloadFileToPath(transfer.object, target, transfer.size);
+          recordObjectBytes(job, await this.fileService.downloadFileToPath(transfer.object, target, transfer.size));
           // eslint-disable-next-line no-await-in-loop -- At most three
           if ((await hashLocalFile(target)) !== transfer.sha256) throw new AiError("EVIDENCE_UNAVAILABLE");
         }
@@ -913,6 +986,7 @@ export class AiExecutionService
           async () => undefined
         );
         const operation: RunnerOperation = { key, origin: "local", result: "new" };
+        recordExecutionWork(job, currentExecution(message));
         return { ...message, operation };
       } finally {
         for (const transfer of transfers)
@@ -946,6 +1020,7 @@ export class AiExecutionService
               ? { judgeRuntimeId: execution.result.judgeRuntimeId }
               : {})
           };
+          recordExecutionWork(job, currentExecution(execution.result.result));
           return { ...execution.result.result, type: "complete", operation };
         }
       );
@@ -1018,22 +1093,26 @@ export class AiExecutionService
   async onTaskProgress(
     taskId: string,
     progress: AiExecutionProgress,
-    completion?: JudgeTaskCompletion
+    completion?: JudgeTaskCompletion,
+    progressManager?: EntityManager
   ): Promise<boolean> {
     if (!progress || typeof progress !== "object") return false;
-    if (!progress.finished) {
-      const { affected } = await this.repository.update(
-        { taskId, state: In(ACTIVE_STATES) },
-        {
-          state: AiExecutionState.Running,
-          progress: {
-            phase: String(progress.phase || "").slice(0, 64),
-            ...(parseAiReceiptCounts(progress.receipts) ? { receipts: parseAiReceiptCounts(progress.receipts) } : {}),
-            completed: Number(progress.completed) || 0,
-            total: Number(progress.total) || 0
-          }
-        }
-      );
+    if (progress.finished !== true) {
+      if (completion) return false;
+      const repository = progressManager?.getRepository(AiExecutionEntity) || this.repository;
+      const where = { taskId, state: In(ACTIVE_STATES) };
+      const current = await repository.findOne({ where, select: { taskId: true, progress: true } });
+      if (!current) return false;
+      const counter = aiProgressCounter(progress);
+      const highWater = new Map(current.progress?.highWater);
+      if (current.progress?.phase) highWater.set(current.progress.phase, current.progress.completed);
+      if ((highWater.get(counter.phase) ?? -1) >= counter.completed) return true;
+      if (!highWater.has(counter.phase) && highWater.size >= AI_PROGRESS_PHASE_LIMIT) return true;
+      highWater.set(counter.phase, counter.completed);
+      const { affected } = await repository.update(where, {
+        state: AiExecutionState.Running,
+        progress: { ...counter, highWater: [...highWater] }
+      });
       return affected === 1;
     }
     const valid =

@@ -28,7 +28,22 @@
 - **测试数据**：评测使用的文件（输入、输出、校验器、交互程序、grader、附加源文件）。除非权限允许（**读取题目测试数据**），用户看不到它们。
 - **附加文件**：用户可以在题目页面下载的附件。
 
-测试点命名为 `1.in` 和 `1.out`（或 `1.ans`）、`2.in` 和 `2.out`，依此类推：没有明确设置子任务时，每个有对应 `X.out` 或 `X.ans` 的 `X.in` 都是一个测试点，按文件名中的数字排序。**打包下载**把一个列表下载为 ZIP。修改测试数据或评测设置会产生新的[数据版本](Submissions.zh-CN.md#测试数据版本与此前的评测结果)：提交按提交时的版本评测，**重测**使用当前版本。
+测试点命名为 `1.in` 和 `1.out`（或 `1.ans`）、`2.in` 和 `2.out`，依此类推：没有明确设置子任务（`subtasks: null`）时，自动查找与**测试数据** ZIP 导入（`importTestDataZip`）按去掉 `.in`、`.out` 或 `.ans` 后不区分大小写的完整主文件名配对：
+
+- **按题目类型：** **传统题**把每个 `.in` 与必需的 `.out` 或 `.ans` 配对。**交互题**和**通信题**在自动查找时忽略 `.out` 与 `.ans` 答案文件，每个 `.in` 单独成为一个测试点。**提交答案题**把每个 `.out` 或 `.ans` 与可选的 `.in` 配对。
+- **排序：** 完整路径中的每段十进制数字都按整数比较；前面的数字相同时，数字段数较少的名字排在前面，仍相同时按完整 UTF-16 文件名比较。
+- **托管文件名：** AI 托管文件（`ai-managed-<uuid>-<n>.in` / `.out`）和样例托管文件（`sample-managed-<uuid>-…`），包括 ZIP 子目录用 `__` 展平后的名字，在自动查找中都会跳过。显式配置 `subtasks` 时仍可指定任意特殊文件名或托管文件名。
+- **重名与歧义：** 同一主文件名（不区分大小写）对应多个候选文件或多个主文件时（例如 `1.in` 同时有 `1.out` 和 `1.ans`，或同时存在 `A.in` 和 `a.in`），自动配对会报告冲突，而不会按文件顺序任选一个。
+
+### 上传测试数据 ZIP
+
+在**测试数据**下点击**上传 ZIP**，打开**导入测试数据 ZIP**。单文件上传和**打包下载**与之前相同，旧版本导出的 ZIP 也仍然兼容。
+
+1. **断点续传与封存**（`problem/archiveUpload/prepare`、`part`、`status`、`complete`、`cancel`，`prepare` 使用 `add_problem_file` 工作量证明）：压缩包大小可为 22 字节至 8 GiB，最多 4,096 个文件，单个解压文件不超过 256 MiB，解压总大小不超过 8 GiB 且在题目的存储配额之内。不超过 32 MiB（`33,554,432` 字节）的压缩包通过单张签名表单上传（`partCount: 0`）；更大的压缩包按 32 MiB 分片（从分片 `1` 起编号）上传。连接中断后点击**继续并检查**会查询已到达的分片并从剩余分片续传；**停止上传**会取消本次上传会话。每张签名表单有效期 10 分钟（请求分片时会签发新签名）；上传会话空闲 24 小时或创建满 7 天后过期，封存（`complete`）后在 48 小时内可用于检查或导入（旧接口 `problem/importTestDataZip` 也同样支持）。
+2. **先检查、不改题目**（`problem/inspectTestDataZip`）：**上传并检查**在服务端解压并计算文件哈希，不改动题目现有的文件或评测设置，并生成最长 1 小时有效（不超过上传会话过期时间）的检查计划与评测数据报告。如果希望用压缩包中的同名文件替换现有测试数据文件而不是报重名冲突，请在检查前勾选**替换已有同名文件**。导入 ZIP 会保留题目已保存的评测设置：如果当前是 `subtasks: null` 且导入后会产生歧义配对，报告会标出 `EXPLICIT_TESTCASES_REQUIRED`（请先在**评测设置**中保存显式测试点，或修改文件名；歧义超过 500 行时报告 `TOO_MANY_AMBIGUOUS_TESTCASES`，请拆分压缩包或先配置显式测试点）。已保存显式设置而压缩包内有多个候选输出文件时，可在报告中为对应输入选择输出文件。
+3. **确认导入或放弃**（`problem/applyTestDataZip`、`problem/discardTestDataZip`）：点击**返回**或关闭对话框会先丢弃检查计划，再取消尚未应用的上传会话。点击**导入**会提交 `planId` 和已审阅的 `report.digest`（涵盖题目类型、评测设置以及排序后的 `(文件名, 大小, sha256)`），并核对 `baseRevision`（涵盖题目类型、评测设置、**允许提交**状态以及当前 `(文件名, UUID)` 列表）。如果检查之后题目的类型、设置、允许提交状态或文件发生了变化，导入会以 `PLAN_CONFLICT` 停止，提示重新检查。导入成功后会原子安装文件、刷新文件列表（包括仅大小写不同的同名替换），并保留 24 小时幂等回执，避免响应丢失后重试导致重复导入。后台每 10 分钟清理一次过期的上传会话和未应用的检查计划。
+
+**打包下载**把一个列表下载为 ZIP。修改测试数据或评测设置会产生新的[数据版本](Submissions.zh-CN.md#测试数据版本与此前的评测结果)：提交按提交时的版本评测，**重测**使用当前版本。
 
 ## 4. 设置评测方式
 
@@ -36,12 +51,21 @@
 
 **题目类型**只能在题目没有提交时切换，切换会把评测设置重置为新类型的默认值（见[更改题目类型](Submissions.zh-CN.md#更改题目类型)）。**允许提交**控制是否接受提交。
 
+读取**评测设置**会返回一个不透明的版本标识（`judgeInfoRevision`），涵盖同一快照下的题目类型、规范化原始设置、**允许提交**状态以及排序后的 `(文件名, UUID)` 测试数据列表（同名替换文件也会改变版本）。保存时发送 `expectedRevision`，并在加锁后针对当前的题目类型和测试数据校验。如果打开页面后 `type`、`judgeInfo`、`submittable` 或 `files` 发生了变化，保存会返回 `JUDGE_INFO_CONFLICT` 并列出变更项，而不会覆盖同时进行的修改：请重新加载当前设置和文件，再重新应用修改。即使未传 `expectedRevision`，校验也始终针对当前锁定的题目类型进行（返回带 `currentType` 的 `INVALID_JUDGE_INFO`）。
+
+随时可以点击**检查评测数据**（`problem/validateJudgeData`），在不保存设置、不运行用户代码的情况下，将当前未保存的草稿设置和**允许提交**状态与已锁定的测试数据文件进行核对。报告会显示：
+
+- 精确的汇总计数（`counts`、`testcaseCount` 和 `totalPoints`；即使子任务、测试点、缺失引用、未使用文件或诊断列表在超过 500 行时截断并标记 `truncated: true`，汇总数量和总分仍然精确）；
+- 每个子任务的计分方式、实际分值占比、测试点数，以及配对是自动查找（`auto`）还是显式列出（`explicit`）；
+- 缺失的引用文件（`checker`、`interactor`、`manager`、`grader`、`extra`、`hiddenSample`、`selfEvalGenerator`、`selfEvalValidator`、`selfEvalStandard`）、未使用的测试数据文件，以及警告或错误（`NO_TESTCASES`、`PROBLEM_NOT_SUBMITTABLE`、`EXPLICIT_TESTCASES_REQUIRED`、`ARCHIVE_METADATA`）；
+- 基于内容的 `digest`（题目类型、评测设置与 `(文件名, 大小, sha256)`）和基于快照的 `baseRevision`（题目类型、评测设置、**允许提交**与 `(文件名, UUID)`）。
+
 ### 各类型共有的设置
 
-- **子任务。** `subtasks: null` 自动查找测试点（一个子任务，规则见上文）。明确设置的子任务列出各自的测试点，每个测试点可以有自己的限制和分值。
+- **子任务。** `subtasks: null` 自动查找测试点（一个 `Sum` 子任务，配对规则见上文）。如果自动查找遇到歧义文件，请在编辑器中为每个有歧义的主文件选择配对文件（或留空忽略），保存为显式的 `subtasks`；未解决歧义就直接保存 `subtasks: null` 会因 `AMBIGUOUS_TESTCASE_FILES` 被拒绝。旧数据中如果已有含歧义文件的 `subtasks: null` 配置，评测会在运行任何测试点前直接给出 **Configuration Error** 并指出冲突文件。明确设置的子任务列出各自的测试点，每个测试点可以有自己的限制和分值。
 - **子任务计分方式**（`scoringType`）：`Sum` 把测试点得分相加，`GroupMin` 取最低分，`GroupMul` 把得分相乘（都按占满分的比例计算）。
-- **分值**是百分比：子任务占整题的比例，测试点占所在子任务的比例。没有写分值的子任务或测试点平分剩下的分值；写出的分值之和不能超过 100。
-- **依赖**（`dependencies: [0, 1]`：子任务的位置，从 0 开始）：所依赖的某个子任务得 0 分时，跳过本子任务，记 0 分。不允许循环依赖。
+- **分值**是百分比：子任务占整题的比例，测试点占所在子任务的比例。如果所有子任务（或某个子任务内的所有测试点）都填写了 `points`，它们的精确小数之和必须恰好等于 **100**（不足或超过 100 会返回 `POINTS_SUM_UP_TO_LESS_THAN_100_*` 或 `POINTS_SUM_UP_TO_LARGER_THAN_100_*`，子任务编号从 1 开始）。如果至少有一项未填分值，已填写的分值之和不能超过 100，未填的项平分剩余分值。保存时对 `Sum`、`GroupMin` 和 `GroupMul` 的显式测试点分值使用相同的校验；评测已保存的题目时，子任务或 `Sum` 测试点总分不合法会返回 **Configuration Error**，而旧的 `GroupMin` 与 `GroupMul` 子任务按最低分或乘积计分，不会因遗留的测试点权重报错。
+- **依赖**（`dependencies: [0, 1]`：子任务的位置，从 0 开始）：只有所依赖的某个子任务未四舍五入的原始得分为 0 时，才跳过本子任务并记 0 分；只要未四舍五入的子任务得分百分比大于 0，依赖它的子任务就会继续运行（`GroupMin` 和 `GroupMul` 的提前终止判断同样如此）。子任务权重按未舍入的分数计算，只有整份提交的最终总分才四舍五入为最接近的整数（最高 100 分）。不允许循环依赖。
 - **限制**（`timeLimit`、`memoryLimit`）作用于整道题，子任务和测试点可以覆盖它们。
 
 ### 校验器
@@ -57,7 +81,7 @@
 | `binary` | 逐字节相同的文件 |
 | `custom` | 你自己的程序，随测试数据上传 |
 
-自定义校验器需要写明 `interface`（`testlib`、`legacy`、`lemon`、`hustoj`、`qduoj` 或 `domjudge`：它遵循的约定；常用的是 `testlib`）、`language` 和编译选项、`filename`，并可选地设置自己的 `timeLimit` 和 `memoryLimit`。各种约定的部分分如何计算，见[校验器的分数](Submissions.zh-CN.md#校验器的分数)。
+自定义校验器需要写明 `interface`（`testlib`、`legacy`、`lemon`、`hustoj`、`qduoj` 或 `domjudge`：它遵循的约定；常用的是 `testlib`）、`language` 和编译选项、`filename`，并可选地设置自己的 `timeLimit` 和 `memoryLimit`。被信号终止、超出资源限制或启动失败计为 **Judgement Failed**，正常进程退出码和部分分则按各 `interface` 自己的约定解释；见[校验器的分数](Submissions.zh-CN.md#校验器的分数)。
 
 ### 传统题
 
@@ -150,7 +174,7 @@ grader:                   # 可选：函数接口
 ## 5. 测试题目
 
 - 提交一份正确的解法，再提交几份错误的：太慢的、在边界情况答错的、内存超限的。逐一检查结果是否符合预期。
-- **统计**汇总题目的提交情况；修改数据后，（有权限时）**重测**用当前数据重新评测之前的提交。
+- **统计**展示题目的练习通过榜（最快用时、最小内存、最短代码或最小答案、最早通过；比赛提交和缺少对应指标的提交不计入，同一用户并列最优时取最小 `submissionId`，不同用户并列——包括前 100 名截断边界——按最小 `userId` 排序）和分数分布；修改数据后，（有权限时）**重测**用当前数据重新评测之前的提交。
 - 比赛管理员可以把自己能编辑的题目在隐藏状态下加入比赛：选手通过比赛看到它。Hack 需要先设置可信 STD（见 [Hack](Hacks.zh-CN.md)）。
 
 ## 6. 共享或公开
@@ -159,6 +183,18 @@ grader:                   # 可选：函数接口
 - **公开**题目：**设置题目 ID**（它在题库中的编号），再**设为公开**。两者都需要**设置题目公开状态与编号**权限或**管理题目**特权。题目公开后，只有开启 `preference.security.allowNonPrivilegedUserEditPublicProblem` 时，所有者和有写入权限的人才能继续编辑它。
 - **在比赛中**，题目可以有不同的标题、计分权重、自己的输入输出文件名，以及**每个子任务必须全部通过才得分**（见[比赛赛制](Contest-Rules.zh-CN.md)）。这些只改变比赛，不改变题目。
 - **删除**会连同提交一起删除题目；只有开启 `preference.security.allowOwnerDeleteProblem` 时，所有者才能删除自己的题目。
+
+## 7. 导出与导入题目包
+
+**题目包**（`version: 1`）将整道题目——题面、样例、评测设置、测试数据和附加文件——打包为单个可在 LLMOJ 站点之间迁移的 ZIP 压缩包，内含 UTF-8 `manifest.json`（不超过 16 MiB）以及二进制文件 `assets/0`、`assets/1`……。它与测试数据 ZIP 共用 8 GiB 压缩包与解压总大小上限、单文件 256 MiB 上限以及 4,096 个条目上限（最多 4,095 个题目文件加 `manifest.json`，在 `HYHOJ_ARCHIVE_WORK_DIRECTORY` 中解包检查）。
+
+- **包含与排除的内容。** 清单保存题目类型（`Traditional`、`Interaction`、`Communication`、`SubmitAnswer`）、`submittable`、多语言标题与栏目（`en_US`、`zh_CN`）、有序样例、难度、清理后的评测设置（`time` 单位为 `"ms"`，`memory` 与 `sharedMemorySize` 精确换算为 `"bytes"`，`size` 为 `"bytes"`，`points` 为 `"percent"`，并记录校验器、交互程序、管理程序、grader、`extraSourceFiles` 与 `selfEval` 文件的 SHA-256）、测试数据文件以及允许导出的附加文件。站点特有字段与历史记录——题目编号、题库展示 ID、底层对象 UUID、站点标签、来源链接、权限与公开状态、提交记录、统计、AI 任务和审计历史——不包含在内，并列于 `package.omissions`。
+- **导出（**导出题目包**，`POST /api/problem/exportPackage`，传入 `{problemId}`）。** 在题目页面右侧菜单点击 **导出题目包**，或调用 `POST /api/problem/exportPackage`。导出需要 `ViewSite`、修改该题目的权限，以及**读取题目测试数据**（`ReadProblemData`）。包含附加文件还需要**下载题目附件**（`DownloadProblemAttachments`）；当题目有附加文件但导出者无此权限时，附加文件会被省略，`package.omissions` 记录通配项 `{path: "attachments/*", reason: "DownloadProblemAttachments permission required."}`，不会泄露受限附件的文件名。接口返回 `package`、语义摘要 `digest` 以及有效期 **10 分钟**的签名下载链接 `download`（`problem-<id>.zip`）。
+- **谁可以上传和导入。** 在**题库**页面（`/p`）点击 **导入题目包** 打开对话框。上传与导入题目包需要 `ViewSite`、`ViewProblem`、**`ManageProblem`（管理题目）特权或 `CreateProblem`（创建题目）的显式“允许”权限规则**，再加 `EditOwnProblem` 和 `EditProblemData`。仅开启全站开放建题（`preference.security.allowEveryoneCreateProblem: true`）**不能**上传或导入题目包。
+- **断点续传、检查、创建与丢弃。** 在你确认检查结果之前，不会创建任何题目记录：
+  1. 选择 `.zip` 文件后点击 **上传并检查**（上传中断后可点击 **继续并检查** 从断点续传，或点击 **停止上传** 中止）。前端先调用 `problem/archiveUpload/prepare`，传入 `{purpose: "package", size, sha256?}` 且不传 `problemId`（作用域 `0`；同时传入 `purpose: "package"` 与 `problemId` 或两者都不传返回 `INVALID_UPLOAD_SCOPE`，使用 `add_problem_file` 工作量证明），不超过 32 MiB 时单表单上传，超过 32 MiB 时按 32 MiB 分片上传（`part`、`status`、`cancel`），再用 `complete` 封存（与测试数据 ZIP 同样具有 10 分钟表单签名、24 小时空闲与 7 天绝对上传时限，以及 48 小时封存认领期）。
+  2. `POST /api/problem/inspectPackage`（`{uploadSessionId}`）在不创建任何题目记录的前提下校验 `manifest.json`（版本不支持或结构损坏返回 `PACKAGE_VERSION_UNSUPPORTED` 或 `INVALID_PACKAGE`）、单位、文件哈希、评测设置与存储配额（`TOO_MANY_FILES`、`TOTAL_SIZE_TOO_LARGE`、`ZIP_FILENAME_CONFLICT`），生成最长 **1 小时**有效（不超过上传会话过期时间）的检查计划。对话框一并显示 **题目包中未包含的内容**（`package.omissions`）、评测数据报告（`judgeDataDigest`、`baseRevision: "package-v1"`），以及涵盖题面、样例、难度、`submittable`、评测设置、测试数据和附件的语义 `digest`——与 ZIP 压缩率或归档文件本身的 SHA-256 无关。
+  3. 点击 **创建题目**（调用 `POST /api/problem/importPackage`，传入 `{planId, digest}`；不匹配或已过期返回 `PLAN_MISMATCH` 或 `PLAN_EXPIRED`），创建一道归导入者所有的**全新私有隐藏草稿题目**（`isPublic: false`、`displayId: null`、无标签）。事务提交前，服务端会读回已写入的 SQL 记录和对象哈希并与 `digest` 再次核对，写入审计日志 `problem.import_package`，并保留 **24 小时**幂等回执（`{problemId}`）以支持安全重试。点击 **取消** 关闭对话框会调用 `POST /api/problem/discardPackage`（`{planId}`）丢弃未确认的计划，随后再取消封存上传。
 
 ## 另见
 

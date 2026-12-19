@@ -1,7 +1,7 @@
 import { Injectable } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 
-import { FindOptionsWhere, Like, Repository } from "typeorm";
+import { EntityManager, FindOptionsWhere, Like, Repository } from "typeorm";
 
 import { AuditLogEntity, AuditLogObjectType } from "./audit-log.entity";
 
@@ -85,6 +85,22 @@ export class AuditService {
   ): Promise<void>;
 
   async log(...argumentsArray: unknown[]): Promise<void> {
+    await this.writeLog(this.auditLogRepository, argumentsArray);
+  }
+
+  /** Record a change through the same connection holding the actor's row lock. */
+  async logInTransaction(
+    manager: EntityManager,
+    userId: number,
+    action: string,
+    details: unknown,
+    object?: AuditLogObject
+  ) {
+    const args = object ? [userId, action, object.type, object.id, details] : [userId, action, details];
+    await this.writeLog(manager.getRepository(AuditLogEntity), args);
+  }
+
+  private async writeLog(repository: Repository<AuditLogEntity>, argumentsArray: unknown[]): Promise<void> {
     let userId: number = typeof argumentsArray[0] === "number" ? (argumentsArray.shift() as number) : null;
     const details: unknown = argumentsArray.length % 2 === 0 ? argumentsArray.pop() : null;
     const [action, firstObjectType, firstObjectId, secondObjectType, secondObjectId] = argumentsArray as [
@@ -128,7 +144,7 @@ export class AuditService {
 
     auditLog.details = details;
 
-    await this.auditLogRepository.save(auditLog);
+    await repository.save(auditLog);
   }
 
   // TODO: add time query

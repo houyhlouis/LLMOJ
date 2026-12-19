@@ -56,6 +56,13 @@
       "decision": "not-reachable",
       "reason": "Reached only through minio's query-string 7, and minio only calls query-string's stringify, which encodes; decode-uri-component runs in parse. The fixed release (0.5.1) is an ES module that query-string 7 can't require.",
       "reviewBy": "2027-01-31"
+    },
+    {
+      "advisory": "GHSA-hrxw-jjj6-2g2j",
+      "package": "dompurify",
+      "decision": "not-reachable",
+      "reason": "Reached only through monaco-editor, which pins dompurify 3.4.17 (also in 0.58.0, the latest release) and never sets SAFE_FOR_TEMPLATES, the only option the advisory affects; the frontend doesn't import dompurify itself.",
+      "reviewBy": "2027-03-31"
     }
   ]
 }

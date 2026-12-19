@@ -1,0 +1,55 @@
+// The editor fills the box its page gives it; the switch between the two kinds of editor sits above it.
+.sourceEditor {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+}
+
+.toolbar {
+  flex: none;
+  margin-bottom: 6px;
+}
+
+.body {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+
+.failed {
+  margin: 0 0 6px !important;
+}
+
+// Semantic forms restyle every textarea: the plain text box needs its own box, font and scrolling
+textarea.plainText {
+  display: block;
+  width: 100% !important;
+  height: 100% !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  box-sizing: border-box !important;
+  margin: 0 !important;
+  padding: 0.6em 0.7em !important;
+  resize: none !important; // it fills its box
+  border: 1px solid var(--theme-border) !important;
+  border-radius: 0 !important;
+  background: var(--theme-input-background, transparent) !important;
+  color: var(--theme-foreground, inherit) !important;
+  font-family: var(--theme-code-font, ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace) !important;
+  font-size: 14px !important;
+  line-height: 1.5 !important;
+  tab-size: 4;
+  white-space: pre !important;
+  overflow: auto !important;
+  overflow-wrap: normal !important;
+
+  &:focus-visible {
+    border-color: var(--theme-input-border-focus) !important;
+  }
+
+  // iOS zooms into inputs below 16px
+  @media only screen and (max-width: 767px) {
+    font-size: 16px !important;
+  }
+}

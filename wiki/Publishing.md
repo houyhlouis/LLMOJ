@@ -56,22 +56,14 @@ If an update package already contains exported wiki pages, copy the `.md` files 
 
 See GitHub's guides to [editing wikis locally](https://docs.github.com/en/communities/documenting-your-project-with-wikis/adding-or-editing-wiki-pages) and [cloning with GitHub Desktop](https://docs.github.com/en/desktop/adding-and-cloning-repositories/cloning-and-forking-repositories-from-github-desktop).
 
-## Tagging a release
+## Checks when you publish a change
 
-Before tagging, test both installers (`install.sh` and `install.zh-CN.sh`) on fresh Ubuntu servers: the `all` and `web` roles, a custom port, the default and custom Docker sources, the first administrator, and a remote judge. Also check:
+LLMOJ has no releases or version tags. The installers and the upgrader use `main`, so what you push there is what people install (`--ref FULL_COMMIT_SHA` selects another commit).
 
-1. CI passed for the commit you tag: **Code** (which also builds, type-checks and lints an extracted source archive, and checks that the protocol versions the documentation states match the code), **Native** on both architectures, and **Dependencies**.
+Before you push a change to the installers, test both (`install.sh` and `install.zh-CN.sh`) on fresh Ubuntu servers: the `all` and `web` roles, a custom port, the default and custom Docker sources, the first administrator, and a remote judge. After a push, check:
+
+1. CI passed for the commit: **Code** (which also builds, type-checks and lints an extracted source archive, and checks that the protocol versions the documentation states match the code), **Native** on both architectures, and **Dependencies** when the push changed a package manifest, the lockfile or the audit. A push that changes only Markdown documents skips **Native**; run `ci.yml` by hand to include it (see [Tests](../README-DEVELOPMENT.md#tests)).
 2. The published Wiki matches: `python3 deploy/export-wiki.py --compare ~/llmoj-wiki` exits with 0 (publish the pages first if it doesn't).
-3. Write down both revisions in the release notes: the source commit (`git rev-parse HEAD`) and the Wiki commit (`git -C ~/llmoj-wiki rev-parse HEAD`).
-
-Then:
-
-```bash
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-The version is an example. People installing a release should use the tag both in the download URL and in `--ref`.
 
 ## Starting a new repository from a source archive
 

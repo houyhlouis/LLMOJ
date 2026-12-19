@@ -79,6 +79,10 @@ declare namespace ApiTypes {
     provenance: ApiTypes.BuildProvenanceDto;
     capturedAt: string; // date-time
   }
+  export interface AiCandidateApprovalDto {
+    jobId: string;
+    digest: string; // ^[a-f0-9]{64}$
+  }
   export interface AiCaseCountersDto {
     planned: number | null;
     generated: number | null;
@@ -168,6 +172,30 @@ declare namespace ApiTypes {
     createdAt: string;
     identityStatus: string;
   }
+  export interface AiGenerationRangeDto {
+    min: number;
+    max: number;
+  }
+  export interface AiImportPhaseDto {
+    action: string;
+    purpose: string;
+    model?: string;
+    optional: boolean;
+  }
+  export interface AiImportPreflightResponseDto {
+    searchPolicy?: "required" | "optional" | "off";
+    phases?: ApiTypes.AiImportPhaseDto[];
+    sources?: ApiTypes.AiImportSourcesDto;
+    expectedCases?: number;
+    estimatedGenerations?: ApiTypes.AiGenerationRangeDto;
+    error?: string;
+    message?: string;
+    unchanged?: boolean;
+  }
+  export interface AiImportSourcesDto {
+    kind: "photo" | "markdown" | "text";
+    attachment: boolean;
+  }
   export interface AiJobCountersDto {
     cases: ApiTypes.AiCaseCountersDto;
     logicalGenerations: number;
@@ -183,6 +211,14 @@ declare namespace ApiTypes {
     id: string;
   }
   export interface AiJobDetailResponseDto {
+    /**
+     * Measured AI import work.
+     */
+    metrics?: {
+      roles: ApiTypes.AiRoleMetricsDto[];
+      phases: ApiTypes.AiPhaseMetricsDto;
+      priceTableVersion: string | null;
+    } | null;
     errorCode?: string | null;
     job?: {
       [name: string]: any;
@@ -239,6 +275,14 @@ declare namespace ApiTypes {
   export interface AiJobIdDto {
     id: string;
   }
+  /**
+   * Measured AI import work.
+   */
+  export interface AiJobMetricsDto {
+    roles: ApiTypes.AiRoleMetricsDto[];
+    phases: ApiTypes.AiPhaseMetricsDto;
+    priceTableVersion: string | null;
+  }
   export interface AiJobProblemDto {
     displayId: number | null;
     title: string | null;
@@ -280,6 +324,7 @@ declare namespace ApiTypes {
       retryable: boolean;
       kind?: string;
     } | null;
+    createdAt: string; // date-time
     id: string;
     action: string;
     state: string;
@@ -306,11 +351,32 @@ declare namespace ApiTypes {
     message?: string;
     unchanged?: boolean;
   }
+  /**
+   * Measured AI import work.
+   */
+  export interface AiMetricTokensDto {
+    input: number | null;
+    cachedInput: number | null;
+    output: number | null;
+  }
   export interface AiModelPoliciesDto {
     reasoning?: ApiTypes.AiPurposePolicyDto;
     schema_repair?: ApiTypes.AiPurposePolicyDto;
     metadata?: ApiTypes.AiPurposePolicyDto;
     compiler_fix?: ApiTypes.AiPurposePolicyDto;
+  }
+  /**
+   * Measured AI import work.
+   */
+  export interface AiPhaseMetricsDto {
+    providerMs: number | null;
+    queueWaitMs: number | null;
+    compilations: ApiTypes.AiWorkCountsDto;
+    seedRuns: ApiTypes.AiWorkCountsDto;
+    objectBytes: number | null;
+    firstDraftMs: number | null;
+    activationMs: number | null;
+    unmeasuredRuns: number;
   }
   export interface AiPolicyDto {
     /**
@@ -372,6 +438,10 @@ declare namespace ApiTypes {
     jobId: string;
     round: number;
   }
+  export interface AiRepeatedStepDto {
+    reason: string;
+    step: string;
+  }
   export interface AiReplayFailureDto {
     jobId: string;
     id: string;
@@ -387,6 +457,36 @@ declare namespace ApiTypes {
     id: string;
     retryFrom?: "validate-samples" | "std" | "replace-scoring" | "repair" | "regenerate";
     role?: string;
+  }
+  export interface AiRetryPreviewResponseDto {
+    repeats?: ApiTypes.AiRepeatedStepDto[];
+    reuses?: ApiTypes.AiRetryStepDto[];
+    newGenerations?: ApiTypes.AiGenerationRangeDto;
+    error?: string;
+    message?: string;
+    unchanged?: boolean;
+  }
+  export interface AiRetryStepDto {
+    step: string;
+  }
+  /**
+   * Measured AI import work.
+   */
+  export interface AiRoleMetricsDto {
+    role: string;
+    purpose: string;
+    model: string | null;
+    generations: number;
+    searches: number;
+    polls: number;
+    retries: number;
+    resumptions: number;
+    tokens?: {
+      input: number;
+      cachedInput: number;
+      output: number;
+    } | null;
+    reportedTokens: ApiTypes.AiMetricTokensDto;
   }
   export interface AiStageAttemptDto {
     resumptions?: {}[];
@@ -406,6 +506,11 @@ declare namespace ApiTypes {
     generationId?: string;
     status?: string;
     model?: string;
+    requestedModel?: string;
+    action?: string;
+    purpose?: string;
+    promptVersion?: number;
+    renderedDigest?: string;
     policy?: string;
     promptBytes?: number;
     outputBytes?: number;
@@ -430,6 +535,13 @@ declare namespace ApiTypes {
   export interface AiUsageQueryDto {
     days?: number;
   }
+  /**
+   * Measured AI import work.
+   */
+  export interface AiWorkCountsDto {
+    fresh: number;
+    reused: number;
+  }
   export interface AiWorkerIdentityDto {
     id: number;
     online: boolean;
@@ -443,13 +555,54 @@ declare namespace ApiTypes {
       [name: string]: any;
     } | null;
   }
+  export interface AnnounceDto {
+    id: number;
+    contents: {};
+  }
+  export interface AnswerClarificationDto {
+    id: number;
+    clarificationId: number;
+    content: string;
+    visibility: "private" | "public";
+    locale?: "en_US" | "zh_CN";
+  }
+  export interface ApplyRejudgeDto {
+    id: number;
+    batchId: number;
+    digest: string; // ^[a-f0-9]{64}$
+    confirm: boolean;
+  }
+  export interface ApplyTestDataZipDto {
+    problemId: number;
+    planId: string; // uuid
+    digest: string; // ^[a-f0-9]{64}$
+    choices?: ApiTypes.ArchivePairChoiceDto[];
+  }
   export interface ArchiveNameMapDto {
     archivePath: string;
     filename: string;
   }
+  export interface ArchivePairChoiceDto {
+    input: string;
+    output: string;
+  }
+  export interface ArchivePartDto {
+    problemId?: number;
+    uuid: string;
+    part: number;
+  }
+  export interface ArchiveSessionDto {
+    problemId?: number;
+    uuid: string;
+  }
   export interface ArchiveTestcaseDto {
-    inputFile: string;
-    outputFile: string;
+    inputFile?: string;
+    outputFile?: string;
+  }
+  export interface AskClarificationDto {
+    id: number;
+    problemId?: number;
+    content: string;
   }
   export interface BeginPasskeyRegistrationResponseDto {
     error?:
@@ -764,6 +917,8 @@ declare namespace ApiTypes {
    * Allowlisted site diagnostic metadata.
    */
   export interface DiagnosticJobDto {
+    metricsOmitted?: boolean;
+    metrics?: ApiTypes.AiJobMetricsDto;
     id: string; // uuid
     problemId: number | null;
     revision: number;
@@ -948,6 +1103,9 @@ declare namespace ApiTypes {
     error?: "NO_SUCH_SUBMISSION" | "NO_SUCH_FILE" | "PERMISSION_DENIED";
     url?: string;
   }
+  export interface ExportPackageDto {
+    problemId: number;
+  }
   export interface FakeSubmissionRequestDto {
     submissionId: number;
   }
@@ -1122,6 +1280,7 @@ declare namespace ApiTypes {
     samples?: ApiTypes.ProblemSampleDataMemberDto[];
     judgeInfo?: {};
     submittable?: boolean;
+    judgeInfoRevision?: string;
     testData?: ApiTypes.ProblemFileDto[];
     additionalFiles?: ApiTypes.ProblemFileDto[];
     discussionCount?: number;
@@ -1560,6 +1719,10 @@ declare namespace ApiTypes {
     enabled: boolean;
     contents: {};
   }
+  export interface ImportPackageDto {
+    planId: string;
+    digest: string;
+  }
   export interface ImportTestDataZipRequestDto {
     problemId: number;
     filename: string;
@@ -1568,11 +1731,20 @@ declare namespace ApiTypes {
   }
   export interface ImportTestDataZipResponseDto {
     error?: string;
+    judgeInfoError?: (string | number)[];
     signedUploadRequest?: ApiTypes.SignedFileUploadRequestDto;
     importedFiles?: ApiTypes.ProblemFileDto[];
     detectedTestcases?: ApiTypes.ArchiveTestcaseDto[];
     nameMap?: ApiTypes.ArchiveNameMapDto[];
     skippedFiles?: string[];
+  }
+  export interface InspectPackageDto {
+    uploadSessionId: string;
+  }
+  export interface InspectTestDataZipDto {
+    problemId: number;
+    uploadSessionId: string; // uuid
+    replaceExisting?: boolean;
   }
   export interface IssueProofOfWorkChallengeRequestDto {
     action:
@@ -1767,6 +1939,11 @@ declare namespace ApiTypes {
     arch: string;
     cpu: string;
   }
+  export interface ListClarificationsDto {
+    id: number;
+    cursor?: string; // ^[1-9]\d{0,9}$
+    locale?: "en_US" | "zh_CN";
+  }
   export interface ListJudgeClientsResponseDto {
     judgeClients: ApiTypes.JudgeClientInfoDto[];
     hasManagePermission: boolean;
@@ -1829,6 +2006,10 @@ declare namespace ApiTypes {
     username?: string;
     twoFactorChallenge?: ApiTypes.TwoFactorChallengeDto;
   }
+  export interface LogoutResponseDto {
+    outcome: "revoked" | "pending" | "not_signed_in";
+    error?: "SESSION_REVOCATION_PENDING" | "SESSION_REVOCATION_UNAVAILABLE";
+  }
   export interface MigrateUserRequestDto {
     email?: string; // email
     oldUsername?: string;
@@ -1842,6 +2023,9 @@ declare namespace ApiTypes {
   }
   export interface MoveSessionToCookieResponseDto {
     token?: string;
+  }
+  export interface PackagePlanDto {
+    planId: string;
   }
   namespace Parameters {
     export type ContestId = number;
@@ -1949,6 +2133,12 @@ declare namespace ApiTypes {
     discussionDefaultPublic: boolean;
     discussionReplyDefaultPublic: boolean;
     allowEveryoneCreateDiscussion: boolean;
+  }
+  export interface PrepareArchiveDto {
+    problemId?: number;
+    purpose?: "package";
+    size: number;
+    sha256?: string;
   }
   export interface PrepareSubmissionFileUploadRequestDto {
     problemId: number;
@@ -2278,6 +2468,24 @@ declare namespace ApiTypes {
     reviewedBy: number | null;
     reason: string | null;
   }
+  export interface RejudgeBatchDto {
+    id: number;
+    batchId: number;
+  }
+  export interface RejudgeCandidatePageDto {
+    id: number;
+    batchId: number;
+    cursor?: string; // ^[1-9]\d{0,9}$
+  }
+  export interface RejudgeContestDto {
+    id: number;
+  }
+  export interface RejudgePageDto {
+    id: number;
+    batchId: number;
+    status?: "queued" | "dispatched" | "done" | "skipped" | "failed";
+    cursor?: string; // ^[1-9]\d{0,9}$
+  }
   export interface RejudgeSubmissionRequestDto {
     submissionId: number;
   }
@@ -2459,6 +2667,11 @@ declare namespace ApiTypes {
   export interface ServerVersionDto {
     hash: string;
     date: string;
+  }
+  export interface SetClarificationHiddenDto {
+    id: number;
+    clarificationId: number;
+    hidden: boolean;
   }
   export interface SetDiscussionPermissionsRequestDto {
     discussionId: number;
@@ -2649,6 +2862,8 @@ declare namespace ApiTypes {
     usesOverride: boolean;
   }
   export interface StartAiJobDto {
+    candidatePreview?: boolean;
+    candidateSubmissionIds?: number[];
     workflow?: "default" | "qualify_first" | "metadata_only";
     corpusPolicy?: "private" | "summaries" | "model_visible";
     problemId?: number;
@@ -2661,6 +2876,12 @@ declare namespace ApiTypes {
     automatic?: boolean;
     problemType?: "Traditional" | "Interaction" | "Communication";
     communicationMode?: "run-twice" | "grader";
+  }
+  export interface StartRejudgeDto {
+    id: number;
+    operationId: string; // uuid
+    mode?: "official" | "candidate";
+    problemIds?: number[];
   }
   export interface StartVirtualRequestDto {
     id: number;
@@ -3065,6 +3286,10 @@ declare namespace ApiTypes {
     files: number;
     bytes: number;
   }
+  export interface TestDataZipPlanDto {
+    problemId: number;
+    planId: string; // uuid
+  }
   export interface ToggleReactionRequestDto {
     type: "Discussion" | "DiscussionReply";
     id: number;
@@ -3143,10 +3368,18 @@ declare namespace ApiTypes {
     problemId: number;
     judgeInfo: {};
     submittable: boolean;
+    expectedRevision?: string;
   }
   export interface UpdateProblemJudgeInfoResponseDto {
-    error?: "NO_SUCH_PROBLEM" | "PERMISSION_DENIED" | "INVALID_JUDGE_INFO";
+    error?: "NO_SUCH_PROBLEM" | "PERMISSION_DENIED" | "JUDGE_INFO_CONFLICT" | "INVALID_JUDGE_INFO";
     judgeInfoError?: string[];
+    currentType?: "Traditional" | "Interaction" | "SubmitAnswer" | "Communication";
+    conflict?: {
+      currentRevision: string;
+      currentType: "Traditional" | "Interaction" | "SubmitAnswer" | "Communication";
+      changed: ("type" | "judgeInfo" | "submittable" | "files")[];
+    };
+    judgeInfoRevision?: string;
   }
   export interface UpdateProblemRequestUpdatingLocalizedContentDto {
     locale: "en_US" | "zh_CN";
@@ -3276,6 +3509,11 @@ declare namespace ApiTypes {
     userAgent: string;
     loginTime: number;
     lastAccessTime: number;
+  }
+  export interface ValidateJudgeDataDto {
+    problemId: number;
+    judgeInfo?: {};
+    submittable?: boolean;
   }
   /**
    * Source identity of a runtime artifact.

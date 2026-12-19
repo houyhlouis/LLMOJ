@@ -1,11 +1,14 @@
 import { isVisibleProblemSection } from "../problem/visibleSections";
 import React, { useEffect, useRef, useState } from "react";
-import { Button, Divider, Form, Header, List, Message, Progress, Segment } from "semantic-ui-react";
+import { Button, Divider, Form, Header, List, Message, Progress } from "semantic-ui-react";
 import { defineRoute } from "@/AppRouter";
 import { appState } from "@/appState";
 import { useNavigationChecked, Link, useLocalizer } from "@/utils/hooks";
 import MarkdownContent from "@/markdown/MarkdownContent";
-import CodeEditor from "@/components/LazyCodeEditor";
+import SampleView from "@/components/SampleView";
+import SourceEditor from "@/components/SourceEditor";
+import { submissionReplyUnknown } from "@/utils/submissionReply";
+import copyToClipboard from "@/utils/copyToClipboard";
 import { callApiWithFileUpload } from "@/utils/callApiWithFileUpload";
 import {
   CodeLanguage,
@@ -22,8 +25,7 @@ import {
   createDraftWriter,
   currentDraftSession,
   latestDraftLanguage,
-  loadDraft,
-  removeDraft
+  loadDraft
 } from "@/utils/contestDrafts";
 import formatDateTime from "@/utils/formatDateTime";
 import { callContest, contestRequest, submitContest, prepareContestUpload, tr } from "./api";
@@ -110,6 +112,8 @@ export function ContestProblemPage({ detail, initial }: { detail: any; initial: 
     [options, setOptions] = useState<Record<string, unknown>>(start.options),
     [draftStatus, setDraftStatus] = useState<DraftStatus>(start.status);
   const [error, setError] = useState(""),
+    // The last submission got no reply: it may have been received
+    [replyUnknown, setReplyUnknown] = useState(false),
     [pending, setPending] = useState(false),
     [file, setFile] = useState<File>(null),
     [attachment, setAttachment] = useState<File>(null),
@@ -159,10 +163,7 @@ export function ContestProblemPage({ detail, initial }: { detail: any; initial: 
     }
     const nextOptions = initialOptions(selectedLanguages.find(l => l.split(":")[0] === next) || next);
     setOptions(nextOptions);
-    if (draftOwner && code) {
-      removeDraft(draftOwner, language);
-      draftWriter.current?.save(next, code, nextOptions);
-    }
+    if (draftOwner && code) draftWriter.current?.move(language, next, code, nextOptions);
   }
   function discardDraft() {
     if (!window.confirm(tr("删除这份草稿并清空编辑器？", "Delete this draft and empty the editor?"))) return;
@@ -182,6 +183,7 @@ export function ContestProblemPage({ detail, initial }: { detail: any; initial: 
   async function submit() {
     setPending(true);
     setError("");
+    setReplyUnknown(false);
     try {
       const content = data.type === "SubmitAnswer" ? {} : { language, code, compileAndRunOptions: options };
       const result =
@@ -195,6 +197,10 @@ export function ContestProblemPage({ detail, initial }: { detail: any; initial: 
               onProgress: p => setProgress(p.progress * 100)
             })
           : await submitContest({ id, problemId, data: { content } });
+      if (submissionReplyUnknown(result)) {
+        setReplyUnknown(true);
+        return;
+      }
       if (result.requestError || result.response?.error || !result.response?.submissionId)
         throw new Error(
           tr(
@@ -312,11 +318,10 @@ export function ContestProblemPage({ detail, initial }: { detail: any; initial: 
           <React.Fragment key={index}>
             <Header as="h3">{section.sectionTitle}</Header>
             {section.type === "Sample" && data.samples?.[section.sampleId] && (
-              <Segment>
-                <pre>{data.samples[section.sampleId].inputData}</pre>
-                <Divider />
-                <pre>{data.samples[section.sampleId].outputData}</pre>
-              </Segment>
+              <SampleView
+                input={data.samples[section.sampleId].inputData}
+                output={data.samples[section.sampleId].outputData}
+              />
             )}
             <MarkdownContent content={section.text || ""} />
           </React.Fragment>
@@ -362,6 +367,15 @@ export function ContestProblemPage({ detail, initial }: { detail: any; initial: 
       )}
       {progress != null && pending && <Progress percent={Math.round(progress)} progress />}
       {error && <Message negative>{error}</Message>}
+      {replyUnknown && (
+        <Message warning role="alert">
+          {tr(
+            "没有收到服务器的回应。你的提交可能已经收到：请先到提交记录中确认，再决定是否重新提交。",
+            "The server's reply didn't arrive. Your submission may have been received: check the submissions before submitting again."
+          )}{" "}
+          <Link href={`/contest/${id}/submissions`}>{tr("查看提交记录", "Go to submissions")}</Link>
+        </Message>
+      )}
       <Divider />
       <Header as="h2">{tr("提交", "Submit")}</Header>
       {data.type === "Traditional" &&
@@ -393,14 +407,20 @@ export function ContestProblemPage({ detail, initial }: { detail: any; initial: 
             // A draft written before submissions closed can still be read and copied
             <Form>
               <Form.Field>
-                <label>
+                <label htmlFor="contest-source-code">
                   {tr("你在此浏览器中的草稿", "Your draft in this browser")} ({_(`.${language}.name`)})
                 </label>
                 <div className={style.codeEditor}>
-                  <CodeEditor language={language} value={code} options={{ readOnly: true }} />
+                  <SourceEditor
+                    id="contest-source-code"
+                    language={language}
+                    value={code}
+                    readOnly
+                    label={tr("你的草稿", "Your draft")}
+                  />
                 </div>
               </Form.Field>
-              <DraftNotice status={draftStatus} onDiscard={discardDraft} />
+              <DraftNotice status={draftStatus} code={code} onDiscard={discardDraft} />
             </Form>
           )}
         </>
@@ -434,12 +454,18 @@ export function ContestProblemPage({ detail, initial }: { detail: any; initial: 
                 ))}
               </Form.Group>
               <Form.Field required>
-                <label>{tr("源代码", "Source code")}</label>
+                <label htmlFor="contest-source-code">{tr("源代码", "Source code")}</label>
                 <div className={style.codeEditor}>
-                  <CodeEditor language={language} value={code} onChange={changeCode} />
+                  <SourceEditor
+                    id="contest-source-code"
+                    language={language}
+                    value={code}
+                    onChange={changeCode}
+                    label={tr("源代码", "Source code")}
+                  />
                 </div>
               </Form.Field>
-              <DraftNotice status={draftStatus} onDiscard={discardDraft} />
+              <DraftNotice status={draftStatus} code={code} onDiscard={discardDraft} />
             </>
           )}
           <Button primary type="submit" disabled={data.type === "SubmitAnswer" ? !file : !code}>
@@ -450,8 +476,29 @@ export function ContestProblemPage({ detail, initial }: { detail: any; initial: 
     </ContestFrame>
   );
 }
+/** Copies the code of an editor whose text can't be kept, so it can be pasted elsewhere before the page goes */
+function CopyCodeButton(props: { code: string }) {
+  const [copied, setCopied] = useState<boolean>(null);
+  return (
+    <Button
+      type="button"
+      basic
+      compact
+      size="mini"
+      disabled={!props.code}
+      onClick={async () => setCopied(await copyToClipboard(props.code))}
+    >
+      {copied
+        ? tr("已复制代码", "Code copied")
+        : copied === false
+          ? tr("复制失败，请手动选择代码复制", "Couldn't copy: select the code and copy it")
+          : tr("复制代码", "Copy code")}
+    </Button>
+  );
+}
+
 /** Where the code is kept: its draft in this browser, with the rules for deleting it and a way to delete it now */
-function DraftNotice(props: { status: DraftStatus; onDiscard: () => void }) {
+function DraftNotice(props: { status: DraftStatus; code: string; onDiscard: () => void }) {
   if (!props.status) return null;
   if (props.status === "ended")
     return (
@@ -468,7 +515,8 @@ function DraftNotice(props: { status: DraftStatus; onDiscard: () => void }) {
         {tr(
           "此浏览器无法保存这段代码的草稿：代码超过 1 MiB，或浏览器的存储已满或已停用。",
           "This browser can't keep a draft of this code: it's over 1 MiB, or the browser's storage is full or turned off."
-        )}
+        )}{" "}
+        <CopyCodeButton code={props.code} />
       </Message>
     );
   const time = formatDateTime(props.status.savedAt)[1];

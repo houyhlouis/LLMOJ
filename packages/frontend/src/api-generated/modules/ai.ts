@@ -11,6 +11,10 @@ export const models = createPostApi<void, void>("ai/models", {});
 export const test = createPostApi<ApiTypes.AiTestDto, void>("ai/test", {});
 export const prepareAttachment = createPostApi<ApiTypes.AiPrepareAttachmentDto, void>("ai/prepareAttachment", {});
 export const usage = createPostApi<ApiTypes.AiUsageQueryDto, void>("ai/usage", {});
+export const importPreflight = createPostApi<ApiTypes.StartAiJobDto, ApiTypes.AiImportPreflightResponseDto>(
+  "ai/importPreflight",
+  {}
+);
 export const start = createPostApi<ApiTypes.StartAiJobDto, void>("ai/start", {});
 export const jobs = createPostApi<ApiTypes.AiJobQueryDto, void>("ai/jobs", {});
 export const jobsSummary = createPostApi<ApiTypes.AiJobSummaryQueryDto, ApiTypes.AiJobSummaryResponseDto>(
@@ -30,7 +34,14 @@ export const exportDiagnostic = createPostApi<ApiTypes.AiDiagnosticExportDto, Ap
   "ai/exportDiagnostic",
   {}
 );
+export const candidate = createPostApi<ApiTypes.AiFailuresDto, void>("ai/candidate", {});
+export const approveCandidate = createPostApi<ApiTypes.AiCandidateApprovalDto, void>("ai/approveCandidate", {});
+export const discardCandidate = createPostApi<ApiTypes.AiFailuresDto, void>("ai/discardCandidate", {});
 export const cancel = createPostApi<ApiTypes.AiJobIdDto, void>("ai/cancel", {});
+export const retryPreview = createPostApi<ApiTypes.AiRetryJobDto, ApiTypes.AiRetryPreviewResponseDto>(
+  "ai/retryPreview",
+  {}
+);
 export const retry = createPostApi<ApiTypes.AiRetryJobDto, void>("ai/retry", {});
 export const failures = createPostApi<ApiTypes.AiFailuresDto, void>("ai/failures", {});
 export const failureArtifact = createPostApi<ApiTypes.AiFailureArtifactDto, void>("ai/failureArtifact", {});

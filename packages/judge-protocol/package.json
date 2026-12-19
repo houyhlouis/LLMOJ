@@ -9,6 +9,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./testcase-pairing": {
+      "types": "./dist/testcase-pairing.d.ts",
+      "default": "./dist/testcase-pairing.js"
+    },
     "./archive": {
       "types": "./dist/archive.d.ts",
       "default": "./dist/archive.js"

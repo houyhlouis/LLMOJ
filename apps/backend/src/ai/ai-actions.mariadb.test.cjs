@@ -452,7 +452,7 @@ test(
             {id: null, zh_CN: `新标签 ${f.problem.id}`, en_US: `New tag ${f.problem.id}`},
             {id: existingTag.id, zh_CN: `现有标签 ${f.problem.id}`, en_US: `Repaired tag ${f.problem.id}`}
           ]} : kind === 'tutorial' ? {zh_CN: '逐字输出输入整数。', en_US: 'Print the input integer.'} :
-            {difficulty: 1200, rationale: 'Synthetic difficulty rationale'};
+            {difficulty: 1200};
           sourceSearch.discoverProblemSource = async () => ({status: 'verified', url: 'https://example.org/task',
             title: 'Synthetic verified source', trace: {searchCount: 1}, reason: 'Synthetic source fixture'});
           let injected = false;

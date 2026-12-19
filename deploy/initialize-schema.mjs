@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { recordSchemaMigration, validateAiLifecycleSchema } from "./ai-lifecycle-schema.mjs";
+import { validateReviewPublicationSchema } from "./review-publication-schema.mjs";
 import { validateContestVirtualSchema } from "./contest-virtual-schema.mjs";
 // Creates the database schema of a new installation from the built backend's entities.
 // The production backend never changes the schema at startup; installed instances use the upgrader.
@@ -53,6 +54,7 @@ async function main() {
     await ds.synchronize();
     await validateAiLifecycleSchema(ds, []);
     await validateContestVirtualSchema(ds, []);
+    await validateReviewPublicationSchema(ds, []);
     await recordSchemaMigration(ds);
     const tables = await ds.query('SHOW TABLES');
     process.stdout.write(JSON.stringify({ initialized: true, tables: tables.length }) + '\n');

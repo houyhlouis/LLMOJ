@@ -7,7 +7,7 @@ import { JsonColumn } from "../database/json-column";
 
 /** Local result metadata, stored with the verdict so a rejudge assigns a new time and machine. */
 export type StoredSubmissionProgress = SubmissionProgress & {
-  completion?: { judgedAt: string; judgeMachineId: number | null };
+  completion?: { judgedAt: string; judgeMachineId: number | null; taskId?: string };
 };
 
 @Entity("submission_detail")

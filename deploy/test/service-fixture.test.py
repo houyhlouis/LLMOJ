@@ -14,6 +14,14 @@ spec.loader.exec_module(fixture)
 
 
 class ServiceFixtureTests(unittest.TestCase):
+    def test_audited_tree_cannot_be_combined_with_another_baseline_or_kind(self):
+        with patch.object(fixture.os, 'geteuid', return_value=1000), patch.object(fixture, 'start_server') as start:
+            for kind, baseline, audited in [('registration', None, True), ('migration', Path(__file__), True),
+                                            ('migration', None, False)]:
+                with self.assertRaises(ValueError):
+                    fixture.run(kind, ['node'], baseline, audited)
+            start.assert_not_called()
+
     def test_refuses_other_layouts_and_nonprivate_directories(self):
         for name in ('registration', 'admin', 'migration', 'unexpected'):
             with self.assertRaises(ValueError):

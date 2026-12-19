@@ -14,12 +14,15 @@
 // deploy/dependency-triage.json says which places and severities block, and records each blocking advisory that is
 // accepted: why, and until when (a decision expires, so that it's looked at again).
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TRIAGE = path.join(root, "deploy/dependency-triage.json");
+export const lockDigest = (directory = root) =>
+  createHash("sha256").update(fs.readFileSync(path.join(directory, "pnpm-lock.yaml"))).digest("hex");
 const SERVER = ["apps/backend", "apps/judge", "packages/judge-protocol", "packages/simple-sandbox"];
 const FRONTEND = "packages/frontend";
 const PLACES = ["server", "browser", "build"];
@@ -161,15 +164,25 @@ function summary({ findings, stale }) {
 function main(argv) {
   const [command, ...rest] = argv;
   if (command === "sbom" && rest.length === 1) {
+    const lockfileSha256 = lockDigest();
     const result = pnpm(["sbom", "--sbom-format", "cyclonedx", "--out", path.resolve(rest[0])]);
     if (result.status) throw new AuditError(`pnpm sbom failed: ${result.stderr.trim().slice(0, 500)}`);
     const sbom = JSON.parse(fs.readFileSync(path.resolve(rest[0]), "utf8"));
+    if (lockfileSha256 !== lockDigest()) throw new AuditError("Lockfile changed during inventory");
+    sbom.metadata ??= {};
+    sbom.metadata.properties ??= [];
+    sbom.metadata.properties.push({ name: "llmoj:lockfile:sha256", value: lockfileSha256 });
+    fs.writeFileSync(path.resolve(rest[0]), JSON.stringify(sbom, null, 2) + "\n");
     console.log(`${sbom.components.length} locked components written to ${rest[0]} (CycloneDX ${sbom.specVersion})`);
     return 0;
   }
   if (command === "audit" && (rest.length === 0 || (rest.length === 2 && rest[0] === "--json"))) {
+    const lockfileSha256 = lockDigest();
     const triage = loadTriage();
     const result = classify(advisories(false), advisories(true), triage);
+    if (lockfileSha256 !== lockDigest()) throw new AuditError("Lockfile changed during audit");
+    result.lockfileSha256 = lockfileSha256;
+    result.checkedAt = new Date().toISOString();
     if (rest.length) fs.writeFileSync(path.resolve(rest[1]), JSON.stringify(result, null, 2) + "\n");
     console.log(summary(result));
     const blocking = result.findings.filter(f => f.status === "blocking" || f.status === "expired").length;

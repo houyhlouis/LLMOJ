@@ -5,6 +5,7 @@
  * publishes give them the same.
  */
 import {
+  judgeInfoAllocationError,
   AI_DEFAULT_COMPILE_OPTIONS,
   AI_PROFILE_LIMITS,
   AI_PROFILE_VERSION,
@@ -322,6 +323,8 @@ export function scoringDigest(policy: AiScoringPolicy): string {
 export function existingScoring(judgeInfo: any): AiExistingScoring | null {
   if (!Array.isArray(judgeInfo?.subtasks) || !judgeInfo.subtasks.length) return null;
   const { timeLimit, memoryLimit } = judgeInfo;
+  const error = judgeInfoAllocationError(judgeInfo.subtasks);
+  if (error) throw new AiError("INVALID_JUDGE_INFO", error.join(", "));
   const points = effectivePoints(judgeInfo.subtasks);
   const unsupported: AiScoringReason[] = [];
   const policy: AiScoringPolicy = {

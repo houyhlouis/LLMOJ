@@ -23,6 +23,7 @@ return {
   },
   action: {
     solutions: "题解",
+    reply_unknown: "没有收到服务器的回应，你的提交可能已经收到：请先查看你的提交记录，再决定是否重新提交。",
     submit: "提交",
     login_to_submit: "请登录后提交",
     submission: "提交记录",

@@ -9,18 +9,20 @@ import assert from 'node:assert/strict';
 import {validateQueries,normalizeCommunitySchemaQueries,validateCommunitySchema,validatePrivilegeSchema,LEGACY_PRIVILEGES,REVIEW_PRIVILEGE,PRIVILEGE_EXPANSION_SQL} from '../upgrade-schema.mjs';
 import {normalizeTeamStorageQueries} from '../team-storage.mjs';
 import {inspectLegacyRegistration,migrateLegacyRegistration} from '../upgrade-registration.mjs';
+import {rehearseAuditedUpgrade} from './upgrade-audited.mjs';
 // Opt-in integration test. Only isolated, disposable MariaDB servers are allowed.
 // From a built checkout, the host wrapper creates the dedicated server and disposes of it afterwards:
 // python3 -B deploy/test/with-service-fixture.py --baseline /var/tmp/llmoj-registration-fixture/baseline.sql migration
 const ROOT=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
 const SOCKET=process.env.UPGRADE_TEST_MARIADB_SOCKET;
 const BASELINE=process.env.UPGRADE_TEST_BASELINE_SQL;
-if (!SOCKET && !BASELINE && !process.env.UPGRADE_TEST_ALLOW_DATABASE_CREATION) {
+const AUDITED=process.env.UPGRADE_TEST_AUDITED_TREE==='1';
+if (!SOCKET && !BASELINE && !AUDITED && !process.env.UPGRADE_TEST_ALLOW_DATABASE_CREATION) {
  console.log('SKIP: isolated MariaDB integration fixture is not configured');
  process.exit(0);
 }
 const socketPath=SOCKET ? fs.realpathSync(SOCKET) : '';
-if(process.env.UPGRADE_TEST_ALLOW_DATABASE_CREATION!=='1'||!SOCKET||!BASELINE||
+if(process.env.UPGRADE_TEST_ALLOW_DATABASE_CREATION!=='1'||!SOCKET||Boolean(BASELINE)===AUDITED||
    !/^(?:\/tmp\/llmoj-registration-[^/]+\/data|\/var\/tmp\/llmoj-registration-[^/]+)\/mariadb\/mysql\.sock$/.test(socketPath)||
    !fs.statSync(socketPath).isSocket()) {
  throw new Error('Use the dedicated llmoj-registration-* fixture socket layout, a trusted synthetic single-database baseline dump, and explicit UPGRADE_TEST_ALLOW_DATABASE_CREATION=1');
@@ -32,7 +34,7 @@ const {DataSource}=require('typeorm');const bcrypt=require('bcrypt');
 const results=[];const mysql=['--no-defaults','--protocol=socket','--socket='+socketPath,'--user=root'];
 // This is an opt-in test with a trusted, synthetic single-database dump, not a
 // sandbox for arbitrary SQL. Reject common accidental full-server/client dumps.
-const sourceDump=fs.readFileSync(BASELINE);
+const sourceDump=AUDITED?Buffer.alloc(0):fs.readFileSync(BASELINE);
 const sqlText=sourceDump.toString('utf8');
 if (/\b(?:CREATE|DROP)\s+(?:DATABASE|SCHEMA)\b|\bUSE\s+[`A-Za-z_]/i.test(sqlText)||
     /^\s*(?:SOURCE|SYSTEM|CONNECT|DELIMITER|\\[.!ruc])(?:\s|$)/im.test(sqlText)||
@@ -47,12 +49,12 @@ async function schemaQueries(ds) {
 }
 const hash=bcrypt.hashSync('SyntheticMigrationPass42!',4);
 const stamp=new Date('2026-10-10T12:00:00Z'),decision=new Date('2026-10-10T12:00:10Z');
-function dsFor(database){return new DataSource({type:'mariadb',username:'root',database,extra:{socketPath:SOCKET},entities:[ROOT+'/apps/backend/dist/**/*.entity.js'],synchronize:false,logging:false});}
-async function clone(run,dump=sourceDump){
+function dsFor(database,root){return new DataSource({type:'mariadb',username:'root',database,extra:{socketPath:SOCKET},entities:[root+'/apps/backend/dist/**/*.entity.js'],synchronize:false,logging:false});}
+async function clone(run,dump=sourceDump,root=ROOT){
  const name='libreoj_upgrade_'+crypto.randomBytes(8).toString('hex');
  execFileSync('mariadb',mysql,{input:'CREATE DATABASE `'+name+'` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;'});
  let ds;
- try{execFileSync('mariadb',[...mysql,name],{input:dump});ds=dsFor(name);await ds.initialize();return await run(ds);}
+ try{execFileSync('mariadb',[...mysql,name],{input:dump});ds=dsFor(name,root);await ds.initialize();return await run(ds);}
  finally{if(ds?.isInitialized)await ds.destroy();execFileSync('mariadb',mysql,{input:'DROP DATABASE `'+name+'`;'});}
 }
 async function tables(ds,application=true){for(const sql of ddl)if(application||!sql.includes('`registration_application`'))await ds.query(sql);}
@@ -75,7 +77,20 @@ async function state(ds){
  answer[table]=crypto.createHash('sha256').update(JSON.stringify(rows)).digest('hex');}
  return answer;
 }
-async function caseRun(name,fn){try{const detail=await fn();results.push({case:name,status:'passed',...detail});console.log(name+': passed');}catch(error){results.push({case:name,status:'failed',code:error.code||error.name,message:error.code?undefined:error.message?.slice(0,180)});console.log(name+': FAILED '+(error.code||error.name));throw error;}finally{fs.writeFileSync(report,JSON.stringify({productionModified:false,results},null,2)+'\n');fs.chmodSync(report,0o644);}}
+async function caseRun(name,fn){
+ const start=performance.now();
+ try{const detail=await fn();results.push({case:name,status:'passed',...detail});console.log(name+': passed');}
+ catch(error){results.push({case:name,status:'failed',code:error.code||error.name});console.log(name+': FAILED '+(error.code||error.name));throw error;}
+ finally{
+  results.at(-1).elapsedMs=performance.now()-start;
+  fs.writeFileSync(report,JSON.stringify({productionModified:false,results},null,2)+'\n',{mode:0o600});
+ }
+}
+if(AUDITED) await rehearseAuditedUpgrade({clone,caseRun,mysql});
+else await registrationCases();
+console.log('migration validation finished: '+results.length+' passed; sanitized report: '+report);
+
+async function registrationCases(){
 await caseRun('pristine-baseline-schema-and-noop',()=>clone(async ds=>{
  const queries=await schemaQueries(ds);assert.equal(queries.filter(sql=>sql.includes('`registration_')||sql===PRIVILEGE_EXPANSION_SQL).length,5);await validatePrivilegeSchema(ds,queries);ddl=queries;
  const before=await inspectLegacyRegistration(ds);assert.equal(before.pending,0);
@@ -186,4 +201,4 @@ await caseRun('privilege-unknown-value-and-order-refused-before-ddl',()=>clone(a
  await assert.rejects(()=>validatePrivilegeSchema(ds,[]));
  return {unknownValueRetained:true,allGrantsRetained:true,cliApplyRefusedBeforeWrite:true,reorderedEnumRefusedEvenWithoutDdl:true};
 }));
-console.log('migration validation finished: '+results.length+' passed; sanitized report: '+report);
+}

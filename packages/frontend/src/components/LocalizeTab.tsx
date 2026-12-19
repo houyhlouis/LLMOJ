@@ -27,7 +27,7 @@ export const LocalizeTab: React.FC<LocalizeTabProps> = props => {
       onTabChange={(e, { activeIndex }) =>
         activeIndex !== props.locales.length && props.onSetActiveLocale(props.locales[activeIndex])
       }
-      menu={{ pointing: true }}
+      menu={{ pointing: true, className: style.tabs }}
       panes={[
         ...props.locales.map((locale, i) => ({
           menuItem: (

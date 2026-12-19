@@ -147,6 +147,8 @@ async function launchChrome(t) {
     await send("Page.enable", {}, sessionId);
     await send("Page.setLifecycleEventsEnabled", { enabled: true }, sessionId);
     const tab = {
+      /** Any other DevTools command for the tab */
+      send: (method, params) => send(method, params, sessionId),
       async open(url) {
         let loaderId;
         const seen = new Set();

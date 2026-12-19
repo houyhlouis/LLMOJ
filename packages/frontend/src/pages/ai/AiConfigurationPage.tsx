@@ -21,7 +21,7 @@ export const AiConfigurationPage = observer(function AiConfigurationPage() {
     [message, setMessage] = useState(""),
     [adjustment, setAdjustment] = useState("");
   useEffect(() => {
-    appState.enterNewPage(aiText("AI API 配置", "AI API Configuration"), null, false);
+    appState.enterNewPage(aiText("AI API 配置", "AI API Configuration"), null);
     void aiCall("getConfiguration")
       .then(setConfig)
       .catch(e => setError(e.message));

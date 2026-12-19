@@ -55,7 +55,7 @@ function loadRpc(taskHandler) {
     },
     "./task": { __esModule: true, default: taskHandler, supportedTaskTypes: ["Submission", "Hack"] },
     "./taskQueue": { executionScheduler: { slots: 7, memoryBudget: 2374, aiSlots: 6 } },
-    "@libreoj/judge-protocol": { JUDGE_PROTOCOL_VERSION: 9, AI_QUALITY_POLICY_VERSION: 2, AI_RECEIPT_VERSION: 1, AI_RUNNER_CAPABILITIES: require("@libreoj/judge-protocol").AI_RUNNER_CAPABILITIES },
+    "@libreoj/judge-protocol": require("@libreoj/judge-protocol"),
     "./systemInfo": { __esModule: true, default: async () => ({}) },
     "./runtimeIdentity": { __esModule: true, default: async () => runtime },
     "./architecture": { C_ARCHITECTURES: ["64"] },
@@ -77,6 +77,27 @@ const until = async condition => {
   for (let i = 0; i < 200 && !condition(); i++) await new Promise(resolve => setTimeout(resolve, 5));
   assert(condition());
 };
+
+test("offline qualification owns a submission only while dispatching it and never connects", async () => {
+  const task = { taskId: "qualification", type: "Submission" };
+  const { rpc, sockets } = loadRpc(async received => {
+    assert.equal(received, task);
+    rpc.ensureNotCanceled(received.taskId);
+    await assert.rejects(rpc.runOfflineSubmission(received), /offline judge/);
+    if (received.fail) throw new Error("fixture failed");
+  });
+  await rpc.runOfflineSubmission(task);
+  assert.equal(rpc.isCanceled(task.taskId), true);
+  task.fail = true;
+  await assert.rejects(rpc.runOfflineSubmission(task), /fixture failed/);
+  assert.equal(rpc.isCanceled(task.taskId), true);
+  await assert.rejects(rpc.runOfflineSubmission({ ...task, type: "Hack" }), /offline judge/);
+  assert.deepEqual(sockets, []);
+  const connected = rpc.connect();
+  sockets[0].receive("ready", "judge", {});
+  await connected;
+  await assert.rejects(rpc.runOfflineSubmission(task), /offline judge/);
+});
 
 async function runOneTask(capabilities) {
   const { rpc, sockets } = loadRpc(async task => {
@@ -119,6 +140,72 @@ test("with a server that does not acknowledge progress, the final progress is fl
     assert.equal(progress[0].length, 2, "Older servers never receive an acknowledgement callback.");
     assert.deepEqual(progress[0][1].progress, { step: 2, finished: true });
   }
+});
+
+for (const final of [
+  { finished: true, status: "Complete", files: [], result: { validation: { inputsPassed: 20 } } },
+  { finished: true, status: "Failed", message: "rejected" }
+]) {
+  test("a lost interim ACK cannot delay an AI " + final.status + " or release its task before storage", async () => {
+    const { rpc, sockets } = loadRpc(async task => {
+      const report = (phase, completed, total) => task.reportProgressRaw({ finished: false, phase, completed, total });
+      for (let i = 1; i <= 64; i++) report("quality-differential", i, 64);
+      for (let i = 1; i <= 20; i++) {
+        report("quality-adversarial", Math.floor(i / 5), 4);
+        report("generate", i, 20);
+      }
+      task.reportProgressRaw(final);
+    });
+    const connected = rpc.connect();
+    const [socket] = sockets;
+    socket.receive("ready", "judge", {}, { progressAck: true });
+    await connected;
+    let acknowledged = false;
+    rpc.startTaskConsumerThread(0);
+    socket.receive("task", 0, { taskId: "generation", type: "AiExecution" }, () => (acknowledged = true));
+    await new Promise(setImmediate);
+    const frames = socket.sent.filter(([event]) => event === "progress");
+    try {
+      assert.deepEqual(frames.slice(0, -1).map(([, { progress }]) => [progress.phase, progress.completed]), [
+        ["quality-differential", 1], ["quality-differential", 64], ["quality-adversarial", 4], ["generate", 20]
+      ]);
+      assert.deepEqual(frames.at(-1)[1].progress, final);
+      assert.equal(acknowledged, false);
+      // Only the last frame gets an ACK. The other callbacks can arrive late or never.
+    } finally {
+      frames.at(-1)?.[2]?.(true);
+    }
+    await until(() => acknowledged);
+    frames[0][2](true);
+    await new Promise(setImmediate);
+    assert.equal(socket.sent.filter(([event]) => event === "progress").length, 5);
+  });
+}
+
+test("AI cancellation stops a burst even with an outstanding socket ACK", async () => {
+  const started = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const { rpc, sockets } = loadRpc(async task => {
+    for (let completed = 1; completed <= 64; completed++)
+      task.reportProgressRaw({ finished: false, phase: "quality-differential", completed, total: 64 });
+    started.resolve();
+    await resume.promise;
+    task.reportProgressRaw({ finished: true, status: "Complete", result: {}, files: [] });
+  });
+  const connected = rpc.connect();
+  const [socket] = sockets;
+  socket.receive("ready", "judge", {}, { progressAck: true });
+  await connected;
+  let acknowledged = false;
+  rpc.startTaskConsumerThread(0);
+  socket.receive("task", 0, { taskId: "generation", type: "AiExecution" }, () => (acknowledged = true));
+  await started.promise;
+  socket.receive("cancel", "generation");
+  resume.resolve();
+  await until(() => acknowledged);
+  const frames = socket.sent.filter(([event]) => event === "progress");
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0][1].progress.completed, 1);
 });
 
 test("after connecting, the judge client announces what it can judge, its capacity, runtime and architectures", async () => {

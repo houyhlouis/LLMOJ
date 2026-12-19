@@ -3,7 +3,7 @@ import { Icon, Label } from "semantic-ui-react";
 import { observer } from "mobx-react";
 
 import { CodeLanguage } from "@/interfaces/CodeLanguage";
-import CodeEditor from "@/components/LazyCodeEditor";
+import SourceEditor from "@/components/SourceEditor";
 
 import { JudgeInfoInteraction } from "../../judge-settings/types/InteractionProblemEditor";
 import { ProblemTypeLabelsProps, ProblemTypeSubmitViewProps, ProblemTypeView } from "../common/interface";
@@ -52,7 +52,7 @@ let InteractionProblemSubmitView: React.FC<InteractionProblemSubmitViewProps> = 
         showSkipSamples={props.judgeInfo.runSamples}
         mainContent={
           <SubmitViewFrame.EditorWrapper>
-            <CodeEditor
+            <SourceEditor
               language={props.submissionContent.language}
               value={props.submissionContent.code}
               onChange={newValue => props.onUpdateSubmissionContent("code", newValue)}

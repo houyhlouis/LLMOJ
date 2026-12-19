@@ -53,6 +53,12 @@ function componentHarness(file, options = {}) {
     ];
   }
   const React = {
+    // Class components (error boundaries) appear in the tree by their class; what they'd show is their children
+    Component: class {
+      constructor(props) {
+        this.props = props;
+      }
+    },
     createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
     Fragment: "Fragment",
     useState,
@@ -61,6 +67,7 @@ function componentHarness(file, options = {}) {
       return (slots[index] ||= { current: initial });
     },
     useCallback: callback => callback,
+    useMemo: compute => compute(),
     // Function components only: refs and memoization don't matter here
     forwardRef: render => render,
     memo: component => component,
@@ -78,6 +85,7 @@ function componentHarness(file, options = {}) {
   const widgets = {};
   for (const name of [
     "Accordion",
+    "Grid",
     "Header",
     "Checkbox",
     "Segment",
@@ -85,6 +93,7 @@ function componentHarness(file, options = {}) {
     "Input",
     "Button",
     "Form",
+    "Grid",
     "Icon",
     "Ref",
     "Dropdown",
@@ -152,7 +161,19 @@ function componentHarness(file, options = {}) {
       useLoginOrRegisterNavigation: () => () => {},
       useFieldCheck: value => [() => {}, async () => true, () => false, () => "", () => value],
       useAsyncCallbackPending: callback => [false, callback],
-      useDialog: () => ({ element: null, open() {}, close() {} }),
+      // With options.dialogs, an open dialog's parts are found in the tree
+      useDialog(props, ...parts) {
+        const [open, setOpen] = useState(false);
+        return {
+          element:
+            options.dialogs && open
+              ? { type: "Dialog", props: { children: parts.map(part => (typeof part === "function" ? part() : part)) } }
+              : null,
+          isOpen: open,
+          open: () => setOpen(true),
+          close: () => setOpen(false)
+        };
+      },
       Link: { name: "Link" }
     },
     "@/utils/formatFileSize": { __esModule: true, default: size => `${size} B` },
@@ -209,6 +230,9 @@ function componentHarness(file, options = {}) {
         require(name) {
           if (name.endsWith(".less")) return {};
           if (name in deps) return deps[name];
+          // Modules shared with the backend and the judge (tsconfig's alias)
+          if (name.startsWith("@judge-protocol/"))
+            return load(path.join(src, "../../judge-protocol/src", `${name.slice("@judge-protocol/".length)}.ts`));
           if (name.startsWith(".")) {
             const resolved = path.resolve(path.dirname(filename), name);
             const target = [resolved, resolved + ".ts", resolved + ".tsx"].find(

@@ -78,7 +78,7 @@ export class AppModule implements NestModule {
       path: "{*splat}",
       method: RequestMethod.ALL
     });
-    consumer.apply(AuthMiddleware).forRoutes({
+    consumer.apply(AuthMiddleware).exclude({ path: "auth/logout", method: RequestMethod.POST }).forRoutes({
       path: "{*splat}",
       method: RequestMethod.ALL
     });

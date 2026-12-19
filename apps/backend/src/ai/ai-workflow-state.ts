@@ -2,7 +2,7 @@ import { randomUUID } from "crypto";
 
 import type { AiRunnerCapabilities, AiTaskContract } from "@libreoj/judge-protocol";
 
-import type { AiUsageRecord } from "./ai-runtime";
+import type { AiUsageRecord, RetainedStageUsage } from "./ai-runtime";
 
 import type { AiAction, AiJobEntity } from "./ai.entity";
 import type { AiPlanIssue } from "./ai-testdata-quality";
@@ -52,6 +52,23 @@ export interface AiStageAttempt {
   status: "running" | "completed" | "failed" | "interrupted";
   generationId?: string;
   model?: string;
+  requestedModel?: string;
+  action?: string;
+  purpose?: string;
+  renderedDigest?: string;
+  promptVersion?: number;
+  operationKey?: string;
+  retried?: boolean;
+  transport?: {
+    generations: number;
+    searches: number;
+    polls: number;
+    retries: number;
+    lastFailed?: boolean;
+    input: number | null;
+    cachedInput: number | null;
+    output: number | null;
+  };
   policy?: string;
   promptBytes?: number;
   outputBytes?: number;
@@ -138,6 +155,28 @@ export function startJobStage(job: AiJobEntity, stage: string, reuses: string[] 
     .find(entry => entry.scope !== "dispatch")?.id;
   return result;
 }
+function stageTransport(stage: AiStageAttempt) {
+  stage.transport ||= {
+    generations: 0,
+    searches: 0,
+    polls: 0,
+    retries: 0,
+    input: null,
+    cachedInput: null,
+    output: null
+  };
+  return stage.transport;
+}
+
+/** Usage commits independently of the workflow checkpoint. Reconcile a lost checkpoint and retained request rows. */
+export function mergeStageUsage(stage: AiStageAttempt, retained?: RetainedStageUsage) {
+  if (!stage.operationKey || !retained) return;
+  const counts = stageTransport(stage);
+  for (const field of ["generations", "searches", "polls", "input", "cachedInput", "output"] as const) {
+    if (retained[field] != null) counts[field] = Math.max(counts[field] || 0, retained[field]);
+  }
+}
+
 /** Persist transport attribution without retaining provider payloads or reasoning. */
 export function tallyWorkflowRequest(state: Record<string, unknown>, record: AiUsageRecord) {
   const workflow = state.workflow as AiWorkflowState | undefined;
@@ -145,6 +184,21 @@ export function tallyWorkflowRequest(state: Record<string, unknown>, record: AiU
   if (!stage) return;
   stage.requests = (stage.requests || 0) + 1;
   if (record.operation === "responses.poll") stage.responsePolls = (stage.responsePolls || 0) + 1;
+  if (stage.operationKey) {
+    const counts = stageTransport(stage);
+    if (record.operation === "generate") counts.generations++;
+    if (record.operation === "responses.poll") counts.polls++;
+    if (record.target === "search" && ["search", "tools/call"].includes(record.operation)) counts.searches++;
+    if (counts.lastFailed) counts.retries++;
+    counts.lastFailed = !record.success;
+    for (const [key, field] of [
+      ["input", "inputTokens"],
+      ["output", "outputTokens"],
+      ["cachedInput", "cachedTokens"]
+    ] as const) {
+      if (record[field] != null) counts[key] = (counts[key] || 0) + Number(record[field]);
+    }
+  }
   if (!record.success) stage.failedRequests = (stage.failedRequests || 0) + 1;
 }
 

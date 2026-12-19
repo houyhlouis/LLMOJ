@@ -60,7 +60,8 @@ function sessionService(reviews, users) {
     { config: { security: { sessionSecret: "synthetic-registration-test-secret" } } },
     users,
     { getClient: () => redis },
-    reviews
+    reviews,
+    { existsBy: async () => false }
   );
   return { sessions, calls };
 }

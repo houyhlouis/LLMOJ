@@ -24,6 +24,7 @@
     "noFallthroughCasesInSwitch": false,
     "paths": {
       "@/*": ["./src/*"],
+      "@judge-protocol/*": ["../judge-protocol/src/*"],
       "semantic-ui-css": ["./node_modules/fomantic-ui-css"],
       "mobx-react": ["./node_modules/mobx-react-lite"]
     }

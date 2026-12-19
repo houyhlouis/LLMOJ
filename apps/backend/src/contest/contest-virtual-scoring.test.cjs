@@ -171,6 +171,24 @@ test("each virtual score revision affects only the virtual cache; the exact pref
   assert.notEqual(await scores.virtualScores(contest, problems, 20000), first);
 });
 
+test("personal virtual timelines isolate users and exact prefixes across moderation and rejudge", async t => {
+  const { db, scores, runner, outbox, queries, replay } = await fixture(t);
+  for (const status of ["PartiallyCorrect", "Fake", "Pending", "Accepted"]) {
+    db.prepare("UPDATE submission SET status=?,score=? WHERE id=6").run(status, status === "Accepted" ? 100 : 30);
+    const original = { ...replay[1], contestId: contest.id, submitTime: at(virtualA, 20) };
+    await outbox.record(runner.manager, original, { ...original, status });
+    for (const elapsed of [19999, 20000, 20500, Infinity]) {
+      const full = await scores.virtualScores(contest, problems, elapsed);
+      for (const user of [7, 9]) {
+        const personal = await scores.virtualScores(contest, problems, elapsed, true, user);
+        assert.deepEqual(personal.map(row => row.userId), [user]);
+        assert.deepEqual(personal[0].problems, full.find(row => row.userId === user).problems);
+      }
+    }
+  }
+  assert(queries.some(sql => /WHERE.*`s`\.`submitterId` = \?/.test(sql)));
+});
+
 test("virtual cache bounds, expiry and Redis failure keep timelines fresh", async t => {
   const { scores, queries } = await fixture(t);
   for (const elapsed of [0, 19000, 20000, 21000, 22000, 23000, 239000]) {
@@ -221,7 +239,12 @@ test("ranklist defaults are byte-stable; presence, opt-in, active clocks, CSV, a
   assert.equal(JSON.stringify(await ranklist({ virtual: false })), expected);
   assert.equal(await scores.hasVirtualParticipants(c), true);
   const csv = () => endpoint.export(viewer, { id: contest.id, data: { virtual: true } }).then(result => result.csv);
-  assert.doesNotMatch(await csv(), /"u7"|"u9"/);
+  const fullCsv = await csv();
+  assert.doesNotMatch(fullCsv, /"u7"|"u9"/);
+  assert.match(fullCsv, /"Time \(seconds\)"/);
+  for (const row of JSON.parse(expected).rows) {
+    assert(fullCsv.includes(`${row.rank},"u${row.userId}",${row.score},${row.penalty},`));
+  }
   Object.assign(ctx, { now: +at(start, 20), virtualRun: { startTime: virtualA, endTime: at(virtualA, 240) } });
   assert.equal(JSON.stringify(await ranklist()), body(expectedScores(c.rule, official, replay, 20000)));
   const partial = await csv();

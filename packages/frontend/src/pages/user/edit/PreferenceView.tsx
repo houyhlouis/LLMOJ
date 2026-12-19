@@ -48,7 +48,7 @@ const PreferenceView: React.FC<PreferenceViewProps> = props => {
   const navigation = useNavigationChecked();
 
   useEffect(() => {
-    appState.enterNewPage(`${_(`.title`)} - ${props.meta.username}`, null, false);
+    appState.enterNewPage(`${_(`.title`)} - ${props.meta.username}`, null);
   }, [appState.locale, props.meta]);
 
   const [modified, setModified] = useConfirmNavigation();

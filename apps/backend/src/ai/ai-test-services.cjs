@@ -126,6 +126,38 @@ function combined(services, explicitParts = new Set()) {
   services.workflow.ensureTaskContract = async () => {};
   services.workflow.compileArtifact = async () => {};
   services.workflow.qualifyCandidate = async () => {};
+  // Older workflow fixtures supply a runner, file uploader and settings transaction. Adapt those
+  // doubles to the staged producer/consumer interface. The SQL manifest suite uses the real service.
+  const staged = new Map();
+  const workflow = services.workflow;
+  workflow.manifests = {
+    baseline: async () => "fixture",
+    async stage(job, problem, snapshot, _base, info, sources) {
+      if (job.state.protocolExtraSourceFiles) await services.publisher.publishProtocolHeaders(job,problem,snapshot);
+      for (const source of sources) {
+        const user = await services.coordinator.assertJob(job);
+        if (!(await workflow.privileges.permissionDecision(user,"EditProblemData",true))) {
+          throw new (require("./ai.types.ts").AiError)("PERMISSION_DENIED");
+        }
+        await services.publisher.putFile(problem,source.filename,source.data,source.size,source.sha256);
+        require("./ai-job-metrics.ts").recordObjectBytes(job,source.size);
+      }
+      await services.publisher.assertSnapshot(job,snapshot);
+      job.state.ioProfile.complete = true;
+      const id = crypto.randomUUID();
+      staged.set(id,{problem,info});
+      return id;
+    },
+    async finish(job,id,snapshot) {
+      const item = staged.get(id);
+      if (!item || item.done) return;
+      await services.publisher.assertSnapshot(job,snapshot);
+      const errors = await workflow.problems.updateProblemJudgeInfo(item.problem,item.info,true,true,
+        (manager,current) => services.publisher.authorizeTestdataCommit(job,snapshot,manager,current));
+      if (errors) throw new (require("./ai.types.ts").AiError)("INVALID_GENERATED_JUDGE_INFO",errors.join(" "));
+      item.done = true;
+    }
+  };
   const own = services.facade;
   return new Proxy(
     {},

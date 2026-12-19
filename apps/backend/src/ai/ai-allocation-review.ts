@@ -1,5 +1,7 @@
 import { createHash } from "crypto";
 
+import { AiError } from "./ai.types";
+
 import { autoMatchInputToOutput } from "../problem-type/common/auto-match-input-output";
 import type { ProblemFileEntity } from "../problem/problem-file.entity";
 
@@ -42,6 +44,9 @@ export function automaticAllocationSnapshot<T extends { subtasks?: unknown }>(
   protocol: boolean
 ): { judgeInfo: Omit<T, "subtasks"> & { subtasks: ReturnType<typeof autoMatchInputToOutput> }; digest: string } {
   const subtasks = autoMatchInputToOutput(files, protocol);
+  const first = subtasks[0];
+  const ambiguity = "automaticPairingError" in first && first.automaticPairingError;
+  if (ambiguity) throw new AiError("AMBIGUOUS_TESTCASE_FILES", `${ambiguity.file}: ${ambiguity.candidates.join(", ")}`);
   const names = new Set(
     subtasks
       .flatMap(subtask => subtask.testcases.flatMap(testcase => [testcase.inputFile, testcase.outputFile]))

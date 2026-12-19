@@ -87,10 +87,16 @@ export class HealthService implements OnModuleInit {
     const recorded = await this.connection
       .getRepository(JudgeRuntimeEntity)
       .find({ order: { firstSeenAt: "DESC" }, take: 20 });
-    const { backend, frontend, qualityPolicyVersion, receiptVersion, executionProtocolVersion } =
+    const { backend, frontend, releaseBindingSha256, qualityPolicyVersion, receiptVersion, executionProtocolVersion } =
       deploymentBuildIdentity;
     return {
-      backend: { sha256: backend.sha256, status: backend.status, basis: backend.basis, capturedAt: backend.capturedAt },
+      backend: {
+        sha256: backend.sha256,
+        status: backend.status,
+        basis: backend.basis,
+        capturedAt: backend.capturedAt,
+        releaseBindingSha256
+      },
       frontend: { sha256: frontend.sha256, status: frontend.status, basis: frontend.basis },
       qualityPolicyVersion,
       receiptVersion,

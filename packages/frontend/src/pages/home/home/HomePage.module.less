@@ -34,6 +34,13 @@
     padding-bottom: 0;
   }
 
+  // A long name takes several lines on a narrow screen: it must not push the other columns off it
+  @media only screen and (max-width: 767px) {
+    td {
+      overflow-wrap: anywhere;
+    }
+  }
+
   .columnBio > div {
     white-space: normal;
     height: 19.5px;

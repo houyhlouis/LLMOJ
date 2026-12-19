@@ -1,5 +1,6 @@
 import { v4 as uuid } from "uuid";
-import { SandboxStatus } from "simple-sandbox";
+
+import { checkerExit } from "./process-exit";
 
 import { safelyJoinPath } from "../../utils";
 import { omittableStringToString, readFileOmitted } from "../../omittableString";
@@ -23,26 +24,23 @@ export const checker: CustomChecker = {
     runSandboxForCustomChecker
   ) {
     const stderrFile = safelyJoinPath(workingDirectory, uuid());
-    const sandboxResult = await runSandboxForCustomChecker(null, null, stderrFile.inside, [
-      inputFile.inside,
-      outputFile.inside,
-      answerFile.inside
-    ]);
+    const exit = await checkerExit(
+      runSandboxForCustomChecker(null, null, stderrFile.inside, [
+        inputFile.inside,
+        outputFile.inside,
+        answerFile.inside
+      ])
+    );
 
-    // testlib normally exits nonzero for WA/PE/FAIL and partial scores. Only accept
-    // actual exits here; signals and resource-limit failures are still checker errors.
-    const protocolExit = sandboxResult.status === SandboxStatus.RuntimeError && sandboxResult.termination === "exited";
-    if (sandboxResult.status !== SandboxStatus.OK && !protocolExit) {
-      return `Custom checker encountered a ${SandboxStatus[sandboxResult.status]}`;
-    }
+    if (typeof exit === "string") return exit;
 
     const MESSAGE_LENGTH_LIMIT = 256;
     const message = await readFileOmitted(stderrFile.outside, MESSAGE_LENGTH_LIMIT);
 
     // WA/PE/partial scores legitimately use a nonzero testlib exit. The ordinary
     // success verdict must agree with the process exit status.
-    if (protocolExit && omittableStringToString(message).startsWith("ok"))
-      return `Custom checker reported success but exited with code ${sandboxResult.code}`;
+    if (exit !== 0 && omittableStringToString(message).startsWith("ok"))
+      return `Custom checker reported success but exited with code ${exit}`;
 
     return parseTestlibMessage(message);
   }

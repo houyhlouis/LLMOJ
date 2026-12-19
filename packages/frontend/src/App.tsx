@@ -23,11 +23,8 @@ const App: React.FC = () => {
     <>
       <HelmetProvider>
         <Helmet htmlAttributes={{ lang: appState.locale.replace("_", "-") }}>
-          {/* Zooming stays allowed: people who need larger text pinch to zoom. */}
-          <meta
-            name="viewport"
-            content={appState.responsiveLayout ? "width=device-width, initial-scale=1" : "width=1024"}
-          />
+          {/* Every page works at the device's width. Zooming stays allowed: people who need larger text pinch to zoom. */}
+          <meta name="viewport" content="width=device-width, initial-scale=1" />
           <title>
             {appState.title && `${appState.title} - `}
             {appState.serverPreference.siteName}

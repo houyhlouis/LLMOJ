@@ -3,12 +3,15 @@ import { ApiTags, ApiCreatedResponse } from "@nestjs/swagger";
 
 import {
   AiJobSummaryResponseDto,
+  AiImportPreflightResponseDto,
+  AiRetryPreviewResponseDto,
   AiJobDetailResponseDto,
   AiAllocationApprovalResponseDto,
   AiDeploymentIdentityResponseDto,
   AiDiagnosticExportResponseDto
 } from "./ai-job-view.dto";
 import { AiJobViewService } from "./ai-job-view.service";
+import { AiTestdataManifestService } from "./ai-testdata-manifest.service";
 import { AiService } from "./ai.service";
 import { AiError } from "./ai.types";
 import {
@@ -25,6 +28,7 @@ import {
   AiPrepareAttachmentDto,
   AiRetryJobDto,
   AiFailuresDto,
+  AiCandidateApprovalDto,
   AiFailureArtifactDto,
   AiReplayFailureDto,
   AiRepairChangeDto,
@@ -39,7 +43,8 @@ import { CurrentUser } from "../common/user.decorator";
 export class AiController {
   constructor(
     private readonly ai: AiService,
-    private readonly views: AiJobViewService
+    private readonly views: AiJobViewService,
+    private readonly manifests: AiTestdataManifestService
   ) {}
 
   /**
@@ -83,6 +88,12 @@ export class AiController {
     return this.call(() => this.ai.usageReport(user, body.days));
   }
 
+  @ApiCreatedResponse({ type: AiImportPreflightResponseDto })
+  @Post("importPreflight")
+  importPreflight(@CurrentUser() user: UserEntity, @Body() body: StartAiJobDto) {
+    return this.call(() => this.ai.importPreflight(user, body));
+  }
+
   @Post("start") start(@CurrentUser() user: UserEntity, @Body() body: StartAiJobDto) {
     return this.call(() => this.ai.start(user, body));
   }
@@ -121,8 +132,24 @@ export class AiController {
     return this.call(() => this.views.exportDiagnostic(user, body.id, body.includeRejectedProposal));
   }
 
+  @Post("candidate") candidate(@CurrentUser() user: UserEntity, @Body() body: AiFailuresDto) {
+    return this.call(() => this.manifests.candidate(user, body.jobId));
+  }
+  @Post("approveCandidate") approveCandidate(@CurrentUser() user: UserEntity, @Body() body: AiCandidateApprovalDto) {
+    return this.call(() => this.manifests.candidate(user, body.jobId, "approve", body.digest));
+  }
+  @Post("discardCandidate") discardCandidate(@CurrentUser() user: UserEntity, @Body() body: AiFailuresDto) {
+    return this.call(() => this.manifests.candidate(user, body.jobId, "discard"));
+  }
+
   @Post("cancel") cancel(@CurrentUser() user: UserEntity, @Body() body: AiJobIdDto) {
     return this.call(() => this.ai.cancel(user, body.id));
+  }
+
+  @ApiCreatedResponse({ type: AiRetryPreviewResponseDto })
+  @Post("retryPreview")
+  retryPreview(@CurrentUser() user: UserEntity, @Body() body: AiRetryJobDto) {
+    return this.call(() => this.ai.retryPreview(user, body.id, body.retryFrom, body.role));
   }
 
   @Post("retry") retry(@CurrentUser() user: UserEntity, @Body() body: AiRetryJobDto) {

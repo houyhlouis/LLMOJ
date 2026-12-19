@@ -191,7 +191,7 @@ test("contest admission and concurrent administration in MariaDB", {
     connection: db, fileService: files, configService: config, problemTypeFactoryService: { type: name => types[name] },
     judgeQueueService: queue, statisticsOutboxService: outbox,
     submissionJudgingService: Object.assign(Object.create(SubmissionJudgingService.prototype), {
-      configService: config, judgeQueueService: queue, problemDataVersionService: { current: async () => null }
+      configService: config, judgeQueueService: queue, problemDataVersionService: { current: async () => ({ id: 1 }) }
     })
   });
   const writer = new ContestSubmissionService(db, access, problems, new ProblemLockService(db.getRepository(ProblemEntity), locks), submissions);

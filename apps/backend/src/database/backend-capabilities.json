@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "features": {
+    "aiTestdataManifest": 1,
+    "nativeProblemPackage": 1,
+    "contestCandidateRejudge": 1,
+    "hackStandardSource": 1
+  }
+}

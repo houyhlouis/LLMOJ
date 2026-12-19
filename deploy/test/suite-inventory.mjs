@@ -3,16 +3,66 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { requiredDatabaseConfigs } from './setup-community-ci.mjs';
 
+// Each Native runner requires every case below by name. Only the descriptor-limit fixture can skip.
+export const NATIVE_SUITES = [
+  { file: 'packages/simple-sandbox/test/cgroup-events.test.mjs',
+    requiredCases: ['required native: the cgroup waiter closes its poll descriptor on success and on a malformed event file'] },
+  { file: 'packages/simple-sandbox/test/io-redirection.test.mjs',
+    requiredCases: ['closing stdio delivers pipe EOF before process exit while extra FDs survive'] },
+  { file: 'apps/judge/native/builtin_checkers/smoke-test.mjs', minimumCases: 21, requiredCases: [
+    'integers: matching output receives full credit', 'integers: a different number receives wrong answer',
+    'invalid checker arguments receive a usage error',
+    'tokens: missing terminal newline', 'tokens: trailing spaces', 'tokens: multiple separators', 'tokens: wrapped lines',
+    'tokens: leading blank lines', 'tokens: empty output', 'tokens: case folded', 'tokens: case sensitive',
+    'tokens: wrong value', 'tokens: missing token', 'tokens: extra token', 'tokens: token order',
+    'tokens: numeric text kept exact', 'tokens: no implicit float epsilon', 'tokens: unicode exact',
+    'lines: wrapped lines differ', 'floats: explicit tolerance', 'floats: outside tolerance'
+  ] },
+  { file: 'apps/judge/src/checkers/builtin.test.cjs',
+    requiredCases: [
+      "a checker's message is what it wrote to standard error, whatever its exit status",
+      "a checker that runs too long, writes too much or crashes fails the check and is reaped",
+      "a process the checker left behind holding standard error doesn't keep the check waiting",
+      "a checker that can't be started rejects, and nothing is signalled",
+      'checker arguments', 'required native: the checker program judges as testlib reports',
+      'required native: checks leave no descriptors or processes behind'
+    ],
+    optionalCases: ['optional (prlimit): a check without descriptors rejects and cleans up'] },
+  { file: 'apps/judge/src/checkers/score.test.cjs', requiredCases: [
+    ...['domjudge', 'qduoj', 'hustoj', 'testlib', 'lemon', 'legacy'].map(name => 'custom checker process outcomes for ' + name),
+    'custom checker verdicts through Traditional and SubmitAnswer submissions'
+  ] },
+  { file: 'apps/judge/src/architecture.test.cjs', requiredCases: [
+    'x64 judges build C and C++ for 64 and 32 bits', 'x64 judges pass their architecture to GCC and Clang',
+    'arm64 judges build C and C++ for 64 bits', 'arm64 judges pass their architecture to GCC and Clang',
+    'arm64 judges refuse 32-bit programs with a message for the submitter'
+  ] },
+  { file: 'packages/simple-sandbox/demo/demo.js', delegatedDirectory: '.',
+    requiredCases: ['the delegated cgroup v2 sandbox demo completes and releases its cgroups'] },
+  { file: 'apps/judge/test/launcher-server.root.cjs', delegatedDirectory: 'apps/judge', preload: '@swc-node/register',
+    requiredCases: [
+      'a program runs as the sandbox user; what it made in writable directories is given back to the judge',
+      'read-only directories are made readable, not given away', "passed descriptors arrive at the judge's numbers",
+      "a program's links, pipes and unreadable files: never followed, and the judge can remove everything",
+      "mounts outside the judge's directories, writable read-only ones, links and paths are refused",
+      'stopping and the time limit end a program', 'a sample file of a local AI job opens read-only, through no link'
+    ] }
+];
+
 // These files have test names or live under a test directory. Keep their other entry point or purpose visible.
 export const SUITE_EXCLUSIONS = {
   'apps/backend/src/ai/ai-browser.test.mjs': 'Host acceptance with Playwright, a disposable backend, a fixture user and a mock provider.',
   'apps/backend/src/ai/ai-integration.test.mjs': 'Host acceptance with a disposable backend, database, sandbox runner and mock provider.',
   'apps/backend/src/ai/ai-lifecycle.test.mjs': 'Host acceptance using the disposable AI integration fixture and its completed job.',
+  'apps/backend/src/ai/ai-prompt-replay.fixture.cjs': 'Versioned offline workflow recorder shared by the prompt and retry suites.',
   'apps/backend/src/ai/ai-commit.fixture.cjs': 'In-memory dependencies imported by the AI commit suites.',
   'apps/backend/src/ai/ai-fixture-utils.mjs': 'Shared fixture configuration for the AI host acceptance scripts.',
   'apps/backend/src/ai/ai-quality.fixture.cjs': 'Synthetic receipts for the AI quality suites.',
+  'apps/backend/src/ai/ai-transfer.fixture.cjs': 'Measured storage fixture shared by promotion tests and the transfer benchmark.',
   'apps/backend/src/ai/ai-quality-integration.fixture.mjs': 'Shared sample programs and model responses tested by ai-quality-integration.fixture.test.cjs.',
+  'apps/backend/test/ai-calibration-evaluation.cjs': 'Offline dated calibration evaluation, also exercised by the rating suite.',
   'apps/backend/test/integration-client.mjs': 'Disposable backend client for the AI host acceptance scripts.',
+  'apps/backend/test/archive-upload-fixture.cjs': 'Archive storage and session fixtures shared by the upload and MinIO suites.',
   'apps/backend/test/temporary-redis.cjs': 'Redis fixture started and stopped by its consuming suites.',
   'apps/judge/src/task/ai-execution/ai-execution-worker.fixture.cjs': 'Worker dependencies supplied by the AI execution tests.',
   'apps/judge/native/builtin_checkers/smoke-test.mjs': 'The Native CI job runs this entry point against the compiled checker on both architectures.',
@@ -24,14 +74,23 @@ export const SUITE_EXCLUSIONS = {
   'deploy/sandbox/smoke-test-host.sh': 'Probes installed rootfs toolchains during build and staging.',
   'deploy/test/fixtures/legacy-service-worker.js': 'Browser fixture served by service-worker-retirement.test.mjs.',
   'deploy/test/run-tests.mjs': 'Repository test runner.',
+  'deploy/test/native-inputs.mjs': 'Selects the Native matrix from the NUL-delimited Git change list.',
   'deploy/test/build-minio.sh': 'Builds the installer MinIO executable for the Code job.',
   'deploy/test/with-service-fixture.py': 'Runs a command on a new disposable MariaDB socket.',
+  'deploy/test/upgrade-audited.mjs': 'Audited historical metadata and clone checks used by upgrade-migration.integration.mjs.',
   'deploy/test/setup-community-ci.mjs': 'Provisions the disposable MariaDB service for CI.',
   'deploy/test/suite-inventory.mjs': 'Suite registration and CI service checks used by the runner.',
   'deploy/test/suite-report.mjs': 'Collects case counts and skip reasons for the runner summary.',
+  'deploy/test/suite-process.mjs': 'Owns suite timeouts and cancellation before the runner collects evidence.',
+  'deploy/test/suite-process.py': 'Linux child subreaper for a single test command and its descendants.',
+  'deploy/test/node-test-report.mjs': 'Secondary reporter entry point for previously recorded commands.',
+  'deploy/test/node-test-preload.cjs': 'Observes the owning Node TestsStream without changing reporter options or script arguments.',
+  'deploy/test/node-test-worker.mjs': 'File-worker import entry point for previously recorded commands.',
+  'deploy/test/unittest-report.py': 'Emits unittest method, subtest and fixture outcomes for the runner.',
   'infra/sandbox-rootfs/arm64/smoke-test.sh': 'Build and staging acceptance inside the arm64 rootfs.',
   'infra/sandbox-rootfs/smoke-test.sh': 'Build and staging acceptance inside the amd64 rootfs.',
   'packages/frontend/test/helpers/chrome.cjs': 'Headless Chrome driver shared by the frontend browser suites.',
+  'packages/frontend/test/helpers/phone-site.cjs': 'Phone-sized pages and stubbed API used by the phone layout browser suite.',
   'packages/frontend/test/helpers/component-harness.cjs': 'Component loader shared by the frontend suites.',
   'packages/simple-sandbox/demo/demo.js': 'The Native CI job runs the sandbox demo as root with delegated cgroups.',
   'packages/simple-sandbox/demo/fixture.c': 'Helper executable compiled by the sandbox demo.',

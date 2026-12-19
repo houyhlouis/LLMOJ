@@ -3,6 +3,7 @@ const childProcess = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { test } = require("node:test");
 
 const { SandboxStatus, getUidAndGidInSandbox, startSandbox } = require("../lib");
 
@@ -281,9 +282,7 @@ const runDemo = async () => {
   process.stdout.write("simple-sandbox cgroup v2 demo passed\n");
 };
 
-runDemo()
-  .finally(() => fs.rmSync(root, { recursive: true, force: true }))
-  .catch(error => {
-    console.error(error);
-    process.exitCode = 1;
-  });
+test("the delegated cgroup v2 sandbox demo completes and releases its cgroups", async t => {
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  await runDemo();
+});

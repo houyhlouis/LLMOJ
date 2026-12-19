@@ -171,7 +171,7 @@ def compatibility_digest(relative, path):
             '  JudgementFailed = "JudgementFailed"\n}'
         )
         return hashlib.sha256(content.encode()).hexdigest()
-    if relative not in REPOSITORY_LINK_MANIFESTS and relative != BOOTSTRAP_SETTINGS:
+    if relative not in REPOSITORY_LINK_MANIFESTS and relative not in (BOOTSTRAP_SETTINGS, 'packages/judge-protocol/package.json'):
         return digest(path)
     try:
         manifest = json.loads(Path(path).read_text())
@@ -179,7 +179,14 @@ def compatibility_digest(relative, path):
         fail('Invalid source metadata in dependency compatibility check')
     if not isinstance(manifest, dict):
         fail('Invalid source metadata in dependency compatibility check')
-    if relative in REPOSITORY_LINK_MANIFESTS:
+    if relative == 'packages/judge-protocol/package.json':
+        # This public alias points into the protocol build we already run before rebuilding backend and frontend.
+        # Changes to any other entry or to the alias targets still trigger the frozen dependency installation.
+        exports = manifest.get('exports')
+        if isinstance(exports, dict) and exports.get('./testcase-pairing') == {
+                'types': './dist/testcase-pairing.d.ts', 'default': './dist/testcase-pairing.js'}:
+            del exports['./testcase-pairing']
+    elif relative in REPOSITORY_LINK_MANIFESTS:
         repository = manifest.get('repository')
         if isinstance(repository, dict) and repository.get('url') in (LEGACY_PACKAGE_REPOSITORY, PACKAGE_REPOSITORY):
             repository['url'] = PACKAGE_REPOSITORY
@@ -1642,6 +1649,53 @@ class Upgrade:
                 return False
             return int(self.sql(f'SELECT COUNT(*) FROM `{table}` WHERE {condition}', 'libreoj')) > 0
 
+        capabilities = candidate/'dist/database/backend-capabilities.json'
+        features = {}
+        if capabilities.exists():
+            try:
+                metadata = json.loads(capabilities.read_text())
+                features = metadata['features']
+                if type(metadata['version']) is not int or metadata['version'] != 1 or not isinstance(features, dict) or any(
+                    type(version) is not int or version < 0 for version in features.values()
+                ):
+                    raise ValueError()
+            except (ValueError, KeyError, TypeError, OSError):
+                fail('Rollback refused: unrecognized backend feature capabilities')
+
+        # An earlier backend would accept a session awaiting revocation and
+        # could admit a second operator while the first still holds a reservation.
+        if not supports('dist/auth/session-revocation.entity.js') and requires('session_revocation'):
+            fail('Rollback refused: wait for pending session revocations to finish')
+        if not supports('dist/ai/ai-job-action.entity.js') and requires('ai_job_action', 'expiresAt > CURRENT_TIMESTAMP(3)'):
+            fail('Rollback refused: finish pending AI job actions or wait for their reservations to expire')
+        if not features.get('aiTestdataManifest') and (
+            requires('ai_testdata_manifest', "state IN ('staging','sealed','pending') OR invalidate=1") or
+            requires('ai_candidate_score', 'active=1')
+        ):
+            fail('Rollback refused: finish or discard AI data manifests, drain comparisons and finish cache invalidation')
+        if not features.get('contestCandidateRejudge') and requires(
+            'contest_rejudge_candidate', "phase='pending' OR EXISTS (SELECT 1 FROM contest_rejudge_item i "
+            "WHERE i.batchId=contest_rejudge_candidate.batchId AND i.status IN ('queued','failed','dispatched'))"
+        ):
+            fail('Rollback refused: finish or discard candidate rejudges and drain their outstanding work')
+        if not features.get('nativeProblemPackage') and (
+            requires('problem_archive_upload', 'problemId=0') or
+            requires('problem_archive_plan', 'problemId=0 AND receipt IS NULL AND expiresAt > CURRENT_TIMESTAMP(3)')
+        ):
+            fail('Rollback refused: finish or cancel package uploads, discard pending plans and wait for cleanup')
+        if not supports('dist/contest/contest-rejudge.service.js') and (
+            requires('contest_rejudge_batch', "state='running'") or
+            requires('contest_rejudge_item', "status='dispatched'")
+        ):
+            fail('Rollback refused: finish or cancel contest rejudge batches and wait for dispatched judging to finish')
+        if not supports('dist/problem/problem-archive-upload.service.js') and requires(
+            'problem_archive_upload'
+        ):
+            fail('Rollback refused: finish or cancel problem archive uploads, discard outstanding plans and wait for staged object cleanup')
+        if not supports('dist/problem/problem-archive-plan.service.js') and requires(
+            'problem_archive_plan', 'receipt IS NULL AND expiresAt > CURRENT_TIMESTAMP(3)'
+        ):
+            fail('Rollback refused: apply or discard live problem archive plans before downgrading')
         # Reverting backend code while retaining a newer judge protocol can still
         # ignore zero scores, quotas or explicit permission denies. Capabilities
         # are checked independently; no migration SQL is replayed backwards.
@@ -1660,7 +1714,9 @@ class Upgrade:
             fail('Rollback refused: 10 GiB team storage and upload reservations require the current upload backend')
         if requires('file', 'size>2147483647', 'size') and not supports('dist/file/file.entity.js', 'bigint'):
             fail('Rollback refused: large stored files require the current bigint file metadata')
-        if requires('hack_problem', 'standardContent IS NOT NULL', 'standardContent') and not supports('dist/hack/hack.service.js', 'standardContent'):
+        if requires('hack_problem', 'standardContent IS NOT NULL', 'standardContent') and not (
+            features.get('hackStandardSource', 0) if capabilities.exists() else supports('dist/hack/hack.service.js', 'standardContent')
+        ):
             fail('Rollback refused: saved STD source requires code-based Hack references')
         hack_io_supported = supports('dist/hack/hack.service.js', 'referenceFileIo') and (
             self.role != 'all' or ((judge/'hack/index.ts').is_file() and 'referenceFileIo' in (judge/'hack/index.ts').read_text()))

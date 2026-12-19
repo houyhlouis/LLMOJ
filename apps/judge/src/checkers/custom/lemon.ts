@@ -1,5 +1,6 @@
 import { v4 as uuid } from "uuid";
-import { SandboxStatus } from "simple-sandbox";
+
+import { checkerExit } from "./process-exit";
 
 import { safelyJoinPath, readFileLimited } from "../../utils";
 import { readFileOmitted } from "../../omittableString";
@@ -20,18 +21,19 @@ export const checker: CustomChecker = {
     const scoreFile = safelyJoinPath(workingDirectory, uuid());
     const messageFile = safelyJoinPath(workingDirectory, uuid());
 
-    const sandboxResult = await runSandboxForCustomChecker(null, null, null, [
-      inputFile.inside,
-      outputFile.inside,
-      answerFile.inside,
-      "100",
-      scoreFile.inside,
-      messageFile.inside
-    ]);
+    const exit = await checkerExit(
+      runSandboxForCustomChecker(null, null, null, [
+        inputFile.inside,
+        outputFile.inside,
+        answerFile.inside,
+        "100",
+        scoreFile.inside,
+        messageFile.inside
+      ])
+    );
 
-    if (sandboxResult.status !== SandboxStatus.OK) {
-      return `Custom checker encountered a ${SandboxStatus[sandboxResult.status]}`;
-    }
+    if (typeof exit === "string") return exit;
+    if (exit !== 0) return `Lemon checker exited with code ${exit}`;
 
     const SCORE_LENGTH_LIMIT = 10;
     const scoreText = await readFileLimited(scoreFile.outside, SCORE_LENGTH_LIMIT);

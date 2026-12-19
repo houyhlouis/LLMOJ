@@ -239,12 +239,21 @@ test("a disconnect after evidence upload requeues the execution and publishes th
     const interrupted = await row(meta.taskId);
     assert.deepEqual(interrupted.uploads, [{ name: "evidence/0.input", size: 3 }]);
     assert.equal(interrupted.result, null);
+    const counter = completed => ({ finished: false, phase: "generate", completed, total: 20 });
+    const oldLease = { ...firstOwner, fence: first.fence };
+    assert.equal(await queue.onTaskProgress(meta, oldLease, counter(12)), true);
     await queue.release(meta.taskId, first.fence, firstOwner.connectionId, "Disconnected");
 
     const retry = await queue.claim(nextOwner);
     assert.equal(retry.task.taskId, meta.taskId);
     assert.equal(retry.fence, first.fence + 1);
     assert.equal(await queue.onTaskProgress(meta, { ...firstOwner, fence: first.fence }, undelivered), false);
+    assert.equal(await queue.onTaskProgress(meta, oldLease, counter(19)), false, "the old lease cannot flush late counters");
+    const newLease = { ...nextOwner, fence: retry.fence };
+    assert.equal(await queue.onTaskProgress(meta, newLease, counter(1)), true);
+    assert.equal((await row(meta.taskId)).progress.completed, 12, "a restarted worker cannot move progress backwards");
+    assert.equal(await queue.onTaskProgress(meta, newLease, counter(14)), true);
+    assert.equal((await row(meta.taskId)).progress.completed, 14);
     const contents = { "7.out": "34\n", "7.in": "17\n" };
     const signed = t.mock.method(queue, "signTaskUploads");
     const succeeded = worker(async (_request, emit, _cancel, layout) => {
@@ -792,19 +801,21 @@ test("for a run on a judge machine, hidden samples are sent as the stored files 
         { filename: "sample.out", uuid: "output-uuid" }
       ]
     },
-    files: { downloadFileToPath: async (...args) => downloads.push(args) },
+    files: { getFileSizes: async uuids=>uuids.map(uuid=>uuid.length),
+      getContentHashes: async uuids => Object.fromEntries(uuids.map(uuid => [uuid, sha256(uuid)])),
+      downloadFileToPath: async (...args) => downloads.push(args) },
     assertJob: async () => ({})
   });
   const job = { id: crypto.randomUUID() };
   const snapshot = hiddenSamples => ({ judgeInfo: { hiddenSamples } });
-  assert.deepEqual(await service.prepareSampleFiles(job, {}, snapshot([{ inputFile: "sample.in", outputFile: "sample.out" }])), {
-    files: [{ inputFile: "1.in", outputFile: "1.out", inputUuid: "input-uuid", outputUuid: "output-uuid" }],
-    directory: null
-  });
+  const lease = await service.prepareSampleFiles(job, {}, snapshot([{ inputFile: "sample.in", outputFile: "sample.out" }]));
+  assert.deepEqual(lease.files, [{ inputFile: "1.in", outputFile: "1.out", inputUuid: "input-uuid", outputUuid: "output-uuid" }]);
+  assert.deepEqual(lease.snapshot.hashes, { "1.in": sha256("input-uuid"), "1.out": sha256("output-uuid") });
+  await lease.release();
   assert.deepEqual(downloads, []);
   await assert.rejects(
     service.prepareSampleFiles(job, {}, snapshot([{ inputFile: "sample.in", outputFile: "missing.out" }])),
     /HIDDEN_SAMPLE_FILE_MISSING/
   );
-  assert.deepEqual(await service.prepareSampleFiles(job, {}, snapshot([])), { files: [], directory: null });
+  assert.deepEqual(await service.prepareSampleFiles(job, {}, snapshot([])), { files: [] });
 });

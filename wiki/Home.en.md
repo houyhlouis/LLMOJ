@@ -62,7 +62,7 @@ The member list (`/u`) opens from **View all** in the **Top Users** panel on the
 | [Backend configuration](Backend-Configuration.md) | Backend settings: accounts, security, database, mail, storage, contests and display |
 | [Frontend configuration](Frontend-Configuration.md) | Building the frontend locally; optional CDN settings |
 | [Environment](Environment.md) | Environment variables for running, installing and building; maintenance scripts |
-| [Publishing](Publishing.md) | Applying updates with GitHub Desktop, publishing this wiki, and releases |
+| [Publishing](Publishing.md) | Applying updates with GitHub Desktop and publishing this wiki |
 | [Dependencies](Dependencies.md) | Supported Node.js, pnpm, library and browser versions, what's held back, the self-contained frontend build, the inventory and the advisory check |
 | [Development](Development.md) | Running the backend and frontend from a checkout with a disposable database, Redis and MinIO; sample data and tests |
 | [Using the API](API.md) | Signing in, errors and request IDs, pages of results, proof of work, uploads and live judging updates |

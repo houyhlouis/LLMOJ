@@ -522,3 +522,79 @@ test('candidate baseline qualification never treats compiler or infrastructure f
     assert.deepEqual(quality.baselines, []);
   }
 });
+
+test('cold one, two and four-target shared trials retain each held-out defect family and count fresh reference work', async t => {
+  // Deterministic doubles for the reference and four defects. No built binary, clock or result cache is simulated.
+  const programs = ['off-by-one','overflow','duplicate-removal','quadratic'];
+  const heldOut = [[1,5], [2147483647], [1,1,1,9,11], Array.from({length:101},(_,i)=>101-i)];
+  const median = (input, defect) => {
+    let values = input.toString().trim().split(/\s+/).map(Number);
+    if (defect === 'duplicate-removal') values=[...new Set(values)];
+    if (defect === 'quadratic') {
+      // Count elementary comparisons reproducibly in place of a machine-dependent timeout.
+      let comparisons=0;
+      for(let i=1;i<values.length;i++) for(let j=i;j>0;j--) {
+        if(++comparisons>250) throw rejected('TLE');
+        if(values[j]>=values[j-1]) break;
+        [values[j-1],values[j]]=[values[j],values[j-1]];
+      }
+    } else values.sort((a,b)=>a-b);
+    const lo=values[Math.floor((values.length-1)/2)],hi=values[Math.floor(values.length/2)];
+    if(defect==='off-by-one') return hi;
+    if(defect==='overflow') return Math.floor(((lo+hi)|0)/2);
+    return Math.floor((lo+hi)/2);
+  };
+  const trials = async (count, shared) => {
+    const executions = {std:0, oracle:0}, witnesses=[];
+    const cohort = async (ids, start, final) => {
+      const challenges=ids.map(id=>({id,code:'source '+id,kind:id==='quadratic'?'slow':'wrong',subtasks:[1],reason:id}));
+      const q=request({challenges, fuzzCases: Array.from({length:64},(_,i)=>({subtask:1,seed:start+i}))});
+      const env=fake({confirmResource:shared,execute:async(name,input,params)=>{
+        if(name==='quality-small-make') {
+          const seed=Number(params[1]);
+          return Buffer.from([seed-1,seed,seed+1].join(' '));
+        }
+        if(name==='std') executions.std++;
+        if(name==='quality-oracle') executions.oracle++;
+        const defect=name.startsWith('quality-challenge-') ? ids[Number(name.slice('quality-challenge-'.length))] : null;
+        return Buffer.from(String(median(input,defect)));
+      }});
+      const quality=new AiQuality(q,env);
+      await quality.runDifferential();
+      if(final) {
+        for(let index=0;index<4;index++) {
+          const input=Buffer.from(heldOut[index].join(' ')),answer=Buffer.from(String(median(input)));
+          await quality.checkCorrect(input,answer,1,'held out '+index);
+          quality.recordCase(index,await quality.findKills(input,answer,1));
+        }
+        witnesses.push(...quality.result().challengeResults.map(row=>[row.id,row.killedBy,row.verdict]));
+      }
+    };
+    const ids=programs.slice(0,count);
+    if(shared) await cohort(ids,4096,false);
+    else for(const id of ids) await cohort([id],4096,false);
+    await cohort(ids,1,true);
+    return {executions,witnesses};
+  };
+  for(const count of [1,2,4]){
+    const before=await trials(count,false), after=await trials(count,true);
+    assert.deepEqual(after.witnesses,before.witnesses);
+    assert.equal(after.witnesses.length,count);
+    assert.equal(new Set(after.witnesses.map(([,index])=>index)).size,count);
+    assert.deepEqual(before.executions,{std:64*(count+1),oracle:64*(count+1)});
+    assert.deepEqual(after.executions,{std:128,oracle:128});
+    t.diagnostic(JSON.stringify({targets:count,legacy:before.executions,shared:after.executions,witnesses:after.witnesses}));
+  }
+});
+
+test('a resource verdict that fails to repeat cannot establish a novel witness',async()=>{
+  let times=0;
+  const q=request({challenges:[{id:'quadratic',code:'slow',kind:'slow',subtasks:[1],reason:'complexity'}]});
+  const quality=new AiQuality(q,fake({confirmResource:true,execute:async()=> {
+    if (++times===1) throw rejected('TLE');
+    return Buffer.from('4');
+  }}));
+  await assert.rejects(quality.findKills(Buffer.from('2'),Buffer.from('4'),1),/did not repeat/);
+  assert.equal(times,2);
+  assert.throws(()=>quality.result(),/survived/);
+});

@@ -1,3 +1,5 @@
+import { existingScoring } from "./ai-judging-contract";
+
 /** Facts supplied by the backend, not inferred from a matching search result. */
 export function aiTutorialFacts(
   judgeInfo: { subtasks?: Array<{ points?: number; scoringType?: string; testcases?: unknown[] }> },
@@ -32,17 +34,107 @@ export function aiTutorialFacts(
   };
 }
 
+interface ScoringInfo {
+  subtasks?: { points?: number; scoringType?: string; dependencies?: number[]; testcases?: unknown[] }[];
+}
+
+/** The preprocessed settings used to pin submissions include automatically paired cases. Never expose their names. */
+export function activeTutorialFacts(
+  judgeInfo: ScoringInfo,
+  status: "active" | "pending" | "replacement_approved" | "unconfigured",
+  source: Parameters<typeof aiTutorialFacts>[2]
+) {
+  const base = aiTutorialFacts(judgeInfo, status === "pending" || status === "replacement_approved", source);
+  const scoring = existingScoring(judgeInfo);
+  return {
+    ...base,
+    scoring: {
+      ...base.scoring,
+      status,
+      currentPartialScoring:
+        scoring?.policy.subtasks.some(
+          (s, i) => s.scoringType === "Sum" && judgeInfo.subtasks[i].testcases?.length > 1
+        ) ||
+        (scoring?.policy.subtasks.filter((s, i) => s.points > 0 && judgeInfo.subtasks[i].testcases?.length).length ||
+          0) > 1
+          ? "possible"
+          : "not established",
+      currentSubtasks: (scoring?.policy.subtasks || []).map((s, i) => ({
+        subtask: i + 1,
+        scoringType: s.scoringType,
+        points: s.points,
+        dependencies: s.dependencies.map(index => index + 1),
+        caseCount: judgeInfo.subtasks[i].testcases?.length || 0
+      })),
+      instructions:
+        "These are the active judging facts, with one-based subtask numbers. Sum adds weighted case scores, GroupMin takes the minimum, GroupMul multiplies normalized scores. Only describe a rule for a group with that rule. Dependencies can cap its result. Pending generation, including an approved replacement, has unverified final scoring and case counts. Do not promise any future aggregation or extrapolate from missing data."
+    }
+  };
+}
+
+function scoringContradiction(sentence: string, facts: ReturnType<typeof activeTutorialFacts>): boolean {
+  const { currentSubtasks: groups, futureDataGeneration } = facts.scoring;
+  const groupNumber = sentence.match(
+    /(?:subtask|group)\s*#?\s*(\d+)|(?:第\s*)?(\d+)\s*(?:个)?(?:子任务|组)|(?:子任务|测试组)\s*(\d+)/i
+  );
+  const number = groupNumber && Number(groupNumber[1] || groupNumber[2] || groupNumber[3]);
+  const selected = number ? groups.filter(g => g.subtask === number) : groups;
+  const mentionsScoring = /scor|points?|credit|aggregat|subtask|group|计分|得分|分数|子任务|测试组/i.test(sentence);
+  if (!mentionsScoring) return false;
+  const methods = [
+    [
+      /\bGroupMin\b|(?:minimum|lowest) (?:test(?:case)? |case )?score|(?:最低|最小)(?:测试点)?(?:得分|分数)|取(?:最小值|最低分)/i,
+      "GroupMin"
+    ],
+    [/\bGroupMul\b|product of (?:the )?(?:normalized |case )?scores|(?:得分|分数)(?:的)?乘积|乘积计分/i, "GroupMul"],
+    [
+      /\bSum (?:scoring|aggregation)|\bSum\s*(?:计分|评分)|(?:uses?|using|scored by|aggregation is) (?:the )?Sum\b|sum of (?:the )?(?:weighted |case )?scores|case.by.case points|逐(?:测试)?点(?:加|计)分|(?:得分|分数)(?:之和|之总和|相加)|累加计分|(?:采用|使用|均为|均按)\s*(?:Sum\b|求和(?:计分)?)/i,
+      "Sum"
+    ]
+  ] as const;
+  const future = /(?:will|future|after generation|generator (?:publishes|produces)|最终|将(?:会)?|生成后)/i.test(
+    sentence
+  );
+  for (const [pattern, method] of methods) {
+    if (!pattern.test(sentence)) continue;
+    if ((future && futureDataGeneration) || !selected.length || selected.some(group => group.scoringType !== method))
+      return true;
+  }
+  if (number && !future) {
+    const count = sentence.match(
+      /(?:contains?|has|includes?)\s+(\d+)\s+(?:test ?cases?|cases?)|(?:含|有)\s*(\d+)\s*(?:个)?测试(?:点|用例)/i
+    );
+    const points = sentence.match(/(?:worth|awards?)\s+(\d+(?:\.\d+)?)\s+points?|(?:满分|占)\s*(\d+(?:\.\d+)?)\s*分/i);
+    const dependency = sentence.match(/depends on (?:subtask|group)\s*(\d+)|依赖(?:于)?子任务\s*(\d+)/i);
+    if (count && selected[0]?.caseCount !== Number(count[1] || count[2])) return true;
+    if (points && selected[0]?.points !== Number(points[1] || points[2])) return true;
+    if (dependency && !selected[0]?.dependencies.includes(Number(dependency[1] || dependency[2]))) return true;
+  }
+  return false;
+}
+
 /** Reject specific known contradictions; this is not a general factuality proof. */
 export function aiTutorialFactViolation(text: string, facts: ReturnType<typeof aiTutorialFacts>): string | null {
   const prose = text.replace(/```[\s\S]*?```/g, "");
   const assertions = prose
-    .split(/(?:[。\n!?]|\.(?=\s|$))+/)
+    .split(/(?:[。；;\n!?]|\.(?=\s|$))+/)
     .filter(
       sentence =>
         !/(?:不能|不应|不要|不可|并非|并未|不是|尚未|未核实|无法确认|not |never |cannot |can\x27t |do not |does not )/i.test(
           sentence
         )
     );
+  if (
+    "status" in facts.scoring &&
+    assertions.some(sentence =>
+      sentence
+        .split(
+          /(?:,?\s+(?:and|while|whereas)\s+(?:the\s+)?|,\s*|，(?:而)?|而)(?=(?:subtask|group)\s*#?\s*\d|(?:第\s*)?\d+\s*(?:个)?子任务|子任务\s*\d)/i
+        )
+        .some(clause => scoringContradiction(clause, facts as ReturnType<typeof activeTutorialFacts>))
+    )
+  )
+    return "SCORING_CONTRACT_CONTRADICTION";
   const deniesPartial = assertions.some(sentence =>
     /(?:没有|无|不设|不提供|不支持)[^。\n]{0,16}部分分|no\s+(?:(?:subtasks?\s+(?:or|and)\s+)|(?:partial\s+))?(?:partial\s+)?(?:scores?|credit)|no\s+subtasks?\s+or\s+partial\s+scores?/i.test(
       sentence

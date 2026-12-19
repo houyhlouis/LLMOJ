@@ -29,7 +29,7 @@ let SubmitViewFrame: React.FC<SubmitViewFrameProps> = props => {
   const _ = useLocalizer("problem");
 
   // Opening the submit view continues in its editor (with a keyboard; a touch screen would only show its keyboard),
-  // or else at its first control.
+  // or else at its first control. The editor is Monaco or, where the person chose it, a plain text box.
   const refView = useRef<HTMLDivElement>();
   useEffect(() => {
     if (!props.inSubmitView || !refView.current) return;
@@ -39,7 +39,11 @@ let SubmitViewFrame: React.FC<SubmitViewFrameProps> = props => {
     const editor =
       window.matchMedia?.("(pointer: fine)").matches &&
       monaco?.editor.getEditors().find(editor => view.contains(editor.getContainerDomNode()));
+    const textBox =
+      window.matchMedia?.("(pointer: fine)").matches &&
+      view.querySelector<HTMLTextAreaElement>("textarea:not(.inputarea):not([readonly])");
     if (editor) editor.focus();
+    else if (textBox) textBox.focus();
     else
       view
         .querySelector<HTMLElement>('a[href], button:not([disabled]), input:not([type="hidden"]), [tabindex="0"]')

@@ -34,7 +34,7 @@ interface StatusIconProps {
   noMarginRight?: boolean;
 }
 
-const statusName = (status: string) => status.replace(/([A-Z])/g, " $1").trimStart();
+export const statusName = (status: string) => status.replace(/([A-Z])/g, " $1").trimStart();
 
 // Named for screen readers, so a link that shows only the icon still says what it leads to
 export const StatusIcon: React.FC<StatusIconProps> = props => (

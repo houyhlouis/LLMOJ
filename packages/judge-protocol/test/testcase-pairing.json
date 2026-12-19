@@ -1,0 +1,380 @@
+[
+  {
+    "name": "missing numeric suffix first",
+    "files": [
+      "x2.out",
+      "x.in",
+      "x.out",
+      "x2.in"
+    ],
+    "options": {
+      "direction": "inputToOutput"
+    },
+    "expected": {
+      "pairs": [
+        {
+          "inputFile": "x.in",
+          "outputFile": "x.out"
+        },
+        {
+          "inputFile": "x2.in",
+          "outputFile": "x2.out"
+        }
+      ],
+      "ambiguous": [],
+      "unpairedInputs": [],
+      "unpairedOutputs": []
+    }
+  },
+  {
+    "name": "numeric runs, then full path",
+    "files": [
+      "a2/1.in",
+      "a2/1.ans",
+      "b1/10.in",
+      "b1/10.out"
+    ],
+    "options": {
+      "direction": "inputToOutput"
+    },
+    "expected": {
+      "pairs": [
+        {
+          "inputFile": "b1/10.in",
+          "outputFile": "b1/10.out"
+        },
+        {
+          "inputFile": "a2/1.in",
+          "outputFile": "a2/1.ans"
+        }
+      ],
+      "ambiguous": [],
+      "unpairedInputs": [],
+      "unpairedOutputs": []
+    }
+  },
+  {
+    "name": "equal integers with leading zeroes",
+    "files": [
+      "x01.in",
+      "x1.in",
+      "x1.out",
+      "x01.out"
+    ],
+    "options": {
+      "direction": "inputToOutput"
+    },
+    "expected": {
+      "pairs": [
+        {
+          "inputFile": "x01.in",
+          "outputFile": "x01.out"
+        },
+        {
+          "inputFile": "x1.in",
+          "outputFile": "x1.out"
+        }
+      ],
+      "ambiguous": [],
+      "unpairedInputs": [],
+      "unpairedOutputs": []
+    }
+  },
+  {
+    "name": "numeric runs larger than a JavaScript integer",
+    "files": [
+      "x9007199254740993.in",
+      "x9007199254740992.in"
+    ],
+    "options": {
+      "direction": "inputToOutput",
+      "counterpartOptional": true
+    },
+    "expected": {
+      "pairs": [
+        {
+          "inputFile": "x9007199254740992.in"
+        },
+        {
+          "inputFile": "x9007199254740993.in"
+        }
+      ],
+      "ambiguous": [],
+      "unpairedInputs": [
+        "x9007199254740992.in",
+        "x9007199254740993.in"
+      ],
+      "unpairedOutputs": []
+    }
+  },
+  {
+    "name": "ambiguous answers, including an independently matched testcase",
+    "files": [
+      "x.in",
+      "x.out",
+      "x.ans",
+      "x2.in",
+      "x2.out"
+    ],
+    "options": {
+      "direction": "inputToOutput"
+    },
+    "expected": {
+      "pairs": [
+        {
+          "inputFile": "x2.in",
+          "outputFile": "x2.out"
+        }
+      ],
+      "ambiguous": [
+        {
+          "file": "x.in",
+          "candidates": [
+            "x.ans",
+            "x.out"
+          ],
+          "group": "x"
+        }
+      ],
+      "unpairedInputs": [],
+      "unpairedOutputs": []
+    },
+    "choices": {
+      "x.in": "x.out"
+    },
+    "resolved": [
+      {
+        "inputFile": "x.in",
+        "outputFile": "x.out"
+      },
+      {
+        "inputFile": "x2.in",
+        "outputFile": "x2.out"
+      }
+    ]
+  },
+  {
+    "name": "case folded inputs claim the same answer",
+    "files": [
+      "data/A.in",
+      "data/a.IN",
+      "data/a.ans"
+    ],
+    "options": {
+      "direction": "inputToOutput"
+    },
+    "expected": {
+      "pairs": [],
+      "ambiguous": [
+        {
+          "file": "data/A.in",
+          "candidates": [
+            "data/a.ans"
+          ],
+          "group": "data/a"
+        },
+        {
+          "file": "data/a.IN",
+          "candidates": [
+            "data/a.ans"
+          ],
+          "group": "data/a"
+        }
+      ],
+      "unpairedInputs": [],
+      "unpairedOutputs": []
+    },
+    "choices": {
+      "data/A.in": null,
+      "data/a.IN": "data/a.ans"
+    },
+    "resolved": [
+      {
+        "inputFile": "data/a.IN",
+        "outputFile": "data/a.ans"
+      }
+    ]
+  },
+  {
+    "name": "two leading outputs share the optional input",
+    "files": [
+      "x.in",
+      "x.out",
+      "x.ANS"
+    ],
+    "options": {
+      "direction": "outputToInput",
+      "counterpartOptional": true
+    },
+    "expected": {
+      "pairs": [],
+      "ambiguous": [
+        {
+          "file": "x.ANS",
+          "candidates": [
+            "x.in"
+          ],
+          "group": "x"
+        },
+        {
+          "file": "x.out",
+          "candidates": [
+            "x.in"
+          ],
+          "group": "x"
+        }
+      ],
+      "unpairedInputs": [],
+      "unpairedOutputs": []
+    },
+    "choices": {
+      "x.ANS": "arbitrary.dat"
+    },
+    "resolved": []
+  },
+  {
+    "name": "interaction and communication ignore answers",
+    "files": [
+      "x.in",
+      "X.IN",
+      "x.out",
+      "x.ans",
+      "y.in"
+    ],
+    "options": {
+      "direction": "inputToOutput",
+      "counterpartOptional": true
+    },
+    "expected": {
+      "pairs": [
+        {
+          "inputFile": "X.IN"
+        },
+        {
+          "inputFile": "x.in"
+        },
+        {
+          "inputFile": "y.in"
+        }
+      ],
+      "ambiguous": [],
+      "unpairedInputs": [
+        "X.IN",
+        "x.in",
+        "y.in"
+      ],
+      "unpairedOutputs": []
+    }
+  },
+  {
+    "name": "submit answer with optional and unmatched files",
+    "files": [
+      "only.out",
+      "stray.in",
+      "B.ans",
+      "b.in",
+      "input.txt"
+    ],
+    "options": {
+      "direction": "outputToInput",
+      "counterpartOptional": true
+    },
+    "expected": {
+      "pairs": [
+        {
+          "inputFile": "b.in",
+          "outputFile": "B.ans"
+        },
+        {
+          "outputFile": "only.out"
+        }
+      ],
+      "ambiguous": [],
+      "unpairedInputs": [
+        "stray.in"
+      ],
+      "unpairedOutputs": [
+        "only.out"
+      ]
+    }
+  },
+  {
+    "name": "explicit-only extensions and files in separate directories",
+    "files": [
+      "parent/1.in",
+      "other/1.out",
+      "1.dat",
+      "1.sol"
+    ],
+    "options": {
+      "direction": "inputToOutput"
+    },
+    "expected": {
+      "pairs": [],
+      "ambiguous": [],
+      "unpairedInputs": [
+        "parent/1.in"
+      ],
+      "unpairedOutputs": [
+        "other/1.out"
+      ]
+    }
+  },
+  {
+    "name": "reserved generated files are excluded even under an archive path",
+    "files": [
+      "ai-managed-7426ba21-95a0-4432-94a1-3e26849fced2-1.in",
+      "ai-managed-7426ba21-95a0-4432-94a1-3e26849fced2-1.out",
+      "nested/sample-managed-7426ba21-95a0-4432-94a1-3e26849fced2-1.in",
+      "nested/sample-managed-7426ba21-95a0-4432-94a1-3e26849fced2-1.out"
+    ],
+    "options": {
+      "direction": "inputToOutput"
+    },
+    "expected": {
+      "pairs": [],
+      "ambiguous": [],
+      "unpairedInputs": [],
+      "unpairedOutputs": []
+    }
+  },
+  {
+    "name": "ordinary similar names remain usable",
+    "files": [
+      "ai-managed-example.in",
+      "ai-managed-example.out"
+    ],
+    "options": {
+      "direction": "inputToOutput"
+    },
+    "expected": {
+      "pairs": [
+        {
+          "inputFile": "ai-managed-example.in",
+          "outputFile": "ai-managed-example.out"
+        }
+      ],
+      "ambiguous": [],
+      "unpairedInputs": [],
+      "unpairedOutputs": []
+    }
+  },
+  {
+    "name": "flattened archive prefixes still exclude managed files",
+    "files": [
+      "more__ai-managed-7426ba21-95a0-4432-94a1-3e26849fced2-1.in",
+      "more__ai-managed-7426ba21-95a0-4432-94a1-3e26849fced2-1.out",
+      "more__nested__sample-managed-7426ba21-95a0-4432-94a1-3e26849fced2-1.in",
+      "more__nested__sample-managed-7426ba21-95a0-4432-94a1-3e26849fced2-1.out"
+    ],
+    "options": {
+      "direction": "inputToOutput"
+    },
+    "expected": {
+      "pairs": [],
+      "ambiguous": [],
+      "unpairedInputs": [],
+      "unpairedOutputs": []
+    }
+  }
+]

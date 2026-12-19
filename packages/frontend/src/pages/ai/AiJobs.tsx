@@ -12,8 +12,12 @@ import {
   AiJobSummaryResponse,
   stageKindName
 } from "./api";
+import { announce } from "@/utils/announce";
+import { appState } from "@/appState";
 import { newestRevisions, useAiPoll } from "./useAiPoll";
+import { JobPages, readAgain, withLoadedMeanwhile, withPage } from "./jobPages";
 import style from "./Ai.module.less";
+import { AiRetryPreview } from "./AiRetryPreview";
 
 const SECTIONS: AiJobSection[] = ["attention", "active", "history"];
 
@@ -38,29 +42,26 @@ export function problemLabel(problem: AiJobSummary["problem"]) {
   return <Link href={href}>{label}</Link>;
 }
 
-interface Section {
-  jobs: AiJobSummary[];
+interface Section extends JobPages {
   total: number;
   receivedAt: number;
 }
 
-const emptySection = (): Section => ({ jobs: [], total: 0, receivedAt: 0 });
+const emptySection = (): Section => ({ jobs: [], nextCursor: null, total: 0, receivedAt: 0 });
 
-/**
- * Compact AI job rows (review Part V, R7): jobs that need their owner and running jobs are asked for separately from
- * the job history, so a long history can't hide them. Each row links to its details page.
- */
-export default observer(function AiJobs({
-  problemId,
-  refreshKey = 0,
-  onCompleted,
-  heading
-}: {
+interface AiJobsProps {
   problemId?: number;
   refreshKey?: number;
   onCompleted?: () => void;
   heading?: string;
-}) {
+}
+
+/**
+ * Compact AI job rows (review Part V, R7): jobs that need their owner and running jobs are asked for separately from
+ * the job history, so a long history can't hide them. Each row links to its details page. The first page of each
+ * section is polled; older jobs are loaded below it, as far as the owner asks.
+ */
+export const AiJobList = observer(function AiJobList({ problemId, refreshKey = 0, onCompleted, heading }: AiJobsProps) {
   const [sections, setSections] = useState<Record<AiJobSection, Section>>(() => ({
       attention: emptySection(),
       active: emptySection(),
@@ -68,61 +69,89 @@ export default observer(function AiJobs({
     })),
     [paused, setPaused] = useState(false),
     [error, setError] = useState(""),
-    [historyLimit, setHistoryLimit] = useState(problemId ? 3 : 10),
     [onlyAttention, setOnlyAttention] = useState(false),
+    [loadingOlder, setLoadingOlder] = useState<AiJobSection>(null),
     [changing, setChanging] = useState<string>(null),
     [now, setNow] = useState(Date.now());
+  const sectionsRef = useRef(sections);
+  sectionsRef.current = sections;
   const versions = useRef<Partial<Record<AiJobSection, string>>>({});
   const known = useRef(new Map<string, AiJobSummary>());
   const running = useRef(new Set<string>());
   const onCompletedRef = useRef(onCompleted);
   onCompletedRef.current = onCompleted;
-  const scope = `${problemId}:${historyLimit}`;
-  const scopeRef = useRef(scope);
-  if (scopeRef.current !== scope) {
-    // A new filter or page size starts again
-    scopeRef.current = scope;
-    versions.current = {};
-    known.current = new Map();
-  }
+
+  const request = (section: AiJobSection, fields: Record<string, unknown>, signal?: AbortSignal) =>
+    aiCall<AiJobSummaryResponse>(
+      "jobsSummary",
+      { section, ...(problemId ? { problemId } : {}), ...fields },
+      signal ? { signal } : {}
+    );
+  const requestPage = async (section: AiJobSection, cursor: string, limit: number, signal?: AbortSignal) => {
+    const page = await request(section, { cursor, limit }, signal);
+    // Only a request that names a version can be answered with "unchanged"
+    if (page.unchanged !== false) throw new Error(aiText("请求失败。", "The request failed."));
+    return page;
+  };
 
   const poll = useAiPoll(
     async signal => {
       try {
         const replies = await Promise.all(
           SECTIONS.map(section =>
-            aiCall<AiJobSummaryResponse>(
-              "jobsSummary",
+            request(
+              section,
               {
-                section,
-                limit: section === "history" ? historyLimit : 100,
-                ...(problemId ? { problemId } : {}),
+                limit: section === "history" ? (problemId ? 3 : 10) : 100,
                 ...(versions.current[section] ? { ifVersion: versions.current[section] } : {})
               },
-              { signal }
+              signal
             )
           )
         );
         if (signal.aborted) return;
+        const changes = await Promise.all(
+          replies.flatMap((reply, i) =>
+            reply.unchanged === true
+              ? []
+              : [
+                  (async () => {
+                    const section = SECTIONS[i];
+                    const read = await readAgain(
+                      reply,
+                      () => sectionsRef.current[section].jobs,
+                      (cursor, limit) => requestPage(section, cursor, limit, signal)
+                    );
+                    return { section, reply, read };
+                  })()
+                ]
+          )
+        );
+        if (signal.aborted) return;
         const receivedAt = Date.now();
-        const changed: Partial<Record<AiJobSection, Section>> = {};
-        replies.forEach((reply, i) => {
-          versions.current[SECTIONS[i]] = reply.version;
-          if (reply.unchanged === true) return;
+        for (const { section, reply, read } of changes) {
+          versions.current[section] = reply.version;
+          read.jobs = newestRevisions(known.current, read.jobs);
           setPaused(reply.paused === true);
-          changed[SECTIONS[i]] = { jobs: newestRevisions(known.current, reply.jobs), total: reply.total, receivedAt };
-          for (const job of reply.jobs) {
+          for (const job of read.jobs) {
             if (job.state === "queued" || job.state === "running") running.current.add(job.id);
             else if (job.state === "completed" && running.current.delete(job.id)) onCompletedRef.current?.();
           }
-        });
-        if (Object.keys(changed).length) setSections(previous => ({ ...previous, ...changed }));
+        }
+        // All sections at once: a job that moved between them is in one of them at any time
+        if (changes.length)
+          setSections(previous => {
+            const next = { ...previous };
+            for (const { section, reply, read } of changes)
+              next[section] = { ...withLoadedMeanwhile(read, previous[section]), total: reply.total, receivedAt };
+            return next;
+          });
         setError("");
       } catch (e) {
         if (!signal.aborted) setError(e.message);
       }
     },
-    [problemId, refreshKey, historyLimit]
+    [problemId, refreshKey]
   );
 
   const active = sections.active.jobs,
@@ -135,6 +164,60 @@ export default observer(function AiJobs({
     return () => clearInterval(timer);
   }, [active.length > 0]);
 
+  // The last job that needed its owner is done: nothing is left to filter, so the rest of the jobs show again
+  const filtered = onlyAttention && attention.length > 0;
+  useEffect(() => {
+    if (!onlyAttention || filtered) return;
+    setOnlyAttention(false);
+    announce(
+      aiText(
+        "没有需要你处理的任务了，已显示全部任务。",
+        "No jobs need your attention any more. All jobs are shown again."
+      )
+    );
+  }, [onlyAttention, filtered]);
+
+  // Older jobs appear below the button, which goes away after the last of them: the focus moves to the first new one
+  const container = useRef<HTMLDivElement>(null);
+  const focusJob = useRef<string>(null);
+  useEffect(() => {
+    const id = focusJob.current;
+    if (!id) return;
+    focusJob.current = null;
+    const rows = container.current?.querySelectorAll<HTMLElement>("[data-job]") || [];
+    [...rows]
+      .find(row => row.dataset.job === id)
+      ?.querySelector("a")
+      ?.focus();
+  }, [sections]);
+
+  const showOlder = async (section: AiJobSection) => {
+    if (loadingOlder) return;
+    setLoadingOlder(section);
+    setError("");
+    try {
+      for (;;) {
+        const cursor = sectionsRef.current[section].nextCursor;
+        if (!cursor) break;
+        const page = await requestPage(section, cursor, problemId ? 10 : 20);
+        // A poll moved the end of the list meanwhile: what comes after it has another cursor
+        if (sectionsRef.current[section].nextCursor !== cursor) continue;
+        const jobs = newestRevisions(known.current, page.jobs);
+        focusJob.current = jobs[0]?.id || null;
+        setSections(previous => ({
+          ...previous,
+          [section]: { ...previous[section], ...withPage(previous[section], { ...page, jobs }) }
+        }));
+        break;
+      }
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoadingOlder(null);
+    }
+  };
+
+  const [retrying, setRetrying] = useState<string>(null);
   const change = async (method: "cancel" | "retry", id: string) => {
     setChanging(id);
     setError("");
@@ -148,25 +231,81 @@ export default observer(function AiJobs({
     }
   };
 
-  // A running job that also needs attention is listed once, with its reason
-  const attentionIds = new Set(attention.map(job => job.id));
-  const rows: Array<[AiJobSummary, number]> = [
-    ...attention.map(job => [job, sections.attention.receivedAt] as [AiJobSummary, number]),
-    ...(onlyAttention
-      ? []
-      : [
-          ...active
-            .filter(job => !attentionIds.has(job.id))
-            .map(job => [job, sections.active.receivedAt] as [AiJobSummary, number]),
-          ...sections.history.jobs
-            .filter(job => !attentionIds.has(job.id))
-            .map(job => [job, sections.history.receivedAt] as [AiJobSummary, number])
-        ])
-  ];
-  const moreHistory = sections.history.total > sections.history.jobs.length;
+  // Each job is listed once, with its newest state: a running job that also needs attention, with its reason, and a job
+  // that moved to another section between the replies
+  const listed = new Set<string>();
+  const rowsOf = (section: AiJobSection) =>
+    sections[section].jobs
+      .filter(job => !listed.has(job.id) && listed.add(job.id))
+      .map(job => ({ job: known.current.get(job.id) || job, receivedAt: sections[section].receivedAt }));
+  const attentionRows = rowsOf("attention"),
+    otherRows = [...rowsOf("active"), ...rowsOf("history")];
+  // Running jobs come before the history, so theirs are loaded first
+  const olderSection = SECTIONS.find(section => section !== "attention" && sections[section].nextCursor);
 
+  const jobRow = ({ job, receivedAt }: (typeof attentionRows)[0]) => {
+    const isActive = job.state === "queued" || job.state === "running";
+    const elapsed =
+      job.stage.elapsedMs == null ? null : job.stage.elapsedMs + (isActive ? Math.max(0, now - receivedAt) : 0);
+    return (
+      <li className={style.jobRow} key={job.id} data-job={job.id}>
+        <div className={style.jobRowMain}>
+          <Link href={`/ai/jobs/${job.id}`}>
+            <strong>{actionName(job.action)}</strong>
+          </Link>
+          {job.problem && <span className={style.jobRowProblem}>{problemLabel(job.problem)}</span>}
+          <span className={style.jobState} data-state={job.state}>
+            {actionName(job.state)}
+          </span>
+        </div>
+        {(isActive || job.state === "failed") && (
+          <div className={style.jobRowStage}>
+            {stageKindName(job.stage.kind)}
+            {job.stage.step && job.stage.step !== job.stage.kind && ` · ${stepText(job.stage.step)}`}
+            {elapsed != null && ` · ${elapsedText(elapsed)}`}
+          </div>
+        )}
+        {job.attention && (
+          <div className={style.jobRowAttention} role="status">
+            {attentionText(job.attention)}
+          </div>
+        )}
+        <div className={style.jobRowActions}>
+          {job.relevantAction.kind === "cancel" && (
+            <Button size="mini" type="button" disabled={changing === job.id} onClick={() => change("cancel", job.id)}>
+              {aiText("取消", "Cancel")}
+            </Button>
+          )}
+          {job.relevantAction.kind === "retry" && (
+            <Button size="mini" type="button" disabled={changing === job.id} onClick={() => setRetrying(job.id)}>
+              {aiText("从失败步骤重试", "Retry failed step")}
+            </Button>
+          )}
+          <Link href={`/ai/jobs/${job.id}`} className={style.jobRowDetails}>
+            {job.attention || job.relevantAction.kind === "details"
+              ? aiText("查看原因与选项", "Reason and options")
+              : aiText("详情", "Details")}
+          </Link>
+        </div>
+      </li>
+    );
+  };
+
+  const retryDialog = retrying && (
+    <AiRetryPreview
+      jobId={retrying}
+      body={{}}
+      onCancel={() => setRetrying(null)}
+      onConfirm={() => {
+        const id = retrying;
+        setRetrying(null);
+        change("retry", id);
+      }}
+    />
+  );
   return (
-    <>
+    <div ref={container}>
+      {retryDialog}
       {error && <Message negative>{error}</Message>}
       {paused && active.length > 0 && (
         <Message warning>
@@ -176,7 +315,7 @@ export default observer(function AiJobs({
           )}
         </Message>
       )}
-      {heading && rows.length > 0 && (
+      {heading && attentionRows.length + otherRows.length > 0 && (
         <Header as="h2" className={style.jobsHeading}>
           {heading}
         </Header>
@@ -188,82 +327,41 @@ export default observer(function AiJobs({
             `${attentionTotal} ${attentionTotal === 1 ? "job needs" : "jobs need"} your attention.`
           )}{" "}
           <Button size="mini" type="button" basic onClick={() => setOnlyAttention(!onlyAttention)}>
-            {onlyAttention ? aiText("显示全部任务", "Show all jobs") : aiText("只显示这些任务", "Show only these")}
+            {filtered ? aiText("显示全部任务", "Show all jobs") : aiText("只显示这些任务", "Show only these")}
           </Button>
         </Message>
       )}
-      {rows.length > 0 && (
-        <ul className={style.jobRows}>
-          {rows.map(([job, receivedAt]) => {
-            const isActive = job.state === "queued" || job.state === "running";
-            const elapsed =
-              job.stage.elapsedMs == null ? null : job.stage.elapsedMs + (isActive ? Math.max(0, now - receivedAt) : 0);
-            return (
-              <li className={style.jobRow} key={job.id}>
-                <div className={style.jobRowMain}>
-                  <Link href={`/ai/jobs/${job.id}`}>
-                    <strong>{actionName(job.action)}</strong>
-                  </Link>
-                  {job.problem && <span className={style.jobRowProblem}>{problemLabel(job.problem)}</span>}
-                  <span className={style.jobState} data-state={job.state}>
-                    {actionName(job.state)}
-                  </span>
-                </div>
-                {(isActive || job.state === "failed") && (
-                  <div className={style.jobRowStage}>
-                    {stageKindName(job.stage.kind)}
-                    {job.stage.step && job.stage.step !== job.stage.kind && ` · ${stepText(job.stage.step)}`}
-                    {elapsed != null && ` · ${elapsedText(elapsed)}`}
-                  </div>
-                )}
-                {job.attention && (
-                  <div className={style.jobRowAttention} role="status">
-                    {attentionText(job.attention)}
-                  </div>
-                )}
-                <div className={style.jobRowActions}>
-                  {job.relevantAction.kind === "cancel" && (
-                    <Button
-                      size="mini"
-                      type="button"
-                      disabled={changing === job.id}
-                      onClick={() => change("cancel", job.id)}
-                    >
-                      {aiText("取消", "Cancel")}
-                    </Button>
-                  )}
-                  {job.relevantAction.kind === "retry" && (
-                    <Button
-                      size="mini"
-                      type="button"
-                      disabled={changing === job.id}
-                      onClick={() => change("retry", job.id)}
-                    >
-                      {aiText("从失败步骤重试", "Retry failed step")}
-                    </Button>
-                  )}
-                  <Link href={`/ai/jobs/${job.id}`} className={style.jobRowDetails}>
-                    {job.attention || job.relevantAction.kind === "details"
-                      ? aiText("查看原因与选项", "Reason and options")
-                      : aiText("详情", "Details")}
-                  </Link>
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-      {!onlyAttention && moreHistory && historyLimit < 100 && (
+      {attentionRows.length > 0 && <ul className={style.jobRows}>{attentionRows.map(jobRow)}</ul>}
+      {sections.attention.nextCursor && (
         <Button
           size="mini"
           type="button"
           basic
           className={style.moreJobs}
-          onClick={() => setHistoryLimit(Math.min(100, historyLimit + (problemId ? 10 : 20)))}
+          loading={loadingOlder === "attention"}
+          onClick={() => showOlder("attention")}
+        >
+          {aiText("显示更早的需要处理的任务", "Show older jobs that need your attention")}
+        </Button>
+      )}
+      {!filtered && otherRows.length > 0 && <ul className={style.jobRows}>{otherRows.map(jobRow)}</ul>}
+      {!filtered && olderSection && (
+        <Button
+          size="mini"
+          type="button"
+          basic
+          className={style.moreJobs}
+          loading={loadingOlder === olderSection}
+          onClick={() => showOlder(olderSection)}
         >
           {aiText("显示更早的任务", "Show older jobs")}
         </Button>
       )}
-    </>
+    </div>
   );
+});
+
+// Another account's jobs, or another problem's, start again
+export default observer(function AiJobs(props: AiJobsProps) {
+  return <AiJobList key={`${appState.currentUser?.id}:${props.problemId}`} {...props} />;
 });

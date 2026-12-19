@@ -9,20 +9,28 @@ require.extensions['.ts'] = (module, filename) => module._compile(ts.transpileMo
 }).outputText, filename);
 const { HackService } = require('./hack.service.ts');
 const { CodeLanguageService } = require('../code-language/code-language.service.ts');
-const { HackProblemEntity } = require('./hack.entity.ts');
+const { HackEntity, HackProblemEntity } = require('./hack.entity.ts');
+const { ProblemDataVersionEntity } = require('../problem/problem-data-version.entity.ts');
+const { SubmissionJudgingService } = require('../submission/submission-judging.service.ts');
 const { ContestVirtualParticipationEntity } = require('../contest/contest-virtual-participation.entity.ts');
 const { UserEntity } = require('../user/user.entity.ts');
 const { createHash } = require('node:crypto');
+const { hackTargetFingerprint } = require('../submission/submission-fingerprint.ts');
+const { FileEntity } = require('../file/file.entity.ts');
+const { DeferredFileDeletionEntity } = require('../problem/deferred-file-deletion.entity.ts');
+const { SubmissionService } = require('../submission/submission.service.ts');
 
-function fixture() {
+function fixture(repositories = new Map()) {
   const store = new Map(), user = { id: 7 }, problem = { id: 42, type: 'Traditional' }, calls = { content: 0 };
   const options = { compiler: 'g++', std: 'c++17', O: '2', m: '64' };
   const submission = { id: 10, problemId: 42, status: 'Accepted', taskId: null };
+  const result = { completion: { taskId: 'judging-attempt-A', judgedAt: '2026-01-01T00:00:00.000Z' } };
   const content = { language: 'cpp', code: 'int main(){return 0;}', compileAndRunOptions: options };
   let configure = true, view = true;
   const service = Object.create(HackService.prototype);
   Object.assign(service, {
     db: { getRepository: entity => {
+      if (repositories.has(entity)) return repositories.get(entity);
       if (entity === UserEntity) return { findOneBy: async () => user };
       assert.equal(entity, HackProblemEntity);
       return { findOneBy: async ({ problemId }) => store.get(problemId), save: async value => {
@@ -33,12 +41,19 @@ function fixture() {
     problems: { findProblemById: async () => problem, userHasPermission: async () => true,
       getProblemJudgeInfo: async () => [{ subtasks: [] }], getProblemFiles: async () => [] },
     submissions: { findSubmissionById: async () => submission,
-      getSubmissionDetail: async () => { calls.content++; return { content }; } },
+      getSubmissionDetail: async () => { calls.content++; return { content, result }; } },
     submissionAccess: { userHasPermission: async () => view, userHasTeamResourceAccess: async () => true },
     languages: new CodeLanguageService(), files: {}
   });
   service.problemAccess = service.problemFiles = service.problemTags = service.problemLocks = service.problems;
-  return { service, user, problem, submission, content, options, calls, store,
+  service.problems.getProblemPreprocessedJudgeInfo = (...args) => service.problems.getProblemJudgeInfo(...args);
+  service.submissionJudging = Object.assign(Object.create(SubmissionJudgingService.prototype), {
+    lockService: { lock: (_key, work) => work() }, problemLocks: { lockProblemById: (_id, _mode, work) => work(problem) },
+    submissionRepository: { findOneBy: ({ id }) => service.submissions.findSubmissionById(id) },
+    problemService: service.problems, problemFiles: service.problemFiles,
+    problemDataVersionService: { findById: id => service.db.getRepository(ProblemDataVersionEntity).findOneBy({ id }) }
+  });
+  return { service, user, problem, submission, content, options, calls, store, result,
     denyConfigure: () => configure = false, denyView: () => view = false };
 }
 
@@ -165,6 +180,109 @@ test('copied references preserve ordinary formal I/O or contest submission filen
   assert.equal(f.store.get(42).standardContent.fileIo, null);
 });
 
+const ioNames = stem => ({ inputFilename: stem + '.in', outputFilename: stem + '.out' });
+
+function editedTargetFixture() {
+  const repositories = new Map();
+  const f = fixture(repositories);
+  const { service, problem, submission } = f;
+  const retained = {
+    id: 9, problemId: problem.id, problemType: problem.type,
+    judgeInfo: {
+      fileIo: ioNames('old'), timeLimit: 1000, memoryLimit: 128,
+      subtasks: [{ scoringType: 'Sum', testcases: [{ inputFile: '1.in', outputFile: '1.ans' }] }],
+      checker: { type: 'custom', interface: 'testlib', language: 'cpp', compileAndRunOptions: f.options, filename: 'checker.cpp' }
+    },
+    testData: [{ filename: 'checker.cpp', uuid: 'checker-A' }, { filename: '1.in', uuid: 'input' }, { filename: '1.ans', uuid: 'answer' }]
+  };
+  repositories.set(ProblemDataVersionEntity, { findOneBy: ({ id }) => id === retained.id ? retained : null });
+  repositories.set(ContestVirtualParticipationEntity, { existsBy: () => false });
+  service.db.manager = { getRepository: service.db.getRepository };
+  Object.assign(submission, { submitterId: 8, submitTime: new Date(1000), score: 100, problemDataVersionId: retained.id });
+  const live = structuredClone(retained);
+  live.judgeInfo.fileIo = ioNames('new');
+  live.testData[0].uuid = 'checker-B';
+  service.problems.getProblemJudgeInfo = service.problems.getProblemPreprocessedJudgeInfo = () => [live.judgeInfo];
+  service.problemFiles.getProblemFiles = () => live.testData;
+  const standard = { ...f.content, code: 'int main(){return 1-1;}', fileIo: ioNames('reference') };
+  f.store.set(problem.id, { problemId: problem.id, referenceSubmissionId: 0, standardContent: standard,
+    validatorCode: 'int main(){}', validatorLanguage: 'cpp' });
+
+  const hacks = [], queued = [];
+  repositories.set(HackEntity, {
+    countBy: () => hacks.length, createQueryBuilder: () => ({ where() { return this; }, getCount: () => hacks.length }),
+    create: row => Object.assign(new HackEntity(), row),
+    save(row) {
+      row.id = hacks.length + 1;
+      hacks.push(structuredClone(row));
+      return row;
+    },
+    findOneBy: ({ taskId, id }) => hacks.find(row => id ? row.id === id : row.taskId === taskId),
+    update: (where, fields) => {
+      const row = hacks.find(hack => typeof where === 'number' ? hack.id === where : hack.id === where.id && hack.taskId === where.taskId);
+      if (row) Object.assign(row, fields);
+    }
+  });
+  service.locks = { lock: (_key, work) => work() };
+  Object.assign(service.submissionJudging, {
+    lockService: service.locks, problemLocks: { lockProblemById: (_id, _mode, work) => work(problem) },
+    submissionRepository: { findOneBy: ({ id }) => service.submissions.findSubmissionById(id) }
+  });
+  const registered = new Set(retained.testData.map(file => file.uuid));
+  const removed = [{ uuid: 'checker-A' }];
+  service.files.fileExistsInMinio = async () => true;
+  service.db.transaction = async (_isolation, write) => write({
+    find(entity) { assert.equal(entity, DeferredFileDeletionEntity); return removed; },
+    countBy(entity, { uuid }) { assert.equal(entity, FileEntity); return uuid.value.filter(id => registered.has(id)).length; },
+    save: row => repositories.get(HackEntity).save(row),
+    update: (entity, id, fields) => repositories.get(entity).update(id, fields)
+  });
+  service.queue = { enqueue: (taskId, type, priority) => queued.push({ taskId, type, priority }) };
+  return {
+    ...f, hacks, queued, registered, retained, repositories,
+    async challenge() {
+      const { id } = await service.create(f.user, { submissionId: submission.id, inputData: '1\n' });
+      const saved = hacks.find(row => row.id === id);
+      assert.equal(queued.length, 1);
+      const [job] = queued;
+      assert.deepEqual([job.type, job.taskId], ['Hack', saved.taskId]);
+      const { extraInfo } = await service.getTaskToBeSentToJudgeByTaskId(job.taskId, job.priority);
+      assert.deepEqual(extraInfo.target, f.content);
+      assert.deepEqual(extraInfo.reference, standard);
+      assert.deepEqual(extraInfo.referenceFileIo, ioNames('reference'));
+      assert.equal(extraInfo.validator.code, f.store.get(problem.id).validatorCode);
+      return extraInfo;
+    }
+  };
+}
+
+test('a practice challenge dispatches the target’s pinned I/O and checker file', async () => {
+  const f = editedTargetFixture();
+  const { judgeInfo, testData } = await f.challenge();
+  assert.deepEqual(judgeInfo.fileIo, ioNames('old'));
+  assert.equal(testData['checker.cpp'], 'checker-A');
+});
+
+test('copying a practice target as STD saves its pinned I/O', async () => {
+  const f = editedTargetFixture();
+  await f.service.useSubmissionReference(f.user, f.submission.id);
+  const config = f.store.get(f.problem.id);
+  assert.equal(config.referenceSubmissionId, f.submission.id);
+  assert.deepEqual(config.standardContent.fileIo, ioNames('old'));
+});
+
+test('a contest target preserves its saved slot filenames over the pinned checker data', async () => {
+  const f = editedTargetFixture();
+  Object.assign(f.submission, { contestId: 3, contestProblemId: 1, contestInputFilename: 'slot.in', contestOutputFilename: 'slot.out' });
+  f.service.contestAccess = { get: () => ({ contest: { id: 3 } }), hackAccess: () => ({ allowed: true }) };
+  f.service.contestSubmissions = { submissionDetail: () => ({}) };
+  const { judgeInfo, testData } = await f.challenge();
+  assert.deepEqual(judgeInfo.fileIo, ioNames('slot'));
+  assert.equal(testData['checker.cpp'], 'checker-A');
+  await f.service.useSubmissionReference(f.user, f.submission.id);
+  assert.deepEqual(f.store.get(f.problem.id).standardContent.fileIo, ioNames('slot'));
+});
+
 test('STD filenames reject traversal, unsafe names, stderr collisions and oversized UTF-8 names', () => {
   const f = fixture();
   const check = (inputFilename, outputFilename = 'answer.out') => f.service.validateReferenceFileIo({ inputFilename, outputFilename });
@@ -188,7 +306,7 @@ test('legacy saved references recover source or formal I/O without rewriting que
   f.store.set(42, legacy);
   assert.deepEqual(await f.service.referenceFileIo(legacy), formalIo);
   const snapshot = { reference: structuredClone(f.content), validator: { language: 'cpp', code: 'validator' } };
-  const job = { hackerId: 7, submissionId: 10, problemId: 42, snapshot };
+  const job = { hackerId: 7, submissionId: 10, problemId: 42, snapshot, targetFingerprint: hackTargetFingerprint(f.submission, { content: f.content, result: f.result }) };
   assert.equal(await f.service.taskAuthorised(job), true);
   assert.equal(Object.hasOwn(snapshot, 'referenceFileIo'), false);
   f.service.submissions.findSubmissionById = async () => null;
@@ -200,8 +318,63 @@ test('new task authorization compares the explicit STD I/O snapshot before apply
   const saved = { problemId: 42, referenceSubmissionId: 0, standardContent: { ...f.content, fileIo: null }, validatorCode: 'validator', validatorLanguage: 'cpp' };
   f.store.set(42, saved);
   const snapshot = { reference: structuredClone(saved.standardContent), referenceFileIo: null, validator: { language: 'cpp', code: 'validator' } };
-  const job = { hackerId: 7, submissionId: 10, problemId: 42, snapshot };
+  const job = { hackerId: 7, submissionId: 10, problemId: 42, snapshot, targetFingerprint: hackTargetFingerprint(f.submission, { content: f.content, result: f.result }) };
   assert.equal(await f.service.taskAuthorised(job), true);
   saved.standardContent.fileIo = { inputFilename: 'new.in', outputFilename: 'new.out' };
   assert.equal(await f.service.taskAuthorised(job), false);
+});
+
+test('a missing archived version, file registration or retained object rejects challenge and STD copy before saving', async () => {
+  for (const missing of ['version', 'registration', 'object']) {
+    const f = editedTargetFixture();
+    const before = structuredClone(f.store.get(f.problem.id));
+    if (missing === 'version') f.repositories.set(ProblemDataVersionEntity, { findOneBy: async () => null });
+    if (missing === 'registration') f.registered.delete('checker-A');
+    if (missing === 'object') f.service.files.fileExistsInMinio = async () => false;
+    const unavailable = error => error.getStatus() === 400 && error.getResponse().error === 'HACK_TARGET_DATA_UNAVAILABLE';
+    await assert.rejects(f.challenge(), unavailable);
+    await assert.rejects(f.service.useSubmissionReference(f.user, f.submission.id), unavailable);
+    assert.deepEqual(f.store.get(f.problem.id), before);
+    assert.deepEqual([f.hacks, f.queued], [[], []]);
+  }
+});
+
+test('a registered current object missing after restore prevents both a challenge and a reference copy', async () => {
+  const f = editedTargetFixture();
+  const before = structuredClone(f.store.get(f.problem.id));
+  assert.ok(f.registered.has('answer'));
+  f.service.files.fileExistsInMinio = async uuid => uuid !== 'answer';
+  const unavailable = error => error.getStatus() === 400 && error.getResponse().error === 'HACK_TARGET_DATA_UNAVAILABLE';
+  await assert.rejects(f.challenge(), unavailable);
+  await assert.rejects(f.service.useSubmissionReference(f.user, f.submission.id), unavailable);
+  assert.deepEqual(f.store.get(f.problem.id), before);
+  assert.deepEqual([f.hacks, f.queued], [[], []]);
+});
+
+test('a same-score rejudge invalidates the captured attempt before dispatch and before applying a successful challenge', async () => {
+  const f = editedTargetFixture();
+  await f.challenge();
+  const [hack] = f.hacks;
+  const target = f.submission;
+  const mutations = Object.assign(Object.create(SubmissionService.prototype), {
+    submissionJudgingService: f.service.submissionJudging,
+    getSubmissionDetail: () => f.service.submissions.getSubmissionDetail(target),
+    connection: { transaction: () => assert.fail('no grade, hack result or outbox write is allowed') }
+  });
+  f.result.completion.taskId = 'judging-attempt-B';
+  assert.equal(await mutations.markSubmissionHacked(target, 1, hack.id, hack.targetFingerprint), false);
+  assert.equal(await f.service.getTaskToBeSentToJudgeByTaskId(hack.taskId, 7), null);
+  assert.equal(hack.status, 'Canceled');
+  assert.deepEqual([target.status, target.score], ['Accepted', 100]);
+});
+
+test('legacy targets with a null pin use current files and keep the saved contest-slot I/O override', async () => {
+  for (const contestId of [null, 7]) {
+    const f = editedTargetFixture();
+    Object.assign(f.submission, { problemDataVersionId: null, contestId, contestInputFilename: 'slot.in', contestOutputFilename: 'slot.out' });
+    const data = await f.service.submissionJudging.resolveJudgingData(f.submission, f.problem);
+    assert.equal(data.testData[0].uuid, 'checker-B');
+    assert.deepEqual(data.judgeInfo.fileIo, ioNames(contestId ? 'slot' : 'new'));
+    assert.deepEqual(await f.service.submissionReferenceFileIo(f.submission), data.judgeInfo.fileIo);
+  }
 });

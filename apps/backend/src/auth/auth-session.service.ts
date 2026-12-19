@@ -1,13 +1,17 @@
 import { join } from "path";
 import fs from "fs-extra";
 
-import { ForbiddenException, Injectable } from "@nestjs/common";
+import { ForbiddenException, Injectable, ServiceUnavailableException } from "@nestjs/common";
+import { InjectRepository } from "@nestjs/typeorm";
+
+import { Repository } from "typeorm";
 
 import jwt from "jsonwebtoken";
 import { Redis } from "ioredis";
 
 import type { Request } from "express"; // eslint-disable-line import/no-extraneous-dependencies
 
+import { SessionRevocationEntity } from "./session-revocation.entity";
 import { RegistrationReviewService } from "./registration-review.service";
 import {
   cookieSessionKey,
@@ -20,6 +24,7 @@ import {
 import { UserEntity } from "../user/user.entity";
 import { ConfigService } from "../config/config.service";
 import { UserService } from "../user/user.service";
+import { logger } from "../logger";
 import { RedisService } from "../redis/redis.service";
 
 // Refer to scripts/session-manager.lua for session management details
@@ -65,11 +70,16 @@ export interface ResolvedSession {
 export class AuthSessionService {
   private redis: RedisWithSessionManager;
 
+  private retryTimer: ReturnType<typeof setInterval>;
+
+  private retrying = false;
+
   constructor(
     private readonly configService: ConfigService,
     private readonly userService: UserService,
     private readonly redisService: RedisService,
-    private readonly registrationReviews: RegistrationReviewService
+    private readonly registrationReviews: RegistrationReviewService,
+    @InjectRepository(SessionRevocationEntity) private readonly pending: Repository<SessionRevocationEntity>
   ) {
     this.redis = this.redisService.getClient() as RedisWithSessionManager;
     this.redis.defineCommand("callSessionManager", {
@@ -149,7 +159,10 @@ export class AuthSessionService {
 
   private decodeSessionKey(sessionKey: string): [userId: number, sessionId: number] {
     const jwtString = jwt.verify(sessionKey, this.configService.config.security.sessionSecret) as string;
-    return jwtString.split(" ").map(s => Number(s)) as [userId: number, sessionId: number];
+    if (typeof jwtString !== "string" || !/^\d+ \d+$/.test(jwtString)) throw new Error("Invalid session key");
+    const ids = jwtString.split(" ").map(Number);
+    if (!ids.every(id => Number.isSafeInteger(id) && id > 0)) throw new Error("Invalid session IDs");
+    return ids as [number, number];
   }
 
   /**
@@ -177,16 +190,76 @@ export class AuthSessionService {
     await this.redis.callSessionManager("revoke_all_except", userId, sessionId);
   }
 
-  async endSession(sessionKey: string): Promise<void> {
+  /** A retry uses only the two IDs from a verified signature. Redis session IDs are never reused. */
+  async endSession(sessionKey: string): Promise<{ outcome: "revoked" | "not_signed_in" | "pending"; userId?: number }> {
+    let ids: [number, number];
     try {
-      const [userId, sessionId] = this.decodeSessionKey(sessionKey);
-      await this.revokeSession(userId, sessionId);
-    } catch (e) {
-      // Do nothing if we can't decide the session key.
+      ids = this.decodeSessionKey(sessionKey);
+    } catch {
+      return { outcome: "not_signed_in" };
+    }
+    const [userId, sessionId] = ids;
+    try {
+      const user = await this.userService.findUserById(userId);
+      const ended = await this.redis.callSessionManager(
+        "end",
+        Date.now(),
+        userId,
+        sessionId,
+        ...this.sessionLimits(user)
+      );
+      return { outcome: ended ? "revoked" : "not_signed_in", userId };
+    } catch {
+      try {
+        await this.pending.upsert({ userId, sessionId, requestedAt: new Date() }, ["userId", "sessionId"]);
+      } catch {
+        // User lookup may have failed along with SQL. Redis can still confirm removal of exactly this device.
+        try {
+          const removed = await this.redis.callSessionManager("revoke", userId, sessionId);
+          return { outcome: removed ? "revoked" : "not_signed_in", userId };
+        } catch {
+          logger.warn("No store confirmed session revocation or durable retry");
+          throw new ServiceUnavailableException({ error: "SESSION_REVOCATION_UNAVAILABLE", outcome: "pending" });
+        }
+      }
+      return { outcome: "pending", userId };
     }
   }
 
-  /** Checks a session key and refreshes its last use. Storage errors resolve to neither a user nor `ended`. */
+  onModuleInit() {
+    this.retryTimer = setInterval(() => {
+      this.retryPending().catch(() => logger.warn("Session revocation retry store unavailable"));
+    }, 30000);
+    this.retryTimer.unref();
+  }
+
+  onModuleDestroy() {
+    clearInterval(this.retryTimer);
+  }
+
+  async retryPending() {
+    if (this.retrying) return;
+    this.retrying = true;
+    try {
+      const batch = await this.pending.find({
+        order: { requestedAt: "ASC", userId: "ASC", sessionId: "ASC" },
+        take: 100
+      });
+      const results = await Promise.allSettled(
+        batch.map(async ({ userId, sessionId }) => {
+          await this.revokeSession(userId, sessionId);
+          // A missing or expired Redis session also confirms that this credential is unusable.
+          await this.pending.delete({ userId, sessionId });
+        })
+      );
+      const failure = results.find(result => result.status === "rejected");
+      if (failure?.status === "rejected") throw failure.reason;
+    } finally {
+      this.retrying = false;
+    }
+  }
+
+  /** Invalidated credentials end the session. A storage failure must also stop the authenticated request. */
   async resolveSession(sessionKey: string): Promise<ResolvedSession> {
     let ids: [userId: number, sessionId: number];
     try {
@@ -199,7 +272,7 @@ export class AuthSessionService {
       const user = await this.accessSessionById(userId, sessionId);
       return user ? { sessionId, user } : { ended: true };
     } catch {
-      return {};
+      throw new ServiceUnavailableException({ error: "SESSION_STORE_UNAVAILABLE" });
     }
   }
 
@@ -213,6 +286,7 @@ export class AuthSessionService {
    * Subscription credentials carry the issuing session's IDs, never its login token.
    */
   async accessSessionById(userId: number, sessionId: number): Promise<UserEntity> {
+    if (await this.pending.existsBy({ userId, sessionId })) return null;
     // The user decides the session's limits: administrators' sessions end sooner.
     const user = await this.userService.findUserById(userId);
     if (!user) {

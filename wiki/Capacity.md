@@ -50,8 +50,8 @@ Some results are kept between requests:
 | What | Kept for at most | Computed again |
 | --- | --- | --- |
 | A problem's judge settings as judges receive them (with the test cases found in its data), in Redis | 5 minutes | when its settings, test data or type change |
-| A problem's practice statistics (the score distribution and the fastest, smallest and earliest accepted submissions), in Redis | 60 seconds | when a submission's result changes: judging, rejudging, Fake, Hacked or deletion |
-| A contest's scores, in each backend process | 60 seconds | when any submission of the contest changes |
+| A problem's practice statistics (the score distribution and the fastest, smallest-memory, shortest-code/answer and earliest accepted practice submissions, breaking ties by each user's lowest `submissionId` and then lowest `userId` up to the top 100 under `rank-v3`), in Redis | 60 seconds | when a submission's result changes: judging, rejudging, Fake, Hacked or deletion |
+| A contest's scores, in each backend process (keyed by contest and authorized audience: official vs merged virtual; `contest/detail` skips scoring and revision reads completely when a hidden scoreboard isn't visible to a visitor, and queries/scores only the viewer's own submissions when only personal results are visible) | 60 seconds | when any submission of the contest (or published contest rejudge revision) changes |
 
 A change moves the cached result's generation on, so a request that started reading the old data before the change can't store it afterwards. If Redis can't be reached when something changes, the backend that made the change discards the cached result as soon as Redis is back, and the time limits above bound how long anything else could show it. Without Redis, results are computed from the database every time. Since November 2026, these Redis entries have new names: an upgrade doesn't need to clear Redis, and the old entries are no longer read (they expire by themselves within 30 days).
 
@@ -70,6 +70,21 @@ Computing a Strict IOI contest's scores reads each submission's judging result, 
 
 Both give the same scores: the tool compares a digest of every ranked row. The peak memory includes the backend's own startup, about 140 MiB.
 
+## Polled reads, AI progress writes and comparing two builds
+
+AI job queue scans and 500 ms running-job heartbeats select only lightweight columns (`id`, `ownerId`, `problemId`, `status`, `runToken`), hydrating large `input`, `state` and `timeline` JSON columns (such as statement images) only after an advisory-locked winning claim. During AI program generation, replaceable counter updates are coalesced inside a 250 ms trailing window (at most 1 active write plus 1 latest counter per phase, up to 32 phases), while phase transitions and terminal completion or failure flush immediately. Within one run attempt, sample inputs are prepared and verified once as an immutable snapshot and reused across candidate qualifications and the final generation run, and `LLMOJ_AI_REMOTE_PROMOTION=1` optionally promotes eligible remote-judge uploads via conditional server-side object copies.
+
+`deploy/benchmark/compare.mjs` (`node deploy/benchmark/compare.mjs [--seed 1] [--mariadb] [--live PLAN.json]`) runs the audited baseline (`efd20690c1b68b8207629aca13a087bb8b9b067f`) and the current build side by side on deterministic synthetic fixtures:
+
+- **Synthetic SQLite comparison (`node deploy/benchmark/compare.mjs --seed 1`, three 1-second windows of 20 scheduled polls across 120 users, 8 problems and 2,400 Strict IOI submissions, plus 199 queued AI jobs and 1 running lease):**
+  - `guest-cold`: `780,428 B` → `0 B` per poll, mean p95 `40.10 ms` → `0.15 ms`, peak RSS `355.04 MiB` → `194.76 MiB` (`guest-warm`: mean p95 `0.36 ms` → `0.15 ms`);
+  - `own-cold`: `780,428 B` → `6,504 B` per poll, mean p95 `49.17 ms` → `2.53 ms`, peak RSS `361.98 MiB` → `197.98 MiB` (`own-warm`: mean p95 `0.27 ms` → `0.18 ms`);
+  - `ai` scheduler poll: `3,426,998 B` → `15,306 B` per poll, mean p95 `10.60 ms` → `2.10 ms`, peak RSS `255.21 MiB` → `193.61 MiB`.
+- **Coalesced AI progress writes (`deploy/benchmark/ai-writes.mjs`, SQLite, 20 trials, 64 seeds + 20 cases):** `ai_job` and `ai_execution` progress updates drop from `104` to `4` per run (`ai_job` UPDATE bytes `447,554` → `4,691`; `ai_execution` UPDATE bytes `23,287` → `1,173`), with zero terminal completion lag behind coalesced counters.
+- **Sample snapshot reuse and remote promotion (`deploy/benchmark/transfers.mjs`):** measures `refetch`, `reuse` and `promote` transfer modes across cold/warm runs and idle/contestant load (reusing the attempt's sample snapshot avoids 4 of 5 sample transfers on a cold 4-target run).
+
+These synthetic SQLite and in-memory fixture runs check query, write and object-transfer reductions only; they don't measure network, MariaDB or MinIO latency or ARM hardware performance. Pass `--mariadb` (with `LLMOJ_AI_SCHEDULER_TEST_DB_CONFIG`) to measure polled reads against a disposable MariaDB instance, or `--live PLAN.json` to drive two matched disposable loopback stacks at 20, 40 and 80 page views a second with optional real C++ submissions (`LLMOJ qualification sum`), recording web page and API p95, per-class queue-wait histogram upper bounds, peak `oldestQueuedSeconds` and summed worker RSS.
+
 ## Repeating the measurement
 
 The kit in `deploy/benchmark` runs this kind of measurement on a disposable stack (see [Local development](Development.md)), never on a real site:
@@ -81,6 +96,10 @@ The kit in `deploy/benchmark` runs this kind of measurement on a disposable stac
 | `load.mjs` | Opens pages at a fixed rate whatever the answers (`--rate`, `--seconds`, `--signed-in`), and reports the p50, p95 and maximum of every page and API request, the errors, and the rate achieved, in `PREFIX.json` and `PREFIX.txt` (`--out PREFIX`). With `--metrics-url` it adds the SQL queries per request, the backend's memory, and judge queue waits. It checks that it's talking to the seeded stack before sending anything, and needs `--yes-this-is-disposable` for an address that isn't on this machine. |
 | `metrics.mjs` | Compares two readings of the backend's metrics, for `load.mjs`. |
 | `strict-ioi.mjs` | The Strict IOI comparison above. |
+| `polled-reads.mjs` | Measures hidden-guest and own-only Strict IOI `contest/detail` reads and AI scheduler/heartbeat polls (`--mariadb` runs against a disposable `llmoj_test_ai_scheduler` MariaDB database). |
+| `ai-writes.mjs` | Measures uncoalesced vs coalesced `ai_job` and `ai_execution` progress writes across a synthetic 64-seed + 20-case generation run. |
+| `transfers.mjs` | Measures `refetch`, `reuse` (attempt sample snapshot) and `promote` (`LLMOJ_AI_REMOTE_PROMOTION`) sample and generated-case transfers under cold/warm and idle/contestant-load fixtures. |
+| `compare.mjs` | Compares the audited baseline and current build on `polled-reads.mjs` and `ai-writes.mjs` (`--seed 1`, `--mariadb`), and with `--live PLAN.json` compares two matched disposable loopback sites at 20, 40 and 80 page views/s with optional real C++ judging. |
 
 The rates in the first table, at full size:
 

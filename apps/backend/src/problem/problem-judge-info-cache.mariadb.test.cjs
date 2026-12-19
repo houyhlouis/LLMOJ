@@ -119,7 +119,6 @@ test(
     const versions = new ProblemDataVersionService(
       repo(ProblemDataVersionEntity),
       service,
-      problemFiles,
       Object.assign(Object.create(FileService.prototype), { fileRepository: repo(FileEntity) }),
       config
     );
@@ -192,6 +191,9 @@ test(
             `problem-preprocessed-judge-info-and-submittable:${p.id}`,
             JSON.stringify([{ retired: true }, !submittable])
           );
+          await redis.hset(`v2:problem-preprocessed-judge-info-and-submittable:${p.id}`, {
+            epoch: "old-pairing", generation: 0, Traditional: JSON.stringify([{ retiredPairing: true }, !submittable])
+          });
           const initial = await assertSettings(
             p,
             ProblemType.Traditional,

@@ -1,4 +1,4 @@
-import { SandboxStatus } from "simple-sandbox";
+import { checkerExit } from "./process-exit";
 
 import { safelyJoinPath } from "../../utils";
 import { prependOmittableString, readFileOmitted } from "../../omittableString";
@@ -23,31 +23,28 @@ export const checker: CustomChecker = {
   ) {
     const messageFile = safelyJoinPath(workingDirectory, "message.txt");
 
-    const sandboxResult = await runSandboxForCustomChecker(inputFile.inside, null, messageFile.inside, [
-      inputFile.inside,
-      outputFile.inside
-    ]);
+    const exit = await checkerExit(
+      runSandboxForCustomChecker(inputFile.inside, null, messageFile.inside, [inputFile.inside, outputFile.inside])
+    );
 
-    if (sandboxResult.status !== SandboxStatus.OK) {
-      return `Custom checker encountered a ${SandboxStatus[sandboxResult.status]}`;
-    }
+    if (typeof exit === "string") return exit;
 
     const MESSAGE_LENGTH_LIMIT = 256;
     const message = await readFileOmitted(messageFile.outside, MESSAGE_LENGTH_LIMIT);
     const friendlyMessage = message || "(empty)";
 
-    if (!(sandboxResult.code in QduOjCheckerReturnCode)) {
+    if (!(exit in QduOjCheckerReturnCode)) {
       return prependOmittableString(
-        `QDUOJ checker exited with an unrecognized return code: ${sandboxResult.code}.\n\n`,
+        `QDUOJ checker exited with an unrecognized return code: ${exit}.\n\n`,
         friendlyMessage,
         true
       );
-    } else if (sandboxResult.code === QduOjCheckerReturnCode.ERROR) {
+    } else if (exit === QduOjCheckerReturnCode.ERROR) {
       return prependOmittableString(`QDUOJ checker exited with error.\n\n`, friendlyMessage, true);
     }
 
     return {
-      score: sandboxResult.code === QduOjCheckerReturnCode.AC ? 100 : 0,
+      score: exit === QduOjCheckerReturnCode.AC ? 100 : 0,
       checkerMessage: message
     };
   }
