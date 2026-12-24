@@ -53,6 +53,8 @@ LLMOJ 在原版 LibreOJ 之外增加的功能，例如团队、题解、Fake 处
 
 **比赛提问与公告：** `contest_clarification`、`contest_clarification_answer` 和 `contest_clarification_read` 三张表。
 
+**AI 耗时追踪与用量核算：** `ai_job_event` 表、可空的 `ai_usage.accounting longtext` 列，以及索引 `IDX_ai_usage_owner_job_created ON ai_usage (ownerId, jobId, createdAt, id)`（见 `deploy/ai-measurements-schema.mjs`）。旧版本会忽略这些新增结构，回滚时应保留它们及全部用量记录。
+
 已有的编号、回复、账号、题目和提交的代码永远不会被修改。MariaDB 在已知修改前后重建索引时，升级器会先检查索引定义，并且从不删除任何内容。
 
 ### 评测机的修改

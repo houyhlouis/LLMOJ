@@ -251,7 +251,16 @@ class DiagnosticSelectionDto {
 }
 
 @ApiSchema(model)
+class DiagnosticSectionDto {
+  @ApiProperty() section: string;
+  @ApiProperty({ type: Number, nullable: true }) retentionDays: number;
+  @ApiProperty() limited: boolean;
+  @ApiProperty() omitted: number;
+}
+
+@ApiSchema(model)
 export class DiagnosticBundleResponseDto {
+  @ApiProperty({ type: [DiagnosticSectionDto] }) sections: DiagnosticSectionDto[];
   @ApiProperty() bundle: BundleHeaderDto;
   @ApiProperty() deployment: DiagnosticDeploymentDto;
   @ApiProperty() health: DiagnosticHealthDto;

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "crypto";
 
+import { measure } from "./observability/trace";
 import { AiResponseCheckpoint, currentAiPurpose, currentAiRuntime, waitForAiDelay } from "./ai-runtime";
 import { AiError, LlmConfiguration } from "./ai.types";
 import type { ProviderResponse } from "./ai-provider";
@@ -145,8 +146,15 @@ export async function recoverableResponse(
     // eslint-disable-next-line no-await-in-loop -- Each step depends on prior results, cancellation checks, or retry state.
     await context?.checkActive?.();
     if (Date.now() >= deadline) throw new AiError("PROVIDER_TIMEOUT");
-    // eslint-disable-next-line no-await-in-loop -- Each step depends on prior results, cancellation checks, or retry state.
-    if (response || attempts) await waitForAiDelay(Math.min(pollMs * Math.max(1, attempts), 10000));
+    if (response || attempts) {
+      const delay = Math.min(pollMs * Math.max(1, attempts), 10000);
+      // eslint-disable-next-line no-await-in-loop -- A failed retrieval increases the next wait.
+      await measure(
+        "backoff",
+        { cause: attempts ? "retry" : "poll", role: "responses.poll", retry: Number(attempts > 0) },
+        () => waitForAiDelay(delay)
+      );
+    }
     try {
       // eslint-disable-next-line no-await-in-loop -- Each step depends on prior results, cancellation checks, or retry state.
       response = await send(`/${encodeURIComponent(checkpoint.responseId)}`, undefined, "responses.poll");

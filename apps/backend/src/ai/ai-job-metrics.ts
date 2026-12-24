@@ -1,5 +1,7 @@
 import type { AiExecutionRecord } from "@libreoj/judge-protocol";
 
+import { modelRole } from "./observability/role";
+import type { AiExecutionEntity } from "./ai-execution.entity";
 import type { AiJobEntity } from "./ai.entity";
 import type { AiStageAttempt } from "./ai-workflow-state";
 
@@ -12,6 +14,7 @@ interface MeasuredWork {
   compilations?: AiWorkCounts;
   seedRuns?: AiWorkCounts;
   unmeasuredRuns?: number;
+  partialJudgeWork?: boolean;
   objectBytes?: number;
   queueWaitMs?: number;
   queueEntryId?: string;
@@ -20,6 +23,13 @@ interface MeasuredWork {
 }
 function workOf(job: AiJobEntity): MeasuredWork {
   return (job.state.measuredWork ||= {});
+}
+
+/** This compact projection has only the accepted execution record. Preserve
+ * that distinction even when the separate physical trace has expired. */
+export function recordJudgeCoverage(job: AiJobEntity, result: AiExecutionEntity["result"]) {
+  if (job.input?.features?.dispatch !== 1 || !result?.fence) return;
+  if (result.leaseCount > 1 || !result.telemetry?.series.length) workOf(job).partialJudgeWork = true;
 }
 
 export function recordExecutionWork(job: AiJobEntity, execution: AiExecutionRecord | null) {
@@ -127,8 +137,8 @@ export function jobMetrics(job: Pick<AiJobEntity, "state" | "input">) {
     phases: {
       queueWaitMs: work.queueWaitMs ?? null,
       providerMs,
-      compilations: work.compilations || { fresh: 0, reused: 0 },
-      seedRuns: work.seedRuns || { fresh: 0, reused: 0 },
+      compilations: (!work.partialJudgeWork && work.compilations) || { fresh: null, reused: null },
+      seedRuns: (!work.partialJudgeWork && work.seedRuns) || { fresh: null, reused: null },
       objectBytes: work.objectBytes ?? null,
       firstDraftMs: work.firstDraftMs ?? null,
       activationMs: work.activationMs ?? null,
@@ -152,8 +162,8 @@ export function diagnosticMetrics(raw: unknown): ReturnType<typeof jobMetrics> {
   if (!record(value) || !record(value.phases) || !Array.isArray(value.roles)) return null;
   const count = (v: unknown) => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null);
   const pair = (v: unknown): AiWorkCounts => ({
-    fresh: record(v) ? count(v.fresh) || 0 : 0,
-    reused: record(v) ? count(v.reused) || 0 : 0
+    fresh: record(v) ? count(v.fresh) : null,
+    reused: record(v) ? count(v.reused) : null
   });
   const tokens = (v: unknown) => ({
     input: record(v) ? count(v.input) : null,
@@ -166,9 +176,7 @@ export function diagnosticMetrics(raw: unknown): ReturnType<typeof jobMetrics> {
       !record(r) ||
       typeof r.role !== "string" ||
       typeof r.purpose !== "string" ||
-      !/^(?:import\.(?:extract|file-io)|source\.(?:review|search)|translate|(?:tags|difficulty)(?:\.search)?|tutorial(?:\.(?:correct|search))?|testdata\.(?:contract|plan|quality-plan|field-repair|compiler-fix|repair|make|checker|validator|std|grader|interactor|manager|small-make|oracle|alternative|challenge))$/.test(
-        r.role
-      ) ||
+      !modelRole(r.role) ||
       !/^(?:import|source|translate|tags|difficulty|tutorial|repairs|programs|plan)$/.test(r.purpose)
     )
       continue;
@@ -176,12 +184,7 @@ export function diagnosticMetrics(raw: unknown): ReturnType<typeof jobMetrics> {
     roles.push({
       role: r.role,
       purpose: r.purpose,
-      model:
-        typeof r.model === "string" &&
-        /^[a-zA-Z0-9_./:-]{1,200}$/.test(r.model) &&
-        !/(?:sk[-_]|bearer|password|secret)/i.test(r.model)
-          ? r.model
-          : null,
+      model: null,
       generations: count(r.generations) || 0,
       resumptions: count(r.resumptions) || 0,
       searches: count(r.searches) || 0,

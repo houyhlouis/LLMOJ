@@ -212,7 +212,7 @@ function transportError(error) {
 }
 
 export function apiClient(options, fetchImpl) {
-  return async (route, params, { method = "POST", token, proof } = {}) => {
+  return async (route, params, { method = "POST", token, proof, signal } = {}) => {
     const url = new URL("api/" + route, options.url);
     const headers = { "Content-Type": "application/json" };
     if (token) headers.Authorization = "Bearer " + token;
@@ -220,11 +220,12 @@ export function apiClient(options, fetchImpl) {
     if (method === "GET") url.search = new URLSearchParams(params);
     let response, text;
     try {
+      const timeout = AbortSignal.timeout(options.timeoutMs);
       response = await fetchImpl(url, {
         method,
         headers,
         body: method === "POST" ? JSON.stringify(params) : undefined,
-        signal: AbortSignal.timeout(options.timeoutMs),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
         redirect: "error"
       });
       text = await response.text();

@@ -65,7 +65,7 @@ node packages/frontend/scripts/generate-api.js --from-backend-build
 
 ## 在本机运行
 
-`deploy/dev/stack.mjs` 为后端和前端开发服务器启动一套一次性的 MariaDB、Redis 和 MinIO，可选地添加示例数据，用完后再全部删除，不需要 root：见[本地开发](wiki/Development.zh-CN.md)。[使用 API](wiki/API.zh-CN.md) 介绍 HTTP API 的约定，[容量](wiki/Capacity.zh-CN.md#重复这项测量)介绍 `deploy/benchmark` 中的性能测试工具。
+`deploy/dev/stack.mjs` 为后端和前端开发服务器启动一套一次性的 MariaDB、Redis 和 MinIO，可选地添加示例数据，用完后再全部删除，不需要 root：见[本地开发](wiki/Development.zh-CN.md)。如需挂载一次性评测机（需要 `sudo`、专用无登录账号和沙箱镜像），请使用 `deploy/dev/stack.mjs backend` 与 `deploy/dev/judge.mjs`。[使用 API](wiki/API.zh-CN.md) 介绍 HTTP API 的约定，[容量](wiki/Capacity.zh-CN.md#重复这项测量)介绍 `deploy/benchmark` 中的性能测试工具（含 `deploy/benchmark/ai/` 与 `deploy/benchmark/judge-load.mjs`）。
 
 ## 测试
 
@@ -142,7 +142,7 @@ pnpm test
 | `LLMOJ_TWO_FACTOR_TEST_DB_CONFIG` | `auth/two-factor/two-factor.mariadb.test.cjs` |
 | `LLMOJ_JUDGE_QUEUE_TEST_DB_CONFIG` | `judge/judge-queue.test.cjs` |
 | `LLMOJ_DATA_VERSION_TEST_DB_CONFIG` | `submission/submission-data-version.mariadb.test.cjs` |
-| `LLMOJ_AI_BUDGET_TEST_DB_CONFIG` | `ai/ai-budget.mariadb.test.cjs`（空数据库） |
+| `LLMOJ_AI_BUDGET_TEST_DB_CONFIG` | `ai/ai-budget.mariadb.test.cjs`（空数据库；同时验证 `ai_job_event` 保留清理、128 批咨询锁上限和 `IDX_ai_usage_owner_job_created`） |
 | `LLMOJ_AI_JOB_ACTION_TEST_DB_CONFIG` | `ai/ai-job-action.mariadb.test.cjs`（持久化 AI 任务操作预留；数据库 `llmoj_test_ai_job_action`，须为空） |
 | `LLMOJ_AI_SCHEDULER_TEST_DB_CONFIG` | `ai/ai-scheduler.mariadb.test.cjs`、`deploy/benchmark/polled-reads.mjs --mariadb`（轻量 AI 队列扫描；数据库 `llmoj_test_ai_scheduler`，须为空） |
 | `LLMOJ_AI_MANIFEST_TEST_DB_CONFIG` | `ai/ai-manifest.mariadb.test.cjs`（暂存 AI 测试数据清单与影子分数对比；数据库 `llmoj_test_ai_manifest`，须为空） |
@@ -186,7 +186,7 @@ python3 -B deploy/test/with-service-fixture.py admin -- node deploy/test/run-tes
 
 两项演练通过 `deploy/test/with-service-fixture.py` 启动的私有、仅监听套接字的 MariaDB 验证真实数据库升级：
 
-1. **审计基线树升级演练（`--audited migration`）。** `deploy/test/upgrade-audited.mjs` 验证从审计基线提交（`efd20690c1b68b8207629aca13a087bb8b9b067f`，Git 树 `cb8d5281d72d8cbb27813f8eb1d23e42c124e440`：66 张历史表加 14 张新增表，共 24 条白名单 DDL 语句）到当前版本的升级。无需服务即可运行离线白名单核对，安装 `mariadb-server` 后可运行克隆库预演、相邻阶段迁移、未知列拒绝、自动提交 DDL 中断续跑、正式结果与版本绑定保留以及降级拒绝检查：
+1. **审计基线树升级演练（`--audited migration`）。** `deploy/test/upgrade-audited.mjs` 验证从审计基线提交（`efd20690c1b68b8207629aca13a087bb8b9b067f`，Git 树 `cb8d5281d72d8cbb27813f8eb1d23e42c124e440`：66 张历史表加 15 张新增表，共 27 条白名单 DDL 语句）到当前版本的升级。无需服务即可运行离线白名单核对，安装 `mariadb-server` 后可运行克隆库预演、相邻阶段迁移、未知列拒绝、自动提交 DDL 中断续跑、正式结果与版本绑定保留以及降级拒绝检查：
 
    ```bash
    node deploy/test/upgrade-audited.mjs --metadata-only

@@ -9,6 +9,8 @@ import { AiArtifactPublisher, AiProblemSnapshot } from "./ai-artifact-publisher.
 import { AiJobCoordinator } from "./ai-job-coordinator.service";
 import { AiJobEntity } from "./ai.entity";
 import { AiError } from "./ai.types";
+import { measure, milestone } from "./observability/trace";
+import { withJobEvents } from "./observability/events";
 import { recordObjectBytes } from "./ai-job-metrics";
 import { authorizePromotions, isPromotion } from "./ai-promotion";
 import {
@@ -92,7 +94,9 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     for (let attempt = 0; ; attempt++) {
       try {
         // eslint-disable-next-line no-await-in-loop -- A serialization conflict must restart all checks.
-        return await this.db.transaction("SERIALIZABLE", work);
+        return await measure("transaction", { cause: "database", attempt: attempt + 1 }, () =>
+          this.db.transaction("SERIALIZABLE", work)
+        );
       } catch (e) {
         if (attempt >= 3 || !["ER_CHECKREAD", "ER_LOCK_DEADLOCK"].includes(e?.driverError?.code)) throw e;
       }
@@ -317,6 +321,7 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     }
     job.state.ioProfile.publicationMs = Date.now() - start;
     job.state.ioProfile.complete = true;
+    milestone("sealed");
     return manifestId;
   }
 
@@ -455,9 +460,13 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
         return true;
       }
       await this.install(manager, row, current.problem, current.rows, user);
-      return false;
+      return "installed";
     });
-    if (reviewed) this.scores.wake();
+    if (reviewed === "installed") milestone("active");
+    else if (reviewed) {
+      milestone("review");
+      this.scores.wake();
+    }
     await this.flushInvalidation(id);
   }
 
@@ -482,6 +491,7 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
       throw new AiError("NO_CANDIDATE");
     }
     const outcome = await this.locked(async manager => {
+      let installed = false;
       const current = await this.current(manager, job.problemId);
       const locked = await manager.findOne(AiJobEntity, {
         where: { id: jobId },
@@ -521,6 +531,7 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
             error = "CANDIDATE_INCOMPLETE";
           else {
             await this.install(manager, row, current.problem, current.rows, user);
+            installed = true;
             await this.coordinator.recordAiAudit(user, "candidate.approve", locked, { digest: row.digest }, manager);
           }
         } else if (row.state === "pending" && action === "discard") {
@@ -531,6 +542,7 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
       const scoreChanges = await this.scores.visible(manager, row.id, user, current.problem);
       return {
         id: row.id,
+        installed,
         error,
         candidate: {
           state: row.state,
@@ -543,6 +555,8 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
         }
       };
     });
+    if (outcome.installed)
+      withJobEvents(this.db, job, async () => milestone("active"), "external").catch(() => undefined);
     if (outcome.id && ["discarded", "stale", "expired"].includes(outcome.candidate?.state))
       await this.cleanupPrivateFiles(outcome.id);
     if (outcome.error) throw new AiError(outcome.error);

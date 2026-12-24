@@ -33,6 +33,9 @@ const { AiExecutionEntity } = require("./ai-execution.entity.ts");
 const { AiExecutionService, aiExecutionBudget } = require("./ai-execution.service.ts");
 const { JudgeQueueService } = require("../judge/judge-queue.service.ts");
 const { JudgeJobEntity, JudgeJobAttemptEntity } = require("../judge/judge-job.entity.ts");
+const { AiJobEventEntity } = require("./observability/ai-job-event.entity.ts");
+const { traceWriter } = require("./observability/writer.ts");
+const { jobMeasurements } = require("./observability/measurements.ts");
 const loadWorker = require("../../../judge/src/task/ai-execution/ai-execution-worker.fixture.cjs");
 const { describe } = require("../../../judge/src/aiFailure.ts");
 const { keepFailure, profileOf } = require("../../../judge/src/aiEvidence.ts");
@@ -53,9 +56,10 @@ const until = async (condition, what) => {
   throw new Error(`timed out waiting for ${what}`);
 };
 
-async function fixture(t, durableQueue = false) {
+async function fixture(t, durableQueue = false, recordEvents = false) {
   const { database } = JSON.parse(fs.readFileSync(configPath, "utf8")).services;
   const entities = durableQueue ? [AiExecutionEntity, JudgeJobEntity, JudgeJobAttemptEntity] : [AiExecutionEntity];
+  if (recordEvents) entities.push(AiJobEventEntity);
   const ds = new DataSource({ ...database, entities, synchronize: true, dropSchema: true, logging: false });
   await ds.initialize();
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "llmoj-ai-execution-"));
@@ -63,7 +67,7 @@ async function fixture(t, durableQueue = false) {
   process.env.TMPDIR = tmp;
   process.env.LLMOJ_AI_EXECUTION = "judges";
   t.after(async () => {
-    await ds.destroy();
+    if (ds.isInitialized) await ds.destroy();
     fs.rmSync(tmp, { recursive: true, force: true });
     if (savedTmp === undefined) delete process.env.TMPDIR;
     else process.env.TMPDIR = savedTmp;
@@ -113,7 +117,7 @@ async function fixture(t, durableQueue = false) {
   const gateway = { canceled: [], cancelTask: taskId => gateway.canceled.push(taskId) };
   const service = new AiExecutionService(ds, files, queue, gateway, { takeTurn: async () => true });
   const row = async taskId => await ds.getRepository(AiExecutionEntity).findOneBy({ taskId });
-  return { ds, service, objects, modified, queue, gateway, row, tmp, files };
+  return { ds, service, objects, modified, queue, gateway, row, tmp, files, notifications, metrics };
 }
 
 const sampleUuids = [crypto.randomUUID(), crypto.randomUUID()];
@@ -162,6 +166,53 @@ test("generated upload forms sign only the current files in order and retain evi
     [`${prefix}files/7.in`, 4]
   ]);
   assert.deepEqual(execution.uploads, [{ name: "evidence/0.input", size: 3 }, ...generated]);
+});
+
+test("a fresh backend measures the second queue interval from the durable requeue time", { skip }, async t => {
+  const { ds, service, queue, files, notifications, metrics, gateway } = await fixture(t, true, true);
+  const jobId = crypto.randomUUID();
+  const payload = Buffer.from(JSON.stringify({ ...request(jobId), sampleFiles: [] }));
+  const taskId = await service.dispatch(jobId, "a".repeat(64), "generate", payload, []);
+  const deliver = async (backend, id) => {
+    const assignment = await backend.claim({ connectionId: "worker-" + id, judgeClientId: id }, ["AiExecution"], {
+      agingSeconds: 1
+    });
+    assert.equal(assignment.fence, id);
+    assignment.observation.delivered();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(await traceWriter.flush(3000), true);
+  };
+  const initial = await ds.getRepository(JudgeJobEntity).findOneByOrFail({ taskId });
+  await deliver(queue, 1);
+  await new Promise(resolve => setTimeout(resolve, 25));
+  await queue.release(taskId, 1, "worker-1", "Disconnected");
+  const requeued = await ds.getRepository(JudgeJobEntity).findOneByOrFail({ taskId });
+  assert.ok(+requeued.availableAt > +initial.availableAt);
+  assert.equal(+requeued.createdAt, +initial.createdAt);
+  // Select the retry through the aged branch as well as exercising the normal first claim.
+  await ds.query("UPDATE judge_job SET createdAt = NOW(3) - INTERVAL 5 MINUTE WHERE taskId=?", [taskId]);
+  await ds.destroy();
+  const restarted = new DataSource({ ...ds.options, dropSchema: false, synchronize: false });
+  await restarted.initialize();
+  t.after(() => restarted.destroy());
+  const next = new JudgeQueueService(restarted, notifications, metrics);
+  new AiExecutionService(restarted, files, next, gateway, { takeTurn: async () => true });
+  next.claimsSinceAged = 4;
+  await deliver(next, 2);
+  assert.equal(next.claimsSinceAged, 0);
+  const report = await jobMeasurements(restarted, 1, jobId, { includeSpans: true });
+  const intervals = report.spans.filter(span => span.kind === "remoteQueue");
+  assert.deepEqual(
+    intervals.map(span => [span.leaseFence, span.startedAt]),
+    [
+      [1, +initial.availableAt],
+      [2, +requeued.availableAt]
+    ]
+  );
+  assert.equal(
+    report.durationsMs.remoteQueue,
+    intervals[0].endedAt - initial.availableAt + (intervals[1].endedAt - requeued.availableAt)
+  );
 });
 
 test("a disconnect after evidence upload requeues the execution and publishes the retried result once", { skip }, async t => {

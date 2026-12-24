@@ -535,9 +535,28 @@
   }
 }
 
+// Counts and times: short enough to stay beside their names on a phone
+.shortFacts {
+  @media (max-width: 640px) {
+    grid-template-columns: minmax(0, 1fr) auto;
+
+    dt {
+      font-weight: normal;
+    }
+    dd {
+      margin: 0;
+      text-align: right;
+    }
+  }
+}
+
 .tableScroll {
   max-width: 100%;
   overflow-x: auto;
+
+  :global(th) {
+    overflow-wrap: normal;
+  }
 }
 
 .workflow > section {
@@ -559,6 +578,43 @@
   padding-left: 18px;
   font-size: 13px;
   list-style: circle;
+}
+
+// Where a job's time and cost went: the summary beside the milestones, one below the other on a phone
+.measurements {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 8px 28px;
+
+  .notes {
+    margin: 0;
+  }
+
+  @media (max-width: 900px) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.milestones {
+  margin: 4px 0;
+  padding-left: 20px;
+  line-height: 1.7;
+
+  > li[data-reached="false"] {
+    color: var(--theme-foreground-transparent);
+  }
+}
+
+.measurementDetails {
+  margin: 8px 0;
+
+  > summary {
+    cursor: pointer;
+  }
+
+  .notes {
+    margin: 0;
+  }
 }
 
 // What an import will be given, each with a way to take it back

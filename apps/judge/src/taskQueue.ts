@@ -1,3 +1,4 @@
+import { timed } from "./aiTelemetry";
 import config from "./config";
 import { ensureDirectoryEmpty } from "./utils";
 import { Disposer } from "./posixUtils";
@@ -27,7 +28,7 @@ export async function runTaskQueued<T>(
 ) {
   // Work of a canceled AI run leaves the queue, and never starts once admitted (review Part III, H09)
   const scope = currentCancelScope();
-  const release = await executionScheduler.acquire(reservation, scope);
+  const release = await timed("judgeSlot", () => executionScheduler.acquire(reservation, scope));
   if (scope?.isCanceled()) {
     release();
     throw scope.error();

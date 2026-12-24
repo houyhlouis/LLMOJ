@@ -212,7 +212,7 @@ test("usage parsing keeps provider numbers and unknowns without inventing billin
         prompt_cache_hit_tokens: 12,
         completion_tokens_details: { reasoning_tokens: 30 }
       }
-    }),
+    }, "chat"),
     {
       inputTokens: 123,
       outputTokens: 45,
@@ -222,9 +222,9 @@ test("usage parsing keeps provider numbers and unknowns without inventing billin
       usageReported: true
     }
   );
-  assert.equal(extractUsage({ usage: { input_tokens: -1, output_tokens: "42" } }).inputTokens, null);
-  assert.equal(extractUsage({}).usageReported, false);
-  assert.equal(extractUsage({ result: { _meta: { usage: { credits: 1.5 } } } }).searchCredits, 1.5);
+  assert.equal(extractUsage({ usage: { input_tokens: -1, output_tokens: "42" } }, "responses").inputTokens, null);
+  assert.equal(extractUsage({}, "chat").usageReported, false);
+  assert.equal(extractUsage({ result: { _meta: { usage: { credits: 1.5 } } } }, "mcp").searchCredits, 1.5);
 });
 test("loopback LLM/models/Tavily/MCP requests meter all owners independently, including failures; no payloads leak", async () => {
   process.env.HYHOJ_AI_PRIVATE_HOSTS = "127.0.0.1";
@@ -866,4 +866,28 @@ test("old-run cleanup preserves a newer controller with the same job ID", async 
   service.jobs = { findOneBy: async () => job, update: async () => ({ affected: 1 }) };
   await service.runJob(job);
   assert.equal(service.activeRuns.get(job.id), newer);
+});
+
+for (const fault of ["stalled", "failed"]) test(fault + " telemetry releases a scheduler slot for the next claim", async t => {
+  const {traceWriter}=require("./observability/writer.ts");
+  const gate=Promise.withResolvers();
+  const sink=async()=>{
+    if(fault==="stalled") await gate.promise;
+    throw new Error("telemetry offline");
+  };
+  const fixture=schedulerFixture([fakeJob(1,1),fakeJob(2,1)],{1:1});
+  fixture.service.db.hasMetadata=()=>true;
+  fixture.service.db.getRepository=()=>({countBy:sink,insert:sink});
+  t.mock.method(traceWriter,"write",sink);
+  fixture.releaseAll();
+  try {
+    await Promise.race([fixture.service.work(),new Promise((_,reject)=>setTimeout(()=>reject(new Error("slot held by telemetry")),300).unref())]);
+    assert.deepEqual(fixture.started,["1","2"]);
+    assert.deepEqual(fixture.finished,["1","2"]);
+    assert.equal(fixture.active.size,0);
+    assert(fixture.jobs.every(job=>job.status==="completed"));
+  }finally{
+    gate.resolve();
+    assert.equal(await traceWriter.flush(),true);
+  }
 });

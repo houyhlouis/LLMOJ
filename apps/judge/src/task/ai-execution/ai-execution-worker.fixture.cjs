@@ -10,6 +10,14 @@ module.exports = function loadWorker(stubs) {
   const loaded = { exports: {} };
   new Function("require", "module", "exports", source)(
     name => {
+      if (name === "../../aiTelemetry") {
+        const telemetry = { exports: {} };
+        new Function("require", "module", "exports", ts.transpileModule(
+          fs.readFileSync(path.join(__dirname, "../../aiTelemetry.ts"), "utf8"),
+          { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }
+        ).outputText)(require, telemetry, telemetry.exports);
+        return telemetry.exports;
+      }
       if (["fs", "path", "@libreoj/judge-protocol"].includes(name)) return require(name);
       if (!(name in stubs)) throw new Error(`Unexpected runtime import ${name}`);
       return stubs[name];

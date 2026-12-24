@@ -12,6 +12,9 @@ import { InjectDataSource, InjectRepository } from "@nestjs/typeorm";
 
 import { DataSource, EntityManager, In, LessThanOrEqual, MoreThan, Raw, Repository } from "typeorm";
 
+import { traceWriter } from "./observability/writer";
+import { withJobEvents, sweepEvents } from "./observability/events";
+import { measure, milestone, currentSpan, wallWait, logicalId } from "./observability/trace";
 import { recordQueueWait } from "./ai-job-metrics";
 import { currentModelDispatch } from "./ai-model-dispatch";
 import { aiJobFeatures } from "./ai-job-options";
@@ -77,6 +80,8 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
 
   private timer: ReturnType<typeof setInterval>;
 
+  private traceTimer: ReturnType<typeof setInterval>;
+
   private busy = false;
 
   private stopped = false;
@@ -106,11 +111,17 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
       this.work().catch(e => this.workerFailed("worker", e));
     }, 2000);
     this.timer.unref();
+    this.traceTimer = setInterval(() => {
+      sweepEvents(this.db).catch(() => logger.warn("Job event expiry deferred"));
+    }, 60000);
+    this.traceTimer.unref();
   }
 
-  onModuleDestroy() {
+  async onModuleDestroy() {
     this.stopped = true;
     clearInterval(this.timer);
+    clearInterval(this.traceTimer);
+    await traceWriter.shutdown();
   }
 
   /** Looks for queued jobs now, without waiting for the next poll. */
@@ -196,7 +207,15 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
       if (cancelled.affected) {
         this.cancelRun(id);
         await this.recordAiAudit(user, "job.cancel", job);
-        await this.cancelProviderWork(job);
+        await withJobEvents(
+          this.db,
+          job,
+          async () => {
+            milestone("cancelRequested");
+            await this.cancelProviderWork(job);
+          },
+          "external"
+        );
       }
     }
   }
@@ -402,10 +421,12 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     job: AiJobEntity,
     changes: { state?: AiJobEntity["state"]; problemId?: number }
   ) {
-    const saved = await manager.update(
-      AiJobEntity,
-      { id: job.id, status: "running", ...(job.runToken ? { runToken: job.runToken } : {}) },
-      { ...changes, projection: projectJob({ ...job, ...changes }) }
+    const saved = await measure(changes.state ? "checkpoint" : "progress", {}, () =>
+      manager.update(
+        AiJobEntity,
+        { id: job.id, status: "running", ...(job.runToken ? { runToken: job.runToken } : {}) },
+        { ...changes, projection: projectJob({ ...job, ...changes }) }
+      )
     );
     if (saved.affected === 0) throw new AiError("JOB_LEASE_LOST");
   }
@@ -647,6 +668,12 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
   }
 
   async progress(job: AiJobEntity, step: string, progress: number) {
+    return await measure("progress", { logicalId: logicalId(`${job.id}/${step}/${progress}`) }, () =>
+      this.writeProgress(job, step, progress)
+    );
+  }
+
+  private async writeProgress(job: AiJobEntity, step: string, progress: number) {
     await this.assertJob(job);
     const last = job.timeline?.entries
       .slice()
@@ -671,6 +698,12 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
   }
 
   async checkpoint(job: AiJobEntity, step: string, progress: number) {
+    return await measure("checkpoint", { logicalId: logicalId(`${job.id}/${step}/${progress}`) }, () =>
+      this.writeCheckpoint(job, step, progress)
+    );
+  }
+
+  private async writeCheckpoint(job: AiJobEntity, step: string, progress: number) {
     await this.assertJob(job);
     syncWorkflowTimeline(job);
     advanceStage(job, step);
@@ -706,6 +739,10 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
   }
 
   private async runJob(job: AiJobEntity) {
+    return await withJobEvents(this.db, job, () => this.runClaimed(job));
+  }
+
+  private async runClaimed(job: AiJobEntity) {
     const controller = new AbortController();
     // Isolated harnesses may construct a service without invoking its constructor.
     this.activeRuns ||= new Map();
@@ -727,6 +764,12 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     }, 500);
     cancellationTimer.unref();
     try {
+      const enqueued = job.timeline?.entries
+        .slice()
+        .reverse()
+        .find(entry => entry.scope !== "dispatch");
+      if (enqueued?.step === "queued" && !enqueued.endedAt) wallWait("jobQueue", new Date(enqueued.startedAt));
+      if (job.attempt > 1) milestone("recovered");
       recordQueueWait(job);
       advanceStage(job, job.step);
       const started = await this.jobs.update(
@@ -766,12 +809,17 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
         }
       );
       if (!completed.affected) throw new AiError("JOB_LEASE_LOST");
+      if (job.attempt > 1) milestone("retryCompleted");
       await this.recordAiAudit(job.ownerId, "job.complete", job);
     } catch (error) {
+      if (currentSpan()) currentSpan().outcome = "error";
       const code = error instanceof AiError ? error.message : "INTERNAL_ERROR";
       const current = await this.jobs.findOneBy({ id: job.id });
       const cancelled = (error instanceof AiError && error.code === "JOB_CANCELLED") || current?.status === "cancelled";
-      if (cancelled) await this.cancelProviderWork(job);
+      if (cancelled) {
+        await this.cancelProviderWork(job);
+        milestone("cancelled");
+      }
       // A cancelled job's aborted requests aren't errors
       if (!(error instanceof AiError) && !cancelled) this.workerFailed("job", error, job.id);
       if (!cancelled && error instanceof AiError && error.code === "AI_PAUSED") {

@@ -129,6 +129,8 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 - AI 暂停状态、限额，以及最近失败的 AI 任务的状态；
 - 如果你指定了编号，还包括这些提交和 AI 任务的元数据（AI 任务含脱敏后的分角色用量 `metrics`；若因诊断包体积上限裁剪则标记 `metricsOmitted: true`）。
 
+`sections` 数组列出每部分的 `retentionDays`（`errors` 为 `1`，其余为 `null`）、`limited` 和 `omitted` 计数：`judging` 计入超出 100 台的评测机，`ai` 计入超出 20 个的失败任务及被省略的指标投影，`errors` 计入无保留详情的进程错误总数，`selected` 计入缺失编号及被省略的测试点或指标投影。
+
 在每个构建产物摘要旁边，诊断信息（诊断包、**评测机状态**、AI 页面的**部署版本**以及**导出诊断信息**下载，导出版本 2 / `exportVersion: 2`）只在构建时通过 `deploy/release-manifest.json` 核验过的情况下才显示构建来源（见[升级](Upgrade.zh-CN.md#发布清单)；在网站服务器终端上，`sudo /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/active-revision.mjs --prefix /opt/LLMOJ --json` 会同时核对发布清单、源码树、构建产物、前端已发布文件以及运行中后端启动时的 `releaseBindingSha256`）。产物摘要绝不会被当作提交显示：
 
 - `verified`：源码提交，或在从可信本地源码升级时为源码树的 SHA-256；

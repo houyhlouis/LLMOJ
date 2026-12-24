@@ -17,10 +17,12 @@ import { CONTEST_VIRTUAL_SQL } from '../contest-virtual-schema.mjs';
 import { JOB_SESSION_STATE_SQL } from '../job-session-state-schema.mjs';
 import { CONTEST_REJUDGE_SQL } from '../contest-rejudge-schema.mjs';
 import { PROBLEM_ARCHIVE_PLAN_SQL } from '../problem-archive-plan-schema.mjs';
+import { AI_MEASUREMENTS_SQL } from '../ai-measurements-schema.mjs';
 import { PROBLEM_ARCHIVE_UPLOAD_SQL } from '../problem-archive-upload-schema.mjs';
 import { REVIEW_PUBLICATION_SQL, REVIEW_TABLES } from '../review-publication-schema.mjs';
 const expectedPlan = [...AI_LIFECYCLE_SQL, ...CONTEST_VIRTUAL_SQL, ...JOB_SESSION_STATE_SQL,
-  ...CONTEST_REJUDGE_SQL, ...PROBLEM_ARCHIVE_PLAN_SQL, ...PROBLEM_ARCHIVE_UPLOAD_SQL, ...REVIEW_PUBLICATION_SQL];
+  ...CONTEST_REJUDGE_SQL, ...PROBLEM_ARCHIVE_PLAN_SQL, ...PROBLEM_ARCHIVE_UPLOAD_SQL, ...REVIEW_PUBLICATION_SQL,
+  ...AI_MEASUREMENTS_SQL];
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const require = createRequire(path.join(root, 'apps/backend/package.json'));
 const configPath = process.env.LLMOJ_SCHEMA_TEST_DB_CONFIG;
@@ -30,6 +32,9 @@ async function prepareLegacySchema(ds) {
   assert.match(ds.options.database, /^libreoj_upgrade_[0-9a-f]{16}$/);
   await ds.synchronize(false);
   assert.deepEqual((await ds.driver.createSchemaBuilder().log()).upQueries, []);
+  await ds.query('DROP TABLE `ai_job_event`');
+  await ds.query('DROP INDEX `IDX_ai_usage_owner_job_created` ON `ai_usage`');
+  await ds.query('ALTER TABLE `ai_usage` DROP COLUMN `accounting`');
   for (const table of [...REVIEW_TABLES].reverse()) await ds.query('DROP TABLE `' + table + '`');
   await ds.query('DROP TABLE `contest_rejudge_item`');
   await ds.query('DROP TABLE `contest_rejudge_batch`, `problem_archive_plan`, `problem_archive_upload`');

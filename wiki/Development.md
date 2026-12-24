@@ -55,7 +55,27 @@ This adds an ordinary user `dev_student` (its password is in `student-credential
 
 ## Judging
 
-A judge needs root, cgroup v2 and the sandbox image, so the stack doesn't start one. To judge submissions, connect a judge machine to this backend as to any site: register it on the site's **Judge Machine** page and set it up as described in [Distributed judging](Distributed-Judging.md) and [Remote judges](Remote-Judge.md). Until then, submissions wait in the queue.
+A judge needs root, cgroup v2 and the sandbox image, so `stack.mjs start` doesn't start one. To run real judging against a disposable stack, start its backend with `stack.mjs backend` (so the stack records the backend's process identity for socket-ownership checks) and attach a transient delegated judge unit with `deploy/dev/judge.mjs`:
+
+```bash
+dev=$(mktemp -d /var/tmp/llmoj-dev-XXXXXX)
+node deploy/dev/stack.mjs start --dir "$dev" --base-port 28940
+node deploy/dev/stack.mjs backend --dir "$dev"
+```
+
+In a second terminal, with a valid `sudo` ticket, a dedicated unused non-login account (for example `llmoj-dev-judge`; the site's own service accounts are refused), and a read-only sandbox rootfs (such as `/opt/LLMOJ/runtime/sandbox-rootfs`):
+
+```bash
+sudo -v
+node deploy/dev/judge.mjs start --dir "$dev" --rootfs /opt/LLMOJ/runtime/sandbox-rootfs \
+  --account llmoj-dev-judge --slots 2 --memory-mib 1024 --ai-slots 1
+# ... work against the stack ...
+node deploy/dev/judge.mjs stop --dir "$dev"
+```
+
+Stop the foreground backend with Ctrl-C before `node deploy/dev/stack.mjs stop --dir "$dev"`. Use a short `/var/tmp` path (up to 76 bytes) so the judge account can traverse its parent and the local runner socket fits; the batch parent directory may belong to your user (with traversal permission, such as `chmod 0711`). The launcher pins the account's name, UID and GID, checks there are no stray processes under that UID and no unrelated owned files **inside the selected stack directory** (retaining `judge-output` only when backed by root-owned `origin.json` inode receipts; old files in other stacks don't block a new run), keeps SWC native caches in a private executable `tmpfs` under the unit's `RuntimeDirectory` (`/run`), runs a unique `llmoj-dev-judge-*.service` unit verified by receipt and `InvocationID`, writes private `judge.log` (mode `0600`) in the stack directory, and verifies socket ownership before sending credentials. `stack.mjs reset` refuses to run while the judge marker exists. Interrupted runs can leave judge-owned evidence inside the stack directory; keep it for investigation and clean it up on the host.
+
+Alternatively, register and connect a separate judge machine as described in [Distributed judging](Distributed-Judging.md) and [Remote judges](Remote-Judge.md). For automated AI comparisons (`--timing fast|realistic`, `--time-scale`, host load samples, matched capacity gates and private logs) on disposable stacks, see [Capacity](Capacity.md#ai-benchmark-kit-and-capacity-comparison).
 
 ## Tests
 

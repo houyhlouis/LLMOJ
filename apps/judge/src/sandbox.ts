@@ -3,6 +3,7 @@ import path from "path";
 
 import * as Sandbox from "simple-sandbox";
 
+import { timed, startTiming } from "./aiTelemetry";
 import config from "./config";
 import { MappedPath, safelyJoinPath, OverridableRecord, merge } from "./utils";
 import rpc from "./rpc";
@@ -239,36 +240,39 @@ export async function startSandbox(taskId: string, sandboxConfig: SandboxConfig)
         : standard(sandboxConfig.stderr, true);
 
     const environments = merge(config.sandbox.environments, sandboxConfig.environments);
-    sandbox = await launcher().startSandbox(
-      {
-        time: sandboxConfig.time,
-        memory: sandboxConfig.memory,
-        // Stack pages are already included in the memory limits. A separate 8 MiB
-        // ceiling rejects valid deep recursion while most of the problem budget is unused.
-        stackSize: sandboxConfig.stackSize ?? sandboxConfig.memory,
-        process: sandboxConfig.process,
-        strategy: sandboxConfig.cpuAffinity,
-        executable,
-        parameters: [...parametersPrepend, ...(sandboxConfig.parameters || []).filter(x => x != null)],
-        environments: Object.entries(environments).map(([key, value]) => `${key}=${value}`),
-        workingDirectory: sandboxConfig.workingDirectory,
-        mounts: mounts.map(mount => ({
-          outside: mount.mappedPath.outside,
-          inside: mount.mappedPath.inside,
-          writable: !mount.readOnly
-        })),
-        descriptors: passed,
-        stdin,
-        stdout,
-        stderr
-      },
-      passed
+    sandbox = await timed("sandboxStart", () =>
+      launcher().startSandbox(
+        {
+          time: sandboxConfig.time,
+          memory: sandboxConfig.memory,
+          // Stack pages are already included in the memory limits. A separate 8 MiB
+          // ceiling rejects valid deep recursion while most of the problem budget is unused.
+          stackSize: sandboxConfig.stackSize ?? sandboxConfig.memory,
+          process: sandboxConfig.process,
+          strategy: sandboxConfig.cpuAffinity,
+          executable,
+          parameters: [...parametersPrepend, ...(sandboxConfig.parameters || []).filter(x => x != null)],
+          environments: Object.entries(environments).map(([key, value]) => `${key}=${value}`),
+          workingDirectory: sandboxConfig.workingDirectory,
+          mounts: mounts.map(mount => ({
+            outside: mount.mappedPath.outside,
+            inside: mount.mappedPath.inside,
+            writable: !mount.readOnly
+          })),
+          descriptors: passed,
+          stdin,
+          stdout,
+          stderr
+        },
+        passed
+      )
     );
   } finally {
     // The launcher has its own copies
     for (const fd of opened) fs.closeSync(fd);
   }
 
+  const ended = startTiming("sandbox");
   const resultPromise =
     taskId || scope
       ? // eslint-disable-next-line no-async-promise-executor
@@ -292,7 +296,10 @@ export async function startSandbox(taskId: string, sandboxConfig: SandboxConfig)
       : sandbox.waitForStop();
   // Canceled before its caller waits for it (an interaction waits for the other program first): not an unhandled
   // rejection, which would end the judge. The caller still gets it from waitForStop.
-  resultPromise.catch(() => undefined);
+  resultPromise.then(
+    result => ended(false, 0, result.time / 1e6, result.memory),
+    () => ended(true)
+  );
 
   return {
     waitForStop: () => resultPromise,

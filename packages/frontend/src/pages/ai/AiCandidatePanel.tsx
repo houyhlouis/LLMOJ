@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Button, Message, Segment, Table } from "semantic-ui-react";
 
 import { aiCall, aiText } from "./api";
@@ -37,16 +37,23 @@ const states: Record<AiCandidate["state"], [string, string]> = {
  * Generated test data waiting for the owner's approval: it judges nothing and nobody sees it until approved.
  * Shown only when the job has a candidate (the site or job chose to review generated data first).
  */
-export const AiCandidatePanel: React.FC<{ jobId: string; refreshKey?: unknown }> = ({ jobId, refreshKey }) => {
+export const AiCandidatePanel: React.FC<{ jobId: string; refreshKey?: unknown; onDecided?: () => void }> = ({
+  jobId,
+  refreshKey,
+  onDecided
+}) => {
   const [candidate, setCandidate] = useState<AiCandidate>(null),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [tick, setTick] = useState(0);
+  // Counts the owner's decisions: a read that began before one no longer shows the candidate's state
+  const decisions = useRef(0);
 
   useEffect(() => {
     let current = true;
+    const before = decisions.current;
     aiCall<{ candidate: AiCandidate | null }>("candidate", { jobId })
-      .then(response => current && setCandidate(response.candidate))
+      .then(response => current && before === decisions.current && setCandidate(response.candidate))
       .catch(() => undefined);
     return () => {
       current = false;
@@ -65,12 +72,15 @@ export const AiCandidatePanel: React.FC<{ jobId: string; refreshKey?: unknown }>
   const act = async (method: "approveCandidate" | "discardCandidate") => {
     setBusy(true);
     setError("");
+    decisions.current++;
     try {
       const response = await aiCall<{ candidate: AiCandidate }>(
         method,
         method === "approveCandidate" ? { jobId, digest: candidate.digest } : { jobId }
       );
+      decisions.current++;
       setCandidate(response.candidate);
+      onDecided?.();
     } catch (e) {
       setError(e.message);
     } finally {

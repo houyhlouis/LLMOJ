@@ -2,6 +2,7 @@ import React from "react";
 import { Table } from "semantic-ui-react";
 
 import { aiText } from "./api";
+import style from "./Ai.module.less";
 
 export interface AiJobMetricsData {
   roles: {
@@ -45,37 +46,39 @@ export const AiJobMetrics: React.FC<{ metrics: AiJobMetricsData }> = ({ metrics 
   return (
     <details>
       <summary>{aiText("用量", "Usage")}</summary>
-      <Table compact="very" unstackable size="small">
-        <Table.Header>
-          <Table.Row>
-            <Table.HeaderCell>{aiText("角色", "Role")}</Table.HeaderCell>
-            <Table.HeaderCell>{aiText("模型", "Model")}</Table.HeaderCell>
-            <Table.HeaderCell>{aiText("生成 / 续写 / 重试", "Generations / resumed / retried")}</Table.HeaderCell>
-            <Table.HeaderCell>{aiText("检索 / 轮询", "Searches / polls")}</Table.HeaderCell>
-            <Table.HeaderCell>
-              {aiText("Token（输入 / 缓存 / 输出）", "Tokens (input / cached / output)")}
-            </Table.HeaderCell>
-          </Table.Row>
-        </Table.Header>
-        <Table.Body>
-          {metrics.roles.map(role => (
-            <Table.Row key={`${role.role}:${role.purpose}:${role.model}`}>
-              <Table.Cell>
-                {role.role}
-                {role.purpose && role.purpose !== role.role && ` · ${role.purpose}`}
-              </Table.Cell>
-              <Table.Cell>{role.model ?? "-"}</Table.Cell>
-              <Table.Cell>
-                {role.generations} / {role.resumptions} / {role.retries}
-              </Table.Cell>
-              <Table.Cell>
-                {role.searches} / {role.polls}
-              </Table.Cell>
-              <Table.Cell>{tokenText(role)}</Table.Cell>
+      <div className={style.tableScroll}>
+        <Table compact="very" unstackable size="small">
+          <Table.Header>
+            <Table.Row>
+              <Table.HeaderCell>{aiText("角色", "Role")}</Table.HeaderCell>
+              <Table.HeaderCell>{aiText("模型", "Model")}</Table.HeaderCell>
+              <Table.HeaderCell>{aiText("生成 / 续写 / 重试", "Generations / resumed / retried")}</Table.HeaderCell>
+              <Table.HeaderCell>{aiText("检索 / 轮询", "Searches / polls")}</Table.HeaderCell>
+              <Table.HeaderCell>
+                {aiText("Token（输入 / 缓存 / 输出）", "Tokens (input / cached / output)")}
+              </Table.HeaderCell>
             </Table.Row>
-          ))}
-        </Table.Body>
-      </Table>
+          </Table.Header>
+          <Table.Body>
+            {metrics.roles.map(role => (
+              <Table.Row key={`${role.role}:${role.purpose}:${role.model}`}>
+                <Table.Cell>
+                  {role.role}
+                  {role.purpose && role.purpose !== role.role && ` · ${role.purpose}`}
+                </Table.Cell>
+                <Table.Cell>{role.model ?? "-"}</Table.Cell>
+                <Table.Cell>
+                  {role.generations} / {role.resumptions} / {role.retries}
+                </Table.Cell>
+                <Table.Cell>
+                  {role.searches} / {role.polls}
+                </Table.Cell>
+                <Table.Cell>{tokenText(role)}</Table.Cell>
+              </Table.Row>
+            ))}
+          </Table.Body>
+        </Table>
+      </div>
       <p>
         {aiText(
           `排队 ${seconds(phases.queueWaitMs)}，模型 ${seconds(phases.providerMs)}，首个可用草稿 ${seconds(phases.firstDraftMs)}，启用设置 ${seconds(phases.activationMs)}；编译 ${phases.compilations.fresh} 次（复用 ${phases.compilations.reused}），数据生成运行 ${phases.seedRuns.fresh} 次（复用 ${phases.seedRuns.reused}）。`,

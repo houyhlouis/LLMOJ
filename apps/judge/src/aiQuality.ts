@@ -8,6 +8,7 @@ import crypto from "crypto";
 
 import { AI_MALFORMED_OUTPUT } from "@libreoj/judge-protocol";
 
+import { timed, startTiming } from "./aiTelemetry";
 import { describe, detailsOf, FailureDetails, reclassify, within } from "./aiFailure";
 
 export interface QualityCase {
@@ -252,6 +253,10 @@ export class AiQuality {
   private async confirmResource(verdict: QualityVerdict, candidate: string, rerun: () => Promise<void>) {
     if (!this.environment.confirmResource || (verdict !== "TLE" && verdict !== "MLE")) return;
     this.environment.checkCanceled();
+    await timed("confirmation", () => this.repeatResource(verdict, candidate, rerun));
+  }
+
+  private async repeatResource(verdict: QualityVerdict, candidate: string, rerun: () => Promise<void>) {
     try {
       await rerun();
     } catch (error) {
@@ -316,7 +321,10 @@ export class AiQuality {
       const subject = `differential case ${caseIndex + 1}`;
       await within(
         { phase: "quality-differential", subject, subtask, scenarioIndex: seed, classification: "author-private" },
-        async () => await this.differentialCase(caseIndex, subtask, seed, subject, checkedCheckerSubtasks, baselines)
+        () =>
+          timed("differential", () =>
+            this.differentialCase(caseIndex, subtask, seed, subject, checkedCheckerSubtasks, baselines)
+          )
       );
       this.fuzzPassed++;
       this.environment.progress("quality-differential", this.fuzzPassed, this.request.fuzzCases.length);
@@ -363,7 +371,9 @@ export class AiQuality {
         input
       );
     await this.environment.validate(input, subtask, seed, subject);
-    this.fuzzInputs.add(sha256(input));
+    const digest = sha256(input);
+    if (!this.fuzzInputs.has(digest)) startTiming("distinctInput")();
+    this.fuzzInputs.add(digest);
     this.environment.checkCanceled();
     const expected = await within(
       { role: "quality-oracle", expectedBasis: "candidate_oracle", data: { input } },

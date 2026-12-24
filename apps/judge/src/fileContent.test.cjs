@@ -41,6 +41,7 @@ function fileCache(max = 1024 * 1024) {
   const { LRUCache } = require("lru-cache");
   const file = load("file.ts", {
     fs: io,
+    "./aiTelemetry": load("aiTelemetry.ts", {}),
     "lru-cache": { LRUCache: class extends LRUCache { constructor() { super({ max }); } } },
     "./config": { __esModule: true, default: { dataStore, maxConcurrentDownloads: 2 } },
     "./rpc": { __esModule: true, default: { requestFiles: async uuids => uuids.map(uuid => `http://minio/${uuid}`) } },

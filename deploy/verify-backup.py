@@ -9,6 +9,7 @@ The key files are tried on the encrypted values they protect. Finally the tempor
 deleted. Nothing secret is printed.
 """
 import argparse
+from contextlib import closing, contextmanager
 import datetime
 from dataclasses import asdict, dataclass, field
 import hashlib
@@ -30,6 +31,7 @@ import tarfile
 import tempfile
 import time
 from typing import Literal
+from xml.etree import ElementTree
 
 OK, INFO, WARN, FAIL = 'ok', 'info', 'warn', 'fail'
 GIB = 1024 ** 3
@@ -37,6 +39,8 @@ GIB = 1024 ** 3
 RESERVE = GIB
 TOP_LEVEL = {'config', 'data', 'deploy'}
 CORE_TABLES = ('user', 'problem', 'submission', 'file')
+STORAGE_READ_TIMEOUT = 300
+STORAGE_READ_RETRY_SECONDS = 30
 
 
 def say(english, chinese):
@@ -57,6 +61,10 @@ class Refused(Exception):
 
 class CannotRun(Exception):
     """The host cannot perform the verification."""
+
+
+class StorageInitializing(Exception):
+    """MinIO has explicitly reported that its object layer is not ready."""
 
 
 @dataclass
@@ -122,25 +130,73 @@ class Storage:
         return {'Host': self.host, 'x-amz-content-sha256': empty, 'x-amz-date': stamp,
                 'Authorization': f'AWS4-HMAC-SHA256 Credential={self.access_key}/{scope}, SignedHeaders={names}, Signature={signature}'}
 
+    @staticmethod
+    def initializing(response):
+        if response.status != 503:
+            return False
+        code = response.getheader('X-Minio-Error-Code')
+        if not code:
+            try:
+                code = ElementTree.fromstring(response.read(16384)).findtext('{*}Code')
+            except (ElementTree.ParseError, ValueError, LookupError):
+                return False
+        return code == 'XMinioServerNotInitialized'
+
+    @contextmanager
+    def get(self, path, timeout, *, signed=True):
+        with closing(http.client.HTTPConnection(self.host, timeout=timeout)) as connection:
+            connection.request('GET', path, headers=self.signed_headers(path) if signed else {})
+            with connection.getresponse() as response:
+                if self.initializing(response):
+                    raise StorageInitializing
+                # A successful retry can still have a large object to stream.
+                if response.status == 200 and connection.sock is not None:
+                    connection.sock.settimeout(STORAGE_READ_TIMEOUT)
+                yield response
+
+    def wait_ready(self, bucket, server, timeout):
+        # The health route can answer before the object layer. A signed bucket
+        # GET also has an S3 error body, unlike HEAD. A missing bucket is a
+        # valid response here, especially before the fixture creates it.
+        deadline = time.monotonic() + timeout
+        healthy = False
+        while server.poll() is None and (remaining := deadline - time.monotonic()) > 0:
+            try:
+                if healthy:
+                    with self.get(f'/{bucket}', min(5, remaining)):
+                        return time.monotonic() <= deadline
+                with self.get('/minio/health/ready', min(5, remaining), signed=False) as response:
+                    healthy = response.status == 200
+                    if healthy:
+                        continue
+            except (StorageInitializing, OSError, http.client.HTTPException):
+                pass
+            time.sleep(max(0, min(0.5, deadline - time.monotonic())))
+        return False
+
     def digest(self, bucket, key):
-        """The SHA-256 and size of an object's content, or None if it can't be read."""
+        """Return the hash and size, None for a read failure, or raise StorageInitializing on retry expiry."""
         path = f'/{bucket}/{urllib.parse.quote(key, safe="")}'
-        connection = http.client.HTTPConnection(self.host, timeout=300)
-        try:
-            connection.request('GET', path, headers=self.signed_headers(path))
-            response = connection.getresponse()
-            if response.status != 200:
-                response.read()
+        deadline = None
+        while True:
+            remaining = STORAGE_READ_TIMEOUT if deadline is None else deadline - time.monotonic()
+            if remaining <= 0:
+                raise StorageInitializing
+            try:
+                with self.get(path, remaining) as response:
+                    if response.status != 200:
+                        return None
+                    digest, size = hashlib.sha256(), 0
+                    for block in iter(lambda: response.read(1024 * 1024), b''):
+                        digest.update(block)
+                        size += len(block)
+                    return digest.hexdigest(), size
+            except StorageInitializing:
+                if deadline is None:
+                    deadline = time.monotonic() + STORAGE_READ_RETRY_SECONDS
+                time.sleep(max(0, min(0.5, deadline - time.monotonic())))
+            except (OSError, http.client.HTTPException):
                 return None
-            digest, size = hashlib.sha256(), 0
-            for block in iter(lambda: response.read(1024 * 1024), b''):
-                digest.update(block)
-                size += len(block)
-            return digest.hexdigest(), size
-        except (OSError, http.client.HTTPException):
-            return None
-        finally:
-            connection.close()
 
 
 class Verifier:
@@ -409,19 +465,10 @@ class Verifier:
             [str(minio), 'server', '--quiet', '--address', f'127.0.0.1:{port}', '--console-address', f'127.0.0.1:{console}', str(data)],
             env={'PATH': '/usr/bin:/bin', 'HOME': str(data), 'MINIO_BROWSER': 'off', **environment},
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, **account_options)
-        deadline = time.monotonic() + 120
-        while time.monotonic() < deadline and self.minio.poll() is None:
-            connection = http.client.HTTPConnection(f'127.0.0.1:{port}', timeout=5)
-            try:
-                connection.request('GET', '/minio/health/ready')
-                if connection.getresponse().status == 200:
-                    self.storage = Storage(port, environment['MINIO_ROOT_USER'], environment['MINIO_ROOT_PASSWORD'])
-                    return None
-            except (OSError, http.client.HTTPException):
-                pass
-            finally:
-                connection.close()
-            time.sleep(0.5)
+        storage = Storage(port, environment['MINIO_ROOT_USER'], environment['MINIO_ROOT_PASSWORD'])
+        if storage.wait_ready(self.bucket, self.minio, 120):
+            self.storage = storage
+            return None
         return say('MinIO can\'t start on the copy of the storage', '无法在存储副本上启动 MinIO')
 
     def contents(self):
@@ -459,7 +506,12 @@ class Verifier:
         self.out(say(f'        Reading {len(rows)} files ({size_text(total)})…', f'        正在读取 {len(rows)} 个文件（{size_text(total)}）…'))
         unreadable, different = [], []
         for uuid, recorded, size in rows:
-            result = self.storage.digest(self.bucket, uuid)
+            try:
+                result = self.storage.digest(self.bucket, uuid)
+            except StorageInitializing:
+                self.add(WARN, say("MinIO did not finish initializing: the remaining files' contents weren't read",
+                                   'MinIO 未完成初始化，未读取剩余文件的内容'))
+                break
             if result is None:
                 unreadable.append(uuid)
             else:
@@ -472,7 +524,7 @@ class Verifier:
         if different:
             self.add(FAIL, say(f'{len(different)} files differ from their recorded content hash or size, e.g. {", ".join(different[:3])}',
                                f'{len(different)} 个文件与记录的内容哈希或大小不符，例如 {", ".join(different[:3])}'))
-        if not unreadable and not different:
+        if not unreadable and not different and coverage.hashed == len(rows):
             self.add(OK, say(f'The contents of all {len(rows)} files match their recorded hashes ({size_text(total)} read)',
                              f'全部 {len(rows)} 个文件的内容与记录的哈希一致（读取了 {size_text(total)}）'))
 

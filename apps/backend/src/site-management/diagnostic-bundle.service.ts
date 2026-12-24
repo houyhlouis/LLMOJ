@@ -324,7 +324,7 @@ function finishBundle(bundle: DiagnosticBundleResponseDto, rows: CaseRow[]): Dia
       job.metricsOmitted = true;
       return { job, metrics };
     });
-  let bytes = Buffer.byteLength(JSON.stringify(bundle, safeString));
+  let bytes = Buffer.byteLength(JSON.stringify(bundle, safeString)) + 128;
   if (bytes > BUNDLE_BYTE_LIMIT) throw new Error("Diagnostic metadata exceeds the bundle byte limit");
   for (const { job, metrics } of candidates) {
     const extra =
@@ -349,6 +349,28 @@ function finishBundle(bundle: DiagnosticBundleResponseDto, rows: CaseRow[]): Dia
     if (bytes + added > BUNDLE_BYTE_LIMIT) break;
     submission.testcases.push(testcase);
     bytes += added;
+  }
+  for (const status of bundle.sections) {
+    if (status.section === "errors")
+      status.omitted = Math.max(
+        0,
+        bundle.errors.totals.reduce((sum, row) => sum + row.count, 0) - bundle.errors.recent.length
+      );
+    if (status.section === "judging")
+      status.omitted = Math.max(0, bundle.judging.machineCount - bundle.judging.machines.length);
+    if (status.section === "ai")
+      status.omitted =
+        Math.max(0, bundle.ai.jobCounts.failed - bundle.ai.recentFailed.length) +
+        bundle.ai.recentFailed.filter(job => job.metricsOmitted).length;
+    if (status.section === "selected" && bundle.selected)
+      status.omitted =
+        bundle.selected.aiJobs.filter(job => job.metricsOmitted).length +
+        bundle.selected.submissions.reduce(
+          (sum, row) => sum + Math.max(0, row.testcaseCount - row.testcases.length),
+          0
+        ) +
+        bundle.selected.missingSubmissionIds.length +
+        bundle.selected.missingAiJobIds.length;
   }
   return JSON.parse(JSON.stringify(bundle, safeString));
 }
@@ -391,6 +413,12 @@ export class DiagnosticBundleService {
     });
     const bundle = finishBundle(
       {
+        sections: ["deployment", "health", "judging", "errors", "ai", "selected"].map(section => ({
+          section,
+          retentionDays: section === "errors" ? 1 : null,
+          limited: ["judging", "errors", "ai", "selected"].includes(section),
+          omitted: 0
+        })),
         bundle: {
           bundleVersion: 2,
           generatedAt: new Date(now).toISOString(),

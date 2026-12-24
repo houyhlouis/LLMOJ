@@ -21,6 +21,7 @@ import {
   AiRunFailure,
   JudgeTaskType,
   JudgeUploadTarget,
+  parseAiJudgeTelemetry,
   parseAiRunFailure
 } from "@libreoj/judge-protocol";
 
@@ -33,7 +34,10 @@ import {
 
 import { DataSource, EntityManager, In, IsNull, LessThan, Not } from "typeorm";
 
-import { recordExecutionWork, recordObjectBytes } from "./ai-job-metrics";
+import { measure, currentSpan, judgeSeries } from "./observability/trace";
+import { observeAssignment, collectedSeries } from "./observability/remote";
+import { withJobEvents } from "./observability/events";
+import { recordExecutionWork, recordJudgeCoverage, recordObjectBytes } from "./ai-job-metrics";
 import { localSampleName, pruneSampleInputs } from "./ai-sample-snapshot";
 import { promotionEnabled, PROMOTIONS, type PromotedCase } from "./ai-promotion";
 import { AiExecutionMode, defaultAiExecutionMode, localRunnerSocket } from "./ai-execution-mode";
@@ -53,7 +57,7 @@ import {
   TEMPORARY_OBJECT_PREFIX
 } from "../file/file.service";
 import { JudgeQueueService, JudgeTask, JudgeTaskPriorityType } from "../judge/judge-queue.service";
-import { JudgeTaskCompletion, JudgeTaskService } from "../judge/judge-task-service.interface";
+import { JudgeTaskCompletion, JudgeTaskService, JudgeTaskObservation } from "../judge/judge-task-service.interface";
 import { JudgeGateway } from "../judge/judge.gateway";
 import { RedisService } from "../redis/redis.service";
 
@@ -274,13 +278,27 @@ export class AiExecutionService
       requiredQualityPolicy: AI_QUALITY_POLICY_VERSION,
       requiredReceiptVersion: AI_RECEIPT_VERSION
     };
+    // Its key covers the stored files the sample files are; the runner gets their names
+    const key = aiOperationKey(job.id, request);
+    return await measure("judge", { logicalId: key, role: request.operation || "generate" }, async span => {
+      const result = await this.runOperation(job, request, progress, checkJob, key);
+      if (span && result.operation?.result !== "new") span.reuse = result.operation?.result;
+      return result;
+    });
+  }
+
+  private async runOperation(
+    job: AiJobEntity,
+    request: RunnerRequest,
+    progress: (value: RunnerMessage) => Promise<void>,
+    checkJob: () => Promise<unknown>,
+    key: string
+  ) {
     let phase = "queued";
     const report = async (value: RunnerMessage) => {
       if (value?.phase) phase = String(value.phase);
       await progress(value);
     };
-    // Its key covers the stored files the sample files are; the runner gets their names
-    const key = aiOperationKey(job.id, request);
     const keyed = { ...request, operationKey: key };
     try {
       if (this.mode(job.id) === "local") {
@@ -605,6 +623,8 @@ export class AiExecutionService
         // A short run or a burst could otherwise finish between lease checks.
         await checkJob();
         if (settled) return;
+        judgeSeries(message.telemetry, "local", currentExecution(message)?.runtime.judgeProgram);
+        delete message.telemetry;
         if (message.type === "error") {
           const error = new AiError("SANDBOX_GENERATION_FAILED", String(message.message || "").slice(0, 2000));
           error.candidateFailure = message.candidateFailure === true;
@@ -834,6 +854,8 @@ export class AiExecutionService
   // Takes a failed run's outcome: its failure is recorded with its evidence and the run removed, or else the run is
   // marked taken (it's never taken again; the sweep records what it can and removes it)
   private async takeFailure(job: AiJobEntity, request: RunnerRequest, execution: AiExecutionEntity): Promise<never> {
+    recordJudgeCoverage(job, execution.result);
+    collectedSeries(execution);
     const error = new AiError("SANDBOX_GENERATION_FAILED", String(execution.result?.message || "").slice(0, 2000));
     error.candidateFailure = execution.result?.candidateFailure === true;
     const failure = parseAiRunFailure(execution.result?.failure);
@@ -855,6 +877,19 @@ export class AiExecutionService
   // The default transport downloads and checks all generated files. The pilot defers case bytes to the
   // manifest's immutable copy and digest check. Either run stays until its job acknowledges publication.
   private async collect(
+    job: AiJobEntity,
+    request: RunnerRequest,
+    execution: AiExecutionEntity,
+    result: RunnerOperation["result"]
+  ): Promise<RunnerMessage> {
+    recordJudgeCoverage(job, execution.result);
+    collectedSeries(execution);
+    return await measure("collect", { logicalId: execution.operationKey }, () =>
+      this.collectFiles(job, request, execution, result)
+    );
+  }
+
+  private async collectFiles(
     job: AiJobEntity,
     request: RunnerRequest,
     execution: AiExecutionEntity,
@@ -965,6 +1000,16 @@ export class AiExecutionService
       ...request,
       transfers: transfers.map(({ name, sha256 }) => ({ name, sha256 }))
     });
+    const role = request.replay?.check === "compile" ? `compile.${request.replay.role}` : "replay";
+    return await measure("judge", { logicalId: key, role }, () => this.runReplay(job, request, transfers, key));
+  }
+
+  private async runReplay(
+    job: AiJobEntity,
+    request: RunnerRequest,
+    transfers: AiReplayTransfer[],
+    key: string
+  ): Promise<RunnerMessage> {
     const keyed = { ...request, operationKey: key, cases: [] };
     if (this.mode(job.id) === "local") {
       const directory = path.join(REPLAY_DIRECTORY(), job.id);
@@ -1009,6 +1054,8 @@ export class AiExecutionService
         async () => undefined,
         async () => undefined,
         async execution => {
+          recordJudgeCoverage(job, execution.result);
+          collectedSeries(execution);
           if (execution.state === AiExecutionState.Failed)
             throw new AiError("SANDBOX_GENERATION_FAILED", String(execution.result?.message || "").slice(0, 2000));
           const operation: RunnerOperation = {
@@ -1046,9 +1093,27 @@ export class AiExecutionService
 
   // The judge queue
 
-  async getTaskToBeSentToJudgeByTaskId(taskId: string, priority: number): Promise<JudgeTask<AiExecutionExtraInfo>> {
+  async getTaskToBeSentToJudgeByTaskId(
+    taskId: string,
+    priority: number,
+    observation?: JudgeTaskObservation
+  ): Promise<JudgeTask<AiExecutionExtraInfo>> {
     const execution = await this.repository.findOneBy({ taskId, state: In(ACTIVE_STATES) });
     if (!execution) return null;
+    if (observation) observeAssignment(this.connection, observation, execution);
+    return await withJobEvents(
+      this.connection,
+      { id: execution.jobId },
+      async () => {
+        const span = currentSpan();
+        if (span) span.logicalId = execution.operationKey || taskId;
+        return await this.prepareTask(taskId, priority, execution);
+      },
+      "external"
+    );
+  }
+
+  private async prepareTask(taskId: string, priority: number, execution: AiExecutionEntity) {
     const request = JSON.parse((await this.fileService.readObject(requestObject(taskId), MAX_REQUEST)).toString());
     // A queued payload may have been written by another backend version, including before a rollback.
     // Check it again before handing source or artifact URLs to a worker selected under this backend's policy.
@@ -1122,10 +1187,12 @@ export class AiExecutionService
         Array.isArray(progress.files) &&
         progress.files.length <= MAX_FILES) ||
       progress.status === "Failed";
+    const telemetry = parseAiJudgeTelemetry(progress.telemetry);
     const result: AiExecutionProgress = valid
       ? {
           finished: true,
           status: progress.status,
+          ...(telemetry ? { telemetry } : {}),
           ...(progress.status === "Complete"
             ? { result: progress.result, files: progress.files }
             : {
@@ -1145,6 +1212,9 @@ export class AiExecutionService
           // With the runtime the backend recorded for the judge machine
           result: {
             ...result,
+            ...(Number.isSafeInteger(completion?.fence)
+              ? { fence: completion.fence, leaseCount: (completion.unfinishedLeases || 0) + 1 }
+              : {}),
             ...(Number.isSafeInteger(completion?.judgeRuntimeId) ? { judgeRuntimeId: completion.judgeRuntimeId } : {})
           },
           finishedAt: new Date()

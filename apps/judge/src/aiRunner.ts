@@ -35,6 +35,7 @@ import Queue from "promise-queue";
 
 import { SandboxResult, SandboxStatus } from "simple-sandbox";
 
+import { bindInvocation, invocationId, judgeTelemetry, startTiming, timed, traceInvocation } from "./aiTelemetry";
 import { AI_RECEIPTS, AiReceipts } from "./aiReceipts";
 import {
   acquireSampleSnapshot,
@@ -159,7 +160,7 @@ function executionRecord(
     contract: AI_EXECUTION_PROTOCOL_VERSION,
     qualityPolicy: AI_QUALITY_POLICY_VERSION,
     receiptVersion: AI_RECEIPT_VERSION,
-    attemptId: crypto.randomUUID(),
+    attemptId: invocationId() || crypto.randomUUID(),
     finishedAt: new Date().toISOString()
   };
 }
@@ -575,7 +576,11 @@ async function installProgram(binaryDirectory: string, name: string, binary: Buf
  * into a binary directory of its own. With `builds`, the job's earlier build of exactly the same is taken instead, and
  * a new one is kept.
  */
-async function compileSource(
+async function compileSource(...args: Parameters<typeof buildSource>) {
+  return await timed("compile", () => buildSource(...args));
+}
+
+async function buildSource(
   source: string,
   name: string,
   binaryDirectory: string,
@@ -612,120 +617,122 @@ async function compileSource(
     : null;
   const kept = key ? await builds.take(key) : null;
   if (kept) {
-    await installProgram(binaryDirectory, name, kept);
+    await timed("reusedBuild", () => installProgram(binaryDirectory, name, kept));
     return key;
   }
   if (builds) builds.fresh++;
-  await runTaskQueued({ memory: COMPILE_RESERVATION, ai: true }, async taskDirectory => {
-    const sourceDirectory = path.join(taskDirectory, "source");
-    const buildDirectory = path.join(taskDirectory, "build");
-    const temp = path.join(taskDirectory, "temp");
-    await Promise.all([sourceDirectory, buildDirectory, temp].map(ensureDirectoryEmpty));
-    await fs.promises.writeFile(path.join(sourceDirectory, "main.cpp"), source);
-    if (profile.testlib)
-      await fs.promises.copyFile(
-        path.resolve(__dirname, "../vendor/testlib/testlib.h"),
-        path.join(sourceDirectory, "testlib.h")
-      );
-    if (profile.extraSources)
-      for (const [filename, content] of Object.entries(request.extraSourceFiles || {}))
-        await fs.promises.writeFile(path.join(sourceDirectory, filename), content);
-    const abi = name === "std" && request.graderCode && request.taskContract?.interface;
-    if (name === "std" && request.graderCode)
-      await fs.promises.writeFile(path.join(sourceDirectory, "__grader.cpp"), request.graderCode);
-    if (abi) await fs.promises.writeFile(path.join(sourceDirectory, "__abi.cpp"), aiAbiProbe(abi));
-    const cpp = getLanguage("cpp");
-    const compilation = cpp.compile({
-      sourceDirectoryInside: SOURCE,
-      sourcePathInside: `${SOURCE}/main.cpp`,
-      binaryDirectoryInside: BINARY,
-      compileAndRunOptions: options
-    });
-    // The same flags as one compilation, for the reference solution and the grader compiled apart (which of them
-    // failed is the evidence) and linked together
-    const flags = compilation.parameters.filter(
-      (parameter, i, all) =>
-        parameter != null && parameter !== "-o" && all[i - 1] !== "-o" && parameter !== `${SOURCE}/main.cpp`
-    );
-    const steps =
-      name === "std" && request.graderCode
-        ? [
-            {
-              label: "grader",
-              candidate: false,
-              parameters: [...flags, "-c", `${SOURCE}/__grader.cpp`, "-o", `${BINARY}/grader.o`]
-            },
-            {
-              label: "std",
-              candidate: true,
-              parameters: [...flags, "-c", `${SOURCE}/main.cpp`, "-o", `${BINARY}/std.o`]
-            },
-            ...(abi
-              ? [
-                  {
-                    label: "public ABI",
-                    candidate: true,
-                    parameters: [...flags, "-c", `${SOURCE}/__abi.cpp`, "-o", `${BINARY}/abi.o`]
-                  }
-                ]
-              : []),
-            {
-              label: "std link",
-              candidate: true,
-              parameters: [
-                ...flags,
-                `${BINARY}/grader.o`,
-                `${BINARY}/std.o`,
-                ...(abi ? [`${BINARY}/abi.o`] : []),
-                "-o",
-                `${BINARY}/${PROGRAM_FILE}`
-              ]
-            }
-          ]
-        : [{ label: name, candidate: name === "std", parameters: compilation.parameters }];
-    for (const step of steps) {
-      const result = await runSandbox(null, {
-        ...compilation,
-        parameters: step.parameters,
-        tempDirectoryOutside: temp,
-        extraMounts: [
-          { mappedPath: { outside: sourceDirectory, inside: SOURCE }, readOnly: true },
-          { mappedPath: { outside: buildDirectory, inside: BINARY }, readOnly: false }
-        ],
-        cpuAffinity: CpuAffinityStrategy.Compiler
+  await timed("freshBuild", () =>
+    runTaskQueued({ memory: COMPILE_RESERVATION, ai: true }, async taskDirectory => {
+      const sourceDirectory = path.join(taskDirectory, "source");
+      const buildDirectory = path.join(taskDirectory, "build");
+      const temp = path.join(taskDirectory, "temp");
+      await Promise.all([sourceDirectory, buildDirectory, temp].map(ensureDirectoryEmpty));
+      await fs.promises.writeFile(path.join(sourceDirectory, "main.cpp"), source);
+      if (profile.testlib)
+        await fs.promises.copyFile(
+          path.resolve(__dirname, "../vendor/testlib/testlib.h"),
+          path.join(sourceDirectory, "testlib.h")
+        );
+      if (profile.extraSources)
+        for (const [filename, content] of Object.entries(request.extraSourceFiles || {}))
+          await fs.promises.writeFile(path.join(sourceDirectory, filename), content);
+      const abi = name === "std" && request.graderCode && request.taskContract?.interface;
+      if (name === "std" && request.graderCode)
+        await fs.promises.writeFile(path.join(sourceDirectory, "__grader.cpp"), request.graderCode);
+      if (abi) await fs.promises.writeFile(path.join(sourceDirectory, "__abi.cpp"), aiAbiProbe(abi));
+      const cpp = getLanguage("cpp");
+      const compilation = cpp.compile({
+        sourceDirectoryInside: SOURCE,
+        sourcePathInside: `${SOURCE}/main.cpp`,
+        binaryDirectoryInside: BINARY,
+        compileAndRunOptions: options
       });
-      if (result.status !== SandboxStatus.OK || result.code !== 0) {
-        const message = await readRegular(path.join(buildDirectory, "message.txt"), MAX_FILE).catch(() =>
-          Buffer.from("Compiler output unavailable")
-        );
-        const diagnostics = `status=${SandboxStatus[result.status]}, exit=${result.code}, termination=${
-          result.termination || "unknown"
-        }, timeMs=${(result.time / 1e6).toFixed(3)}, memoryBytes=${result.memory}`;
-        // Without the colours the compiler gives its messages for the submission page; the evidence keeps them
-        const output = message
-          .toString("utf8")
-          // eslint-disable-next-line no-control-regex
-          .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
-          .trim()
-          .slice(0, 12000);
-        throw describe(
-          referenceError(
-            `${step.label} compilation failed (${diagnostics}): ${output || "No compiler output"}`,
-            step.candidate && result.termination === "exited"
-          ),
-          {
-            kind: result.status === SandboxStatus.Unknown ? "infrastructure_error" : "compile_error",
-            role: step.label === "grader" ? "grader" : name,
-            execution: measureOf(result),
-            data: { diagnostics: message.subarray(0, MAX_DIAGNOSTICS) }
-          }
-        );
+      // The same flags as one compilation, for the reference solution and the grader compiled apart (which of them
+      // failed is the evidence) and linked together
+      const flags = compilation.parameters.filter(
+        (parameter, i, all) =>
+          parameter != null && parameter !== "-o" && all[i - 1] !== "-o" && parameter !== `${SOURCE}/main.cpp`
+      );
+      const steps =
+        name === "std" && request.graderCode
+          ? [
+              {
+                label: "grader",
+                candidate: false,
+                parameters: [...flags, "-c", `${SOURCE}/__grader.cpp`, "-o", `${BINARY}/grader.o`]
+              },
+              {
+                label: "std",
+                candidate: true,
+                parameters: [...flags, "-c", `${SOURCE}/main.cpp`, "-o", `${BINARY}/std.o`]
+              },
+              ...(abi
+                ? [
+                    {
+                      label: "public ABI",
+                      candidate: true,
+                      parameters: [...flags, "-c", `${SOURCE}/__abi.cpp`, "-o", `${BINARY}/abi.o`]
+                    }
+                  ]
+                : []),
+              {
+                label: "std link",
+                candidate: true,
+                parameters: [
+                  ...flags,
+                  `${BINARY}/grader.o`,
+                  `${BINARY}/std.o`,
+                  ...(abi ? [`${BINARY}/abi.o`] : []),
+                  "-o",
+                  `${BINARY}/${PROGRAM_FILE}`
+                ]
+              }
+            ]
+          : [{ label: name, candidate: name === "std", parameters: compilation.parameters }];
+      for (const step of steps) {
+        const result = await runSandbox(null, {
+          ...compilation,
+          parameters: step.parameters,
+          tempDirectoryOutside: temp,
+          extraMounts: [
+            { mappedPath: { outside: sourceDirectory, inside: SOURCE }, readOnly: true },
+            { mappedPath: { outside: buildDirectory, inside: BINARY }, readOnly: false }
+          ],
+          cpuAffinity: CpuAffinityStrategy.Compiler
+        });
+        if (result.status !== SandboxStatus.OK || result.code !== 0) {
+          const message = await readRegular(path.join(buildDirectory, "message.txt"), MAX_FILE).catch(() =>
+            Buffer.from("Compiler output unavailable")
+          );
+          const diagnostics = `status=${SandboxStatus[result.status]}, exit=${result.code}, termination=${
+            result.termination || "unknown"
+          }, timeMs=${(result.time / 1e6).toFixed(3)}, memoryBytes=${result.memory}`;
+          // Without the colours the compiler gives its messages for the submission page; the evidence keeps them
+          const output = message
+            .toString("utf8")
+            // eslint-disable-next-line no-control-regex
+            .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
+            .trim()
+            .slice(0, 12000);
+          throw describe(
+            referenceError(
+              `${step.label} compilation failed (${diagnostics}): ${output || "No compiler output"}`,
+              step.candidate && result.termination === "exited"
+            ),
+            {
+              kind: result.status === SandboxStatus.Unknown ? "infrastructure_error" : "compile_error",
+              role: step.label === "grader" ? "grader" : name,
+              execution: measureOf(result),
+              data: { diagnostics: message.subarray(0, MAX_DIAGNOSTICS) }
+            }
+          );
+        }
       }
-    }
-    const binary = await readRegular(path.join(buildDirectory, PROGRAM_FILE));
-    await installProgram(binaryDirectory, name, binary);
-    if (key) await builds.keep(key, binary);
-  });
+      const binary = await readRegular(path.join(buildDirectory, PROGRAM_FILE));
+      await installProgram(binaryDirectory, name, binary);
+      if (key) await builds.keep(key, binary);
+    })
+  );
   return key;
 }
 
@@ -990,6 +997,7 @@ export async function generate(
     throw new Error("AI_CAPABILITY_UNSUPPORTED");
   // Snapshot backend-owned inputs through O_NOFOLLOW into the judge's own storage before using them.
   // The descriptor-based source path pins the UUID directory even if its owner renames it.
+  const materialized = startTiming("materialize");
   const binding = request.sampleSnapshot;
   const canonical = binding ? snapshotFiles(request) : null;
   if (canonical) request = { ...request, sampleSnapshot: undefined, sampleFiles: canonical.pairs };
@@ -1071,6 +1079,7 @@ export async function generate(
         checkCanceled
       );
     const hashes = lease?.hashes || (temporary ? await create(temporary) : []);
+    materialized();
     if (request.operation === "replay") return await replayFailure(request, emit, checkCanceled, temporary, layout);
     const result = await generateWithSamples(
       request,
@@ -1084,6 +1093,7 @@ export async function generate(
     discardSamples = !request.operation || request.operation === "generate";
     return result;
   } catch (error) {
+    materialized(true);
     discardSamples = error instanceof CanceledError;
     // Before the sample snapshot is removed: a failure's evidence may be in it. A replay's failures are its result.
     if (error && typeof error === "object" && request.operation !== "replay")
@@ -1172,13 +1182,15 @@ async function compareOutputs(
 ) {
   if (request.checkerCode) {
     try {
-      await execute(
-        binaryDirectory,
-        "checker",
-        request,
-        Buffer.alloc(0),
-        [`${WORKING}/input`, `${WORKING}/actual`, `${WORKING}/expected`],
-        { input, actual, expected }
+      await timed("checker", () =>
+        execute(
+          binaryDirectory,
+          "checker",
+          request,
+          Buffer.alloc(0),
+          [`${WORKING}/input`, `${WORKING}/actual`, `${WORKING}/expected`],
+          { input, actual, expected }
+        )
       );
     } catch (error) {
       error.message = `${typeof label === "number" ? `sample ${label}` : label}: ${error.message}`;
@@ -1195,10 +1207,8 @@ async function compareOutputs(
           paths.push(filename);
         } else paths.push(value.path);
       }
-      const result = await runBuiltinChecker(
-        paths[0],
-        paths[1],
-        request.checker || { type: "lines", caseSensitive: true }
+      const result = await timed("checker", () =>
+        runBuiltinChecker(paths[0], paths[1], request.checker || { type: "lines", caseSensitive: true })
       );
       const subject = typeof label === "number" ? `sample ${label}` : label;
       if (!result || typeof result !== "object" || !("score" in result) || result.score == null)
@@ -1237,6 +1247,7 @@ async function generateWithSamples(
   operationFiles: string
 ) {
   checkCanceled();
+  const prepared = startTiming("preparation");
   const validating = request.operation === "validate-reference";
   const protocol = request.problemType === "Interaction" || request.problemType === "Communication";
   const sharedPreflight = request.sharedQualification === 1 && request.operation === "qualify";
@@ -1257,6 +1268,7 @@ async function generateWithSamples(
       .catch(() => null);
     if (saved?.result && saved.digest === aiContractDigest({ hash, runtime, result: saved.result })) {
       checkCanceled();
+      prepared();
       emit({ ...saved.result, reused: true });
       return;
     }
@@ -1277,6 +1289,7 @@ async function generateWithSamples(
       (!verifiedCheckpoints ||
         (previous.execution?.runtime && aiContractDigest(previous.execution.runtime) === aiContractDigest(runtime)))
     ) {
+      prepared();
       emit({ ...previous, reused: true });
       return;
     }
@@ -1330,6 +1343,7 @@ async function generateWithSamples(
   await shareWithBackend(directory, layout);
   const binaryDirectory = path.join(directory, "bin");
   await fs.promises.mkdir(binaryDirectory, { mode: 0o755 });
+  prepared();
   let totalBytes = 0;
   const files: string[] = [];
   async function publish(filename: string, contents: Buffer | string) {
@@ -1428,7 +1442,7 @@ async function generateWithSamples(
       label: string
     ) => {
       try {
-        await executeKept("validator", input, [String(subtask), String(caseIndex)]);
+        await timed("validation", () => executeKept("validator", input, [String(subtask), String(caseIndex)]));
       } catch (error) {
         const reason = String(error.message || error)
           // eslint-disable-next-line no-control-regex
@@ -2032,6 +2046,29 @@ export async function runGeneration(
   layout?: GenerationLayout,
   key = request.jobId
 ) {
+  return await traceInvocation(async () => {
+    try {
+      await runTraced(
+        request,
+        event => emit(event.type === "complete" ? { ...event, telemetry: judgeTelemetry() } : event),
+        cancel,
+        layout,
+        key
+      );
+    } catch (error) {
+      if (error && typeof error === "object") error.telemetry = judgeTelemetry();
+      throw error;
+    }
+  });
+}
+
+async function runTraced(
+  request: Request,
+  emit: Emit,
+  cancel: AiRunCancel,
+  layout: GenerationLayout | undefined,
+  key: string
+) {
   const scope = runScope(cancel);
   const { isCanceled } = scope;
   for (const since = Date.now(); active.get(key)?.() && Date.now() - since < STOPPING_WAIT_MS;)
@@ -2068,26 +2105,28 @@ export async function runGeneration(
     const deadline = Date.now() + executionBudgetMs;
     emit({ type: "progress", phase: "queued", completed: 0, total: request.cases.length });
     // A run canceled while it waits for its turn leaves the queue at once (review Part III, H09)
-    await runInTurn(
-      run => generationQueue.add(run),
-      scope,
-      () =>
-        // The job's builds and inputs stay while it runs
-        holdingJob(request.jobId, () =>
-          generate(
-            request,
-            emit,
-            () => {
-              if (isCanceled()) throw canceledRun();
-              if (Date.now() > deadline)
-                throw new Error(
-                  `Generation exceeded its ${Math.ceil(executionBudgetMs / 60000)}-minute execution budget`
-                );
-            },
-            layout
-          )
+    const leaveQueue = startTiming("judgeQueue");
+    const bind = bindInvocation(() => {
+      leaveQueue();
+      return holdingJob(request.jobId, () =>
+        generate(
+          request,
+          emit,
+          () => {
+            if (isCanceled()) throw canceledRun();
+            if (Date.now() > deadline)
+              throw new Error(
+                `Generation exceeded its ${Math.ceil(executionBudgetMs / 60000)}-minute execution budget`
+              );
+          },
+          layout
         )
-    );
+      );
+    });
+    await runInTurn(run => generationQueue.add(run), scope, bind).catch(error => {
+      leaveQueue(true);
+      throw error;
+    });
   } finally {
     active.delete(key);
   }
@@ -2141,7 +2180,10 @@ export function localRunnerEmitter(socket: net.Socket): Emit {
     if (event.type === "progress") counters.push(event);
     else {
       if (event.type === "complete" || event.type === "error") counters.finishSending();
-      socket.write(`${JSON.stringify(event)}\n`);
+      let frame = JSON.stringify(event);
+      if (event.telemetry && Buffer.byteLength(frame) >= 1024 * 1024)
+        frame = JSON.stringify({ ...event, telemetry: undefined });
+      socket.write(`${frame}\n`);
     }
   };
 }
@@ -2228,6 +2270,7 @@ export async function startAiRunner() {
           emit({
             type: "error",
             message: error.message || String(error),
+            telemetry: error.telemetry,
             candidateFailure: request?.operation === "validate-reference" && error.candidateFailure === true,
             // What failed, with its evidence in the job's failure directory
             ...(error.failure ? { failure: error.failure } : {})

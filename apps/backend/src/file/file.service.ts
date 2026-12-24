@@ -17,6 +17,7 @@ import { archiveUploadPrefix, archiveUploadPartName, uploadPartCount, uploadPart
 
 import { FileUploadInfoDto, SignedFileUploadRequestDto } from "./dto";
 
+import { storageLeg, measure } from "../ai/observability/trace";
 import { AiManifestFileEntity } from "../ai/ai-testdata-manifest.entity";
 import { TeamFileUploadEntity } from "../team/team.entity";
 import { ProblemArchiveUploadEntity } from "../problem/problem-archive-upload.entity";
@@ -79,17 +80,22 @@ type UploadResponse<E extends string> = SignedFileUploadRequestDto | E | "FILE_U
 export type RegisterUpload<E extends string> = (manager: EntityManager) => Promise<FileEntity | UploadResponse<E>>;
 
 // Passes a stream through, updating `hash` with its content
-const hashing = (hash: Hash) =>
+const hashing = (hash: Hash, receive?: (bytes: number) => void) =>
   new Transform({
     transform(chunk: Buffer, encoding, callback) {
       hash.update(chunk);
+      receive?.(chunk.length);
       callback(null, chunk);
     }
   });
 
-export async function hashLocalFile(path: string): Promise<string> {
+export async function hashLocalFile(path: string, receive?: (bytes: number) => void): Promise<string> {
   const hash = createHash("sha256");
-  await pipeline(fs.createReadStream(path), hashing(hash), new Writable({ write: (chunk, encoding, done) => done() }));
+  await pipeline(
+    fs.createReadStream(path),
+    hashing(hash, receive),
+    new Writable({ write: (chunk, encoding, done) => done() })
+  );
   return hash.digest("hex");
 }
 
@@ -230,17 +236,48 @@ export class FileService implements OnModuleInit {
       try {
         /* eslint-disable no-await-in-loop */
         if (typeof streamOrBufferOrFile === "string") {
-          const sha256 = await hashLocalFile(streamOrBufferOrFile);
-          await writeWithCurrentLease(() => this.minioClient.fPutObject(this.bucket, uuid, streamOrBufferOrFile, {}));
+          let size = 0;
+          const sha256 = await hashLocalFile(streamOrBufferOrFile, bytes => {
+            size += bytes;
+          });
+          await storageLeg(
+            "upload",
+            uuid,
+            () => writeWithCurrentLease(() => this.minioClient.fPutObject(this.bucket, uuid, streamOrBufferOrFile, {})),
+            size,
+            i + 1
+          );
           return sha256;
         }
         if (Buffer.isBuffer(streamOrBufferOrFile)) {
-          await writeWithCurrentLease(() => this.minioClient.putObject(this.bucket, uuid, streamOrBufferOrFile));
+          await storageLeg(
+            "upload",
+            uuid,
+            () => writeWithCurrentLease(() => this.minioClient.putObject(this.bucket, uuid, streamOrBufferOrFile)),
+            streamOrBufferOrFile.length,
+            i + 1
+          );
           return createHash("sha256").update(streamOrBufferOrFile).digest("hex");
         }
         const hash = createHash("sha256");
-        await writeWithCurrentLease(() =>
-          this.minioClient.putObject(this.bucket, uuid, streamOrBufferOrFile.pipe(hashing(hash)))
+        let size = 0;
+        await storageLeg(
+          "upload",
+          uuid,
+          () =>
+            writeWithCurrentLease(() =>
+              this.minioClient.putObject(
+                this.bucket,
+                uuid,
+                streamOrBufferOrFile.pipe(
+                  hashing(hash, bytes => {
+                    size += bytes;
+                  })
+                )
+              )
+            ),
+          () => size,
+          i + 1
         );
         return hash.digest("hex");
         /* eslint-enable no-await-in-loop */
@@ -248,7 +285,7 @@ export class FileService implements OnModuleInit {
         if (i === retryCount - 1 || e instanceof LockLeaseLostError) throw e;
         else {
           // eslint-disable-next-line no-await-in-loop
-          await new Promise(resolve => setTimeout(resolve, 1000));
+          await measure("backoff", { cause: "storage" }, () => new Promise(resolve => setTimeout(resolve, 1000)));
           continue;
         }
       }
@@ -258,6 +295,15 @@ export class FileService implements OnModuleInit {
 
   /** Reads a stored object to compute its SHA-256. */
   async hashStoredObject(uuid: string, maximumBytes = Infinity): Promise<{ sha256: string; size: number }> {
+    return await storageLeg(
+      "readback",
+      uuid,
+      () => this.readDigest(uuid, maximumBytes),
+      result => result.size
+    );
+  }
+
+  private async readDigest(uuid: string, maximumBytes = Infinity): Promise<{ sha256: string; size: number }> {
     const hash = createHash("sha256");
     let size = 0;
     await pipeline(
@@ -338,6 +384,15 @@ export class FileService implements OnModuleInit {
   }
 
   async downloadFileToPath(uuid: string, destination: string, maximumBytes: number): Promise<number> {
+    return await storageLeg(
+      "download",
+      uuid,
+      () => this.downloadObject(uuid, destination, maximumBytes),
+      result => result
+    );
+  }
+
+  private async downloadObject(uuid: string, destination: string, maximumBytes: number): Promise<number> {
     const meta = await this.minioClient.statObject(this.bucket, uuid);
     if (!Number.isSafeInteger(meta.size) || meta.size < 0 || meta.size > maximumBytes)
       throw new Error("FILE_SIZE_LIMIT");
@@ -581,13 +636,19 @@ export class FileService implements OnModuleInit {
     try {
       // A single source is copied only if it's still what was measured (If-Match). minio-js composes several
       // sources with the versions it measures itself. Either way, what's checked below is the copy.
-      await writeWithCurrentLease(() =>
-        this.minioClient.composeObject(
-          new CopyDestinationOptions({ Bucket: this.bucket, Object: uuid }),
-          sources.map(
-            source => new CopySourceOptions({ Bucket: this.bucket, Object: source.name, MatchETag: source.etag })
-          )
-        )
+      await storageLeg(
+        "copy",
+        uuid,
+        () =>
+          writeWithCurrentLease(() =>
+            this.minioClient.composeObject(
+              new CopyDestinationOptions({ Bucket: this.bucket, Object: uuid }),
+              sources.map(
+                source => new CopySourceOptions({ Bucket: this.bucket, Object: source.name, MatchETag: source.etag })
+              )
+            )
+          ),
+        size
       );
       if ((await this.minioClient.statObject(this.bucket, uuid)).size !== size)
         throw new BadRequestException("FILE_SIZE_MISMATCH");
@@ -727,11 +788,25 @@ export class FileService implements OnModuleInit {
   /** Stores a temporary object; see `TEMPORARY_OBJECT_PREFIX`. */
   async putTemporaryObject(name: string, data: Buffer): Promise<void> {
     if (!name.startsWith(TEMPORARY_OBJECT_PREFIX)) throw new Error("Not a temporary object");
-    await this.minioClient.putObject(this.bucket, name, data, data.length);
+    await storageLeg(
+      "upload",
+      name,
+      () => this.minioClient.putObject(this.bucket, name, data, data.length),
+      data.length
+    );
   }
 
   /** Reads a stored object of at most `maximumBytes`. */
   async readObject(name: string, maximumBytes: number): Promise<Buffer> {
+    return await storageLeg(
+      "download",
+      name,
+      () => this.readBuffer(name, maximumBytes),
+      result => result.length
+    );
+  }
+
+  private async readBuffer(name: string, maximumBytes: number): Promise<Buffer> {
     const chunks: Buffer[] = [];
     let size = 0;
     for await (const chunk of await this.minioClient.getObject(this.bucket, name)) {
@@ -744,6 +819,15 @@ export class FileService implements OnModuleInit {
 
   /** Reads `length` bytes of a temporary object from `offset`. */
   async readObjectRange(name: string, offset: number, length: number): Promise<Buffer> {
+    return await storageLeg(
+      "download",
+      name,
+      () => this.readRange(name, offset, length),
+      result => result.length
+    );
+  }
+
+  private async readRange(name: string, offset: number, length: number): Promise<Buffer> {
     if (!name.startsWith(TEMPORARY_OBJECT_PREFIX)) throw new Error("Not a temporary object");
     const chunks: Buffer[] = [];
     let size = 0;
@@ -757,6 +841,10 @@ export class FileService implements OnModuleInit {
 
   /** The temporary objects under `prefix`. */
   async listTemporaryObjects(prefix: string): Promise<{ name: string; lastModified: Date }[]> {
+    return await storageLeg("listing", prefix, () => this.listObjects(prefix), undefined);
+  }
+
+  private async listObjects(prefix: string): Promise<{ name: string; lastModified: Date }[]> {
     if (!prefix.startsWith(TEMPORARY_OBJECT_PREFIX)) throw new Error("Not a temporary prefix");
     const objects: { name: string; lastModified: Date }[] = [];
     for await (const object of this.minioClient.listObjectsV2(this.bucket, prefix, true) as AsyncIterable<{

@@ -133,3 +133,28 @@ done
 发布结果时，请保留 JSON 文件，并记下版本（`git rev-parse HEAD`，以及显示未提交修改的 `git status --short`）、机器（CPU、内存、操作系统、MariaDB 和 Redis 版本）以及缓存是否已预热。只比较在同一台机器上用相同方式得到的两个版本的结果。
 
 2026-11-20 在上述服务器上，用当天的代码以十分之一的规模（`--scale 0.1`，种子 42）、关闭限流且没有评测检查了这套工具：每秒 20 次页面访问持续 60 秒，p50 为 9.4 ms、p95 为 17.5 ms；每秒 40 次持续 30 秒，分别为 7.8 ms 和 13.7 ms；没有错误，每个请求约 11 次 SQL 查询。这说明工具可以正常工作；这些数字不能与上面的完整规模结果比较。
+
+## AI 基准工具与容量对比
+
+`deploy/benchmark/ai/` 下的脚本与 `deploy/benchmark/judge-load.mjs` 用于在全新的一次性测试栈上对比 AI 工作流及普通评测容量（见[本地开发](Development.zh-CN.md#评测)）。它们绝不会改动 `/opt/LLMOJ` 下已安装的站点；每次运行都需要 `/var/tmp` 下的私有目录（批次父目录可归当前用户所有，只需授予遍历权限如 `0711`）、互不重叠的端口段、专用且空闲的无登录评测账号、只读沙箱镜像目录、独立的 MinIO 可执行文件（`LLMOJ_MINIO_BINARY` 或 `runtime/minio`），以及用于启动临时 `systemd-run` 单元的有效 `sudo` 凭据。文件归属仅在所选测试栈目录内检查；`judge-output` 下保留的产物凭 root 所有的 `origin.json` 回执识别，SWC 原生缓存位于 systemd 单元 `RuntimeDirectory`（`/run`）下的私有可执行 `tmpfs` 中。
+
+| 脚本 | 作用 |
+| --- | --- |
+| `deploy/benchmark/ai/build.mjs` | `js`、`native` 与 `verify` 从源码树构建私有的已核验快照（`--tree DIR --build DIR`），记录源码、依赖和产物摘要。`js` 要求使用全新的目标目录；`verify` 重新校验源码和产物 |
+| `deploy/benchmark/ai/run.mjs` | 在全新测试栈上配合本机回环模拟服务商运行单道题目（也可仅在 CI 之外显式传入私有的 `--provider-config FILE`，要求 `allowPaid=true`、正数的 `budget.requests` 和 `budget.tokens`，以及 `llm.{type,baseUrl,apiKey,model,maxTokens}`）。支持 `--arm current\|B0\|B1\|B1-shared\|B1-receipts\|B1-promotion`、`--variant`、`--problem`、`--track T2\|T4\|T5\|T7\|T8\|T9`、`--count`、`--execution local\|judges`、`--adapter chat\|responses\|anthropic`、`--failure 429\|poll-429\|timeout\|truncated\|broken`、`--interrupt model\|judge\|transfer\|sealed\|publication`、`--cache cold\|warm`、`--timing realistic\|fast`、`--time-scale N` 与 `--timeout-ms N` |
+| `deploy/benchmark/ai/arms.mjs` | 根据 `arms.json` 中冻结的对照臂生成带随机种子、成对打乱顺序的 JSONL 试验计划（`--base-tree`、`--base-build`、`--tree`、`--build`、`--stack-root`、`--output-dir`、`--account`、`--rootfs`、`--seed`、`--repetitions`、`--track`、`--timing`、`--time-scale`、`--base-port`） |
+| `deploy/benchmark/ai/reconcile.mjs` | 交叉核对独立的服务商日志、用量账本、耗时追踪、评测操作、存储传输与检查点记录，将 `measured` 与 `unknown`（缺失或数值不一致）分开报告。仅在追踪完整时，未出现的附加事件才记为 0 |
+| `deploy/benchmark/ai/compare.mjs` | 配对比较 JSON 结果（`--baseline`、`--candidate`、可选 `--capacity`），报告完成率、开销、尾延迟、配对差值，以及 2,000 次按题目聚类的自助法置信区间（少于两道题时为未知）。失败或未核验的配对会扣留延迟门禁判定。只有当每个匹配负载组至少有 5 次重复且无未匹配行时，`principalSample` 才为 `true` |
+| `deploy/benchmark/ai/offline.cjs` | 不启动数据库、评测机或服务商，离线重放工作流回调与序列化状态字节数 |
+| `deploy/benchmark/ai/fixtures/check.mjs` | 编译并校验仓库内置的 12 道基准题夹具（`ledger`、`pairs`、`weave`、`cairns`、`signal`、`summit`、`interval`、`transit`、`ferry`、`reservoir`、`lantern`、`relay`，覆盖传统题、SPJ、子任务、交互题与通信题 grader） |
+| `deploy/benchmark/judge-load.mjs` | 在同一套全新测试栈上对比**无并发 AI 任务**与**有并发 AI 任务**时的普通页面访问与真实编译提交（`--dir`、`--rootfs`、`--account`、`--base-port`、`--slots`、`--memory-mib`、`--ai-slots`、`--execution local\|judges`、`--rate`、`--seconds`、`--submissions`、`--jobs`、`--contest`、`--timing fast\|realistic`、`--time-scale N`、`--out FILE`，以及用于绑定已核验快照的 `--tree`、`--build`、`--arm`、`--variant`、`--adapter`）。输出页面、提交、判题结果、队列、事件循环延迟、cgroup CPU/内存及调度槽位采样，并将 `submitP95Ratio` 与目标 `1.05` 比较。`withinTarget: null` 表示缺少数据或 AI 运行未完整重叠，绝不视为通过 |
+
+### 模拟耗时预设、宿主机采样、容量门禁与日志
+
+- **耗时预设（`--timing fast|realistic`、`--time-scale`）。** `run.mjs` 与 `arms.mjs` 默认使用 `realistic` 和 `--time-scale 1`（`realistic` 或 `T5` 超时上限为 600 秒，其他 `fast` 运行为 120 秒，`--timeout-ms` 可覆盖）。`judge-load.mjs` 默认使用 `fast` 和 `--time-scale 1`。`--time-scale` 只按比例缩小模拟服务商的延迟（含搜索与模拟超时），不改变报告的 token 用量、限制、退避或评测用时。对比双方必须保持相同的 `--timing` 和 `--time-scale`（`compare.mjs` 会拒绝合并不同耗时设置的结果）。
+- **建模假设（`deploy/benchmark/ai/arms.json`）。** 以下数值仅用于可复现对比的建模假设，不代表真实服务商。token 按每 4 个 UTF-8 字节向上取整计算，输入中 25% 为缓存（向下取整），Messages 额外报告 1/8 为缓存写入。`fast` 假设首 token 15 ms、解码 10,000 token/秒且无隐藏推理。`realistic` 假设首 token 为 1,200 ms + 每千未缓存输入 token 150 ms + 每千缓存读取 token 20 ms，按 90 token/秒解码（缩放前向上取整至毫秒），隐藏推理为 `ceil(可见输出 × 角色系数 × 难度系数)`（普通题难度系数为 `1`、难题为 `2`；角色系数：`test`/`tool-result` 为 `0`，`translate` 为 `0.1`，`import`/`source`/`tags` 为 `0.25`，`contract`/`small-make`/`validator` 为 `0.5`，`difficulty`/`tutorial`/`make`/`oracle`/`challenge`/`tool` 为 `1`，`plan`/`checker`/`interactor`/`manager`/`grader` 为 `1.5`，`quality-plan`/`std`/`alternative` 为 `2`）。推理计入输出并只计价一次。
+- **宿主机负载采样。** `run.mjs` 在运行开始和结束时记录 `host.start` 与 `host.end`，包含时间戳、1/5/15 分钟负载均值和 `freeMemoryBytes`。`compare.mjs` 会随结果列出每一配对的采样。
+- **容量门禁匹配。** 只有当 `compare.mjs` 核验到容量报告与候选臂的每一次重复在构建摘要和版本、`arm`、`settings`、`draftPolicy`（各臂统一使用 `private-unsubmittable-v1`）、`provider`/`adapter`/`model`/`maxTokens`、`execution`、`slots`、`memoryMiB`、`aiSlots`、`sandboxImage`、`timingPreset`、`timeScale` 与 `timing` 上全部一致时，该容量结果才用于判定 `submissionP95Regression` 门禁。未绑定构建身份的独立报告（`identity: null`）或不匹配的运行仍会单独展示，并标记 `capacity.compatible: false`、`capacity.mismatchedFields` 与 `gates.unknown.submissionP95Regression`。
+- **日志与分阶段错误码。** 清理后每个测试栈目录仍保留私有的 `judge.log` 和 `backend.log`（权限 `0600`）。运行失败时，`run.mjs` 与 `judge-load.mjs` 会报告失败阶段、分阶段错误码（如 `JUDGE_RECONNECT_TIMEOUT` 或 `JUDGE_BUILD_MISMATCH`）以及对应的日志路径。两者结果均在 `ownership.proofs` 和 `ownership.retried` 中记录驱动连接套接字的归属校验次数（容量测试的普通窗口与并发窗口另分别记录 `before.ownership` 和 `during.ownership`）；归属校验失败会立即中止运行，并指明阶段与端口。
+
+模拟服务商（`deploy/benchmark/ai/provider.mjs`）仅监听本机回环地址，只记录计数和标签而不保留请求或回复正文，并使用 `arms.json` 中虚构的耗时和价格参数。在共享机器上或配合模拟服务商得到的结果仅用于检查流程与配对差值，不构成对真实模型服务商或独占生产服务器的性能、费用或质量结论。运行冻结对照不需要任何付费调用。

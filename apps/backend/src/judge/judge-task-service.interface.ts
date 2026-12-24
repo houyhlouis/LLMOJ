@@ -13,6 +13,9 @@ export class MissingJudgeDataError extends Error {}
  * so the result and the job's completion commit together.
  */
 export interface JudgeTaskCompletion {
+  /** Server-side lease identity and number of prior interruptions of this task. */
+  fence?: number;
+  unfinishedLeases?: number;
   /** Marks the job finished; `false` if the reporting connection no longer holds the job (store nothing). */
   confirm(manager: EntityManager): Promise<boolean>;
 
@@ -21,6 +24,15 @@ export interface JudgeTaskCompletion {
 
   /** The machine holding the confirmed lease, including clients which don't announce a runtime. */
   judgeClientId?: number;
+}
+
+/** Lives only on the server's assignment, never in the payload sent to a worker. */
+export interface JudgeTaskObservation {
+  readonly fence: number;
+  /** Start of this turn in the queue, captured before the next requeue can change it. */
+  readonly queuedAt: Date | null;
+  delivered?(): void;
+  report?(progress: JudgeTaskProgress): void;
 }
 
 export interface JudgeTaskService<TaskProgress extends JudgeTaskProgress, ExtraInfo extends JudgeTaskExtraInfo> {
@@ -41,7 +53,11 @@ export interface JudgeTaskService<TaskProgress extends JudgeTaskProgress, ExtraI
    *
    * @param priority We need to store the `priority` in judge task as we may repush the task back to queue
    */
-  getTaskToBeSentToJudgeByTaskId(taskId: string, priority: number): Promise<JudgeTask<ExtraInfo>>;
+  getTaskToBeSentToJudgeByTaskId(
+    taskId: string,
+    priority: number,
+    observation?: JudgeTaskObservation
+  ): Promise<JudgeTask<ExtraInfo>>;
 
   /** The task IDs this service's resources reference while active, with a priority to queue them again with. */
   listActiveTasks(): Promise<{ taskId: string; priority: number }[]>;

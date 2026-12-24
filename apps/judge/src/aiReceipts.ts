@@ -11,6 +11,8 @@ import {
   type AiRuntimeIdentity
 } from "@libreoj/judge-protocol";
 
+import { startTiming } from "./aiTelemetry";
+
 export const AI_RECEIPTS = "ai-receipts";
 const LIMIT = 512 * 1024 * 1024;
 const MAX_OUTPUT = 16 * 1024 * 1024;
@@ -70,6 +72,7 @@ export class AiReceipts {
             receipt.hash === digest(output) &&
             output.length <= MAX_OUTPUT
           ) {
+            startTiming("receiptHit")();
             this.counts[
               ({ execution: "executions", comparison: "comparisons", legality: "legality" } as const)[inputs.kind]
             ]++;

@@ -11,6 +11,7 @@ import {
   IsBoolean,
   Length,
   ValidateNested,
+  ValidateIf,
   IsDefined,
   Matches
 } from "class-validator";
@@ -174,6 +175,7 @@ export class AiJobSummaryQueryDto extends AiJobQueryDto {
   @IsOptional() @IsString() @Matches(/^[a-f0-9]{64}$/) ifVersion?: string;
 }
 export class AiJobDetailDto extends AiJobIdDto {
+  @ValidateIf((_object, value) => value !== undefined) @IsBoolean() includeSpans?: boolean;
   @IsOptional() @IsInt() @Min(1) ifRevision?: number;
 }
 

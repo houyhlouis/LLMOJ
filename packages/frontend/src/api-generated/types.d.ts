@@ -32,6 +32,22 @@ declare namespace ApiTypes {
   export interface AddUserToGroupResponseDto {
     error?: "PERMISSION_DENIED" | "NO_SUCH_USER" | "NO_SUCH_GROUP" | "USER_ALREADY_IN_GROUP";
   }
+  export interface AiAccountingDto {
+    requests: number;
+    covered: number;
+    complete: boolean;
+    truncated: boolean;
+    input: number | null;
+    uncached: number | null;
+    read: number | null;
+    write: number | null;
+    output: number | null;
+    reasoning: number | null;
+    searchCredits: number | null;
+    cost: number | null;
+    currency: string | null;
+    priceTableVersion: string | null;
+  }
   export interface AiAllocationApprovalDto {
     digest: string; // ^[a-f0-9]{64}$
     id: string;
@@ -113,6 +129,9 @@ declare namespace ApiTypes {
     id: string;
   }
   export interface AiDiagnosticExportResponseDto {
+    sections?: {
+      [name: string]: any;
+    };
     deployment?: {
       [name: string]: any;
     };
@@ -196,6 +215,22 @@ declare namespace ApiTypes {
     kind: "photo" | "markdown" | "text";
     attachment: boolean;
   }
+  /**
+   * Changed metrics-only detail for an administrator without owner access.
+   */
+  export interface AiJobAdministratorDetailDto {
+    unchanged: "false";
+    id: string;
+    revision: number;
+    /**
+     * Measured AI import work.
+     */
+    metrics: {
+      roles: ApiTypes.AiRoleMetricsDto[];
+      phases: ApiTypes.AiPhaseMetricsDto;
+      priceTableVersion: string | null;
+    } | null;
+  }
   export interface AiJobCountersDto {
     cases: ApiTypes.AiCaseCountersDto;
     logicalGenerations: number;
@@ -207,71 +242,27 @@ declare namespace ApiTypes {
     failedQualifications: number;
   }
   export interface AiJobDetailDto {
+    includeSpans?: boolean;
     ifRevision?: number;
     id: string;
   }
-  export interface AiJobDetailResponseDto {
-    /**
-     * Measured AI import work.
-     */
-    metrics?: {
-      roles: ApiTypes.AiRoleMetricsDto[];
-      phases: ApiTypes.AiPhaseMetricsDto;
-      priceTableVersion: string | null;
-    } | null;
-    errorCode?: string | null;
-    job?: {
-      [name: string]: any;
-    };
-    blockingReason?: {
-      data?: {
-        [name: string]: any;
+  /**
+   * Job detail, administrator metrics, an unchanged revision or an expected error.
+   */
+  export type AiJobDetailResponseDto =
+    | {
+        unchanged: "false";
+      }
+    | ApiTypes.AiJobAdministratorDetailDto
+    | {
+        unchanged: "true";
+        id: string;
+        revision: number;
+      }
+    | {
+        error: string;
+        message?: string;
       };
-      code: string;
-      message: string;
-      retryable: boolean;
-      kind?: string;
-    } | null;
-    technical?: {
-      [name: string]: any;
-    };
-    runs?: {
-      [name: string]: any;
-    };
-    usage?: {
-      [name: string]: any;
-    };
-    ioProfile?: {
-      [name: string]: any;
-    } | null;
-    planIssues?: {}[];
-    planRepair?: {
-      [name: string]: any;
-    } | null;
-    allocationReview?: {
-      [name: string]: any;
-    } | null;
-    scoringReview?: {
-      [name: string]: any;
-    } | null;
-    failures?: {}[];
-    retention?: {
-      [name: string]: any;
-    };
-    requestFailures?: ApiTypes.AiProviderRequestFailureDto[];
-    warnings?: string[];
-    id?: string;
-    revision?: number;
-    summary?: ApiTypes.AiJobSummaryDto;
-    timeline?: ApiTypes.AiTimelineDto;
-    retry?: ApiTypes.AiRetryExplanationDto;
-    counters?: ApiTypes.AiJobCountersDto;
-    provenance?: string;
-    providerCancellation?: ApiTypes.AiProviderCancellationDto;
-    error?: string;
-    message?: string;
-    unchanged?: boolean;
-  }
   export interface AiJobIdDto {
     id: string;
   }
@@ -351,6 +342,100 @@ declare namespace ApiTypes {
     message?: string;
     unchanged?: boolean;
   }
+  export interface AiMeasurementsDto {
+    version: number;
+    complete: boolean;
+    retentionDays: number;
+    omitted: number;
+    sequenceGaps: number;
+    interrupted: boolean;
+    broken: boolean;
+    wallMs: number | null;
+    unattributedMs: number | null;
+    criticalPathMs: number | null;
+    serviceMs: number | null;
+    criticalPath?: ApiTypes.AiPathItemDto[];
+    pathOmitted: number;
+    slowest: {
+      id: string;
+      kind:
+        | "job"
+        | "delivery"
+        | "jobQueue"
+        | "generation"
+        | "post"
+        | "poll"
+        | "cancel"
+        | "search"
+        | "searchSetup"
+        | "searchCall"
+        | "providerAdmission"
+        | "backoff"
+        | "judge"
+        | "judgeReport"
+        | "remoteQueue"
+        | "collect"
+        | "checkpoint"
+        | "progress"
+        | "transaction"
+        | "listing"
+        | "copy"
+        | "readback"
+        | "tool"
+        | "publication"
+        | "reviewWait"
+        | "privateDraft"
+        | "compiledSolution"
+        | "sampleTested"
+        | "independentlyVerified"
+        | "sealed"
+        | "review"
+        | "active"
+        | "cancelRequested"
+        | "cancelled"
+        | "recovered"
+        | "retryCompleted"
+        | "judgeQueue"
+        | "judgeSlot"
+        | "preparation"
+        | "materialize"
+        | "compile"
+        | "freshBuild"
+        | "reusedBuild"
+        | "sandboxStart"
+        | "sandbox"
+        | "checker"
+        | "validation"
+        | "differential"
+        | "distinctInput"
+        | "receiptHit"
+        | "confirmation"
+        | "upload"
+        | "download";
+      role?: string;
+      logicalId: string;
+      durationMs: number;
+    } | null;
+    counters: {
+      [name: string]: number | null;
+    };
+    durationsMs: {
+      [name: string]: number | null;
+    };
+    milestones: {
+      [name: string]: string | null; // date-time
+    };
+    accounting: ApiTypes.AiAccountingDto;
+    reviewWaitMs: number | null;
+    pendingInvalidations: number | null;
+    firstTokenMs: number | null;
+    firstToolCallMs: number | null;
+    decodeMs: number | null;
+    operations?: ApiTypes.AiSpanDto[];
+    operationsOmitted: number;
+    spans?: ApiTypes.AiSpanDto[];
+    spansOmitted: number;
+  }
   /**
    * Measured AI import work.
    */
@@ -364,6 +449,66 @@ declare namespace ApiTypes {
     schema_repair?: ApiTypes.AiPurposePolicyDto;
     metadata?: ApiTypes.AiPurposePolicyDto;
     compiler_fix?: ApiTypes.AiPurposePolicyDto;
+  }
+  export interface AiPathItemDto {
+    id: string;
+    kind:
+      | "job"
+      | "delivery"
+      | "jobQueue"
+      | "generation"
+      | "post"
+      | "poll"
+      | "cancel"
+      | "search"
+      | "searchSetup"
+      | "searchCall"
+      | "providerAdmission"
+      | "backoff"
+      | "judge"
+      | "judgeReport"
+      | "remoteQueue"
+      | "collect"
+      | "checkpoint"
+      | "progress"
+      | "transaction"
+      | "listing"
+      | "copy"
+      | "readback"
+      | "tool"
+      | "publication"
+      | "reviewWait"
+      | "privateDraft"
+      | "compiledSolution"
+      | "sampleTested"
+      | "independentlyVerified"
+      | "sealed"
+      | "review"
+      | "active"
+      | "cancelRequested"
+      | "cancelled"
+      | "recovered"
+      | "retryCompleted"
+      | "judgeQueue"
+      | "judgeSlot"
+      | "preparation"
+      | "materialize"
+      | "compile"
+      | "freshBuild"
+      | "reusedBuild"
+      | "sandboxStart"
+      | "sandbox"
+      | "checker"
+      | "validation"
+      | "differential"
+      | "distinctInput"
+      | "receiptHit"
+      | "confirmation"
+      | "upload"
+      | "download";
+    role?: string;
+    logicalId: string;
+    durationMs: number;
   }
   /**
    * Measured AI import work.
@@ -488,6 +633,99 @@ declare namespace ApiTypes {
     } | null;
     reportedTokens: ApiTypes.AiMetricTokensDto;
   }
+  export interface AiSpanDto {
+    id: string;
+    kind:
+      | "job"
+      | "delivery"
+      | "jobQueue"
+      | "generation"
+      | "post"
+      | "poll"
+      | "cancel"
+      | "search"
+      | "searchSetup"
+      | "searchCall"
+      | "providerAdmission"
+      | "backoff"
+      | "judge"
+      | "judgeReport"
+      | "remoteQueue"
+      | "collect"
+      | "checkpoint"
+      | "progress"
+      | "transaction"
+      | "listing"
+      | "copy"
+      | "readback"
+      | "tool"
+      | "publication"
+      | "reviewWait"
+      | "privateDraft"
+      | "compiledSolution"
+      | "sampleTested"
+      | "independentlyVerified"
+      | "sealed"
+      | "review"
+      | "active"
+      | "cancelRequested"
+      | "cancelled"
+      | "recovered"
+      | "retryCompleted"
+      | "judgeQueue"
+      | "judgeSlot"
+      | "preparation"
+      | "materialize"
+      | "compile"
+      | "freshBuild"
+      | "reusedBuild"
+      | "sandboxStart"
+      | "sandbox"
+      | "checker"
+      | "validation"
+      | "differential"
+      | "distinctInput"
+      | "receiptHit"
+      | "confirmation"
+      | "upload"
+      | "download";
+    role?: string;
+    logicalId: string;
+    durationMs: number;
+    jobId: string;
+    parent: string | null;
+    after: string | null;
+    attempt: number;
+    attemptId: string;
+    leaseId?: string;
+    leaseTask?: string;
+    leaseCount?: number;
+    leaseFence?: number;
+    worker: "local" | "judge" | "backend";
+    runtime: string | null;
+    startedAt: number;
+    endedAt: number;
+    startMs: number | null;
+    endMs: number | null;
+    outcome: "ok" | "error";
+    cause?: "provider" | "scheduler" | "capacity" | "poll" | "retry" | "owner" | "database" | "storage";
+    reuse?: "build" | "receipt" | "resumed" | "collected-again" | "recovered";
+    bytes?: number;
+    stateBytes?: number;
+    statements?: number;
+    sqlBytes?: number;
+    sqlMs?: number;
+    lockingStatementMs?: number;
+    rows?: number;
+    cpuMs?: number;
+    memoryBytes?: number;
+    failed?: number;
+    count?: number;
+    retry?: number;
+    missingTelemetry?: number;
+    promptBytes?: number;
+    responseBytes?: number;
+  }
   export interface AiStageAttemptDto {
     resumptions?: {}[];
     deployment?: {
@@ -539,8 +777,8 @@ declare namespace ApiTypes {
    * Measured AI import work.
    */
   export interface AiWorkCountsDto {
-    fresh: number;
-    reused: number;
+    fresh: number | null;
+    reused: number | null;
   }
   export interface AiWorkerIdentityDto {
     id: number;
@@ -836,6 +1074,7 @@ declare namespace ApiTypes {
    * Allowlisted site diagnostic metadata.
    */
   export interface DiagnosticBundleResponseDto {
+    sections: ApiTypes.DiagnosticSectionDto[];
     bundle: ApiTypes.BundleHeaderDto;
     deployment: ApiTypes.DiagnosticDeploymentDto;
     health: ApiTypes.DiagnosticHealthDto;
@@ -969,6 +1208,15 @@ declare namespace ApiTypes {
     kind: "Submission" | "Hack" | "SelfEvalPrepare" | "SelfEval" | "AiExecution";
     queued: number;
     leased: number;
+  }
+  /**
+   * Allowlisted site diagnostic metadata.
+   */
+  export interface DiagnosticSectionDto {
+    section: string;
+    retentionDays: number | null;
+    limited: boolean;
+    omitted: number;
   }
   /**
    * Allowlisted site diagnostic metadata.

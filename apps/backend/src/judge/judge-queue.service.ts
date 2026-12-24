@@ -15,7 +15,12 @@ import {
   SubmissionProgressType
 } from "@libreoj/judge-protocol";
 
-import { JudgeTaskCompletion, JudgeTaskService, MissingJudgeDataError } from "./judge-task-service.interface";
+import {
+  JudgeTaskCompletion,
+  JudgeTaskService,
+  JudgeTaskObservation,
+  MissingJudgeDataError
+} from "./judge-task-service.interface";
 import { JudgeTaskProgress } from "./judge-task-progress.interface";
 import { JudgeJobAttemptEntity, JudgeJobAttemptOutcome, JudgeJobEntity, JudgeJobState } from "./judge-job.entity";
 import { taskArchitectures } from "./judge-architecture";
@@ -120,6 +125,7 @@ function collectUuids(value: unknown, result: Set<string>): void {
 export interface LeasedJudgeTask {
   task: JudgeTask<JudgeTaskExtraInfo>;
   fence: number;
+  observation?: JudgeTaskObservation;
 }
 
 export interface JudgeJobSummary {
@@ -196,7 +202,7 @@ interface JudgeJobRow {
   type: string;
   priority: number;
   fence: number;
-  createdAt: Date;
+  availableAt: Date;
 }
 
 type ReleaseOutcome =
@@ -436,7 +442,7 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
       const excluded = skip.length ? this.tasksNeeding(skip) : [];
       const exclusion = excluded.length ? " AND taskId NOT IN (?)" : "";
       let candidates: JudgeJobRow[] = await this.connection.query(
-        `SELECT taskId, type, priority, fence, createdAt FROM judge_job
+        `SELECT taskId, type, priority, fence, availableAt FROM judge_job
          WHERE state = ? AND availableAt <= NOW(3) AND type IN (?)${options.liveContestOnly ? " AND priority < ?" : ""}${exclusion}
          ORDER BY priority, createdAt LIMIT ${CLAIM_CANDIDATES}`,
         [
@@ -456,7 +462,7 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
         Number(candidates[0].priority) >= LIVE_CONTEST_PRIORITY_LIMIT
       ) {
         const aged: JudgeJobRow[] = await this.connection.query(
-          `SELECT taskId, type, priority, fence, createdAt FROM judge_job
+          `SELECT taskId, type, priority, fence, availableAt FROM judge_job
            WHERE state = ? AND availableAt <= NOW(3) AND type IN (?) AND createdAt <= NOW(3) - INTERVAL ? SECOND${exclusion}
            ORDER BY createdAt LIMIT ${CLAIM_CANDIDATES}`,
           [JudgeJobState.Queued, taskTypes, options.agingSeconds, ...(excluded.length ? [excluded] : [])]
@@ -470,10 +476,17 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
       for (const job of candidates) {
         const fence = Number(job.fence) + 1;
         if (await this.lease(job, fence, owner)) {
-          const task = await this.prepare(job, fence, owner, skip);
+          // createdAt determines scheduling age. Only availableAt is reset by every requeue.
+          const available = job.availableAt == null ? null : new Date(job.availableAt);
+          const queuedAt = available && Number.isFinite(+available) ? available : null;
+          const observation = job.type === JudgeTaskType.AiExecution ? { fence, queuedAt } : undefined;
+          const task = await this.prepare(job, fence, owner, skip, observation);
           if (task) {
+            const wait = queuedAt && Date.now() - +queuedAt;
+            if (wait != null && wait >= 0)
+              this.metricJudgeTaskQueueTime.observe({ type: task.type, priority_type: task.priorityType }, wait / 1000);
             this.claimsSinceAged = agedIds.has(job.taskId) ? 0 : this.claimsSinceAged + 1;
-            return { task, fence };
+            return { task, fence, ...(observation ? { observation } : {}) };
           }
           // Queued again for the judge clients that build its programs: the next round leaves it out
           if (this.taskArchitectures.get(job.taskId)?.some(architecture => skip.includes(architecture)))
@@ -544,14 +557,15 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
     job: JudgeJobRow,
     fence: number,
     owner: JudgeJobOwner,
-    skipArchitectures: string[] = []
+    skipArchitectures: string[] = [],
+    observation?: JudgeTaskObservation
   ): Promise<JudgeTask<JudgeTaskExtraInfo>> {
     const taskInfo = `{ taskId: ${job.taskId}, type: ${job.type} }`;
     let task: JudgeTask<JudgeTaskExtraInfo>;
     try {
       const taskService = this.taskServices.get(job.type as JudgeTaskType);
       if (!taskService) throw new Error(`Unknown judge task type ${job.type}`);
-      task = await taskService.getTaskToBeSentToJudgeByTaskId(job.taskId, Number(job.priority));
+      task = await taskService.getTaskToBeSentToJudgeByTaskId(job.taskId, Number(job.priority), observation);
       if (task) await this.attachFileHashes(task);
     } catch (e) {
       if (e instanceof MissingJudgeDataError)
@@ -594,10 +608,6 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
     // Sent to a judge client that builds its programs: a judge client that doesn't learns it again if it's queued again
     this.taskArchitectures.delete(job.taskId);
 
-    this.metricJudgeTaskQueueTime.observe(
-      { type: task.type, priority_type: task.priorityType },
-      Math.max(0, Date.now() - new Date(job.createdAt).getTime()) / 1000
-    );
     logger.verbose(
       `Leased judge task ${taskInfo} with fence ${fence}, priority ${task.priority} (${
         JudgeTaskPriorityType[task.priorityType]
@@ -804,11 +814,13 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
     }
 
     const resultHash = sha256(JSON.stringify(progress));
-    const [job]: Pick<JudgeJobEntity, "state" | "fence" | "leaseOwner" | "resultHash" | "judgeClientId">[] =
-      await this.connection.query(
-        "SELECT state, fence, leaseOwner, resultHash, judgeClientId FROM judge_job WHERE taskId = ?",
-        [taskId]
-      );
+    const [job]: Pick<
+      JudgeJobEntity,
+      "state" | "fence" | "leaseOwner" | "resultHash" | "judgeClientId" | "unfinishedLeases"
+    >[] = await this.connection.query(
+      "SELECT state, fence, leaseOwner, resultHash, judgeClientId, unfinishedLeases FROM judge_job WHERE taskId = ?",
+      [taskId]
+    );
     if (job?.state === JudgeJobState.Finished && Number(job.fence) === lease.fence) {
       // Sent again, e.g. because its acknowledgement was lost
       if (job.resultHash === resultHash) return true;
@@ -826,6 +838,8 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
 
     let confirmed = false;
     const completion: JudgeTaskCompletion = {
+      fence: lease.fence,
+      unfinishedLeases: Number(job.unfinishedLeases),
       judgeRuntimeId: lease.judgeRuntimeId ?? null,
       judgeClientId: job.judgeClientId,
       confirm: async manager => {

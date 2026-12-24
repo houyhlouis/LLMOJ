@@ -7,6 +7,7 @@ import { JsonColumn } from "../database/json-column";
 @Entity("ai_usage")
 @Index(["ownerId", "createdAt"])
 @Index(["ownerId", "responseHash"])
+@Index("IDX_ai_usage_owner_job_created", ["ownerId", "jobId", "createdAt", "id"])
 export class AiUsageEntity {
   @PrimaryColumn({ type: "varchar", length: 36 }) id: string;
 
@@ -53,6 +54,8 @@ export class AiUsageEntity {
   @Column({ type: "varchar", length: 36, nullable: true }) stageId: string;
 
   @Column({ type: "int", nullable: true }) requestAttempt: number;
+
+  @JsonColumn({ nullable: true }) accounting: import("./observability/accounting").Accounting;
 
   @JsonColumn({ nullable: true }) diagnostics: AiError["providerDiagnostics"];
 

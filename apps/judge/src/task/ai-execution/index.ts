@@ -8,6 +8,7 @@ import type { AiExecutionProgress, AiRunFailure } from "@libreoj/judge-protocol"
 
 import { Task } from "..";
 
+import { traceInvocation, judgeTelemetry, timed } from "../../aiTelemetry";
 import config from "../../config";
 import rpc from "../../rpc";
 import { CanceledError } from "../../error";
@@ -63,7 +64,7 @@ async function uploadEvidence(
         flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
       });
       // eslint-disable-next-line no-await-in-loop -- One at a time
-      await uploadWithForm(target, data, `evidence ${target.name}`);
+      await timed("upload", () => uploadWithForm(target, data, `evidence ${target.name}`), data.length);
     }
     return failure;
   } catch (error) {
@@ -86,6 +87,10 @@ async function uploadEvidence(
  * the files they generated to where the server says. The server then checks and publishes them.
  */
 export default async function onAiExecution(task: Task<AiExecutionExtraInfo, AiExecutionProgress>) {
+  return await traceInvocation(() => executeTask(task));
+}
+
+async function executeTask(task: Task<AiExecutionExtraInfo, AiExecutionProgress>) {
   let work: string;
   let evidence: string;
   try {
@@ -152,7 +157,7 @@ export default async function onAiExecution(task: Task<AiExecutionExtraInfo, AiE
       rpc.ensureNotCanceled(task.taskId);
       const target = path.join(samples, transfer.name);
       // eslint-disable-next-line no-await-in-loop -- One at a time
-      await download(transfer.url, target, `kept file ${transfer.name}`);
+      await timed("download", () => download(transfer.url, target, `kept file ${transfer.name}`), transfer.size);
       // eslint-disable-next-line no-await-in-loop -- One at a time
       const stat = await fs.promises.lstat(target);
       // eslint-disable-next-line no-await-in-loop -- One at a time
@@ -190,6 +195,7 @@ export default async function onAiExecution(task: Task<AiExecutionExtraInfo, AiE
     const result: Record<string, unknown> = { ...complete };
     const directory = String(result.directory);
     const generated = Array.isArray(result.files) ? (result.files as unknown[]) : [];
+    delete result.telemetry;
     delete result.type;
     delete result.directory;
     delete result.files;
@@ -224,13 +230,13 @@ export default async function onAiExecution(task: Task<AiExecutionExtraInfo, AiE
             // eslint-disable-next-line no-await-in-loop -- Bounded by UPLOAD_CONCURRENCY
             const data = await fs.promises.readFile(path.join(directory, target.name));
             // eslint-disable-next-line no-await-in-loop -- Bounded by UPLOAD_CONCURRENCY
-            await uploadWithForm(target, data, `generated file ${target.name}`);
+            await timed("upload", () => uploadWithForm(target, data, `generated file ${target.name}`), data.length);
           }
         })
       );
     }
     rpc.ensureNotCanceled(task.taskId);
-    task.reportProgressRaw({ finished: true, status: "Complete", result, files });
+    task.reportProgressRaw({ finished: true, telemetry: judgeTelemetry(), status: "Complete", result, files });
   } catch (error) {
     if (error instanceof CanceledError || rpc.isCanceled(task.taskId)) throw new CanceledError();
     const message = String(error?.message || error).slice(0, 2000);
@@ -239,6 +245,7 @@ export default async function onAiExecution(task: Task<AiExecutionExtraInfo, AiE
     task.reportProgressRaw({
       finished: true,
       status: "Failed",
+      telemetry: judgeTelemetry(),
       message,
       candidateFailure: task.extraInfo?.request?.operation === "validate-reference" && error?.candidateFailure === true,
       ...(failure ? { failure } : {})

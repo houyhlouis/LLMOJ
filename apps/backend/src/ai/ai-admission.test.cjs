@@ -171,7 +171,7 @@ test("a background response's reservation is tied to the response that will repo
   await withAiRuntime(
     { ownerId: 1, record: async record => records.push(record), admit: async () => ({ release() {} }) },
     () =>
-      meterProviderRequest(generate, async () => ({
+      meterProviderRequest({ ...generate, provider: "responses" }, async () => ({
         data: { id: "resp_1", object: "response", status: "queued" }
       }))
   );

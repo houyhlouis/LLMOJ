@@ -6,6 +6,7 @@ import Queue from "promise-queue";
 import winston from "winston";
 import { LRUCache } from "lru-cache";
 
+import { bindInvocation, startTiming, invocationId } from "./aiTelemetry";
 import config from "./config";
 import rpc from "./rpc";
 import * as fsNative from "./fsNative";
@@ -69,7 +70,12 @@ async function downloadFile(url: string, fileUuid: string, expectedHash?: string
 
   const tempFilename = safelyJoinPath(tempDir, fileUuid);
 
-  const digest = await download(url, tempFilename, `testdata file ${fileUuid}`, !!expectedHash);
+  const finish = startTiming("download");
+  const digest = await download(url, tempFilename, `testdata file ${fileUuid}`, !!expectedHash).catch(error => {
+    finish(true);
+    throw error;
+  });
+  if (invocationId()) finish(false, (await fs.promises.stat(tempFilename)).size);
   if (expectedHash && digest !== expectedHash) {
     await fs.promises.rm(tempFilename, { force: true });
     throw fileContentMismatch(`Test data file ${fileUuid}`, expectedHash, digest);
@@ -107,16 +113,18 @@ export async function ensureFiles(fileUuids: string[], expectedHashes?: Record<s
     newFiles.forEach((uuid, index) => {
       const expected = expectedHashOf(uuid);
       const transfer = queue
-        .add(async () => {
-          const url = (await urls)[index];
-          if (expected && (await fileExists(uuid))) {
-            // A concurrent caller may have finished repairing this file after our first check.
-            if ((await getFileHash(uuid)) === expected) return;
-            fileHashCache.delete(uuid);
-            await fs.promises.rm(getFile(uuid), { force: true });
-          }
-          await downloadFile(url, uuid, expected);
-        })
+        .add(
+          bindInvocation(async () => {
+            const url = (await urls)[index];
+            if (expected && (await fileExists(uuid))) {
+              // A concurrent caller may have finished repairing this file after our first check.
+              if ((await getFileHash(uuid)) === expected) return;
+              fileHashCache.delete(uuid);
+              await fs.promises.rm(getFile(uuid), { force: true });
+            }
+            await downloadFile(url, uuid, expected);
+          })
+        )
         .then(async () => {
           // Release the network slot before certifying newly installed disk content. Other readers
           // of this UUID still wait for this verification, including readers with no expected hash.

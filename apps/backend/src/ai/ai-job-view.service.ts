@@ -8,6 +8,7 @@ import { DataSource, In } from "typeorm";
 import { boundedDiagnosticExport, diagnosticJobIdentity, diagnosticPlanCandidate } from "./ai-diagnostic-export";
 import { AiUsageEntity } from "./ai-usage.entity";
 
+import { jobMeasurements } from "./observability/measurements";
 import { diagnosticMetrics } from "./ai-job-metrics";
 import { mergeStageUsage, type AiStageAttempt } from "./ai-workflow-state";
 import { AiJobEntity } from "./ai.entity";
@@ -233,7 +234,7 @@ export class AiJobViewService {
   async exportDiagnostic(user: UserEntity, id: string, includeRejectedProposal = false) {
     await this.administrator(user);
     const job = await this.authorizedJob(user, id);
-    const detail = await this.detail(user, { id }, true);
+    const detail = await this.detail(user, { id, includeSpans: true }, true);
     const requests = await this.db
       .getRepository(AiUsageEntity)
       .find({ where: { ownerId: user.id, jobId: id }, order: { createdAt: "DESC" }, take: 1001 });
@@ -241,7 +242,29 @@ export class AiJobViewService {
     return boundedDiagnosticExport({
       deployment: await this.deployment(user),
       job: diagnosticJobIdentity(job, id),
-      detail,
+      detail: {
+        id: detail.id,
+        revision: detail.revision,
+        unchanged: detail.unchanged,
+        job: diagnosticJobIdentity(job, id),
+        errorCode: detail.errorCode,
+        timeline: detail.timeline,
+        usage: { reported: detail.usage?.reported, complete: detail.usage?.complete },
+        runs: detail.runs,
+        ioProfile: detail.ioProfile,
+        providerCancellation: detail.providerCancellation,
+        failures: detail.failures?.map(({ id: failureId, attemptId, role, kind }) => ({
+          id: failureId,
+          attemptId,
+          role,
+          kind
+        })),
+        counters: detail.counters,
+        blockingReason: detail.blockingReason ? { code: detail.blockingReason.code } : null,
+        metrics: diagnosticMetrics(detail.metrics),
+        measurements: detail.measurements,
+        retention: detail.retention
+      },
       requests: requests.slice(0, 1000).map(r => ({
         id: r.id,
         generationId: r.generationId,
@@ -251,11 +274,13 @@ export class AiJobViewService {
         operation: r.operation,
         target: r.target,
         provider: r.provider,
-        host: r.host,
-        model: r.model || null,
+        host: null,
+        model: null,
+        diagnostics: r.diagnostics ? { httpStatus: r.diagnostics.httpStatus } : null,
+        accounting: r.accounting || null,
         success: r.success,
         errorCode: r.errorCode,
-        diagnostics: r.diagnostics,
+        httpStatus: r.diagnostics?.httpStatus,
         elapsedMs: r.elapsedMs,
         inputTokens: r.inputTokens,
         outputTokens: r.outputTokens,
@@ -265,7 +290,7 @@ export class AiJobViewService {
       requestHistory: { truncated: requests.length > 1000, limit: 1000, retentionMayHaveRemovedRows: true },
       planProposal: {
         hash: state.planProposal?.hash || null,
-        issues: state.planProposal?.issues || [],
+        issueCount: Array.isArray(state.planProposal?.issues) ? state.planProposal.issues.length : 0,
         candidate: includeRejectedProposal
           ? state.planProposal?.candidate === undefined
             ? { missing: true }
@@ -389,6 +414,25 @@ export class AiJobViewService {
     ];
     const diagnostics = searches.filter(search => search.diagnostic);
     const entries = job.timeline?.entries || [];
+    const measurements = await jobMeasurements(this.db, user.id, job.id, {
+      includeSpans: query.includeSpans === true,
+      attempts: job.attempt
+    });
+    if (workflowProjection.metrics && measurements) {
+      workflowProjection.metrics.priceTableVersion = measurements.accounting.priceTableVersion;
+      if (measurements.counters.remoteQueue) {
+        const counts = measurements.counters;
+        if (counts.missingTelemetry) {
+          workflowProjection.metrics.phases.compilations = { fresh: null, reused: null };
+          workflowProjection.metrics.phases.seedRuns = { fresh: null, reused: null };
+        } else if (measurements.complete && state.measuredWork?.partialJudgeWork) {
+          workflowProjection.metrics.phases.compilations = {
+            fresh: counts.freshBuild ?? 0,
+            reused: counts.reusedBuild ?? 0
+          };
+        }
+      }
+    }
     const history =
       exportProvenance && entries.some(entry => isDigest(entry.deployment?.backendBinding))
         ? await readBackendBindings(this.db)
@@ -400,6 +444,7 @@ export class AiJobViewService {
       job: legacyJob,
       blockingReason,
       metrics: workflowProjection.metrics ?? null,
+      measurements,
       errorCode: job.error?.match(/^([A-Z][A-Z0-9_]{0,79})(?::|$)/)?.[1] ?? (job.error ? "UNCLASSIFIED_ERROR" : null),
       requestFailures,
       warnings: state.warnings || [],

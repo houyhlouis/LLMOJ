@@ -256,7 +256,7 @@ sudo bash /opt/LLMOJ/deploy/verify-backup.zh-CN.sh --strict /opt/LLMOJ/backups/l
 2. 把归档解到 `/var/tmp` 中的私有临时目录。可用 `--work-dir` 指定其他有足够空间的目录；它必须位于 `/var/tmp` 或 `/tmp` 下，这是 AppArmor 允许 MariaDB 在其自身目录之外工作的仅有位置；
 3. 在该数据库副本上启动一个独立的 MariaDB（不联网、使用自己的套接字），并对每张数据表运行 `CHECK TABLE`；
 4. 检查数据库列出的每个文件都在备份的对象存储中；
-5. 在该存储副本上启动一个临时 MinIO（只监听本机接口，以无特权用户运行），读取数据库记录了内容哈希的每个文件，比较哈希和大小。`--no-contents` 跳过内容读取；未记录哈希的文件（`sha256 IS NULL`，或早于内容哈希机制的备份）计入 `hashless` 和 `unchecked`；
+5. 在该存储副本上启动一个临时 MinIO（只监听本机接口，以无特权用户运行），读取数据库记录了内容哈希的每个文件，比较哈希和大小。如果临时 MinIO 未能完成启动（重试后仍返回 `XMinioServerNotInitialized`），文件内容计为未读取（给出警告并返回 `partial`，加 `--strict` 时退出码为 `1`），不会将备份判为损坏。`--no-contents` 跳过内容读取；未记录哈希的文件（`sha256 IS NULL`，或早于内容哈希机制的备份）计入 `hashless` 和 `unchecked`；
 6. 用 `data/ai/master.key` 和 `data/ai/two-factor.key` 尝试解密它们保护的已保存 AI 设置（`ai_configuration.encrypted`）和验证器密钥（`user_two_factor.totpSecret`）：默认每把密钥最多抽样检查 20 行，`--strict` 则以每批 100 行检查全部加密记录；
 7. 停止临时服务并删除副本。`--keep` 保留副本以便检查；用完后请删除，因为其中含有密钥。
 

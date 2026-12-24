@@ -92,7 +92,7 @@ import { difficultyEvidence, shortlistCalibration } from "./ai-difficulty";
 
 import { normalizeAiMarkdown, normalizeAiSections, AI_MARKDOWN_RULES } from "./ai-content";
 
-import { allocationReview, automaticAllocationSnapshot } from "./ai-allocation-review";
+import { allocationReview, automaticScoringSnapshot } from "./ai-allocation-review";
 import { allocateAiTestcases } from "./ai-case-allocation";
 import { aiRunProfiles } from "./ai-run-profiles";
 import {
@@ -163,6 +163,7 @@ import {
   syncRequestPrograms
 } from "./ai-repair";
 import { awaitAiActive, currentAiRuntime } from "./ai-runtime";
+import { measure, milestone } from "./observability/trace";
 import { recordActivation, recordFirstDraft, recordObjectBytes } from "./ai-job-metrics";
 import { recordRun, unifiedDiff } from "./ai-session";
 
@@ -606,6 +607,7 @@ export class AiWorkflowService implements AiWorkflowRunner {
         await this.coordinator.checkpoint(job, "testdata.compile-failed", job.progress);
         throw new AiError("AI_ARTIFACT_COMPILE_FAILED", role);
       }
+      if (role === "std") milestone("compiledSolution");
       recordAcceptedSource(job, role, source, profiles, execution);
       state.compiled[role] = {
         source: sha256Of(source),
@@ -1460,6 +1462,7 @@ export class AiWorkflowService implements AiWorkflowRunner {
       }
     );
     if (!problem) throw new AiError("CREATE_PROBLEM_FAILED");
+    milestone("privateDraft");
     job.problemId = problem.id;
     await this.coordinator.checkpoint(job, "import", job.progress);
     await this.installAttachment(job, user);
@@ -2310,6 +2313,8 @@ export class AiWorkflowService implements AiWorkflowRunner {
           throw new AiError("INVALID_SANDBOX_RESPONSE");
         // eslint-disable-next-line no-await-in-loop -- Each step depends on prior results, cancellation checks, or retry state.
         await this.publisher.assertSnapshot(job, snapshot);
+        milestone("compiledSolution");
+        if (expected > 0) milestone("sampleTested");
         job.state.stdCode = candidate.code;
         job.state.stdFileIo = plan.fileIo || null;
         job.state.referenceSource = {
@@ -2470,7 +2475,7 @@ export class AiWorkflowService implements AiWorkflowRunner {
     // How the problem already awards points, if it does: kept unless its owner approves a change (review Part III, H04)
     let scoringJudgeInfo = existingJudgeInfo;
     if (snapshot.submittable && !Array.isArray(existingJudgeInfo.subtasks)) {
-      const automatic = automaticAllocationSnapshot(
+      const automatic = automaticScoringSnapshot(
         existingJudgeInfo,
         await this.problemFiles.getProblemFiles(problem, ProblemFileType.TestData),
         protocolProblem
@@ -3160,6 +3165,7 @@ export class AiWorkflowService implements AiWorkflowRunner {
           validated: validatedSamples > 0,
           samplesPassed: validatedSamples
         };
+      if (validatedSamples > 0) milestone("sampleTested");
       job.state.caseProgress = { generated: count, qualified: count };
       const verificationStarted = Date.now();
       const prefix = `ai-managed-${randomUUID()}-`;
@@ -3176,6 +3182,7 @@ export class AiWorkflowService implements AiWorkflowRunner {
       if (!corpus)
         throw new AiError("INVALID_SANDBOX_RESPONSE", "The generated files aren't the cases the run reported");
       await this.coordinator.checkpoint(job, "testdata.upload", base + share * 0.85);
+      if (qualityRequest) milestone("independentlyVerified");
       const execution = executionProvenance(currentExecution(result), result.operation);
       // Repeats are reported, not refused: a tiny domain has few legal inputs (review Part III, W05)
       const distinctInputs = new Set(corpus.map(item => item.input.sha256)).size;
@@ -3483,7 +3490,9 @@ export class AiWorkflowService implements AiWorkflowRunner {
     repairs.infrastructure++;
     await this.coordinator.checkpoint(job, "testdata.retry", job.progress);
     // The next run checks the job first
-    await awaitAiActive(new Promise(resolve => setTimeout(resolve, this.retryDelay * repairs.infrastructure)));
+    await measure("backoff", { cause: "retry", retry: 1 }, () =>
+      awaitAiActive(new Promise(resolve => setTimeout(resolve, this.retryDelay * repairs.infrastructure)))
+    );
   }
 
   // Records how the run after the latest repair ended

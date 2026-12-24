@@ -129,6 +129,8 @@ To send whoever supports your site what it needs to look into a problem, downloa
 - the AI pause, limits and the status of recent failed AI jobs;
 - if you name them, the metadata of particular submissions and AI jobs (including redacted per-role usage `metrics` on AI jobs, or `metricsOmitted: true` when trimmed to fit the bundle size cap).
 
+The `sections` array reports each section's `retentionDays` (`1` for `errors`, otherwise `null`), `limited` and `omitted` counts: `judging` counts machines above 100, `ai` counts failed jobs above 20 plus omitted metric projections, `errors` counts process error totals without retained HTTP detail, and `selected` counts missing IDs plus omitted testcases or metric projections.
+
 Next to each artifact digest, diagnostics (the bundle, **Judge Machine**, and the AI page's **Deployment identity** and **Export diagnostics** download, export version 2 / `exportVersion: 2`) show the source it was built from only when that was verified at build time from `deploy/release-manifest.json` (see [Upgrading](Upgrade.md#release-manifest); from a terminal on the web server, `sudo /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/active-revision.mjs --prefix /opt/LLMOJ --json` checks the manifest, source tree, built artifacts, published frontend files and running backend's startup `releaseBindingSha256`). A digest is never presented as a commit:
 
 - `verified`: the source commit, or the source tree's SHA-256 when upgraded from a trusted local source tree;

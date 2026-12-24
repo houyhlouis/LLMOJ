@@ -338,6 +338,175 @@ const api = {
   })
 };
 
+const UUID = n => `${String(n).padStart(8, "0")}-2222-4222-8222-222222222222`;
+const jobSpan = (n, values) => ({
+  id: UUID(n),
+  logicalId: UUID(n),
+  jobId: UUID(1),
+  parent: null,
+  after: null,
+  attempt: 1,
+  attemptId: UUID(n + 100),
+  worker: "judge",
+  runtime: null,
+  startedAt: Date.parse(AT) + n * 1000,
+  endedAt: Date.parse(AT) + n * 1000 + 900,
+  startMs: null,
+  endMs: null,
+  outcome: "ok",
+  ...values
+});
+const operations = [
+  jobSpan(11, { kind: "judge", role: "compile.quality-small-make", durationMs: 1210 }),
+  jobSpan(12, { kind: "judge", role: "validate-reference", durationMs: 88400, reuse: "receipt" }),
+  jobSpan(13, { kind: "judge", role: "qualify", durationMs: 125900, outcome: "error" })
+];
+/** A finished test data job with every measurement; its lists come only when they're asked for. */
+const jobDetail = includeSpans => ({
+  unchanged: false,
+  id: UUID(1),
+  revision: 42,
+  job: null,
+  blockingReason: null,
+  warnings: [],
+  errorCode: null,
+  requestFailures: [],
+  planIssues: [],
+  allocationReview: null,
+  ioProfile: null,
+  provenance: "not_attempted",
+  summary: {
+    id: UUID(1),
+    problem: { id: 1, displayId: 1001, title: "A problem with a rather long title about intervals" },
+    action: "testdata",
+    state: "completed",
+    stage: { kind: "done", step: "completed", startedAt: null, elapsedMs: null },
+    attention: null,
+    relevantAction: { kind: "details", jobId: UUID(1) },
+    createdAt: AT,
+    updatedAt: AT,
+    revision: 42
+  },
+  technical: { profiles: null, searchDiagnostics: [], executionMode: "judges" },
+  timeline: { entries: [], omitted: 0, legacyHistoryUnavailable: false },
+  runs: { entries: [], limit: 0, complete: true },
+  retry: { options: [], roles: [], reuses: [], invalidates: [], newProviderGeneration: false },
+  counters: {
+    cases: { requested: 20, planned: 20, generated: 20, qualified: 20, activated: 20 },
+    logicalGenerations: 7,
+    legacyGenerationRequests: 0,
+    responsePolls: 12,
+    failedProviderRequests: 1,
+    rejectedPlans: 0,
+    invalidCandidates: 0,
+    failedQualifications: 0
+  },
+  usage: { reported: null, complete: true, legacyUnlinkedRequests: 0, limitations: [] },
+  providerCancellation: { localCancelled: false, generations: [], truncated: false },
+  metrics: {
+    roles: [
+      {
+        role: "testdata",
+        purpose: "testdata.quality-plan",
+        model: "a-provider/a-model-with-a-long-name",
+        generations: 2,
+        resumptions: 0,
+        searches: 0,
+        polls: 12,
+        retries: 1,
+        tokens: { input: 123456, cachedInput: 100000, output: 23456 },
+        reportedTokens: { input: 123456, cachedInput: 100000, output: 23456 }
+      }
+    ],
+    phases: {
+      queueWaitMs: 1200,
+      providerMs: 184000,
+      compilations: { fresh: 9, reused: 11 },
+      seedRuns: { fresh: 3, reused: 1 },
+      objectBytes: 5242880,
+      firstDraftMs: null,
+      activationMs: 420000,
+      unmeasuredRuns: 0
+    },
+    priceTableVersion: "2026-11-01"
+  },
+  measurements: {
+    version: 1,
+    complete: false,
+    retentionDays: 7,
+    omitted: 3,
+    interrupted: false,
+    broken: false,
+    wallMs: 421000,
+    unattributedMs: 18655,
+    criticalPathMs: 402345,
+    serviceMs: 913000,
+    slowest: { id: UUID(13), logicalId: UUID(13), kind: "judge", role: "qualify", durationMs: 125900 },
+    ...(includeSpans ? { criticalPath: operations } : {}),
+    pathOmitted: includeSpans ? 0 : 3,
+    counters: {
+      logicalGenerations: 7,
+      generation: 8,
+      poll: 12,
+      retries: 1,
+      compile: 20,
+      freshBuild: 9,
+      reusedBuild: 11,
+      sandboxStart: 231,
+      checker: 88,
+      validation: 140,
+      differential: 128,
+      distinctInput: 71,
+      cpuMs: 74321,
+      peakMemoryBytes: 268435456,
+      checkpoint: 96,
+      stateBytes: 1083840,
+      statements: 412,
+      upload: 40,
+      uploadBytes: 5242880
+    },
+    durationsMs: { generation: 184000, providerAdmission: 900, compile: 41000, jobQueue: 1200, upload: 2100 },
+    milestones: {
+      compiledSolution: AT,
+      sampleTested: AT,
+      independentlyVerified: AT,
+      sealed: AT,
+      review: null,
+      active: AT
+    },
+    accounting: {
+      requests: 7,
+      covered: 7,
+      complete: true,
+      truncated: false,
+      input: 123456,
+      uncached: 20000,
+      read: 100000,
+      write: 3456,
+      output: 23456,
+      reasoning: 18000,
+      searchCredits: null,
+      cost: 0.482913,
+      currency: "USD",
+      priceTableVersion: "2026-11-01"
+    },
+    reviewWaitMs: null,
+    pendingInvalidations: 0,
+    firstTokenMs: null,
+    firstToolCallMs: null,
+    decodeMs: null,
+    ...(includeSpans ? { operations: operations } : {}),
+    operationsOmitted: includeSpans ? 0 : 3,
+    ...(includeSpans ? { spans: operations } : {}),
+    spansOmitted: includeSpans ? 0 : 3
+  }
+});
+Object.assign(api, {
+  "ai/jobDetail": (state, { ifRevision, includeSpans }) =>
+    ifRevision === 42 ? { unchanged: true, id: UUID(1), revision: 42 } : jobDetail(!!includeSpans),
+  "ai/candidate": () => ({ candidate: null })
+});
+
 let built;
 /** The frontend, built once for the tests of a file, or the build that LLMOJ_TEST_FRONTEND_DIST names. */
 function builtFrontend() {
@@ -397,4 +566,4 @@ async function startPhoneSite(t, answers = {}) {
   return { origin: `http://127.0.0.1:${server.address().port}`, requests, unanswered, state };
 }
 
-module.exports = { AT, LONG_NAME, SAMPLE, startPhoneSite };
+module.exports = { AT, LONG_NAME, SAMPLE, JOB_ID: UUID(1), startPhoneSite };

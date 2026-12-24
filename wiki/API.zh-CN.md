@@ -58,6 +58,8 @@
 
 只读预检与候选审核接口可在真正落库或消耗模型额度前查看影响：`problem/validateJudgeData`（对未保存的评测设置草稿试跑数据报告）、`ai/importPreflight` 与 `ai/retryPreview`（不创建任务也不占用预留，预估阶段模型路由与逻辑生成次数）、`ai/candidate` 配合 `ai/approveCandidate` 与 `ai/discardCandidate`（AI 测试数据等待所有者确认时），以及 `contest/startRejudge`（`mode: "official"` 或 `"candidate"`）配合 `contest/rejudgeCandidate`、`contest/applyRejudge`、`contest/discardRejudge` 与 `contest/revertRejudge`。
 
+`POST /api/ai/jobDetail` 接受可选的 JSON 布尔字段 `includeSpans`（传入字符串、整数、对象或 `null` 会触发 HTTP 400 参数校验错误）。发生变更的所有者详情响应新增可空的 `measurements`；省略 `includeSpans` 或传 `false` 时不返回 `criticalPath`、`operations` 和 `spans`，但仍给出 `pathOmitted`、`operationsOmitted` 和 `spansOmitted`，传入 `true` 时返回有界列表（最多 256 条关键路径、128 条评测操作和 256 条计时记录）。通过鉴权的 `ifRevision` 命中时，即使 `includeSpans` 为 `true` 仍只返回 `{unchanged: true, id, revision}`；管理员读取他人任务时返回固定的四字段结构 `{unchanged: false, id, revision, metrics}`（`metrics` 为可空的 `AiJobMetricsDto`，即使传入 `includeSpans: true` 也不含 `summary`、`job`、`measurements` 或其他所有者字段）。`measurements` 将 `sequenceGaps` 与 `omitted` 分开计数，记录 `judgeReport` 与按租约计量的 `leaseFence`/`remoteQueue` 等待（从每次租约自身的 `availableAt` 至派发；缺失或无租约标记时总计为 `null` 且 `complete: false`；未到达的报告会让受影响的物理工作统计为 `null` 且追踪不完整，而迟到的有效报告会恢复完整性并补入其工作统计，不会覆盖胜出结果），按实际绑定的检查点 `UPDATE` 参数累加 `stateBytes`。累计用量出现回落时保留各分项高水位并标记覆盖不完整与 `cost: null`；缺少可计费检索或生成记录时标记 `truncated: true`，使 token 总计、`searchCredits` 与 `cost` 均为未知（`null`）。发生租约中断时，旧版 `metrics.phases.compilations` 与 `seedRuns` 暂扣部分计数（`null`），完整的物理遥测可在所有者详情中恢复编译总数。`POST /api/ai/usage` 的近期记录可能包含可空的纯数字 `accounting` 快照（后台响应轮询为累计值，汇总请以 `jobDetail` 为准）。`POST /api/ai/exportDiagnostic`（`exportVersion: 2`）与 `POST /api/site-management/diagnosticBundle`（`bundleVersion: 2`）均包含 `sections` 保留期与省略统计。
+
 ## 上传文件
 
 文件（答案压缩包、测试数据、附件、团队文件）不经过后端。每次上传分三步：

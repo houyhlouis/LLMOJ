@@ -18,6 +18,7 @@ function load(relative, mocks) {
     js,
     {
       module,
+      performance,
       exports: module.exports,
       require(name) {
         assert(Object.hasOwn(mocks, name), `Unexpected dependency ${name}`);
@@ -223,15 +224,17 @@ for (const outcome of ["success", "initialization fails", "cancelled before cont
           waitForStop: async () => {
             if (starts.length === 1) {
               if (outcome === "cancelled before contestant starts") cancelled = true;
-              return { status: outcome === "initialization fails" ? SandboxStatus.RuntimeError : SandboxStatus.OK };
+              return { time: 2000000, memory: 512, status: outcome === "initialization fails" ? SandboxStatus.RuntimeError : SandboxStatus.OK };
             }
-            return { status: SandboxStatus.OK };
+            return { time: 1000000, memory: 1024, status: SandboxStatus.OK };
           }
         };
       }
     };
     let opened = 300;
+    const telemetry = load("aiTelemetry.ts", { async_hooks: require("node:async_hooks"), crypto: require("node:crypto") });
     const { startSandbox } = load("sandbox.ts", {
+      "./aiTelemetry": telemetry,
       fs: { constants: require("node:fs").constants, closeSync: fd => closed.push(fd) },
       path: require("node:path"),
       "simple-sandbox": { SandboxStatus },
@@ -280,8 +283,15 @@ for (const outcome of ["success", "initialization fails", "cancelled before cont
       extraMounts: [{ mappedPath: { outside: "/submission", inside: "/tmp/binary" }, readOnly: true }],
       cpuAffinity: "UserProgram"
     };
-    if (outcome === "success") await (await startSandbox("task", args)).waitForStop();
-    else await assert.rejects(startSandbox("task", args));
+    await telemetry.traceInvocation(async () => {
+      if (outcome === "success") await (await startSandbox("task", args)).waitForStop();
+      else await assert.rejects(startSandbox("task", args));
+      const { series } = telemetry.judgeTelemetry();
+      assert.equal(series.find(r => r.kind === "sandboxStart").count, starts.length);
+      const resource = series.find(r => r.kind === "sandbox");
+      assert.equal(resource.cpuMs, outcome === "success" ? 3 : 2);
+      assert.equal(resource.memoryBytes, outcome === "success" ? 1024 : 512);
+    });
     assert.equal(starts.length, outcome === "success" ? 2 : 1);
     const initialization = starts[0];
     assert.equal(initialization.stdin, null);

@@ -576,7 +576,7 @@ export async function aiCall<T = any>(
     throw new Error(
       aiText("OJ 服务器返回了无效响应，请稍后重试。", "The OJ server returned an invalid response. Please retry later.")
     );
-  if (data.error) throw new Error(aiError(data.message || data.error));
+  if (data.error) throw Object.assign(new Error(aiError(data.message || data.error)), { code: String(data.error) });
   return data;
 }
 export async function uploadAiAttachment(
@@ -1185,7 +1185,10 @@ export const actionName = (name: string) =>
     "compiler-fix": aiText("按编译报错修复", "Fix from compiler output"),
     "repair-preflight": aiText("预检修复后的程序", "Pre-check the repaired program"),
     regression: aiText("重放已保留的失败", "Replay kept failures"),
-    unverified: aiText("原题未核实", "Source unverified")
+    unverified: aiText("原题未核实", "Source unverified"),
+    qualify: aiText("验证程序与数据", "Verify programs and data"),
+    "validate-reference": aiText("验证参考解答", "Validate the reference solution"),
+    replay: aiText("重放失败", "Replay a failure")
   })[name] ||
   (/^compile-quality-/.test(name)
     ? aiText("编译对拍与对抗测试程序", "Compile differential and adversarial programs")
@@ -1310,6 +1313,8 @@ export interface AiProviderGeneration {
 export interface AiJobDetail {
   /** What the job used (models, requests, phases); null for jobs from before usage was recorded */
   metrics?: import("./AiJobMetrics").AiJobMetricsData | null;
+  /** Timing, milestones and accounting; null for jobs without these records or on older servers */
+  measurements?: ApiTypes.AiMeasurementsDto | null;
   unchanged: false;
   id: string;
   revision: number;

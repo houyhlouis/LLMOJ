@@ -12,6 +12,7 @@ import { auditSchema, applySchema, SchemaCompatibilityError } from '../upgrade-s
 import { JOB_SESSION_STATE_SQL } from '../job-session-state-schema.mjs';
 import { CONTEST_REJUDGE_SQL } from '../contest-rejudge-schema.mjs';
 import { PROBLEM_ARCHIVE_PLAN_SQL } from '../problem-archive-plan-schema.mjs';
+import { AI_MEASUREMENTS_SQL } from '../ai-measurements-schema.mjs';
 import { PROBLEM_ARCHIVE_UPLOAD_SQL } from '../problem-archive-upload-schema.mjs';
 import { REVIEW_PUBLICATION_SQL } from '../review-publication-schema.mjs';
 
@@ -20,7 +21,7 @@ const backend = createRequire(path.join(root, 'apps/backend/package.json'));
 const original = 'efd20690c1b68b8207629aca13a087bb8b9b067f';
 const tree = 'cb8d5281d72d8cbb27813f8eb1d23e42c124e440';
 const adjacent = [...JOB_SESSION_STATE_SQL, ...CONTEST_REJUDGE_SQL, ...PROBLEM_ARCHIVE_PLAN_SQL, ...PROBLEM_ARCHIVE_UPLOAD_SQL];
-const required = [...adjacent, ...REVIEW_PUBLICATION_SQL];
+const required = [...adjacent, ...REVIEW_PUBLICATION_SQL, ...AI_MEASUREMENTS_SQL];
 const tables = required.flatMap(sql => /^CREATE TABLE /.test(sql) ? [sql.split('\x60')[1]] : []);
 const sha = text => createHash('sha256').update(text).digest('hex');
 

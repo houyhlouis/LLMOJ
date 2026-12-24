@@ -53,6 +53,8 @@ The upgrader accepts only these changes, each in its exact expected form. Anythi
 
 **Contest questions and announcements:** the tables `contest_clarification`, `contest_clarification_answer` and `contest_clarification_read`.
 
+**AI measurements and accounting:** the table `ai_job_event`, the nullable `ai_usage.accounting longtext` column, and the index `IDX_ai_usage_owner_job_created` on `ai_usage (ownerId, jobId, createdAt, id)` (`deploy/ai-measurements-schema.mjs`). Older readers ignore these additions, and they are kept across rollbacks.
+
 Existing IDs, replies, accounts, problems and submitted code are never changed. When MariaDB rebuilds an index around a known change, the upgrader checks the index's definition first and never drops anything.
 
 ### Judge changes

@@ -55,7 +55,27 @@ node deploy/dev/stack.mjs seed --dir /var/tmp/llmoj-dev-$(id -u)
 
 ## 评测
 
-评测机需要 root、cgroup v2 和沙箱镜像，所以这套环境不会启动评测机。要评测提交，像连接任何站点一样把评测机连接到这个后端：在站点的**评测机**页面注册，并按[分布式评测](Distributed-Judging.zh-CN.md)和[远程评测机](Remote-Judge.zh-CN.md)设置。在此之前，提交会在队列中等待。
+评测机需要 root、cgroup v2 和沙箱镜像，因此 `stack.mjs start` 不会启动评测机。要在一次性环境上运行真实评测，请用 `stack.mjs backend` 启动后端（由栈记录后端进程身份，用于核对监听套接字归属），再用 `deploy/dev/judge.mjs` 挂载一个临时的委派评测机单元：
+
+```bash
+dev=$(mktemp -d /var/tmp/llmoj-dev-XXXXXX)
+node deploy/dev/stack.mjs start --dir "$dev" --base-port 28940
+node deploy/dev/stack.mjs backend --dir "$dev"
+```
+
+在另一个终端中，准备好有效的 `sudo` 凭据、一个专用且空闲的无登录账号（例如 `llmoj-dev-judge`；站点自身的服务账号会被拒绝），以及只读沙箱镜像目录（例如 `/opt/LLMOJ/runtime/sandbox-rootfs`）：
+
+```bash
+sudo -v
+node deploy/dev/judge.mjs start --dir "$dev" --rootfs /opt/LLMOJ/runtime/sandbox-rootfs \
+  --account llmoj-dev-judge --slots 2 --memory-mib 1024 --ai-slots 1
+# ... 使用该测试栈 ...
+node deploy/dev/judge.mjs stop --dir "$dev"
+```
+
+先用 Ctrl-C 停止前台后端，再运行 `node deploy/dev/stack.mjs stop --dir "$dev"`。请使用较短的 `/var/tmp` 路径（不超过 76 字节），以便评测账号遍历上级目录并放下本机 runner socket；批次父目录可以归当前用户所有（授予遍历权限，如 `chmod 0711`）。启动器会固定记录账号名、UID 和 GID，检查该 UID 下没有其他进程，且仅在**所选测试栈目录内**检查没有无关文件（`judge-output` 中保留的文件须有 root 所有的 `origin.json` inode 回执，其他测试栈中的旧文件不会阻塞新运行），将 SWC 原生缓存放在 systemd 单元 `RuntimeDirectory`（`/run`）下的私有可执行 `tmpfs` 中，启动唯一的 `llmoj-dev-judge-*.service` 单元并核验回执与 `InvocationID`，在测试栈目录中保留私有 `judge.log`（权限 `0600`），同时在发送任何凭据前核验监听套接字的进程归属。只要评测机标记仍在，`stack.mjs reset` 就会拒绝删除。被中断的运行可能在栈目录内留下归评测账号所有的证据文件，请保留排查并在宿主机上清理。
+
+也可以按[分布式评测](Distributed-Judging.zh-CN.md)和[远程评测机](Remote-Judge.zh-CN.md)注册并连接独立评测机。要在一次性栈上运行自动化 AI 对比与容量测试（含 `--timing fast|realistic`、`--time-scale`、宿主机负载采样、容量门禁匹配与私有日志），见[容量](Capacity.zh-CN.md#ai-基准工具与容量对比)。
 
 ## 测试
 

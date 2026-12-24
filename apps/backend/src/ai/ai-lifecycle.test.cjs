@@ -689,6 +689,53 @@ test("usage for identical response handles in different provider accounts is nev
   assert(!rows.some(r => "accountBinding" in r));
 });
 
+test("empty automatic discovery establishes no scoring, but adding the first case invalidates the baseline", async () => {
+  const { createHash } = require("node:crypto");
+  const { automaticAllocationSnapshot, automaticScoringSnapshot } = require("./ai-allocation-review.ts");
+  const { decideScoring, existingScoring } = require("./ai-judging-contract.ts");
+  const { AiArtifactPublisher } = require("./ai-artifact-publisher.service.ts");
+  const publisher = Object.create(AiArtifactPublisher.prototype);
+  publisher.authorizeProblemCommit = async () => {};
+  const original = { subtasks: [{ scoringType: "Sum", testcases: [] }], identities: [] };
+  const digest = createHash("sha256").update(JSON.stringify(original)).digest("hex");
+  for (const type of ["Traditional", "Interaction", "Communication"]) {
+    const protocol = type !== "Traditional";
+    const judgeInfo = { subtasks: null, runSamples: !protocol };
+    const discovery = automaticAllocationSnapshot(judgeInfo, [], protocol);
+    assert.deepEqual(discovery.judgeInfo.subtasks, original.subtasks);
+    const empty = automaticScoringSnapshot(judgeInfo, [], protocol);
+    assert.equal(discovery.digest, empty.digest);
+    assert.equal(empty.digest, digest);
+    for (const plan of [
+      [{ id: 1, points: 100 }],
+      [
+        { id: 1, points: 30 },
+        { id: 2, points: 70 }
+      ]
+    ]) {
+      const existing = existingScoring(empty.judgeInfo);
+      assert.equal(existing, null);
+      assert.equal(decideScoring(existing, plan, !protocol).decision.status, "new");
+      assert.equal(allocationReview(empty.judgeInfo, allocateAiTestcases(plan, 10, [], "coverage")), null);
+    }
+    const job = { state: { allocationBaseline: digest } };
+    const snapshot = { judgeInfo, submittable: true };
+    const commit = () => publisher.authorizeTestdataCommit(job, snapshot, {}, { type });
+    publisher.problemFiles = { getProblemFiles: async () => [] };
+    await commit();
+    publisher.problemFiles.getProblemFiles = async () => [
+      { filename: "1.in", uuid: "input" },
+      ...(protocol ? [] : [{ filename: "1.out", uuid: "output" }])
+    ];
+    const files = await publisher.problemFiles.getProblemFiles();
+    const scored = automaticScoringSnapshot(judgeInfo, files, protocol);
+    assert.deepEqual(scored, automaticAllocationSnapshot(judgeInfo, files, protocol));
+    const next = allocateAiTestcases([{ id: 1, points: 100 }], 10, [], "coverage");
+    assert.equal(allocationReview(scored.judgeInfo, next).changes[0].previousCount, 1);
+    await assert.rejects(commit(), /PROBLEM_CHANGED_DURING_AI/);
+  }
+});
+
 test("GroupMul cardinality and released automatic scoring require review; activation pins discovered files", async () => {
   const { automaticAllocationSnapshot } = require("./ai-allocation-review.ts");
   const { AiArtifactPublisher } = require("./ai-artifact-publisher.service.ts");

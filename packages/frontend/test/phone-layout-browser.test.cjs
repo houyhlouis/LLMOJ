@@ -8,7 +8,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 const { skip, launchChrome } = require("./helpers/chrome.cjs");
-const { LONG_NAME, SAMPLE, startPhoneSite } = require("./helpers/phone-site.cjs");
+const { LONG_NAME, SAMPLE, JOB_ID, startPhoneSite } = require("./helpers/phone-site.cjs");
 
 // [width, height]: phones upright and turned, then both sides of every width the layout changes at
 const SCREENS = [
@@ -30,7 +30,7 @@ const SCREENS = [
 // What each page shows once it's there, in both languages
 const account = section => `/u/${LONG_NAME}/edit/${section}`;
 const PAGES = [
-  ["/", /Latest Problems|最近更新/],
+  ["/", /Latest Problems|最新题目/],
   ["/u", /Username|用户名/],
   ["/p", /1001/],
   ["/s", /Submit Time|提交时间/],
@@ -41,18 +41,19 @@ const PAGES = [
   ["/contest/3/ranklist", /Export CSV|导出 CSV/],
   ["/contest/3/problem/1", /Source code|源代码/],
   ["/ai/import", /This job will use|此任务将使用/],
+  [`/ai/jobs/${JOB_ID}`, /Timing and usage|耗时与用量/],
   // The pages that used to ask for a 1024 pixel wide screen
   ["/p/1001/judge-settings", /Subtask\s+#2|子任务\s+#2/],
   ["/homepage-settings", /Announcements|公告/],
   ["/judge-machine", /a-judge-client-with-a-long-name/],
-  ["/ai/configuration", /API format|API 格式/],
+  ["/ai/configuration", /API format|API 类型/],
   [account("preference"), /Markdown/],
   [account("privilege"), /Manage user|管理用户/i],
   [account("audit"), /2001:db8/]
 ];
 const GUEST_PAGES = [
   ["/login", /Forgot|忘记/],
-  ["/register", /Already have an account|已有账号|已有帐号/],
+  ["/register", /Already have an account|已有账户/],
   ["/s", /Submit Time|提交时间/]
 ];
 
@@ -109,7 +110,7 @@ async function openTab(browser, site, locale) {
   await tab.send("Emulation.setTouchEmulationEnabled", { enabled: true });
   await tab.send("Page.addScriptToEvaluateOnNewDocument", {
     source: `if (location.protocol === "http:" && !localStorage.appState)
-      localStorage.appState = ${JSON.stringify(JSON.stringify({ token: "cookie:test", locale }))};
+      localStorage.appState = ${JSON.stringify(JSON.stringify({ token: "cookie:test", localLocale: locale }))};
       window.pageErrors = [];
       addEventListener("error", event => pageErrors.push(String(event.message)));
       addEventListener("unhandledrejection", event => pageErrors.push(String(event.reason?.stack || event.reason)));`
@@ -175,6 +176,12 @@ for (const locale of ["en_US", "zh_CN"])
         site.state.signedIn = signedIn;
         await tab.resize(...SCREENS[0]);
         await tab.visit(page, shown);
+        // The page is really in this language
+        if (page === "/")
+          assert.match(
+            await tab.evaluate('document.getElementById("root").innerText'),
+            locale === "zh_CN" ? /最新题目/ : /Latest Problems/
+          );
         for (const [width, height] of SCREENS) {
           await tab.resize(width, height);
           const measured = await tab.settled();
@@ -324,7 +331,7 @@ test("a registration error wraps inside its field", options, async t => {
     const tab = await openTab(browser, site, locale);
     await tab.resize(320, 568);
     site.state.signedIn = false;
-    await tab.visit("/register", /Already have an account|已有账号|已有帐号/);
+    await tab.visit("/register", /Already have an account|已有账户/);
     await tab.evaluate(`document.querySelector("input").focus()`);
     await tab.send("Input.insertText", { text: "bad name!" });
     await tab.evaluate(`document.querySelector("input").blur()`);

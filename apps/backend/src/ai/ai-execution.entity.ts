@@ -48,7 +48,7 @@ export class AiExecutionEntity {
 
   // The judge's final progress, and the runtime the backend recorded for the judge machine
   @JsonColumn({ nullable: true })
-  result: AiExecutionProgress & { judgeRuntimeId?: number };
+  result: AiExecutionProgress & { judgeRuntimeId?: number; fence?: number; leaseCount?: number };
 
   // The files the judge was given upload forms for
   @JsonColumn({ nullable: true })

@@ -37,8 +37,6 @@ import { JudgeClientEntity } from "./judge-client.entity";
 import {
   JudgeClaimOptions,
   JudgeQueueService,
-  JudgeTask,
-  JudgeTaskExtraInfo,
   JudgeTaskPriorityType,
   isFinalProgress,
   LEASE_RENEW_INTERVAL,
@@ -62,9 +60,7 @@ import { JudgePolicyService } from "../settings/judge-policy.service";
 import { SOCKET_IO_MAX_MESSAGE_SIZE } from "../socket-io.constants";
 
 // A task sent to a judge client connection, under the lease with this fence.
-interface JudgeTaskAssignment {
-  task: JudgeTask<JudgeTaskExtraInfo>;
-  fence: number;
+interface JudgeTaskAssignment extends LeasedJudgeTask {
   finished?: boolean;
   aiProgress?: AiProgressWindow;
   // What it's judged with, recorded with its result
@@ -686,7 +682,7 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
     );
     if (!leased) return false;
     const { task, fence } = leased;
-    const assignment: JudgeTaskAssignment = { task, fence, judgeRuntimeId };
+    const assignment: JudgeTaskAssignment = { ...leased, judgeRuntimeId };
     let delivered = false;
     try {
       if (!(await this.checkConnection(client)) || state.judgeClient.draining) return false;
@@ -694,6 +690,7 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
       this.mapTaskIdToSocket.set(task.taskId, client);
       client.emit("task", threadId, task, () => this.onTaskAcknowledged(client, state, assignment));
       delivered = true;
+      assignment.observation?.delivered?.();
       return true;
     } finally {
       if (!delivered) {
@@ -806,6 +803,9 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
         return accepted;
       });
       if (value.finished !== true) return await assignment.aiProgress.push(value);
+      // A worker can have spent resources even if the buffered progress or
+      // fenced completion below has since been superseded by another lease.
+      assignment.observation?.report?.(value);
       if (!(await assignment.aiProgress.finish())) return false;
     }
     const notCanceled = await this.judgeQueueService.onTaskProgress(message.taskMeta, lease, message.progress);

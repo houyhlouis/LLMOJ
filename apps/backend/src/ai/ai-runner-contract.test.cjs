@@ -39,7 +39,7 @@ function runnerFixture(t) {
   fs.mkdirSync(outputRoot);
   fs.mkdirSync(sampleDirectory);
   const layout = { outputRoot, sampleDirectory, evidenceDirectory: path.join(root, "evidence") };
-  const calls = { compiled: [], executed: [], events: [] };
+  const calls = { compiled: [], executed: [], events: [], checker: 0 };
   const status = { OK: 0, 0: "OK" };
   const SOURCE = "/sandbox/source",
     BINARY = "/sandbox/binary",
@@ -110,9 +110,10 @@ function runnerFixture(t) {
       }
     },
     "./checkers/builtin": {
-      runBuiltinChecker: async (actual, expected) => ({
-        score: fs.readFileSync(actual).equals(fs.readFileSync(expected)) ? 100 : 0
-      })
+      runBuiltinChecker: async (actual, expected) => {
+        calls.checker++;
+        return { score: fs.readFileSync(actual).equals(fs.readFileSync(expected)) ? 100 : 0 };
+      }
     },
     // These native adapters belong to other task types or the Unix socket listener, neither used here.
     "./posixUtils": {},
@@ -234,6 +235,20 @@ for (const operation of ["qualify", "generate", "validate-reference", "replay"])
     const request = requestFor(operation);
     if (operation === "replay") fs.writeFileSync(path.join(fixture.layout.sampleDirectory, "replay.input"), "3\n");
     const result = await consume(fixture, request);
+    const trace = protocol.parseAiJudgeTelemetry(fixture.calls.events.find(event => event.type === "complete").telemetry);
+    assert.equal(trace.attemptId, result.execution.attemptId);
+    const counts = Object.fromEntries(trace.series.map(row => [row.kind, row.count]));
+    assert.equal(counts.compile, fixture.calls.compiled.length);
+    assert.equal(counts.freshBuild, result.execution.work.freshBuilds);
+    assert.equal(counts.judgeQueue, 1);
+    assert.equal(counts.materialize, 1);
+    if (operation === "qualify" || operation === "generate") {
+      assert.equal(counts.differential, 64);
+      assert.equal(counts.distinctInput, 4, "the small generator cycles through four inputs");
+      assert.equal(counts.checker, fixture.calls.checker);
+      assert.ok(counts.validation >= 64);
+      assert.ok(counts.receiptHit > 0);
+    }
     assert(fixture.calls.compiled.length > 0);
     assert(fixture.calls.executed.length > 0);
     if (operation === "qualify") {

@@ -29,7 +29,7 @@ const admin = { id: 3, isAdmin: true };
 const NOW = "2026-05-10T12:00:00.000Z";
 const jobId = randomUUID(), requestId = randomUUID();
 
-function setup({ size = 1, rowsPerSubmission = 1, administrator = true, redisFails = false } = {}) {
+function setup({ machineCount=1, failedCount=1, size = 1, rowsPerSubmission = 1, administrator = true, redisFails = false } = {}) {
   const canary = key => `PRIVATE_FIXTURE_${key}`;
   const config = { config: {
     server: { clusters: 2, hostname: canary("SERVER_HOST") },
@@ -82,14 +82,18 @@ function setup({ size = 1, rowsPerSubmission = 1, administrator = true, redisFai
     manager, transaction: (_isolation, run) => run(manager),
     getRepository: () => ({ findAndCount: async options => {
       assert.deepEqual(options.select, ["id", "draining"]);
-      return [[machine], 1];
+      return [Array.from({length:Math.min(machineCount,options.take)},(_,i)=>({...machine,id:machine.id+i})), machineCount];
     } }),
     query: async (sql, args) => {
       queries.push(sql);
       if (sql === "SELECT 1") return [{ "1": 1 }];
       if (sql.includes("FROM judge_job")) return [{ kind: "Submission", queued: "3", leased: "2", oldest: 123 }];
-      if (sql.includes("GROUP BY status")) return [{ status: "failed", count: 1 }, { status: canary("BAD_STATUS"), count: 2 }];
-      if (sql.includes("FROM ai_job j")) return sql.includes("j.id IN") && !args[0].includes(jobId) ? [] : [job];
+      if (sql.includes("GROUP BY status")) return [{ status: "failed", count: failedCount }, { status: canary("BAD_STATUS"), count: 2 }];
+      if (sql.includes("FROM ai_job j")) {
+        if (sql.includes("j.id IN")) return !args[0].includes(jobId) ? [] : [job];
+        const limit = Number(/LIMIT (\d+)$/.exec(sql)[1]);
+        return Array.from({length: Math.min(failedCount,limit)},(_,i)=>i?{...job,id:randomUUID()}:job);
+      }
       if (sql.includes("FROM submission s")) return submissions.filter(s => args[0].includes(s.id));
       if (sql.includes("JOIN JSON_TABLE")) return cases.filter(c => args[1].includes(c.submissionId));
       throw Error("unrecognized diagnostic query");
@@ -293,6 +297,7 @@ test("largest selection respects the UTF-8 byte budget and reports the full test
   assert.ok(bundle.selected.submissions.every(s => s.testcaseCount === 400 && s.testcases.length <= 200));
   assert.equal(bundle.selected.submissions[0].testcases.length, 200);
   assert.equal(bundle.selected.submissions.at(-1).testcases.length, 0);
+  assert.equal(bundle.sections.find(s=>s.section==="selected").omitted, 20000 - bundle.selected.submissions.reduce((n,row)=>n+row.testcases.length,0));
 });
 
 test("request validation accepts optional distinct identifiers and rejects other fields, mis-typed, duplicate or excessive IDs", () => {
@@ -357,4 +362,27 @@ test("machine ID and wall-clock completion time stored for diagnostics stay out 
   assert.equal(stored.completion.judgeMachineId, 123);
   assert.equal(submissionDisplayProgress({ status: "Fake" }, stored).completion, undefined);
   assert.deepEqual(submissionDisplayProgress({ status: "Accepted" }, expected), expected);
+});
+
+test("machine and failure sections count rows beyond each independent limit", async () => {
+  const { controller } = setup({machineCount:127,failedCount:58});
+  const bundle = await controller.diagnosticBundle(admin, {}, {requestId});
+  (await schemaTools())(bundle);
+  assert.equal(bundle.judging.machines.length,100);
+  assert.equal(bundle.ai.recentFailed.length,20);
+  assert.equal(bundle.sections.find(s=>s.section==="judging").omitted,27);
+  assert.equal(bundle.sections.find(s=>s.section==="ai").omitted,38);
+  assert.ok(Buffer.byteLength(JSON.stringify(bundle))<=BUNDLE_BYTE_LIMIT);
+});
+
+test("the error section counts process errors that have no retained HTTP detail", async t => {
+  const {unexpectedErrors}=require("../event-report/unexpected-errors.ts");
+  const log=new UnexpectedErrors();
+  for(let i=0;i<135;i++) log.record(new Error(),randomUUID(),{ method:"GET",route:{path:"/api/test"} });
+  t.mock.method(unexpectedErrors,"snapshot",now=>log.snapshot(now));
+  const {controller}=setup();
+  const bundle=await controller.diagnosticBundle(admin,{}, {requestId});
+  const summary=bundle.sections.find(s=>s.section==="errors");
+  assert.equal(summary.retentionDays,1);
+  assert.equal(summary.omitted,35);
 });

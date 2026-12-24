@@ -7,6 +7,7 @@ export * from "./ai-profile";
 // How a completed AI run was made (its contract, runtime and reuse) and its cases; replays of kept failures
 export * from "./ai-operation";
 export * from "./ai-progress";
+export * from "./ai-telemetry";
 export * from "./ai-task-contract";
 export * from "./ai-abi";
 export * from "./testcase-pairing";
@@ -89,6 +90,7 @@ export interface JudgeTaskPayload<ExtraInfo> extends JudgeTaskMeta {
 
 /** The progress of an AiExecution task; the final one has `finished`. */
 export interface AiExecutionProgress {
+  telemetry?: import("./ai-telemetry").AiJudgeTelemetry;
   receipts?: import("./ai-operation").AiReceiptCounts;
   finished: boolean;
   // While running: the AI runner's phase (e.g. "compile-make", "generate") and its count

@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from "async_hooks";
 import { createHash } from "crypto";
 
+import { usageSnapshot, requestAccounting, type Accounting } from "./observability/accounting";
+import { measure } from "./observability/trace";
 import { AiError } from "./ai.types";
 import type { ProviderResponse } from "./ai-provider";
 
@@ -53,6 +55,7 @@ export interface AiAdmission {
   release(): void;
 }
 export interface AiUsageRecord extends Omit<AiRequestMetadata, "reserveTokens"> {
+  accounting?: Accounting;
   diagnostics?: AiError["providerDiagnostics"];
   success: boolean;
   errorCode: string | null;
@@ -172,34 +175,22 @@ export async function waitForAiDelay(milliseconds: number): Promise<void> {
     clearTimeout(timer);
   }
 }
-function number(value: unknown, integer = true): number | null {
-  return typeof value === "number" &&
-    Number.isFinite(value) &&
-    value >= 0 &&
-    value <= Number.MAX_SAFE_INTEGER &&
-    (!integer || Number.isInteger(value))
-    ? value
-    : null;
-}
-/** Provider-reported values only. Missing usage is unknown, never an estimated zero. */
-export function extractUsage(data: ProviderResponse) {
-  // eslint-disable-next-line no-underscore-dangle -- MCP defines the wire field as _meta.
-  const usage = data?.usage || data?.result?.usage || data?.result?._meta?.usage;
+/** Poll snapshots are differenced in the owner transaction before settlement. */
+export function extractUsage(data: ProviderResponse, provider: string) {
+  const { reported: raw, normalized } = usageSnapshot(data, provider);
   const values = {
-    inputTokens: number(usage?.input_tokens ?? usage?.prompt_tokens),
-    outputTokens: number(usage?.output_tokens ?? usage?.completion_tokens),
-    cachedTokens: number(
-      usage?.input_tokens_details?.cached_tokens ??
-        usage?.prompt_tokens_details?.cached_tokens ??
-        usage?.prompt_cache_hit_tokens ??
-        usage?.cache_read_input_tokens
-    ),
-    reasoningTokens: number(
-      usage?.output_tokens_details?.reasoning_tokens ?? usage?.completion_tokens_details?.reasoning_tokens
-    ),
-    searchCredits: number(usage?.credits, false)
+    inputTokens: normalized.input,
+    outputTokens: normalized.output,
+    cachedTokens: normalized.read,
+    reasoningTokens: normalized.reasoning,
+    searchCredits: normalized.credits
   };
-  return { ...values, usageReported: Object.values(values).some(value => value !== null) };
+  return {
+    ...values,
+    usageReported:
+      Object.values(values).some(value => value !== null) ||
+      (provider === "anthropic" && (raw.cache_creation_input_tokens != null || raw.input_tokens != null))
+  };
 }
 function responseFailure(data: ProviderResponse): string | null {
   if (data?.error || data?.result?.isError) return "PROVIDER_REPORTED_ERROR";
@@ -224,7 +215,11 @@ export async function meterProviderRequest<T extends { data: ProviderResponse }>
     stageId: metadata.stageId === undefined ? context.stageId?.() : metadata.stageId
   };
   await context.checkActive?.();
-  const admission = await context.admit?.(captured);
+  const admission = await measure(
+    "providerAdmission",
+    { cause: "provider" },
+    async () => await context.admit?.(captured)
+  );
   try {
     const request = { ...captured };
     delete request.reserveTokens;
@@ -232,7 +227,29 @@ export async function meterProviderRequest<T extends { data: ProviderResponse }>
     let result: T;
     let failure: unknown;
     try {
-      result = await work();
+      const kind =
+        metadata.target === "search"
+          ? isBillableRequest(metadata)
+            ? "searchCall"
+            : "searchSetup"
+          : metadata.operation === "responses.poll"
+            ? "poll"
+            : metadata.operation === "responses.cancel"
+              ? "cancel"
+              : "post";
+      result = await measure(
+        kind,
+        {
+          ...(metadata.generationId ? { logicalId: metadata.generationId } : {}),
+          ...(metadata.target === "search" ? { role: metadata.operation } : {}),
+          ...(metadata.requestAttempt ? { attempt: metadata.requestAttempt } : {})
+        },
+        async span => {
+          const reply = await work();
+          if (span && responseFailure(reply?.data)) span.outcome = "error";
+          return reply;
+        }
+      );
     } catch (error) {
       failure = error;
     }
@@ -245,7 +262,10 @@ export async function meterProviderRequest<T extends { data: ProviderResponse }>
         : responseFailure(result?.data);
     const response = result?.data;
     const responseObject =
-      typeof response?.id === "string" && /^[A-Za-z0-9_-]{1,255}$/.test(response.id) && response?.object === "response";
+      metadata.provider === "responses" &&
+      typeof response?.id === "string" &&
+      /^[A-Za-z0-9_-]{1,255}$/.test(response.id) &&
+      response?.object === "response";
     await context.record(
       {
         ...request,
@@ -256,7 +276,8 @@ export async function meterProviderRequest<T extends { data: ProviderResponse }>
           ? { diagnostics: failure.providerDiagnostics }
           : {}),
         elapsedMs: Math.max(0, Date.now() - start),
-        ...extractUsage(response),
+        ...extractUsage(response, metadata.provider),
+        accounting: requestAccounting(response, captured),
         completedResponse: responseObject
           ? ["completed", "incomplete", "failed", "cancelled"].includes(response.status)
           : !["queued", "in_progress"].includes(response?.status),

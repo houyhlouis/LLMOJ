@@ -1,4 +1,6 @@
-import { ApiProperty, ApiSchema } from "@nestjs/swagger";
+import { ApiExtraModels, ApiProperty, ApiSchema, getSchemaPath } from "@nestjs/swagger";
+
+import { AiMeasurementsDto } from "./observability/measurement.dto";
 
 import { BuildProvenanceDto, WorkerProvenanceDto } from "../health/build-provenance.dto";
 
@@ -257,8 +259,8 @@ const metricsSchema = { description: "Measured AI import work.", additionalPrope
 const measured = { type: Number, nullable: true };
 @ApiSchema(metricsSchema)
 class AiWorkCountsDto {
-  @ApiProperty() fresh: number;
-  @ApiProperty() reused: number;
+  @ApiProperty(measured) fresh: number;
+  @ApiProperty(measured) reused: number;
 }
 @ApiSchema(metricsSchema)
 class AiMetricTokensDto {
@@ -303,7 +305,46 @@ export class AiJobMetricsDto {
   @ApiProperty({ type: AiPhaseMetricsDto }) phases: AiPhaseMetricsDto;
   @ApiProperty({ type: String, nullable: true }) priceTableVersion: string;
 }
+const administratorDetail = {
+  description: "Changed metrics-only detail for an administrator without owner access.",
+  additionalProperties: false
+};
+@ApiSchema(administratorDetail)
+export class AiJobAdministratorDetailDto {
+  @ApiProperty({ type: Boolean, enum: [false] }) unchanged: false;
+  @ApiProperty() id: string;
+  @ApiProperty() revision: number;
+  @ApiProperty({ nullable: true, type: AiJobMetricsDto }) metrics: AiJobMetricsDto | null;
+}
+
+// Retain the common envelope's fields for clients generated from the object schema.
+const detailVariants = {
+  description: "Job detail, administrator metrics, an unchanged revision or an expected error.",
+  oneOf: [
+    {
+      required: ["unchanged", "id", "revision", "summary"],
+      properties: { unchanged: { type: "boolean", enum: [false] } }
+    },
+    { $ref: getSchemaPath(AiJobAdministratorDetailDto) },
+    {
+      type: "object",
+      additionalProperties: false,
+      required: ["unchanged", "id", "revision"],
+      properties: { unchanged: { type: "boolean", enum: [true] }, id: { type: "string" }, revision: { type: "number" } }
+    },
+    {
+      type: "object",
+      additionalProperties: false,
+      required: ["error"],
+      properties: { error: { type: "string" }, message: { type: "string" } }
+    }
+  ]
+};
+@ApiExtraModels(AiJobAdministratorDetailDto)
+@ApiSchema(detailVariants)
 export class AiJobDetailResponseDto extends AiViewResponseDto {
+  @ApiProperty({ nullable: true, required: false, type: AiMeasurementsDto }) measurements?: AiMeasurementsDto;
+
   @ApiProperty({ nullable: true, required: false, type: AiJobMetricsDto }) metrics?: AiJobMetricsDto;
 
   @ApiProperty({ nullable: true, required: false }) errorCode?: string;
@@ -409,6 +450,8 @@ export class AiDeploymentIdentityResponseDto extends AiViewResponseDto {
   workersTruncated?: boolean;
 }
 export class AiDiagnosticExportResponseDto extends AiViewResponseDto {
+  @ApiProperty({ type: Object, required: false }) sections?: Record<string, unknown>;
+
   exportVersion?: number;
 
   exportedAt?: string;

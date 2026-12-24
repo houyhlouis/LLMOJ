@@ -65,7 +65,7 @@ The judge's sandbox image is built with Docker, and submissions run in the nativ
 
 ## Running it locally
 
-`deploy/dev/stack.mjs` starts a disposable MariaDB, Redis and MinIO for the backend and the frontend's development server, adds sample data if you want, and removes it all again, without root: see [Local development](wiki/Development.md). [Using the API](wiki/API.md) describes the HTTP API's conventions, and [Capacity](wiki/Capacity.md#repeating-the-measurement) the benchmark kit in `deploy/benchmark`.
+`deploy/dev/stack.mjs` starts a disposable MariaDB, Redis and MinIO for the backend and the frontend's development server, adds sample data if you want, and removes it all again, without root: see [Local development](wiki/Development.md). To attach a disposable judge (requires `sudo`, a dedicated non-login account and a sandbox rootfs), use `deploy/dev/stack.mjs backend` and `deploy/dev/judge.mjs`. [Using the API](wiki/API.md) describes the HTTP API's conventions, and [Capacity](wiki/Capacity.md#repeating-the-measurement) describes the benchmark kits in `deploy/benchmark` (including `deploy/benchmark/ai/` and `deploy/benchmark/judge-load.mjs`).
 
 ## Tests
 
@@ -142,7 +142,7 @@ Tests named `*.mariadb.test.*` (and a few others) use a real MariaDB. Each skips
 | `LLMOJ_TWO_FACTOR_TEST_DB_CONFIG` | `auth/two-factor/two-factor.mariadb.test.cjs` |
 | `LLMOJ_JUDGE_QUEUE_TEST_DB_CONFIG` | `judge/judge-queue.test.cjs` |
 | `LLMOJ_DATA_VERSION_TEST_DB_CONFIG` | `submission/submission-data-version.mariadb.test.cjs` |
-| `LLMOJ_AI_BUDGET_TEST_DB_CONFIG` | `ai/ai-budget.mariadb.test.cjs` (empty database) |
+| `LLMOJ_AI_BUDGET_TEST_DB_CONFIG` | `ai/ai-budget.mariadb.test.cjs` (empty database; also covers `ai_job_event` retention, the 128-batch advisory-locked cap and `IDX_ai_usage_owner_job_created`) |
 | `LLMOJ_AI_JOB_ACTION_TEST_DB_CONFIG` | `ai/ai-job-action.mariadb.test.cjs` (durable AI job action reservations; database `llmoj_test_ai_job_action`, empty) |
 | `LLMOJ_AI_SCHEDULER_TEST_DB_CONFIG` | `ai/ai-scheduler.mariadb.test.cjs`, `deploy/benchmark/polled-reads.mjs --mariadb` (lightweight AI queue scans; database `llmoj_test_ai_scheduler`, empty) |
 | `LLMOJ_AI_MANIFEST_TEST_DB_CONFIG` | `ai/ai-manifest.mariadb.test.cjs` (staged AI test-data manifests and shadow score comparisons; database `llmoj_test_ai_manifest`, empty) |
@@ -186,7 +186,7 @@ python3 -B deploy/test/with-service-fixture.py admin -- node deploy/test/run-tes
 
 Two rehearsals verify database upgrades on a private socket-only MariaDB created by `deploy/test/with-service-fixture.py`:
 
-1. **Audited-tree migration (`--audited migration`).** `deploy/test/upgrade-audited.mjs` checks upgrades from the audited baseline commit (`efd20690c1b68b8207629aca13a087bb8b9b067f`, Git tree `cb8d5281d72d8cbb27813f8eb1d23e42c124e440`: 66 historical tables plus 14 additive tables across 24 allowlisted DDL statements). Run the offline allowlist check anywhere, or the live MariaDB clone-rehearsal, adjacent migration, unknown-column refusal, interrupted autocommit DDL recovery, official result/pin preservation and downgrade-refusal checks with `mariadb-server`:
+1. **Audited-tree migration (`--audited migration`).** `deploy/test/upgrade-audited.mjs` checks upgrades from the audited baseline commit (`efd20690c1b68b8207629aca13a087bb8b9b067f`, Git tree `cb8d5281d72d8cbb27813f8eb1d23e42c124e440`: 66 historical tables plus 15 additive tables across 27 allowlisted DDL statements). Run the offline allowlist check anywhere, or the live MariaDB clone-rehearsal, adjacent migration, unknown-column refusal, interrupted autocommit DDL recovery, official result/pin preservation and downgrade-refusal checks with `mariadb-server`:
 
    ```bash
    node deploy/test/upgrade-audited.mjs --metadata-only

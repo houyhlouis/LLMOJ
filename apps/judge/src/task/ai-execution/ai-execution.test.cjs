@@ -78,7 +78,13 @@ function fixture(t, generation, options = {}) {
       type: "AiExecution",
       fileHashes: { "aaaaaaaa-0000-4000-8000-000000000001": sha256("5 6\n") },
       extraInfo,
-      reportProgressRaw: progress => calls.progress.push(progress)
+      reportProgressRaw: ({ telemetry, ...progress }) => {
+        if (progress.finished) {
+          calls.telemetry = require("@libreoj/judge-protocol").parseAiJudgeTelemetry(telemetry);
+          assert.ok(calls.telemetry);
+        }
+        calls.progress.push(progress);
+      }
     });
   // The server cancels the task (rpc.cancelTask)
   const cancel = () => {
@@ -129,6 +135,8 @@ test("the programs run with the sample files sent, and the generated files are u
       ]
     }
   ]);
+  const uploaded = calls.telemetry.series.find(row => row.kind === "upload");
+  assert.deepEqual([uploaded.count, uploaded.bytes, uploaded.failed], [2, 6, 0]);
   assert.deepEqual(calls.uploads.sort(), [
     ["1.in", "1 2\n"],
     ["1.out", "3\n"]

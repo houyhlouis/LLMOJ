@@ -1,5 +1,6 @@
 import React, { useRef, useState } from "react";
 import { AiRetryPreview } from "./AiRetryPreview";
+import { AiMeasurements } from "./AiMeasurements";
 import { AiJobMetrics } from "./AiJobMetrics";
 import { AiCandidatePanel } from "./AiCandidatePanel";
 import { Button, Header, Message, Table } from "semantic-ui-react";
@@ -534,29 +535,65 @@ function Results({ job, warnings }: { job: AiJob; warnings: string[] }) {
 /** One AI job: what blocks it first, then its options, counts, timeline and evidence (review Part V, R7). */
 const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
   const [detail, setDetail] = useState<AiJobDetail>(null),
+    // An administrator without access to the problem gets only the job's usage
+    [usageOnly, setUsageOnly] = useState<Pick<AiJobDetail, "metrics">>(null),
     [error, setError] = useState(""),
+    [pollError, setPollError] = useState(""),
     [busy, setBusy] = useState(false);
-  const revision = useRef(0);
+  const revision = useRef(0),
+    // Every recorded operation, only while its list is open: most polls don't need it
+    withSpans = useRef(false),
+    // The next poll reads everything, whatever a poll already under way answers
+    readAll = useRef(false),
+    settled = useRef(0);
   const poll = useAiPoll(
     async signal => {
+      const all = readAll.current;
+      readAll.current = false;
       try {
         const reply = await aiCall<AiJobDetail | { unchanged: true; id: string; revision: number }>(
           "jobDetail",
-          { id, ...(revision.current ? { ifRevision: revision.current } : {}) },
+          {
+            id,
+            ...(revision.current && !all ? { ifRevision: revision.current } : {}),
+            ...(withSpans.current ? { includeSpans: true } : {})
+          },
           { signal }
         );
         // An older reply never replaces a newer one
-        if (signal.aborted || reply.unchanged === true || reply.revision < revision.current) return;
+        if (signal.aborted) return;
+        setPollError("");
+        if (reply.unchanged === true || reply.revision < revision.current) return;
         revision.current = reply.revision;
+        const content = !!(reply as AiJobDetail).summary;
+        setUsageOnly(content ? null : { metrics: (reply as AiJobDetail).metrics });
+        if (!content) return setDetail(null);
+        // The last measurements are written just after a job ends, without a new revision: read it once more
+        const ended = !["queued", "running"].includes((reply as AiJobDetail).summary.state);
+        if (ended && settled.current !== reply.revision) {
+          settled.current = reply.revision;
+          readAll.current = true;
+        }
         setDetail(reply as AiJobDetail);
-        setError("");
       } catch (e) {
-        if (!signal.aborted) setError(e.message);
+        if (signal.aborted) return;
+        if (all) readAll.current = true;
+        setPollError(e.message);
+        // What an account may no longer see leaves the page at once, and is read in full if access returns
+        if (["PERMISSION_DENIED", "NO_SUCH_JOB"].includes(e.code)) {
+          revision.current = 0;
+          setDetail(null);
+          setUsageOnly(null);
+        }
       }
     },
     [id],
     3000
   );
+  const refresh = () => {
+    readAll.current = true;
+    poll();
+  };
   // A retry shows first which steps repeat and why (ai/retryPreview); it starts only when confirmed
   const [retryRequest, setRetryRequest] = useState<Record<string, unknown>>(null);
   const askRetry = (body: Record<string, unknown>) => setRetryRequest(body);
@@ -565,7 +602,7 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
     setError("");
     try {
       await aiCall(method, { id, ...body });
-      poll();
+      refresh();
     } catch (e) {
       setError(e.message);
     } finally {
@@ -608,7 +645,31 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
         <Link href="/ai/import">{aiText("← 我的 AI 任务", "← My AI jobs")}</Link>
       </p>
       {error && <Message negative>{error}</Message>}
-      {!detail && !error && <p>{aiText("正在读取…", "Loading…")}</p>}
+      {pollError && (
+        <Message negative>
+          {pollError}
+          {(detail || usageOnly) && ` ${aiText("当前显示上次读取的结果。", "Showing the last results read.")}`}
+        </Message>
+      )}
+      {!detail && !usageOnly && !error && !pollError && <p>{aiText("正在读取…", "Loading…")}</p>}
+      {usageOnly && (
+        <>
+          <Header as="h1" size="large">
+            {aiText("AI 任务用量", "AI job usage")}
+          </Header>
+          <p>
+            {aiText(
+              "你没有查看该任务内容的权限，此处仅显示用量。",
+              "You don't have access to this job's content, so only its usage is shown."
+            )}
+          </p>
+          {usageOnly.metrics ? (
+            <AiJobMetrics metrics={usageOnly.metrics} />
+          ) : (
+            <p>{aiText("没有用量记录。", "No usage was recorded.")}</p>
+          )}
+        </>
+      )}
       {detail && (
         <>
           <Header as="h1" size="large">
@@ -653,8 +714,7 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
               }}
             />
           )}
-          {detail.metrics && <AiJobMetrics metrics={detail.metrics} />}
-          <AiCandidatePanel jobId={id} refreshKey={summary.state} />
+          <AiCandidatePanel jobId={id} refreshKey={summary.state} onDecided={refresh} />
           <div className={style.jobPageActions}>
             {(isActive || remoteWork) && (
               <Button size="small" type="button" disabled={busy} onClick={() => act("cancel", {})}>
@@ -740,6 +800,15 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
           )}
           {job && <AiRepairs job={job} busy={busy} onRetry={(retryFrom, role) => askRetry({ retryFrom, role })} />}
           <Counters detail={detail} />
+          <AiMeasurements
+            job={summary}
+            measurements={detail.measurements}
+            metrics={detail.metrics}
+            onDetails={open => {
+              withSpans.current = open;
+              if (open) refresh();
+            }}
+          />
           <Cancellation detail={detail} />
           {job && <Results job={job} warnings={detail.warnings} />}
           {job && (

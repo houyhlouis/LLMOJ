@@ -8,6 +8,7 @@ the archive and damaged copies of it. The site's own MariaDB is never contacted.
 import base64
 import contextlib
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import io
 import json
@@ -19,6 +20,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -133,7 +135,7 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(differing, ['export LLMOJ_LANG=zh-CN'])
 
 
-class CoverageTests(unittest.TestCase):
+class VerificationFixture(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -144,10 +146,11 @@ class CoverageTests(unittest.TestCase):
         self.ai = 0
         self.batches = []
         self.wrong = False
+        self.storage_env = 'fixture'
 
     def run_cli(self, *options, storage=False, helper=True, corrupt=False, root=True):
         config = 'services: {database: {database: oj}, minio: {bucket: oj-files}}\nsecurity: {sessionSecret: fixture}'
-        entries = [('config/backend.yaml', config, {}), ('config/minio.env', 'fixture', {}),
+        entries = [('config/backend.yaml', config, {}), ('config/minio.env', self.storage_env, {}),
                    ('config/secrets.json', '{}', {}), ('data/mariadb', None, {}),
                    ('data/redis/data', 'fixture', {})]
         for uuid, _, _ in self.objects:
@@ -195,6 +198,8 @@ class CoverageTests(unittest.TestCase):
                 code = v.main([str(self.path), '--json', '--prefix', str(self.base), '--work-dir', str(self.base), *options])
         return code, json.loads(output.getvalue())
 
+
+class CoverageTests(VerificationFixture):
     def test_empty_dataset_needs_no_object_reader_or_key_checker(self):
         code, result = self.run_cli('--strict', helper=False)
         self.assertEqual((code, result['status']), (0, 'complete'))
@@ -242,6 +247,114 @@ class CoverageTests(unittest.TestCase):
         code, result = self.run_cli('--strict', helper=False)
         self.assertEqual((code, result['status']), (1, 'partial'))
         self.assertEqual(result['keys']['ai'], {'total': 123, 'checked': 0, 'failed': 0})
+
+
+class StorageHTTPTests(VerificationFixture):
+    initializing = (503, b'<?xml version="1.0"?><Error><Code>XMinioServerNotInitialized</Code></Error>')
+    missing = (404, b'<Error><Code>NoSuchKey</Code></Error>')
+    good = (200, b'example')
+
+    def setUp(self):
+        super().setUp()
+        self.objects = [('one', hashlib.sha256(self.good[1]).hexdigest(), len(self.good[1]))]
+        self.storage_env = f'MINIO_ROOT_USER=llmojtest\nMINIO_ROOT_PASSWORD={SECRETS[2]}\n'
+        (self.base/'runtime').mkdir()
+        (self.base/'runtime/minio').touch(mode=0o700)
+        self.requests = []
+        self.replies = {'/minio/health/ready': [(200, b'')], '/oj-files': [(200, b'')], '/oj-files/one': [self.good]}
+        fixture = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                signed = self.headers.get('Authorization', '').startswith('AWS4-HMAC-SHA256 ')
+                fixture.requests.append((self.command, self.path, signed))
+                replies = fixture.replies.get(self.path, [fixture.missing])
+                status, body, *code = replies.pop(0) if len(replies) > 1 else replies[0]
+                self.send_response(status)
+                if code:
+                    self.send_header('X-Minio-Error-Code', code[0])
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_PUT(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                self.do_GET()
+
+        server = HTTPServer(('127.0.0.1', 0), Handler)
+        worker = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(worker.join)
+        self.addCleanup(server.shutdown)
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(v, 'free_port', return_value=server.server_port))
+        stack.enter_context(patch.object(v.os, 'chown'))
+        process = stack.enter_context(patch.object(v.subprocess, 'Popen')).return_value
+        process.poll.return_value = None
+        # Advance only the verifier's retry clock, leaving HTTP and the test runner on real time.
+        self.elapsed = 0
+        clock = stack.enter_context(patch.object(v, 'time'))
+        clock.monotonic.side_effect = lambda: self.elapsed
+        clock.sleep.side_effect = self.advance
+
+    def advance(self, seconds):
+        self.assertGreater(seconds, 0)
+        self.elapsed += seconds
+        self.assertLessEqual(self.elapsed, 120)
+
+    def test_ready_precedes_signed_bucket_and_object_reads(self):
+        self.replies['/oj-files'] = [self.initializing] * 3 + [(200, b'')]
+        self.replies['/oj-files/one'] = [self.initializing, (503, b'', 'XMinioServerNotInitialized'), self.good]
+        code, result = self.run_cli('--strict')
+        self.assertEqual((code, result['status'], result['objects']['hashed']), (0, 'complete', 1))
+        self.assertEqual(self.requests, [('GET', '/minio/health/ready', False)] +
+                         [('GET', '/oj-files', True)] * 4 + [('GET', '/oj-files/one', True)] * 3)
+
+    def test_fixture_waits_for_the_bucket_before_creating_it(self):
+        self.replies['/oj-files'] = [self.initializing, (404, b'<Error><Code>NoSuchBucket</Code></Error>'), (200, b'')]
+        FullCheckTests.store(self.base, {'one': self.good[1]})
+        self.assertEqual(self.requests, [('GET', '/minio/health/ready', False), ('GET', '/oj-files', True),
+                                         ('GET', '/oj-files', True), ('PUT', '/oj-files', True),
+                                         ('PUT', '/oj-files/one', True)])
+
+    def test_startup_and_read_timeouts_are_partial(self):
+        for path, limit, options in [('/oj-files', 120, ()), ('/oj-files/one', v.STORAGE_READ_RETRY_SECONDS, ()),
+                                     ('/oj-files/one', v.STORAGE_READ_RETRY_SECONDS, ('--strict',))]:
+            with self.subTest(path=path, options=options):
+                self.elapsed = 0
+                self.requests.clear()
+                self.replies['/oj-files'] = [(200, b'')]
+                self.replies[path] = [self.initializing]
+                code, result = self.run_cli(*options)
+                self.assertEqual((code, result['status'], result['objects']['unchecked']), (int(bool(options)), 'partial', 1))
+                self.assertTrue(any(c['level'] == v.WARN and "contents weren't read" in c['message'] for c in result['checks']))
+                self.assertFalse(any(c['level'] == v.FAIL for c in result['checks']))
+                self.assertFalse(any('match their recorded hashes' in c['message'] for c in result['checks']))
+                self.assertEqual(self.elapsed, limit)
+                self.assertEqual(self.requests[-1], ('GET', path, True))
+
+    def test_missing_object_other_errors_and_wrong_hash_still_fail(self):
+        for reply in [self.missing, (503, b'<Error><Code>SlowDown</Code></Error>'), (503, b'invalid error'),
+                      (403, self.initializing[1]), (200, b'changed')]:
+            with self.subTest(status=reply[0]):
+                self.replies['/oj-files/one'] = [self.initializing, reply]
+                code, result = self.run_cli()
+                self.assertEqual((code, result['status']), (1, 'failed'))
+                self.assertTrue(any(c['level'] == v.FAIL for c in result['checks']))
+                self.assertEqual(result['objects']['hashed'], int(reply[0] == 200))
+
+    def test_read_timeout_preserves_prior_failures_and_coverage(self):
+        self.objects.extend([('two', 'unused', 1), ('three', 'unused', 1)])
+        self.replies['/oj-files/three'] = [self.initializing]
+        code, result = self.run_cli()
+        self.assertEqual((code, result['status'], result['objects']['hashed']), (1, 'failed', 1))
+        self.assertTrue(any(c['level'] == v.FAIL and 'two' in c['message'] for c in result['checks']))
+        self.assertTrue(any(c['level'] == v.WARN for c in result['checks']))
 
 
 def encrypt_ai(key, text):
@@ -363,17 +476,8 @@ INSERT INTO user_two_factor VALUES (1, '{totp}'), (2, NULL);''')
         storage = v.Storage(port, 'llmojtest', SECRETS[2])
         try:
             import http.client
-            for _ in range(240):
-                connection = http.client.HTTPConnection(storage.host, timeout=5)
-                try:
-                    connection.request('GET', '/minio/health/ready')
-                    if connection.getresponse().status == 200:
-                        break
-                except OSError:
-                    pass
-                finally:
-                    connection.close()
-                time.sleep(0.25)
+            if not storage.wait_ready('oj-files', server, 60):
+                raise AssertionError('The fixture MinIO did not finish initializing')
             for path, body in [('/oj-files', b''), *((f'/oj-files/{uuid}', content) for uuid, content in objects.items())]:
                 connection = http.client.HTTPConnection(storage.host, timeout=30)
                 try:

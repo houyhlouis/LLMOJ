@@ -25,6 +25,7 @@ import { isPublicAddress } from "../common/public-address";
 export { isPublicAddress };
 
 export interface ProviderUsage {
+  total_tokens?: unknown;
   input_tokens?: unknown;
   prompt_tokens?: unknown;
   output_tokens?: unknown;
@@ -35,6 +36,8 @@ export interface ProviderUsage {
   completion_tokens_details?: { reasoning_tokens?: unknown };
   prompt_cache_hit_tokens?: unknown;
   cache_read_input_tokens?: unknown;
+  cache_creation_input_tokens?: unknown;
+  prompt_cache_miss_tokens?: unknown;
   credits?: unknown;
 }
 export interface ProviderResponse {
