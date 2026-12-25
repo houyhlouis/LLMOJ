@@ -3,7 +3,7 @@ import { observer } from "mobx-react";
 import { Button, Header, Icon, Message, Popup, Segment } from "semantic-ui-react";
 import { appState } from "@/appState";
 import { defineRoute } from "@/AppRouter";
-import { Link } from "@/utils/hooks";
+import { Link, useOperation } from "@/utils/hooks";
 import formatFileSize from "@/utils/formatFileSize";
 import { dateText, errorText, hackApi, HackRecord, problemUrl, statusText, submissionUrl, tr } from "./api";
 import HackTestcase from "./HackTestcase";
@@ -16,6 +16,7 @@ const HackPage = observer(function HackPage({ initial, embedded }: { initial: Ha
     [confirmOpen, setConfirmOpen] = useState(false);
   const active = useRef(true),
     refreshGeneration = useRef(0);
+  const run = useOperation();
   useEffect(() => {
     active.current = true;
     return () => {
@@ -142,7 +143,7 @@ const HackPage = observer(function HackPage({ initial, embedded }: { initial: Ha
                   setBusy(true);
                   setError("");
                   try {
-                    await hackApi("rejudge", { id: record.id });
+                    await run({ id: record.id }, request => hackApi("rejudge", request));
                     if (active.current) await refresh();
                   } catch (e) {
                     if (active.current) setError(errorText(e));

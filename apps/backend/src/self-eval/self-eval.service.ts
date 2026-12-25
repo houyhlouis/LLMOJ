@@ -19,9 +19,17 @@ import { ProblemService } from "../problem/problem.service";
 import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-access.service";
 import { ProblemFileService } from "../problem/problem-file.service";
 import { ProblemLockService } from "../problem/problem-lock.service";
+import { lockProblemRow } from "../problem/problem-row-lock";
 import { ProblemType } from "../problem/problem.entity";
 import { ProblemFileType } from "../problem/problem-file.entity";
 import { ProblemJudgeInfoTraditional } from "../problem-type/types/traditional/problem-judge-info.interface";
+import {
+  admitOperation,
+  Operation,
+  requestDigest,
+  receiptFields,
+  saveOperation
+} from "../submission/operation-receipt";
 import { SubmissionService } from "../submission/submission.service";
 import { ContestAccessService } from "../contest/contest-access.service";
 import { contestEnded, contestStarted } from "../contest/contest-policy";
@@ -74,9 +82,6 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
     if (!user || !(await this.privileges.userHasPrivilege(user, UserPrivilegeType.ViewSite)))
       throw new ForbiddenException();
     if (!(await this.privileges.userHasPrivilege(user, UserPrivilegeType.ViewProblem))) throw new ForbiddenException();
-    const problem = await this.problems.findProblemById(request.problemId);
-    if (!problem || problem.type !== ProblemType.Traditional)
-      throw new BadRequestException("Self evaluation requires a traditional problem");
     if (!Number.isSafeInteger(request.contestId) || request.contestId < 1)
       throw new BadRequestException("Self evaluation is available only in enabled NOI contests");
     const access = await this.contestAccess.get(user, request.contestId, true);
@@ -86,7 +91,7 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
       throw new BadRequestException("Self evaluation is available only in enabled NOI contests");
     const contestProblem = await this.db
       .getRepository(ContestProblemEntity)
-      .findOneBy({ contestId: request.contestId, problemId: problem.id });
+      .findOneBy({ contestId: request.contestId, problemId: request.problemId });
     if (!contestProblem) throw new ForbiddenException();
     const { languages } = access.contest;
     const { manager } = access;
@@ -104,6 +109,9 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
         !(await this.privileges.userHasPrivilege(user, UserPrivilegeType.SubmitProblem)))
     )
       throw new ForbiddenException();
+    const problem = await this.problems.findProblemById(request.problemId);
+    if (!problem || problem.type !== ProblemType.Traditional)
+      throw new BadRequestException("Self evaluation requires a traditional problem");
     const [raw] = await this.problems.getProblemPreprocessedJudgeInfo(problem);
     const judgeInfo = {
       ...(raw as ProblemJudgeInfoTraditional),
@@ -313,6 +321,13 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
     return { ok: true };
   }
 
+  private async withAdmissionLock<T>(problemId: number, key: string, write: () => Promise<T>): Promise<T> {
+    return await this.problemLocks.lockProblemById(problemId, "Read", async problem => {
+      if (!problem) throw new NotFoundException();
+      return await this.locks.lock(key, write);
+    });
+  }
+
   private async prepareContext(
     ctx: Awaited<ReturnType<SelfEvalService["context"]>>,
     user: UserEntity,
@@ -321,35 +336,39 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
     if (!ctx.judgeInfo.selfEval) throw new BadRequestException("No formal-data generator profile is configured");
     if (ctx.judgeInfo.selfEval.subtaskIds.length > 20)
       throw new BadRequestException("Self evaluation supports at most twenty subtasks");
-    return await this.locks.lock(`SelfEvalSet_${ctx.scope}`, async () => {
+    return await this.withAdmissionLock(ctx.problem.id, `SelfEvalSet_${ctx.scope}`, async () => {
       const repository = this.db.getRepository(SelfEvalSetEntity);
       const previous = await repository.findOneBy({ scope: ctx.scope });
-      if (
-        previous &&
-        previous.recipeHash === ctx.recipeHash &&
-        previous.configHash === ctx.configHash &&
-        ["Pending", "Ready"].includes(previous.status)
-      )
-        return { ok: true };
-      if (previous && !explicit)
+      const matches = previous && previous.recipeHash === ctx.recipeHash && previous.configHash === ctx.configHash;
+      if (matches && previous.status === "Ready") return { ok: true };
+      const pending = matches && previous.status === "Pending" && previous.taskId;
+      if (previous && !pending && !explicit)
         throw new BadRequestException("A manager must prepare the updated fixed prediction set");
-      if (previous && (await this.db.getRepository(SelfEvalEntity).countBy({ scope: ctx.scope })))
+      if (previous && !pending && (await this.db.getRepository(SelfEvalEntity).countBy({ scope: ctx.scope })))
         throw new BadRequestException("A used prediction set cannot be replaced");
-      const set = repository.create({
-        scope: ctx.scope,
-        problemId: ctx.problem.id,
-        contestId: ctx.scope.startsWith("contest:") ? Number(ctx.scope.split(":")[1]) : null,
-        recipeHash: ctx.recipeHash,
-        configHash: ctx.configHash,
-        status: "Pending",
-        cases: null,
-        message: null,
-        taskId: uuid(),
-        createdAt: new Date(),
-        snapshot: { judgeInfo: ctx.judgeInfo, testData: ctx.testData, scope: ctx.scope }
+      const taskId = pending || uuid();
+      await this.db.transaction("READ COMMITTED", async manager => {
+        if (!(await lockProblemRow(manager, ctx.problem.id))) throw new NotFoundException();
+        if (!pending) {
+          if (previous?.taskId) await this.queue.cancel(previous.taskId, manager, JudgeTaskType.SelfEvalPrepare);
+          await manager.save(SelfEvalSetEntity, {
+            scope: ctx.scope,
+            problemId: ctx.problem.id,
+            contestId: ctx.scope.startsWith("contest:") ? Number(ctx.scope.split(":")[1]) : null,
+            recipeHash: ctx.recipeHash,
+            configHash: ctx.configHash,
+            status: "Pending",
+            cases: null,
+            message: null,
+            taskId,
+            createdAt: new Date(),
+            snapshot: { judgeInfo: ctx.judgeInfo, testData: ctx.testData, scope: ctx.scope }
+          });
+        }
+        // Repair a missing legacy job without replacing a live lease or resetting its fence.
+        await this.queue.enqueue(taskId, JudgeTaskType.SelfEvalPrepare, JudgeTaskPriorityType.Medium, manager);
       });
-      await repository.save(set);
-      await this.queue.enqueue(set.taskId, JudgeTaskType.SelfEvalPrepare, JudgeTaskPriorityType.Medium);
+      this.queue.notifyJobsAvailable();
       return { ok: true };
     });
   }
@@ -367,6 +386,18 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
   }
 
   async create(user: UserEntity, request: SelfEvalRequestDto) {
+    return await admitOperation(this.db, this.locks, user, request, {
+      scope: ["self-eval", request.contestId, request.problemId],
+      digest: () => requestDigest(request),
+      replay: async receipt => {
+        await this.get(user, receipt.id);
+        return receipt;
+      },
+      create: operation => this.createEvaluation(user, request, operation)
+    });
+  }
+
+  private async createEvaluation(user: UserEntity, request: SelfEvalRequestDto, operation?: Operation) {
     const ctx = await this.context(user, request, true);
     let { content } = request;
     if (request.submissionId) {
@@ -411,7 +442,7 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
     }
     if (set.recipeHash !== ctx.recipeHash || set.configHash !== ctx.configHash)
       throw new BadRequestException("The fixed prediction set does not match the current problem configuration");
-    return await this.locks.lock(`SelfEvalCreate_${user.id}`, async () => {
+    return await this.withAdmissionLock(ctx.problem.id, `SelfEvalCreate_${user.id}`, async () => {
       const freshContext = await this.context(user, request, true);
       if (freshContext.configHash !== ctx.configHash)
         throw new BadRequestException("Problem configuration changed; refresh before evaluating");
@@ -430,6 +461,7 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
         .getCount();
       if (active >= 3) throw new BadRequestException("At most three self evaluations may be pending");
       const record = await this.db.transaction("SERIALIZABLE", async manager => {
+        if (!(await lockProblemRow(manager, ctx.problem.id))) throw new NotFoundException();
         await manager
           .createQueryBuilder()
           .insert()
@@ -455,6 +487,7 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
           snapshot: { judgeInfo: ctx.judgeInfo, testData: ctx.testData, scope: ctx.scope },
           createTime: new Date()
         });
+        await saveOperation(manager, operation, saved.id, saved.createTime);
         // Committed together with the record and its quota use
         await this.queue.enqueue(
           saved.taskId,
@@ -465,7 +498,7 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
         return saved;
       });
       this.queue.notifyJobsAvailable();
-      return { id: record.id };
+      return { id: record.id, ...receiptFields(operation, record.createTime) };
     });
   }
 
@@ -548,6 +581,17 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
     return { records: records.map(record => this.publicRecord(record)), total, pageSize: 30 };
   }
 
+  private async cancelEvaluation(id: number, taskId: string) {
+    await this.db.transaction("READ COMMITTED", async manager => {
+      await this.queue.cancel(taskId, manager, JudgeTaskType.SelfEval);
+      await manager.update(
+        SelfEvalEntity,
+        { id, taskId },
+        { taskId: null, status: "Canceled", finishTime: new Date() }
+      );
+    });
+  }
+
   async getTaskToBeSentToJudgeByTaskId(taskId: string, priority: number) {
     const set = await this.db.getRepository(SelfEvalSetEntity).findOneBy({ taskId });
     if (set) {
@@ -558,11 +602,18 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
         contest.ruleOptions?.selfEvalEnabled !== true ||
         contestStarted(contest)
       ) {
-        await this.db.getRepository(SelfEvalSetEntity).update(set.scope, {
-          status: "ConfigurationError",
-          taskId: null,
-          cases: null,
-          message: "Self Eval is not enabled for this NOI contest or preparation started too late"
+        await this.db.transaction("READ COMMITTED", async manager => {
+          await this.queue.cancel(taskId, manager, JudgeTaskType.SelfEvalPrepare);
+          await manager.update(
+            SelfEvalSetEntity,
+            { scope: set.scope, taskId },
+            {
+              status: "ConfigurationError",
+              taskId: null,
+              cases: null,
+              message: "Self Eval is not enabled for this NOI contest or preparation started too late"
+            }
+          );
         });
         return null;
       }
@@ -582,16 +633,12 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
       if (!(await this.privileges.userHasPrivilege(user, UserPrivilegeType.CreateSelfEval)))
         throw new ForbiddenException();
     } catch {
-      await this.db
-        .getRepository(SelfEvalEntity)
-        .update(record.id, { taskId: null, status: "Canceled", finishTime: new Date() });
+      await this.cancelEvaluation(record.id, taskId);
       return null;
     }
     const prepared = await this.db.getRepository(SelfEvalSetEntity).findOneBy({ scope: record.scope });
     if (!prepared || prepared.status !== "Ready") {
-      await this.db
-        .getRepository(SelfEvalEntity)
-        .update({ id: record.id, taskId }, { taskId: null, status: "Canceled", finishTime: new Date() });
+      await this.cancelEvaluation(record.id, taskId);
       return null;
     }
     return new JudgeTask(taskId, JudgeTaskType.SelfEval, JudgeTaskPriorityType.Low, priority, {
@@ -601,25 +648,23 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
     });
   }
 
-  async listActiveTasks() {
-    const [sets, records] = await Promise.all([
-      this.db
+  async listActiveTasks(type: JudgeTaskType) {
+    if (type === JudgeTaskType.SelfEvalPrepare) {
+      const sets = await this.db
         .getRepository(SelfEvalSetEntity)
         .createQueryBuilder("s")
         .select(["s.scope", "s.taskId"])
         .where("s.taskId IS NOT NULL")
-        .getMany(),
-      this.db
-        .getRepository(SelfEvalEntity)
-        .createQueryBuilder("e")
-        .select(["e.id", "e.taskId"])
-        .where("e.taskId IS NOT NULL")
-        .getMany()
-    ]);
-    return [
-      ...sets.map(set => ({ taskId: set.taskId, priority: JudgeTaskPriorityType.Medium })),
-      ...records.map(record => ({ taskId: record.taskId, priority: JudgeTaskPriorityType.Low + record.id / 1e9 }))
-    ];
+        .getMany();
+      return sets.map(set => ({ taskId: set.taskId, priority: JudgeTaskPriorityType.Medium }));
+    }
+    const records = await this.db
+      .getRepository(SelfEvalEntity)
+      .createQueryBuilder("e")
+      .select(["e.id", "e.taskId"])
+      .where("e.taskId IS NOT NULL")
+      .getMany();
+    return records.map(record => ({ taskId: record.taskId, priority: JudgeTaskPriorityType.Low + record.id / 1e9 }));
   }
 
   async onTaskFailed(taskId: string, message: string) {
@@ -710,9 +755,7 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
         )
           throw new ForbiddenException();
       } catch {
-        await this.db.transaction("READ COMMITTED", manager =>
-          manager.update(SelfEvalEntity, current.id, { taskId: null, status: "Canceled", finishTime: new Date() })
-        );
+        await this.cancelEvaluation(current.id, taskId);
         return false;
       }
       current.status = progress.status;

@@ -5,7 +5,7 @@ import { Repository, DataSource, IsNull, EntityManager } from "typeorm";
 import { ValidationError } from "class-validator";
 import moment from "moment-timezone";
 
-import { SubmissionStatus } from "@libreoj/judge-protocol";
+import { JudgeTaskType, SubmissionStatus } from "@libreoj/judge-protocol";
 
 import { SubmissionContent } from "./submission-content.interface";
 import { submissionDisplayProgress } from "./submission-display-progress";
@@ -16,6 +16,7 @@ import { SubmissionStatisticsService } from "./submission-statistics.service";
 import { SubmissionJudgingService } from "./submission-judging.service";
 
 import { SubmissionEntity } from "./submission.entity";
+import { Operation, saveOperation } from "./operation-receipt";
 import { hackTargetFingerprint } from "./submission-fingerprint";
 
 import { SubmissionDetailEntity } from "./submission-detail.entity";
@@ -59,7 +60,8 @@ type ContestAdmission = Pick<
 >;
 
 type CreateSubmissionResult = [
-  fileUploadErrorOrRequest: "FILE_UUID_EXISTS" | "FILE_NOT_UPLOADED" | "FILE_TOO_LARGE" | SignedFileUploadRequestDto,
+  fileUploadErrorOrRequest:
+    "PROBLEM_ARCHIVED" | "FILE_UUID_EXISTS" | "FILE_NOT_UPLOADED" | "FILE_TOO_LARGE" | SignedFileUploadRequestDto,
   submission: SubmissionEntity
 ];
 
@@ -245,20 +247,20 @@ export class SubmissionService {
     problem: ProblemEntity,
     content: SubmissionContent,
     uploadInfo: FileUploadInfoDto,
-    admitToContest?: (transaction: EntityManager, uploadStartedAt?: number) => Promise<ContestAdmission>
+    admitToContest?: (transaction: EntityManager, observedAt?: number) => Promise<ContestAdmission>,
+    operation?: Operation
   ): Promise<CreateSubmissionResult> {
+    if (problem.isArchived) return ["PROBLEM_ARCHIVED", null];
     const problemTypeService = this.problemTypeFactoryService.type(problem.type);
     let countChanges: number[] = [];
 
     const needsFile = problemTypeService.shouldUploadAnswerFile();
-    const uploadStartedAt = needsFile && admitToContest && uploadInfo?.uuid ? Date.now() : undefined;
-    const insert = (registerFile?: RegisterUpload<"FILE_TOO_LARGE">) =>
+    const insert = (registerFile?: RegisterUpload<"FILE_TOO_LARGE">, observedAt?: number) =>
       this.connection.transaction<CreateSubmissionResult>("READ COMMITTED", async transactionalEntityManager => {
         // Admission precedes registration. The slot and language policy stay locked through commit.
         const submission = new SubmissionEntity();
         submission.isPublic = admitToContest ? false : problem.isPublic;
-        if (admitToContest)
-          Object.assign(submission, await admitToContest(transactionalEntityManager, uploadStartedAt));
+        if (admitToContest) Object.assign(submission, await admitToContest(transactionalEntityManager, observedAt));
         const dataVersion = await this.submissionJudgingService.dataVersionToPin(problem, transactionalEntityManager);
         let file: FileEntity = null;
         if (registerFile) {
@@ -272,7 +274,7 @@ export class SubmissionService {
         submission.answerSize = pair.answerSize;
         submission.score = null;
         submission.status = SubmissionStatus.Pending;
-        submission.submitTime ??= new Date();
+        submission.submitTime ??= new Date(observedAt ?? Date.now());
         submission.problemId = problem.id;
         submission.submitterId = submitter.id;
         submission.problemDataVersionId = dataVersion.id;
@@ -285,6 +287,7 @@ export class SubmissionService {
         submissionDetail.fileUuid = file?.uuid;
         submissionDetail.result = null;
         await transactionalEntityManager.save(submissionDetail);
+        await saveOperation(transactionalEntityManager, operation, submission.id, submission.submitTime);
 
         // The submission and its judge task are committed together, so a new submission is never left unjudged.
         await this.submissionJudgingService.queueJudgeTask(submission, false, transactionalEntityManager);
@@ -297,8 +300,7 @@ export class SubmissionService {
       size <= this.configService.config.resourceLimit.submissionFileSize ? null : "FILE_TOO_LARGE";
     let result: CreateSubmissionResult;
     if (!needsFile) result = await insert();
-    else if (admitToContest) result = await this.fileService.withPreparedUpload(uploadInfo, checkSize, insert);
-    else result = await insert(manager => this.fileService.processUploadRequest(uploadInfo, checkSize, manager));
+    else result = await this.fileService.withPreparedUpload(uploadInfo, checkSize, insert, "answer");
     const [, saved] = result;
     if (saved) {
       this.judgeQueueService.notifyJobsAvailable();
@@ -431,11 +433,13 @@ export class SubmissionService {
       // Code, uploaded files, execution resources and original judge result remain intact.
       let countChanges: number[] = [];
       await this.connection.transaction("READ COMMITTED", async manager => {
+        if (oldSubmission.taskId)
+          await this.judgeQueueService.cancel(oldSubmission.taskId, manager, JudgeTaskType.Submission);
         await manager.save(lockedSubmission);
         countChanges = await this.statisticsOutboxService.record(manager, oldSubmission, lockedSubmission);
       });
       await this.submissionStatisticsService.onSubmissionUpdated(oldSubmission, lockedSubmission);
-      if (oldSubmission.taskId) await this.judgeGateway.cancelTask(oldSubmission.taskId);
+      if (oldSubmission.taskId) await this.judgeGateway.notifyCancellation(oldSubmission.taskId);
       await this.statisticsOutboxService.apply(countChanges);
       await this.auditService.log(actingUserId, "submission.fake", AuditLogObjectType.Submission, lockedSubmission.id, {
         previousStatus: oldSubmission.status,
@@ -505,14 +509,19 @@ export class SubmissionService {
       await this.connection.transaction("READ COMMITTED", async transactionalEntityManager => {
         const submissionDetail = await this.getSubmissionDetail(submission);
         if (submissionDetail.fileUuid)
-          deleteFileActually = await this.fileService.deleteFile(submissionDetail.fileUuid, transactionalEntityManager);
+          deleteFileActually = await this.fileService.deleteFile(
+            submissionDetail.fileUuid,
+            transactionalEntityManager,
+            true
+          );
 
+        if (taskId) await this.judgeQueueService.cancel(taskId, transactionalEntityManager, JudgeTaskType.Submission);
         await transactionalEntityManager.remove(submission);
         countChanges = await this.statisticsOutboxService.record(transactionalEntityManager, submission, null);
       });
       await this.submissionStatisticsService.onSubmissionUpdated(submission, null);
       if (taskId) {
-        await this.judgeGateway.cancelTask(taskId);
+        await this.judgeGateway.notifyCancellation(taskId);
         await this.submissionProgressService.emitSubmissionEvent(id, SubmissionEventType.Deleted);
       }
       await this.statisticsOutboxService.apply(countChanges);
@@ -607,28 +616,6 @@ export class SubmissionService {
         problemId: problem.id
       })) !== 0
     );
-  }
-
-  /**
-   * Capture the tasks before their submissions are deleted. Cancel them only after the delete commits.
-   */
-  async onDeleteProblem(problemId: number, manager: EntityManager): Promise<() => Promise<void>> {
-    const pendingSubmissions = await manager
-      .getRepository(SubmissionEntity)
-      .createQueryBuilder()
-      .select()
-      .where("problemId = :problemId", { problemId })
-      .andWhere("contestId IS NULL")
-      .andWhere("taskId IS NOT NULL")
-      .getMany();
-    return async () => {
-      await Promise.all(
-        pendingSubmissions.map(async submission => {
-          await this.judgeGateway.cancelTask(submission.taskId);
-          await this.submissionProgressService.emitSubmissionEvent(submission.id, SubmissionEventType.Deleted);
-        })
-      );
-    };
   }
 
   /**

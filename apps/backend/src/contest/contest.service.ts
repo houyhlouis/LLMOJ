@@ -25,6 +25,7 @@ import { csvDocument } from "../common/csv";
 import { UserEntity } from "../user/user.entity";
 import { UserPrivilegeType } from "../user/user-privilege.service";
 import { SubmissionService } from "../submission/submission.service";
+import { ContestScoreChangeEntity, ContestScoreRevisionEntity } from "../submission/contest-score-revision.entity";
 import { teamResourceAccess } from "../team/team-access";
 import { SubmissionEntity } from "../submission/submission.entity";
 import { FileService } from "../file/file.service";
@@ -64,73 +65,80 @@ export class ContestService {
   }
 
   async detail(user: UserEntity, id: number) {
-    const access = await this.access.get(user, id);
-    const { contest, manager, now, virtualRun, participation } = access;
-    const started = contestStarted(contest, now);
-    const ended = contestEnded(contest, now);
-    const problems = started || manager ? await this.contestProblems.problemList(contest.id) : [];
-    const showStatistics = problems.length > 0 && contestStatisticsVisible(contest, manager, now);
-    const showOwn = problems.length > 0 && user && (await this.access.canSeeOwnResults(user));
-    const elapsed = virtualRun ? now - +contest.startTime : undefined;
-    const scores = !showStatistics
-      ? []
-      : virtualRun
-        ? await this.scores.virtualScores(contest, problems, elapsed)
-        : await this.scores.contestScores(contest, problems);
-    let own: (typeof scores)[number];
-    if (showOwn) {
-      if (showStatistics && (!participation || virtualRun)) {
-        own = scores.find(row => row.userId === user.id);
-      } else {
-        // A finished virtual participant's result uses their run, even when the aggregate is official.
-        const personal =
-          participation || virtualRun
-            ? await this.scores.virtualScores(contest, problems, elapsed, true, user.id)
-            : await this.scores.contestScores(contest, problems, user.id);
-        [own] = personal;
+    return await this.db.transaction("REPEATABLE READ", async snapshot => {
+      const view = { snapshot };
+      const access = await this.access.board(user, id, snapshot, "overview");
+      const { actor, contest, manager, now, wallNow, virtualRun, participation } = access;
+      const started = contestStarted(contest, now);
+      const ended = contestEnded(contest, now);
+      const showOwn = (started || manager) && actor && (await this.access.canSeeOwnResults(actor, view));
+      const elapsed = virtualRun ? now - +contest.startTime : undefined;
+      const separateRun = participation && !virtualRun;
+      const problems = started || manager ? await this.contestProblems.problemList(contest.id, snapshot) : [];
+      const showStatistics = problems.length > 0 && contestStatisticsVisible(contest, manager, now);
+      const scores = !showStatistics
+        ? []
+        : virtualRun
+          ? await this.scores.virtualScores(contest, problems, elapsed, true, undefined, snapshot)
+          : await this.scores.contestScores(contest, problems, undefined, snapshot);
+      let own: (typeof scores)[number];
+      if (showOwn && problems.length) {
+        if (showStatistics && !separateRun) {
+          own = scores.find(row => row.userId === actor.id);
+        } else {
+          const personal =
+            participation || virtualRun
+              ? await this.scores.virtualScores(contest, problems, elapsed, true, actor.id, snapshot)
+              : await this.scores.contestScores(contest, problems, actor.id, snapshot);
+          [own] = personal;
+        }
       }
-    }
-    const problemStats = Object.fromEntries(
-      problems.map(problem => {
-        if (!showStatistics) return [problem.id, null];
-        const entries = scores.map(row => row.problems[problem.id]).filter(Boolean);
-        return [
-          problem.id,
-          {
-            attempted: entries.length,
-            accepted: entries.filter(x => x.accepted || x.status === "Accepted").length,
-            partially: entries.filter(x => x.score > 0).length
-          }
-        ];
-      })
-    );
-    const ownResults = Object.fromEntries(
-      problems.map(p => {
-        const entry = own?.problems[p.id];
-        if (!entry) return [p.id, null];
-        return [p.id, contestOwnResult(entry, contest, manager, now)];
-      })
-    );
-    const canRank = (await this.access.scoreboard(user, contest, manager, now, virtualRun)) === "allowed";
-    const canSubmit = await this.access.canSubmit(user, contest, manager, now);
-    const reason = await this.access.virtualStartReason(user, contest, manager, participation);
-    return {
-      contest,
-      problems,
-      manager,
-      started,
-      ended,
-      serverTime: new Date(),
-      ...(clarificationsEnabled()
-        ? { clarifications: await this.clarificationService.detail(user, access, canSubmit) }
-        : {}),
-      problemStats,
-      ownResults,
-      canRank,
-      canSubmit,
-      virtualParticipation: { canStart: reason === null, reason, run: participation ? runTimes(participation) : null },
-      hasVirtualParticipants: !!(ended && canRank && (await this.scores.hasVirtualParticipants(contest)))
-    };
+      const problemStats = Object.fromEntries(
+        problems.map(problem => {
+          if (!showStatistics) return [problem.id, null];
+          const entries = scores.map(row => row.problems[problem.id]).filter(Boolean);
+          return [
+            problem.id,
+            {
+              attempted: entries.length,
+              accepted: entries.filter(x => x.accepted || x.status === "Accepted").length,
+              partially: entries.filter(x => x.score > 0).length
+            }
+          ];
+        })
+      );
+      const ownResults = Object.fromEntries(
+        problems.map(p => {
+          const entry = own?.problems[p.id];
+          if (!entry) return [p.id, null];
+          return [p.id, contestOwnResult(entry, contest, manager, now)];
+        })
+      );
+      const canRank = (await this.access.scoreboard(actor, contest, manager, now, virtualRun, view)) === "allowed";
+      const canSubmit = await this.access.canSubmit(actor, contest, manager, now, view);
+      const reason = await this.access.virtualStartReason(actor, contest, manager, participation, view, wallNow);
+      return {
+        contest,
+        problems,
+        manager,
+        started,
+        ended,
+        serverTime: new Date(wallNow),
+        ...(clarificationsEnabled()
+          ? { clarifications: await this.clarificationService.detail(actor, access, canSubmit, snapshot) }
+          : {}),
+        problemStats,
+        ownResults,
+        canRank,
+        canSubmit,
+        virtualParticipation: {
+          canStart: reason === null,
+          reason,
+          run: participation ? runTimes(participation) : null
+        },
+        hasVirtualParticipants: !!(ended && canRank && (await this.scores.hasVirtualParticipants(contest, snapshot)))
+      };
+    });
   }
 
   async startVirtual(user: UserEntity, id: number) {
@@ -238,33 +246,44 @@ export class ContestService {
   }
 
   private async readRanklist(user: UserEntity, id: number, mode: "default" | "virtual" | "export") {
-    const { contest, manager, now, virtualRun } = await this.access.get(user, id, true);
-    const scoreboard = await this.access.scoreboard(user, contest, manager, now, virtualRun);
-    if (scoreboard === "denied") throw new ForbiddenException();
-    if (scoreboard === "hidden") throw new ForbiddenException("Ranklist is hidden during this contest");
-    const problems = await this.contestProblems.problemList(id);
-    const rows =
-      virtualRun || (mode === "virtual" && contestEnded(contest, now))
-        ? await this.scores.virtualScores(
-            contest,
-            problems,
-            virtualRun ? now - +contest.startTime : undefined,
-            mode !== "export"
-          )
-        : await this.scores.contestScores(contest, problems);
-    const users = new Map(
-      (rows.length ? await this.db.getRepository(UserEntity).findBy({ id: In(rows.map(r => r.userId)) }) : []).map(
-        u => [u.id, u.username]
-      )
-    );
-    return {
-      problems,
-      rows: rows.map(row => ({ ...row, username: users.get(row.userId) ?? String(row.userId) }))
-    };
+    return await this.db.transaction("REPEATABLE READ", async snapshot => {
+      const { actor, contest, manager, now, virtualRun } = await this.access.board(
+        user,
+        id,
+        snapshot,
+        mode === "export" ? "export" : "ranklist"
+      );
+      const scoreboard = await this.access.scoreboard(actor, contest, manager, now, virtualRun, { snapshot });
+      if (scoreboard === "denied") throw new ForbiddenException();
+      if (scoreboard === "hidden") throw new ForbiddenException("Ranklist is hidden during this contest");
+      const problems = await this.contestProblems.problemList(id, snapshot);
+      const rows =
+        virtualRun || (mode === "virtual" && contestEnded(contest, now))
+          ? await this.scores.virtualScores(
+              contest,
+              problems,
+              virtualRun ? now - +contest.startTime : undefined,
+              mode !== "export",
+              undefined,
+              snapshot
+            )
+          : await this.scores.contestScores(contest, problems, undefined, snapshot);
+      const users = new Map(
+        (rows.length
+          ? await snapshot
+              .getRepository(UserEntity)
+              .find({ where: { id: In(rows.map(r => r.userId)) }, select: { id: true, username: true } })
+          : []
+        ).map(u => [u.id, u.username])
+      );
+      return {
+        problems,
+        rows: rows.map(row => ({ ...row, username: users.get(row.userId) ?? String(row.userId) }))
+      };
+    });
   }
 
   async export(user: UserEntity, id: number) {
-    await this.access.requirePrivilege(user, UserPrivilegeType.ExportContest);
     const result = await this.readRanklist(user, id, "export");
     return {
       csv: csvDocument([
@@ -361,8 +380,11 @@ export class ContestService {
           .getMany();
         const remove = await this.files.deleteFile(
           problems.flatMap(p => p.attachments.map(a => a.uuid)),
-          transaction
+          transaction,
+          true
         );
+        await transaction.delete(ContestScoreChangeEntity, { contestId: id });
+        await transaction.delete(ContestScoreRevisionEntity, { contestId: id });
         await transaction.delete(ContestEntity, { id });
         return { remove };
       });

@@ -2,7 +2,50 @@ return {
   title: "Problem",
   meta_labels: {
     non_public: "Non-Public",
-    no_display_id: "No ID"
+    no_display_id: "No ID",
+    archived: "Archived"
+  },
+  archived_notice: "This problem is archived. New submissions are closed. You can still view existing records.",
+  lifecycle: {
+    title: "Archive or delete",
+    title_archived: "Restore or delete",
+    loading: "Checking linked records…",
+    load_failed: "Could not check linked records.",
+    retry: "Retry",
+    cancel: "Cancel",
+    linked: {
+      contests: "Linked contests",
+      retainedGrades: "Retained contest submissions",
+      keptVersions: "Explicitly kept data versions",
+      pendingWork: "Pending or running tasks",
+      practiceSubmissions: "Practice submissions",
+      hacks: "Hacks",
+      selfEvals: "Self evaluations",
+      selfEvalSets: "Fixed evaluation sets",
+      aiJobs: "AI jobs",
+      teams: "Teams",
+      studyLists: "Study lists",
+      discussions: "Discussions",
+      files: "Linked files"
+    },
+    nothing_linked: "No linked records.",
+    changed: "Linked records changed. Review the updated counts.",
+    archive: "Archive problem",
+    archive_effect:
+      "Archiving hides the problem from the problem set and study lists and stops practice and contest submissions. Existing records, rankings and rejudging remain available.",
+    restore: "Restore problem",
+    restore_effect: "Restoring reopens the problem under its existing visibility and submission rules.",
+    delete: "Delete permanently",
+    delete_blocked:
+      "Linked contests, retained contest submissions, kept data versions or unfinished tasks prevent permanent deletion.",
+    delete_effect:
+      "Permanent deletion removes this problem, practice submissions and discussions. This cannot be undone. Enter problem ID {id} to confirm.",
+    delete_confirmation: "Problem ID",
+    done: {
+      archive: "Problem archived.",
+      restore: "Problem restored.",
+      delete: "Problem deleted."
+    }
   },
   fileio: {
     fileio: "File IO",
@@ -23,8 +66,6 @@ return {
   },
   action: {
     solutions: "Solutions",
-    reply_unknown:
-      "The server's reply didn't arrive, and your submission may have been received: check your submissions before submitting again.",
     submit: "Submit",
     login_to_submit: "Login to submit",
     submission: "Submissions",
@@ -44,17 +85,14 @@ return {
     set_non_public: "Make non-public",
     set_public_confirm: "Confirm make public",
     set_non_public_confirm: "Confirm make non-public",
-    delete: "Delete",
-    delete_confirm_title: "Delete Problem",
-    delete_confirm_content:
-      "Are you sure to delete the problem? The submissions, discussions and files of the problem will also be deleted. It may take some time.",
-    delete_confirm: "Confirm delete",
-    delete_cancel: "Cancel",
-    delete_success: "Successfully deleted."
+    archive_or_delete: "Archive or delete",
+    restore_or_delete: "Restore or delete"
   },
   error: {
     PERMISSION_DENIED: "Permission denied.",
     NO_SUCH_PROBLEM: "No such problem.",
+    PROBLEM_IN_USE: "The problem is still in use.",
+    PROBLEM_ARCHIVED: "This problem is archived and takes no new submissions.",
     NO_DISPLAY_ID: "Please set ID first.",
     INVALID_DISPLAY_ID: "ID must be an integer.",
     PUBLIC_PROBLEM_MUST_HAVE_DISPLAY_ID: "A public problem must have an ID.",

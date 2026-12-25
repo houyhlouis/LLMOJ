@@ -1,7 +1,7 @@
 import { Inject, Injectable, OnModuleInit, OnModuleDestroy, Optional } from "@nestjs/common";
 import { InjectDataSource } from "@nestjs/typeorm";
 
-import { DataSource, EntityManager, IsNull, LessThan } from "typeorm";
+import { DataSource, EntityManager, In, IsNull, LessThan } from "typeorm";
 
 import { SubmissionStatus } from "@libreoj/judge-protocol";
 
@@ -40,7 +40,7 @@ export class StatisticsOutboxService implements OnModuleInit, OnModuleDestroy {
 
   @Optional() @Inject(MetricsService) private readonly metricsService: MetricsService;
 
-  @Optional() @Inject(ContestScoreRevisionService) private readonly contestScores: ContestScoreRevisionService;
+  @Inject(ContestScoreRevisionService) private readonly contestScores: ContestScoreRevisionService;
 
   constructor(
     @InjectDataSource()
@@ -89,8 +89,8 @@ export class StatisticsOutboxService implements OnModuleInit, OnModuleDestroy {
     const { problemId, submitterId, contestId } = after ?? before;
     // Contest submissions aren't counted, but what's computed from them is kept for each revision of the contest
     if (contestId != null) {
-      if (this.contestScores)
-        this.contestScores.noteChange(manager, contestId, await isVirtualContestSubmission(manager, after ?? before));
+      const virtual = await isVirtualContestSubmission(manager, after ?? before);
+      await this.contestScores.noteChange(manager, contestId, virtual);
       return [];
     }
     const submissions = Number(!!after) - Number(!!before);
@@ -115,6 +115,61 @@ export class StatisticsOutboxService implements OnModuleInit, OnModuleDestroy {
     return ids;
   }
 
+  /**
+   * Called under the problem write lock, in the deletion transaction. User locks exclude new
+   * submission inserts and outbox applications. Lock surviving attempts too, so a concurrent
+   * deletion or rejudge is either in the recount or still has its own record after commit.
+   */
+  async removeProblem(manager: EntityManager, problemId: number, remove: () => Promise<unknown>) {
+    const users = await manager
+      .createQueryBuilder(SubmissionEntity, "s")
+      .select("DISTINCT s.submitterId", "id")
+      .where({ problemId, contestId: IsNull() })
+      .getRawMany<{ id: number }>();
+    const ids = users.map(row => row.id);
+    if (ids.length) {
+      await manager
+        .createQueryBuilder(UserEntity, "u")
+        .select("u.id")
+        .where({ id: In(ids) })
+        .orderBy("u.id")
+        .setLock("pessimistic_write")
+        .getMany();
+      await manager
+        .createQueryBuilder(SubmissionEntity, "s")
+        .select("COUNT(*)", "attempts")
+        .where({ submitterId: In(ids), contestId: IsNull() })
+        .setLock("pessimistic_write")
+        .getRawOne();
+    }
+    await remove();
+    await manager.delete(StatisticsOutboxEntity, { kind: StatisticsOutboxKind.Problem, targetId: problemId });
+    if (!ids.length) return;
+    await manager.delete(StatisticsOutboxEntity, { kind: StatisticsOutboxKind.User, targetId: In(ids) });
+    const totals = await manager
+      .createQueryBuilder(SubmissionEntity, "s")
+      .select("s.submitterId", "id")
+      .addSelect("COUNT(*)", "submissions")
+      .addSelect("COUNT(DISTINCT CASE WHEN s.status = :accepted THEN s.problemId END)", "problems")
+      .where({ submitterId: In(ids), contestId: IsNull() })
+      .setParameter("accepted", SubmissionStatus.Accepted)
+      .groupBy("s.submitterId")
+      .getRawMany<{ id: number; submissions: string; problems: string }>();
+    const byUser = new Map(totals.map(row => [row.id, row]));
+    for (const id of ids) {
+      const row = byUser.get(id);
+      // eslint-disable-next-line no-await-in-loop -- Apply the locked totals, including zero survivors.
+      await manager.update(
+        UserEntity,
+        { id },
+        {
+          submissionCount: Number(row?.submissions ?? 0),
+          acceptedProblemCount: Number(row?.problems ?? 0)
+        }
+      );
+    }
+  }
+
   /** Applies records once each. A failure is logged and the record applied again later. */
   async apply(ids: number[]): Promise<void> {
     for (const id of ids) {
@@ -130,6 +185,15 @@ export class StatisticsOutboxService implements OnModuleInit, OnModuleDestroy {
 
   private async applyOne(id: number): Promise<void> {
     await this.connection.transaction("READ COMMITTED", async manager => {
+      // Take target and record locks in the same order as problem removal. The first read is only a hint.
+      const target = await manager.findOneBy(StatisticsOutboxEntity, { id });
+      if (!target) return;
+      const exists = await manager
+        .createQueryBuilder(target.kind === StatisticsOutboxKind.Problem ? ProblemEntity : UserEntity, "target")
+        .select("target.id")
+        .where({ id: target.targetId })
+        .setLock("pessimistic_write")
+        .getRawOne();
       const record = await manager.findOne(StatisticsOutboxEntity, {
         where: { id },
         lock: { mode: "pessimistic_write" }
@@ -141,15 +205,9 @@ export class StatisticsOutboxService implements OnModuleInit, OnModuleDestroy {
         if (submissions) await manager.increment(ProblemEntity, { id: targetId }, "submissionCount", submissions);
         if (accepted) await manager.increment(ProblemEntity, { id: targetId }, "acceptedSubmissionCount", accepted);
       } else {
-        // Lock the user first: accepted problems are counted from the submissions committed when it's locked, and
-        // a change committed later has a record of its own that counts them again.
-        const user = await manager.findOne(UserEntity, {
-          where: { id: targetId },
-          select: ["id"],
-          lock: { mode: "pessimistic_write" }
-        });
-        if (user && submissions) await manager.increment(UserEntity, { id: targetId }, "submissionCount", submissions);
-        if (user && accepted) {
+        if (exists && submissions)
+          await manager.increment(UserEntity, { id: targetId }, "submissionCount", submissions);
+        if (exists && accepted) {
           const { count } = await manager
             .createQueryBuilder(SubmissionEntity, "submission")
             .select("COUNT(DISTINCT submission.problemId)", "count")

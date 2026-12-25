@@ -30,6 +30,8 @@ Hacks are started only from a submission's detail page, for ordinary and contest
 2. Upload a UTF-8 input file or paste the input, at most 1 MiB.
 3. Click **Submit hack**, then open the new record to see the result.
 
+If the reply to **Submit hack** is lost or incomplete, the page says so. Clicking **Submit hack** again with the same input repeats the same operation ID (kept on the open page and retained by the server for 30 days) and recovers the existing Hack instead of creating a second one. If another account signed in meanwhile in the same browser, the request is refused (`OPERATION_OWNER_CHANGED`); copy your work and reload. Changing the input starts a new attempt.
+
 The submission must be finished, must have compiled and run, and must not be Canceled, Fake or already Hacked; you also need access to its problem, team and contest. Each account can have at most 3 hacks in progress and start at most 30 per hour.
 
 Before starting or retrying a hack — or copying a submission with **Use as problem STD** — the server checks under retention locks that the submission's pinned data version and every retained test data file it references still exist in both the database and object storage. If the pinned version or any retained file has been deleted or lost, the request fails with HTTP 400 (`HACK_TARGET_DATA_UNAVAILABLE`: "The target's judging data is unavailable. This challenge cannot be reproduced."). Restore the missing files or choose another reproducible submission before trying again.
@@ -44,7 +46,7 @@ The record's detail shows a single **Testcase #1**, like a submission's judging 
 
 The hacked submission keeps its ID, code and original judging details, but its status becomes `Hacked` and its score 0; problem statistics and contest standings are updated.
 
-A successful hack stays on record; rejudging the hack doesn't undo it. To restore the submission, a user who can rejudge submissions and manage Hacks rejudges it. Unsuccessful hacks and errors can be retried by managers.
+A successful hack stays on record; rejudging the hack doesn't undo it. To restore the submission, a user who can rejudge submissions and manage Hacks rejudges it. Unsuccessful hacks and errors can be retried by managers. Clicking **Rejudge hack** / **Confirm rejudge** again after a lost or incomplete reply reuses the same operation ID for 30 days, so it recovers that retry instead of starting a second one, and refuses if another account signed in meanwhile.
 
 ## Contests and permissions
 

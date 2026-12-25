@@ -112,9 +112,10 @@ async function fixture(t, durableQueue = false, recordEvents = false) {
       this.services.set(type, service);
     },
     enqueue: async (taskId, type, priority) => queue.enqueued.push({ taskId, type, priority }),
+    cancel: async (_taskId, manager) => assert.ok(manager.queryRunner.isTransactionActive),
     notifyJobsAvailable() {}
   };
-  const gateway = { canceled: [], cancelTask: taskId => gateway.canceled.push(taskId) };
+  const gateway = { canceled: [], notifyCancellation: taskId => gateway.canceled.push(taskId) };
   const service = new AiExecutionService(ds, files, queue, gateway, { takeTurn: async () => true });
   const row = async taskId => await ds.getRepository(AiExecutionEntity).findOneBy({ taskId });
   return { ds, service, objects, modified, queue, gateway, row, tmp, files, notifications, metrics };
@@ -166,6 +167,19 @@ test("generated upload forms sign only the current files in order and retain evi
     [`${prefix}files/7.in`, 4]
   ]);
   assert.deepEqual(execution.uploads, [{ name: "evidence/0.input", size: 3 }, ...generated]);
+});
+
+test("execution cancellation survives loss of the worker announcement", { skip }, async t => {
+  const { ds, service, gateway, row } = await fixture(t, true);
+  const jobId = crypto.randomUUID();
+  const payload = Buffer.from(JSON.stringify({ ...request(jobId), sampleFiles: [] }));
+  const taskId = await service.dispatch(jobId, "b".repeat(64), "generate", payload, []);
+  gateway.notifyCancellation = async () => { throw new Error("lost announcement"); };
+  await assert.rejects(service.cancelExecution(taskId), /lost announcement/);
+  assert.equal((await row(taskId)).state, "Canceled");
+  assert.equal((await ds.getRepository(JudgeJobEntity).findOneByOrFail({ taskId })).state, "Canceled");
+  await service.removeExecution(taskId);
+  assert.equal(await row(taskId), null);
 });
 
 test("a fresh backend measures the second queue interval from the durable requeue time", { skip }, async t => {

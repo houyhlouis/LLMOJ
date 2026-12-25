@@ -32,6 +32,13 @@ export const NATIVE_SUITES = [
     ...['domjudge', 'qduoj', 'hustoj', 'testlib', 'lemon', 'legacy'].map(name => 'custom checker process outcomes for ' + name),
     'custom checker verdicts through Traditional and SubmitAnswer submissions'
   ] },
+  { file: 'apps/judge/src/task/submission/testcaseResources.test.cjs', requiredCases: [
+    ...['012', '021', '102', '120', '201', '210'].map(order =>
+      'cached fractional checker scores finishing in order ' + order + ' give exactly 52.5 and round to 53'),
+    'random completion orders and cache hits agree with an independent fixed-point decimal calculation',
+    'automatic shares and weighted products distinguish both sides of a half without epsilon',
+    'a positive product below binary64 range still runs later cases and unlocks dependents'
+  ] },
   { file: 'apps/judge/src/architecture.test.cjs', requiredCases: [
     'x64 judges build C and C++ for 64 and 32 bits', 'x64 judges pass their architecture to GCC and Clang',
     'arm64 judges build C and C++ for 64 bits', 'arm64 judges pass their architecture to GCC and Clang',

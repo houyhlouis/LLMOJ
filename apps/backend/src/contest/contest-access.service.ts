@@ -17,6 +17,8 @@ import {
 } from "./contest-policy";
 import { isContestManager } from "./contest-manager";
 
+import { lockProblemRow } from "../problem/problem-row-lock";
+import { AccessTransaction, accessLock, accessManager } from "../access/access-transaction";
 import { UserEntity } from "../user/user.entity";
 import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
 import { teamResourceAccess, teamResourceVisibilitySql } from "../team/team-access";
@@ -48,26 +50,42 @@ export class ContestAccessService {
   ) {}
 
   /** See `isContestManager` */
-  async manager(user: UserEntity, contest: ContestEntity, transaction?: EntityManager) {
+  async manager(user: UserEntity, contest: ContestEntity, transaction?: AccessTransaction) {
     return await isContestManager(this.db, this.privileges, user, contest, transaction);
+  }
+
+  /** Refresh admin status along with the contest and its grants in the board's snapshot. */
+  async board(user: UserEntity, id: number, snapshot: EntityManager, mode: "overview" | "ranklist" | "export") {
+    // A slow read must not cross a disclosure deadline using a now superseded end time.
+    const wallNow = Date.now();
+    const actor =
+      user &&
+      (await snapshot.findOne(UserEntity, {
+        where: { id: user.id },
+        select: { id: true, isAdmin: true }
+      }));
+    if (user && !actor) throw new ForbiddenException();
+    const view = { snapshot };
+    if (mode === "export") await this.requirePrivilege(actor, UserPrivilegeType.ExportContest, view);
+    return { actor, wallNow, ...(await this.get(actor, id, mode !== "overview", view, wallNow)) };
   }
 
   /**
    * The contest, if the user may open it, and whether they manage it. With `problemAccess`, only managers may open a
    * contest that hasn't started.
    */
-  async get(user: UserEntity, id: number, problemAccess = false, transaction?: EntityManager, at?: number) {
+  async get(user: UserEntity, id: number, problemAccess = false, transaction?: AccessTransaction, at?: number) {
     if (!Number.isSafeInteger(id) || id < 1) throw new BadRequestException();
     const contest = transaction
-      ? await transaction.findOne(ContestEntity, { where: { id }, lock: { mode: "pessimistic_read" } })
+      ? await accessManager(transaction).findOne(ContestEntity, { where: { id }, ...accessLock(transaction) })
       : await this.db.getRepository(ContestEntity).findOneBy({ id });
     if (!contest) throw new NotFoundException();
     const access = await this.viewAccess(user, contest, transaction);
     if (!access) throw new ForbiddenException();
     // Read a run that started during upload sealing, even when evaluating the earlier upload time.
     const participation =
-      user && contestEnded(contest)
-        ? await (transaction ?? this.db)
+      user && contestEnded(contest, transaction && "snapshot" in transaction ? at : undefined)
+        ? await (accessManager(transaction) ?? this.db)
             .getRepository(ContestVirtualParticipationEntity)
             .findOneBy({ contestId: id, userId: user.id })
         : null;
@@ -87,7 +105,7 @@ export class ContestAccessService {
   private async viewAccess(
     user: UserEntity,
     contest: ContestEntity,
-    transaction?: EntityManager
+    transaction?: AccessTransaction
   ): Promise<{ manager: boolean } | null> {
     if (!(await this.privileges.userHasPrivilege(user, UserPrivilegeType.ViewContest, transaction))) return null;
     const manager = await this.manager(user, contest, transaction);
@@ -104,7 +122,7 @@ export class ContestAccessService {
   }
 
   /** Requires a signed-in user with the privilege. */
-  async requirePrivilege(user: UserEntity, privilege: UserPrivilegeType, transaction?: EntityManager) {
+  async requirePrivilege(user: UserEntity, privilege: UserPrivilegeType, transaction?: AccessTransaction) {
     if (!user) throw new ForbiddenException({ error: "LOGIN_REQUIRED", message: "Login required" });
     if (!(await this.privileges.userHasPrivilege(user, privilege, transaction))) throw new ForbiddenException();
   }
@@ -114,14 +132,15 @@ export class ContestAccessService {
     contest: ContestEntity,
     manager: boolean,
     participation: VirtualRun,
-    transaction?: EntityManager
+    transaction?: AccessTransaction,
+    now = Date.now()
   ): Promise<keyof typeof virtualStartErrors | null> {
     if (participation) return "ALREADY_USED";
     if (manager) return "MANAGER";
     if (!user || !(await this.privileges.userHasPrivilege(user, UserPrivilegeType.ParticipateContest, transaction)))
       return "NO_PERMISSION";
-    if (!contestEnded(contest)) return "NOT_ENDED";
-    const submitted = await (transaction ?? this.db)
+    if (!contestEnded(contest, now)) return "NOT_ENDED";
+    const submitted = await (accessManager(transaction) ?? this.db)
       .getRepository(SubmissionEntity)
       .createQueryBuilder("s")
       .where(
@@ -155,14 +174,15 @@ export class ContestAccessService {
     return contest;
   }
 
-  /** The insert transaction locks user, contest and slot in order, then stores this decision with the submission. */
+  /** The insert transaction locks problem, user, contest and slot in order, then stores this decision with the submission. */
   async admitSubmission(
     user: UserEntity,
     requestedSlot: Pick<ContestProblemEntity, "id" | "contestId" | "problemId">,
     content: SubmissionContent,
     transaction: EntityManager,
-    uploadStartedAt?: number
+    observedAt?: number
   ) {
+    if (!(await lockProblemRow(transaction, requestedSlot.problemId))) throw new NotFoundException();
     const actor = await transaction.findOne(UserEntity, { where: { id: user.id }, lock: { mode: "pessimistic_read" } });
     if (!actor) throw new ForbiddenException();
     const { contest, manager, participation } = await this.get(
@@ -170,7 +190,7 @@ export class ContestAccessService {
       requestedSlot.contestId,
       true,
       transaction,
-      uploadStartedAt
+      observedAt
     );
     await this.requirePrivilege(actor, UserPrivilegeType.ParticipateContest, transaction);
     await this.requirePrivilege(actor, UserPrivilegeType.SubmitProblem, transaction);
@@ -180,9 +200,9 @@ export class ContestAccessService {
     });
     if (!slot || slot.problemId !== requestedSlot.problemId) throw new NotFoundException();
     requireContestSubmissionLanguage(contest.languages, content);
-    const wallNow = uploadStartedAt ?? Date.now();
+    const wallNow = observedAt ?? Date.now();
     // A virtual start can commit while an official answer is being sealed. That start already won the user lock.
-    if (uploadStartedAt !== undefined && participation && contestSubmissionsOpen(contest, false, wallNow))
+    if (observedAt !== undefined && participation && contestSubmissionsOpen(contest, false, wallNow))
       throw new ForbiddenException("Contest has ended");
     const now = contestViewerTime(contest, activeVirtualRun(participation, manager, wallNow), wallNow);
     if (!contestSubmissionsOpen(contest, manager, now)) throw new ForbiddenException("Contest has ended");
@@ -230,8 +250,8 @@ export class ContestAccessService {
   }
 
   /** Whether the contest page may show the user their own results. */
-  async canSeeOwnResults(user: UserEntity) {
-    return !!user && (await this.privileges.userHasPrivilege(user, UserPrivilegeType.ViewSubmission));
+  async canSeeOwnResults(user: UserEntity, transaction?: AccessTransaction) {
+    return !!user && (await this.privileges.userHasPrivilege(user, UserPrivilegeType.ViewSubmission, transaction));
   }
 
   /** Whether the user may see the contest's scoreboard now: "denied" without the privilege to see scoreboards at all. */
@@ -240,18 +260,21 @@ export class ContestAccessService {
     contest: ContestEntity,
     manager: boolean,
     now = Date.now(),
-    virtualRun?: VirtualRun
+    virtualRun?: VirtualRun,
+    transaction?: AccessTransaction
   ): Promise<"allowed" | "denied" | "hidden"> {
-    if (!(await this.privileges.userHasPrivilege(user, UserPrivilegeType.ViewContestScoreboard))) return "denied";
+    if (!(await this.privileges.userHasPrivilege(user, UserPrivilegeType.ViewContestScoreboard, transaction)))
+      return "denied";
     if (
       contestScoreboardOpen(contest, manager, now) ||
-      (!virtualRun && (await this.privileges.userHasPrivilege(user, UserPrivilegeType.ViewHiddenContestScoreboard)))
+      (!virtualRun &&
+        (await this.privileges.userHasPrivilege(user, UserPrivilegeType.ViewHiddenContestScoreboard, transaction)))
     )
       return "allowed";
     return "hidden";
   }
 
-  async canParticipate(user: UserEntity, transaction?: EntityManager) {
+  async canParticipate(user: UserEntity, transaction?: AccessTransaction) {
     return !!user && (await this.privileges.userHasPrivilege(user, UserPrivilegeType.ParticipateContest, transaction));
   }
 
@@ -261,7 +284,7 @@ export class ContestAccessService {
     contest: ContestEntity,
     manager: boolean,
     now = Date.now(),
-    transaction?: EntityManager
+    transaction?: AccessTransaction
   ) {
     return (
       !!user &&
@@ -285,7 +308,7 @@ export class ContestAccessService {
   }
 
   /** Whether a manager of the contest may rejudge its submissions. */
-  async canRejudge(user: UserEntity, transaction?: EntityManager) {
+  async canRejudge(user: UserEntity, transaction?: AccessTransaction) {
     return await this.privileges.permissionDecision(user, UserPrivilegeType.RejudgeSubmission, true, transaction);
   }
 

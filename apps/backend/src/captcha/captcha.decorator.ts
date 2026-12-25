@@ -4,10 +4,9 @@ import { ApiExtension, ApiForbiddenResponse, ApiHeader } from "@nestjs/swagger";
 import { CAPTCHA_ACTION_METADATA, CaptchaAction } from "./captcha-action.enum";
 import { CaptchaGuard } from "./captcha.guard";
 
-export const Captcha = (action: CaptchaAction): MethodDecorator =>
+export const CaptchaContract = (action: CaptchaAction): MethodDecorator =>
   applyDecorators(
     SetMetadata(CAPTCHA_ACTION_METADATA, action),
-    UseGuards(CaptchaGuard),
     ApiExtension("x-captcha-action", action),
     ApiHeader({
       name: "X-Captcha-Result",
@@ -16,3 +15,6 @@ export const Captcha = (action: CaptchaAction): MethodDecorator =>
     }),
     ApiForbiddenResponse({ description: "Captcha verification failed." })
   );
+
+export const Captcha = (action: CaptchaAction): MethodDecorator =>
+  applyDecorators(CaptchaContract(action), UseGuards(CaptchaGuard));

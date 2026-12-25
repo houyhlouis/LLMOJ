@@ -4,6 +4,7 @@ import { InjectDataSource } from "@nestjs/typeorm";
 import { DataSource, EntityManager } from "typeorm";
 
 import { ProblemEntity } from "./problem.entity";
+import { lockProblemRow } from "./problem-row-lock";
 
 import { UserEntity } from "../user/user.entity";
 import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
@@ -208,18 +209,34 @@ export class ProblemAccessService {
     return await this.userPrivilegeService.permissionDecision(user, UserPrivilegeType.CreateProblem, fallback, manager);
   }
 
+  /** Recheck both the actor and the problem under the same locks as lifecycle changes. */
+  async lockAndCheckPermission(
+    manager: EntityManager,
+    problemId: number,
+    actorId: number,
+    permission: ProblemPermissionType,
+    lock: "pessimistic_read" | "pessimistic_write"
+  ) {
+    const current = await lockProblemRow(manager, problemId, lock);
+    if (!current) return false;
+    const actor = await manager.findOne(UserEntity, { where: { id: actorId }, lock: { mode: "pessimistic_read" } });
+    return (
+      !!actor &&
+      (await this.userPrivilegeService.userHasPrivilege(actor, UserPrivilegeType.ViewSite, manager)) &&
+      (await this.userHasPermission(actor, current, permission, undefined, manager))
+    );
+  }
+
   /** Requires the acting user, if given, to be able to modify the problem now (inside the caller's transaction). */
   async authorizeProblemMutation(
     manager: EntityManager,
     problem: ProblemEntity,
-    actingUser?: UserEntity
+    actingUser?: UserEntity,
+    lock: "pessimistic_read" | "pessimistic_write" = "pessimistic_read"
   ): Promise<void> {
     // Legacy internal callers retain their existing authorization contract; HTTP callers always supply the actor.
     if (!actingUser) return;
-    if (
-      !(await this.userPrivilegeService.userHasPrivilege(actingUser, UserPrivilegeType.ViewSite, manager)) ||
-      !(await this.userHasPermission(actingUser, problem, ProblemPermissionType.Modify, undefined, manager))
-    )
+    if (!(await this.lockAndCheckPermission(manager, problem.id, actingUser.id, ProblemPermissionType.Modify, lock)))
       throw new ForbiddenException();
   }
 }

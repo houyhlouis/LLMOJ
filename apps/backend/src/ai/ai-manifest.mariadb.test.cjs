@@ -38,13 +38,13 @@ test("attempt-scoped AI publication and review on MariaDB", {
   const { SubmissionAccessService } = require("../submission/submission-access.service.ts");
   const { SubmissionJudgingService } = require("../submission/submission-judging.service.ts");
   const { JudgeQueueService } = require("../judge/judge-queue.service.ts");
-  const { JudgeJobEntity } = require("../judge/judge-job.entity.ts");
+  const { JudgeJobEntity, JudgeJobAttemptEntity } = require("../judge/judge-job.entity.ts");
   const { bareProblemServices } = require("../problem/problem-test-services.cjs");
   const { AuditLogEntity } = require("../audit/audit-log.entity.ts");
   const { AuditService } = require("../audit/audit.service.ts");
   const entities = [AuditLogEntity, UserEntity, UserAuthEntity, FileEntity, ProblemEntity, ProblemSampleEntity, ProblemJudgeInfoEntity,
     ProblemFileEntity, DeferredFileDeletionEntity, ProblemDataVersionEntity, SubmissionEntity, SubmissionDetailEntity,
-    AiJobEntity, AiExecutionEntity, Manifest, Owned, Score, JudgeJobEntity,ContestEntity,ContestVirtualParticipationEntity,TeamResourceEntity];
+    AiJobEntity, AiExecutionEntity, Manifest, Owned, Score, JudgeJobEntity,JudgeJobAttemptEntity,ContestEntity,ContestVirtualParticipationEntity,TeamResourceEntity];
   const options = require("js-yaml").load(await fs.readFile(configPath,"utf8")).services.database;
   assert.equal(options.database,"llmoj_test_ai_manifest");
   const db = new DataSource({...options, entities, synchronize:false, dropSchema:false, migrationsRun:false});
@@ -192,7 +192,7 @@ test("attempt-scoped AI publication and review on MariaDB", {
     assert.equal(task.extraInfo.judgeInfo.checker.type,"binary");
     common.exports.validateJudgeInfoSubtasks(task.extraInfo.judgeInfo,task.extraInfo.testData);
     let verdict;
-    const events={startedRunning(){},testcaseWillEnqueue(){},testcaseRunning(){},testcaseFinished(){},subtaskScoreUpdated(){},
+    const events={startedRunning(){},runTestcaseOnce(_i,_j,_programs,run){return run();},testcaseRunning(){},testcaseFinished(){},subtaskScoreUpdated(){},
       finished(status,score){verdict={status,score};}};
     await common.exports.runCommonTask({task:{...task,events},extraParameters:[],async onTestcase(delivered,_settings,_sampleId,_sample,_subtaskIndex,_testcaseIndex,testcase){
       const read=name=>{
@@ -421,7 +421,9 @@ test("attempt-scoped AI publication and review on MariaDB", {
     await automatic.stage();await automatic.finish();
     assert.deepEqual((await repo(Score).findBy({manifestId:automatic.id})).map(s=>s.submissionId),[submission.id],
       "an omitted selection remains practice-only");
+    const abandoned = await repo(Score).findOneByOrFail({manifestId:automatic.id});
     await api.candidate(actor,automatic.job.id,"discard");
+    assert.equal((await repo(JudgeJobEntity).findOneByOrFail({taskId:abandoned.taskId})).state,"Canceled");
     const f=await proposal(problem,true,{variant:"contest",selected:[jury.id,revoked.id,hidden.id,virtual.id]});
     await f.stage();await f.finish();
     const eligible=await repo(Score).find({where:{manifestId:f.id},order:{submissionId:"ASC"}});
@@ -440,6 +442,7 @@ test("attempt-scoped AI publication and review on MariaDB", {
     assert.deepEqual((await f.inspect()).scoreChanges.rows.map(r=>r.submissionId),[jury.id]);
     await repo(ContestEntity).update(managed.id,{adminIds:[]});
     assert.equal(await scores.prepare(eligible[1].taskId,4),null,"revocation at dispatch suppresses the code and files");
+    assert.equal((await repo(JudgeJobEntity).findOneByOrFail({taskId:eligible[1].taskId})).state,"Canceled");
     assert.deepEqual((await f.inspect()).scoreChanges,{inspected:0,changed:0,rows:[]});
     assert.deepEqual(await official(),baseline);
     await api.candidate(actor,f.job.id,"discard");

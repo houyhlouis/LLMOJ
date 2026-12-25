@@ -102,12 +102,21 @@ test("transactions, work outside requests and work after the response read the c
     rules.set("2:EditProblemData", false);
     // A locking read in a transaction sees the change at once.
     const manager = {
-      findOne: async (entity, { where }) => {
+      findOne: async (entity, { where, lock }) => {
+        assert.equal(lock?.mode, "pessimistic_read");
         const key = where.userId + ":" + where.permission;
         return rules.has(key) ? { allowed: rules.get(key) } : null;
       }
     };
     assert.equal(await service.permissionDecision(user, "EditProblemData", true, manager), false);
+    const snapshot = {
+      async findOne(entity, {where, lock}) {
+        assert.equal(lock, undefined, "a locking read could see grants newer than the grades");
+        assert.equal(where.permission, "EditProblemData");
+        return { allowed: false };
+      }
+    };
+    assert.equal(await service.permissionDecision(user, "EditProblemData", true, {snapshot}), false);
     // An AI job started by this request keeps its context after the response is sent.
     answering.res.writableEnded = true;
     assert.equal(await service.permissionDecision(user, "EditProblemData", true), false);

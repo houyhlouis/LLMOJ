@@ -19,6 +19,7 @@ import {
 import { contestEnded, contestStarted } from "./contest-policy";
 import { ContestProblemEntity } from "./contest-problem.entity";
 
+import { AccessTransaction } from "../access/access-transaction";
 import { AuditLogEntity } from "../audit/audit-log.entity";
 import { getCurrentRequest } from "../auth/auth.middleware";
 import { Locale } from "../common/locale.type";
@@ -85,7 +86,12 @@ export class ContestClarificationService {
     private readonly access: ContestAccessService
   ) {}
 
-  private async audience(user: UserEntity, access: Access, canSubmit: boolean, tx?: EntityManager): Promise<Audience> {
+  private async audience(
+    user: UserEntity,
+    access: Access,
+    canSubmit: boolean,
+    tx?: AccessTransaction
+  ): Promise<Audience> {
     const { contest, manager, now, virtualRun } = access;
     const canRead =
       manager ||
@@ -153,8 +159,11 @@ export class ContestClarificationService {
     return { total: Number(row.total), unread: Number(row.unread) };
   }
 
-  async detail(user: UserEntity, access: Access, canSubmit: boolean) {
-    return await this.counts(this.db.manager, await this.audience(user, access, canSubmit));
+  async detail(user: UserEntity, access: Access, canSubmit: boolean, snapshot?: EntityManager) {
+    return await this.counts(
+      snapshot ?? this.db.manager,
+      await this.audience(user, access, canSubmit, snapshot && { snapshot })
+    );
   }
 
   private async viewerLocale(tx: EntityManager, userId: number, selected?: Locale) {

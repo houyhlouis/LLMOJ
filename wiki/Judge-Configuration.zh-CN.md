@@ -70,6 +70,20 @@
 
 评测机连接时，站点会发送一些限制：`limit.compilerMessage`、`limit.outputSize`、`limit.dataDisplay`、`limit.dataDisplayForSubmitAnswer` 和 `limit.stderrDisplay`。它们不是 `judge.yaml` 中的设置；每道题的时间和内存限制同样来自站点。
 
+### 子任务与测试点权重
+
+子任务和测试点权重可以是 0～100 的小数，并按精确分数计算。留空的权重以精确分数平分剩余分值。`Sum` 子任务按测试点原始顺序累加；`GroupMin` 和 `GroupMul` 忽略测试点权重。只要前置子任务未四舍五入的得分百分比大于 0，就会解锁后续依赖（即使其子任务权重为 0，或 `GroupMul` 乘积小于二进制浮点精度）。只有最终非负总分在最后四舍五入（逢 .5 进位）一次，上限为 100，因此显示为 100 的成绩仍可能是部分通过。同一次提交中哈希相同的测试点在新版评测机上只运行一次并共用结果；如果旧版评测机执行了两次，则以记录并显示的判定结果为准，适用于所有相同引用。单个测试点缺少答案文件（`FileError`）或校验器失败（`JudgementFailed`）时，该点得 0 分，其余测试点保留各自的得分。
+
+后端根据评测机返回的逐点结果以及实际分配的设置（含不可变的比赛覆盖项）计算每份新提交的标准分数。未声明 `exactSubmissionScoring` 的旧版远程评测机仍可正常工作：站点仅在下发副本中转换执行组以决定运行哪些测试点（`GroupMul` 按 `GroupMin` 判断是否为 0，`Sum` 前置组的正权重留空、零权重保持 0），后端仍按原始权重和乘积计算最终分数。
+
+此前已记录的成绩保持不变。如需在不修改数据的前提下检查历史差异，请使用只读盘点脚本（默认读取 `<root>/config/backend.yaml`）：
+
+```bash
+node deploy/score-inventory.mjs --config /path/to/backend.yaml > score-inventory.ndjson
+```
+
+也支持 `--root <dir>`。脚本在单个只读 `REPEATABLE READ` 事务中按每页 16 条扫描当前成绩和历史替换成绩，并在结束时始终回滚。输出为 NDJSON：每条发现占一行（含 `submissionId`、`problemId`、`contestId`、`historyId`、`problemDataVersionId`、差异、`half`、`subtasks` 或 `unknown`），最后一行输出 `{counts: {scanned, flagged, unknown}}`。退出码 `0` 表示无差异，`1` 表示存在差异、恰好半整数或无法判定的记录，`2` 表示命令失败（`SCORE_INVENTORY_UNAVAILABLE`）。未经人工明确批准，请勿重测或修改排名。
+
 ## 评测机的环境变量
 
 - `LIBREOJ_JUDGE_CONFIG_FILE`：配置文件，`<root>/config/judge.yaml`。

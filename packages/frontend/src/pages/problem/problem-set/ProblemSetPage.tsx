@@ -29,6 +29,8 @@ interface ProblemSetPageSearchQuery {
   tagIds: number[];
   ownerId: number;
   nonpublic: boolean;
+  /** Archived problems only; they are in no other list */
+  archived?: boolean;
   difficultyMin?: number;
   difficultyMax?: number;
 }
@@ -46,6 +48,7 @@ function generateRequestFromSearchQuery(
   if (searchQuery.tagIds.length > 0) requestBody.tagIds = searchQuery.tagIds;
   if (searchQuery.ownerId) requestBody.ownerId = searchQuery.ownerId;
   if (searchQuery.nonpublic) requestBody.nonpublic = true;
+  if (searchQuery.archived) requestBody.archived = true;
 
   if (searchQuery.difficultyMin != null) requestBody.difficultyMin = searchQuery.difficultyMin;
   if (searchQuery.difficultyMax != null) requestBody.difficultyMax = searchQuery.difficultyMax;
@@ -76,6 +79,7 @@ function parseSearchQuery(query: Record<string, string>): ProblemSetPageSearchQu
       .sort(),
     ownerId: Number.isSafeInteger(Number(query["ownerId"])) ? Number(query["ownerId"]) : null,
     nonpublic: query["nonpublic"] != null,
+    archived: query["archived"] != null,
     difficultyMin: query.difficultyMin && /^\d+$/.test(query.difficultyMin) ? Number(query.difficultyMin) : undefined,
     difficultyMax: query.difficultyMax && /^\d+$/.test(query.difficultyMax) ? Number(query.difficultyMax) : undefined
   };
@@ -88,6 +92,7 @@ function generateSearchQuery(searchQuery: ProblemSetPageSearchQuery): Record<str
   if (searchQuery.tagIds.length > 0) query.tagIds = searchQuery.tagIds.join(",");
   if (searchQuery.ownerId) query.ownerId = searchQuery.ownerId.toString();
   if (searchQuery.nonpublic) query.nonpublic = "";
+  if (searchQuery.archived) query.archived = "";
   if (searchQuery.difficultyMin != null) query.difficultyMin = String(searchQuery.difficultyMin);
   if (searchQuery.difficultyMax != null) query.difficultyMax = String(searchQuery.difficultyMax);
   return query;
@@ -219,18 +224,13 @@ let ProblemSetPage: React.FC<ProblemSetPageProps> = props => {
   }
 
   function onDelFilterOwner() {
-    // A non-privileged user can only filter "nonpublic" if the "owner" itself is applied.
-    // If the "owner" filter is removed, the "nonpublic" filter should also be removed.
-    if (!props.response.permissions.filterNonpublic && props.searchQuery.nonpublic) {
-      redirectWithFilter({
-        ownerId: null,
-        nonpublic: false
-      });
-    } else {
-      redirectWithFilter({
-        ownerId: null
-      });
-    }
+    // A non-privileged user can only filter "nonpublic" or "archived" if the "owner" itself is applied.
+    // If the "owner" filter is removed, these filters should also be removed.
+    redirectWithFilter({
+      ownerId: null,
+      nonpublic: props.searchQuery.nonpublic && props.response.permissions.filterNonpublic,
+      archived: props.searchQuery.archived && props.response.permissions.filterArchived
+    });
   }
 
   function onAddFilterNonpublic() {
@@ -247,6 +247,15 @@ let ProblemSetPage: React.FC<ProblemSetPageProps> = props => {
         nonpublic: true
       });
     }
+  }
+
+  function onAddFilterArchived() {
+    if (props.searchQuery.archived) return;
+    redirectWithFilter({
+      // Without the privilege, only one's own archived problems can be listed
+      ...(props.response.permissions.filterArchived ? {} : { ownerId: appState.currentUser.id }),
+      archived: true
+    });
   }
 
   function onDelFilterNonpublic() {
@@ -401,6 +410,17 @@ let ProblemSetPage: React.FC<ProblemSetPageProps> = props => {
             onClick={() => onAddFilterNonpublic()}
           />
         )}
+        {(props.response.permissions.filterArchived ||
+          (appState.currentUser && props.searchQuery.ownerId === appState.currentUser.id)) && (
+          <Menu.Item
+            {...actsAsButton}
+            className={style.searchMenuItem}
+            icon="archive"
+            active={false}
+            title={_(".search_icon.archived")}
+            onClick={() => onAddFilterArchived()}
+          />
+        )}
       </Menu>
     </>
   );
@@ -427,6 +447,7 @@ let ProblemSetPage: React.FC<ProblemSetPageProps> = props => {
     props.response.filterTags ||
     props.response.filterOwner ||
     props.searchQuery.nonpublic ||
+    props.searchQuery.archived ||
     props.searchQuery.difficultyMin != null ||
     props.searchQuery.difficultyMax != null;
   const headerSearchFilters = filtersApplied && (
@@ -467,6 +488,18 @@ let ProblemSetPage: React.FC<ProblemSetPageProps> = props => {
             aria-label={_("common.controls.remove_filter")}
             name="delete"
             onClick={() => onDelFilterNonpublic()}
+          />
+        </Label>
+      )}
+      {props.searchQuery.archived && (
+        <Label size="small" color="grey" basic>
+          <Icon name="archive" />
+          {_(".archived_only")}
+          <Icon
+            {...actsAsButton}
+            aria-label={_("common.controls.remove_filter")}
+            name="delete"
+            onClick={() => redirectWithFilter({ archived: false })}
           />
         </Label>
       )}
@@ -575,7 +608,7 @@ let ProblemSetPage: React.FC<ProblemSetPageProps> = props => {
           <Segment placeholder>
             <Header icon>
               <Icon name="search" />
-              {_(".no_problem.message_search")}
+              {_(props.searchQuery.archived ? ".no_problem.message_archived" : ".no_problem.message_search")}
             </Header>
             <Segment.Inline>
               <Button primary onClick={() => navigation.goBack()}>
@@ -647,6 +680,9 @@ let ProblemSetPage: React.FC<ProblemSetPageProps> = props => {
                         // nonpublic problems
                         onClick={() => onAddFilterNonpublic()}
                       />
+                    )}
+                    {problem.meta.isArchived && (
+                      <Label className={style.labelNonPublic} icon="archive" size="small" content={_(".archived")} />
                     )}
                     <div className={style.tags} style={{ display: problemSetPreferences.showTags ? null : "none" }}>
                       {problem.tags.map(tag => getTagLabel(tag))}

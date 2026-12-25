@@ -17,6 +17,7 @@ import { ProblemFileType } from "./problem-file.entity";
 
 import { ProblemEntity } from "./problem.entity";
 
+import { ProblemLifecycleService } from "./problem-lifecycle.service";
 import { ProblemService } from "./problem.service";
 import { ProblemAccessService, ProblemPermissionType, ProblemPermissionLevel } from "./problem-access.service";
 import { ProblemFileService } from "./problem-file.service";
@@ -83,7 +84,6 @@ import {
   GetAllProblemTagsOfAllLocalesResponseError,
   DeleteProblemRequestDto,
   DeleteProblemResponseDto,
-  DeleteProblemResponseError,
   ChangeProblemTypeRequestDto,
   ChangeProblemTypeResponseDto,
   SetTestDataKeptRequestDto,
@@ -132,7 +132,8 @@ export class ProblemController {
     private readonly discussionService: DiscussionService,
     private readonly problemDataVersions: ProblemDataVersionService,
     private readonly testDataRetention: TestDataRetentionService,
-    private readonly archivePlans: ProblemArchivePlanService
+    private readonly archivePlans: ProblemArchivePlanService,
+    private readonly lifecycle: ProblemLifecycleService
   ) {}
 
   @Post("queryProblemSet")
@@ -159,7 +160,11 @@ export class ProblemController {
 
     // A non-privileged user could query problems owned by ieself, even use the "nonpublic" filter
     // This will NOT be reported as true in "permissions"
-    if ((request.ownerId || request.nonpublic) && !hasPrivilege && (!currentUser || currentUser.id !== request.ownerId))
+    if (
+      (request.ownerId || request.nonpublic || request.archived) &&
+      !hasPrivilege &&
+      (!currentUser || currentUser.id !== request.ownerId)
+    )
       return {
         error: QueryProblemSetResponseError.PERMISSION_DENIED
       };
@@ -178,7 +183,8 @@ export class ProblemController {
       request.skipCount,
       request.takeCount,
       request.difficultyMin,
-      request.difficultyMax
+      request.difficultyMax,
+      request.archived ?? false
     );
 
     if (request.keyword && request.keywordMatchesId) {
@@ -194,6 +200,8 @@ export class ProblemController {
             : null;
         if (
           problem &&
+          !!problem.isArchived === !!request.archived &&
+          (!request.archived || !request.ownerId || problem.ownerId === request.ownerId) &&
           (request.difficultyMin == null ||
             (problem.difficulty != null && problem.difficulty >= request.difficultyMin)) &&
           (request.difficultyMax == null ||
@@ -252,7 +260,8 @@ export class ProblemController {
           await this.userPrivilegeService.userHasPrivilege(currentUser, UserPrivilegeType.ManageProblem)
         ),
         filterByOwner: hasPrivilege,
-        filterNonpublic: hasPrivilege
+        filterNonpublic: hasPrivilege,
+        filterArchived: hasPrivilege
       },
       filterTags:
         !request.titleOnly &&
@@ -599,21 +608,20 @@ export class ProblemController {
     @CurrentUser() currentUser: UserEntity,
     @Body() request: SetProblemPermissionsRequestDto
   ): Promise<SetProblemPermissionsResponseDto> {
-    if (!currentUser)
-      return {
-        error: SetProblemPermissionsResponseError.PERMISSION_DENIED
-      };
+    if (!currentUser) return { error: SetProblemPermissionsResponseError.PERMISSION_DENIED };
+
+    const missing = { error: SetProblemPermissionsResponseError.NO_SUCH_PROBLEM, errorObjectId: request.problemId };
+    // Unauthorized callers never take the lock
+    const current = await this.problemService.findProblemById(request.problemId);
+    if (!current) return missing;
+    if (!(await this.problemAccess.userHasPermission(currentUser, current, ProblemPermissionType.ManagePermission)))
+      return { error: SetProblemPermissionsResponseError.PERMISSION_DENIED };
 
     return await this.problemLocks.lockProblemById<SetProblemPermissionsResponseDto>(
       request.problemId,
       "Read",
       async problem => {
-        if (!problem)
-          return {
-            error: SetProblemPermissionsResponseError.NO_SUCH_PROBLEM,
-            errorObjectId: request.problemId
-          };
-
+        if (!problem) return missing;
         if (!(await this.problemAccess.userHasPermission(currentUser, problem, ProblemPermissionType.ManagePermission)))
           return {
             error: SetProblemPermissionsResponseError.PERMISSION_DENIED
@@ -651,7 +659,8 @@ export class ProblemController {
 
         const oldPermissions = await this.problemService.getProblemPermissionsWithId(problem);
 
-        await this.problemService.setProblemPermissions(problem, userPermissions, groupPermissions);
+        if (!(await this.problemService.setProblemPermissions(problem, currentUser, userPermissions, groupPermissions)))
+          return { error: SetProblemPermissionsResponseError.PERMISSION_DENIED };
 
         await this.auditService.log("problem.set_permissions", AuditLogObjectType.Problem, problem.id, {
           oldPermissions: {
@@ -1282,56 +1291,40 @@ export class ProblemController {
     };
   }
 
+  @Post("getProblemDeletionSummary")
+  @ApiBearerAuth()
+  async getProblemDeletionSummary(
+    @CurrentUser() currentUser: UserEntity,
+    @Body() request: DeleteProblemRequestDto
+  ): Promise<DeleteProblemResponseDto> {
+    return await this.lifecycle.manage(currentUser, request.problemId, "summary");
+  }
+
+  @Post("archiveProblem")
+  @ApiBearerAuth()
+  async archiveProblem(
+    @CurrentUser() currentUser: UserEntity,
+    @Body() request: DeleteProblemRequestDto
+  ): Promise<DeleteProblemResponseDto> {
+    return await this.lifecycle.manage(currentUser, request.problemId, "archive");
+  }
+
+  @Post("restoreProblem")
+  @ApiBearerAuth()
+  async restoreProblem(
+    @CurrentUser() currentUser: UserEntity,
+    @Body() request: DeleteProblemRequestDto
+  ): Promise<DeleteProblemResponseDto> {
+    return await this.lifecycle.manage(currentUser, request.problemId, "restore");
+  }
+
   @Post("deleteProblem")
   @ApiBearerAuth()
-  @ApiOperation({
-    summary: "Delete a problem and everything related."
-  })
   async deleteProblem(
     @CurrentUser() currentUser: UserEntity,
     @Body() request: DeleteProblemRequestDto
   ): Promise<DeleteProblemResponseDto> {
-    const problem = await this.problemService.findProblemById(request.problemId);
-
-    if (!problem)
-      return {
-        error: DeleteProblemResponseError.NO_SUCH_PROBLEM
-      };
-
-    if (!(await this.problemAccess.userHasPermission(currentUser, problem, ProblemPermissionType.Delete)))
-      return {
-        error: DeleteProblemResponseError.PERMISSION_DENIED
-      };
-
-    // Lock the problem after permission check to avoid DDoS attacks.
-    return await this.problemLocks.lockProblemById<DeleteProblemResponseDto>(
-      request.problemId,
-      "Write",
-      // eslint-disable-next-line @typescript-eslint/no-shadow
-      async problem => {
-        if (!problem)
-          return {
-            error: DeleteProblemResponseError.NO_SUCH_PROBLEM
-          };
-
-        const statement = {
-          judgeInfo: await this.problemService.getProblemJudgeInfo(problem),
-          localizedContents: await this.problemService.getProblemAllLocalizedContents(problem),
-          samples: await this.problemService.getProblemSamples(problem)
-        };
-
-        await this.problemService.deleteProblem(problem);
-
-        await this.auditService.log("problem.delete", AuditLogObjectType.Problem, problem.id, {
-          type: problem.type,
-          isPublic: problem.isPublic,
-          displayId: problem.displayId,
-          statement
-        });
-
-        return {};
-      }
-    );
+    return await this.lifecycle.manage(currentUser, request.problemId, "delete");
   }
 
   @Post("changeProblemType")

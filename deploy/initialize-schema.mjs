@@ -3,6 +3,7 @@ import { recordSchemaMigration, validateAiLifecycleSchema } from "./ai-lifecycle
 import { validateReviewPublicationSchema } from "./review-publication-schema.mjs";
 import { validateAiMeasurementsSchema } from "./ai-measurements-schema.mjs";
 import { validateContestVirtualSchema } from "./contest-virtual-schema.mjs";
+import { validateSubmissionIntegritySchema } from "./submission-integrity-schema.mjs";
 // Creates the database schema of a new installation from the built backend's entities.
 // The production backend never changes the schema at startup; installed instances use the upgrader.
 // No Nest startup, HTTP listeners, workers or service changes.
@@ -55,6 +56,7 @@ async function main() {
     await ds.synchronize();
     await validateAiLifecycleSchema(ds, []);
     await validateContestVirtualSchema(ds, []);
+    await validateSubmissionIntegritySchema(ds, []);
     await validateReviewPublicationSchema(ds, []);
     await validateAiMeasurementsSchema(ds, []);
     await recordSchemaMigration(ds);

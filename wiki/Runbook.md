@@ -63,7 +63,7 @@ Doctor only reads. Each section below names doctor's message, what it means, and
 
 **"N judging tasks lost their judge machine"**: a backend process stopped while its judges were working. Their tasks are queued again within about 15 seconds; if the number stays, the backend may be stopping repeatedly: read its log.
 
-**"N judging tasks failed in the last day"**: see **Judge queue** on **Judge Machine** for each task's reason. A task fails after 5 interruptions (for example a submission that crashes the judge) or 10 failures to prepare it (for example missing test data). Its submission shows **System Error**. Fix the cause, then rejudge it.
+**"N judging tasks failed in the last day"**: see **Judge queue** on **Judge Machine** for each task's reason. A task fails after 5 interruptions (for example a submission that crashes the judge) or 10 failures to prepare it (for example missing test data). Its submission shows **System Error**. Fix the cause, then rejudge it. A submission whose judge reports a finished run without all required verdicts fails immediately instead of recording a wrong score: its status is **System Error** (`SystemError`), its score is 0, and its `systemMessage` (and the job's `lastError`, truncated to 255 characters) reads `Invalid submission evidence: <reason>` (such as `Incomplete subtask results`, `Incomplete testcase references`, or `Missing or invalid verdict for ...`); private rejudge candidates stay unpublished. Fix or update that judge, then rejudge the submission.
 
 **"The sandbox image doesn't match"**, **"The judge can't limit …"** or **"judge workspaces aren't mounted"**: the judge's setup changed since it was installed. [Changing the number of slots](Judge-Configuration.md#changing-the-number-of-slots), even to the current number, sets up its workspaces and service again; then run `sudo bash /opt/LLMOJ/deploy/sandbox/self-test.sh`.
 
@@ -72,6 +72,11 @@ Doctor only reads. Each section below names doctor's message, what it means, and
 ## Counts
 
 **"Problem and user counts are … behind"**: count changes are applied within a minute. If they stay behind, read the backend's log, then check and repair them with `deploy/rebuild-statistics.sh` ([Submission and accepted counts](Operations-Configuration.md#submission-and-accepted-counts)).
+
+**Waiting rows in `problem_cleanup` or `contest_score_change`**:
+- **`problem_cleanup`** stores retired judge task cancellations (`kind='task'`) and unregistered storage object deletions (`kind='file'`) that still need confirmation. A background worker polls every minute (up to 250 rows per batch), pushes `availableAt` forward by 60 seconds while working so interrupted batches retry safely, and deletes each row once cancelled or discarded. Persistent rows usually mean object storage or the judge queue is unreachable or returning errors; check backend logs for `Problem cleanup deferred`.
+- **`contest_score_change`** holds one independent row per official or virtual grade change inside the grade's transaction. Every 10 seconds a background worker folds up to 5,000 committed rows into `contest_score_revision` (`officialRevision`, `virtualRevision`) in a `READ COMMITTED` transaction using `FOR UPDATE SKIP LOCKED` and deletes only the folded rows. Backlogs clear once the database catches up; check backend logs for `Contest score compaction deferred`.
+- **`submission_operation`** keeps idempotent action receipts for 30 days (covering practice/contest submissions, Hack creation/retries and individual Self Eval runs) and sweeps up to 5,000 expired rows per minute. Redis keys (`SubmissionOperation_<ownerId>_<uuid>_<resource>` and the post-commit `contest-score-revision` / `contest-virtual-score-revision` announcements) are advisory only; SQL is authoritative.
 
 ## AI
 

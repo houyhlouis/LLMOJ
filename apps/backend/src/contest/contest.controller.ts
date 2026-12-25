@@ -1,4 +1,4 @@
-import { Body, Controller, Post } from "@nestjs/common";
+import { BadRequestException, Body, Controller, Post, Req } from "@nestjs/common";
 import { ApiBearerAuth, ApiTags } from "@nestjs/swagger";
 
 import { ContestService } from "./contest.service";
@@ -27,7 +27,9 @@ import { StartVirtualRequestDto, StartVirtualResponseDto } from "./contest-virtu
 
 import { CurrentUser } from "../common/user.decorator";
 import { UserEntity } from "../user/user.entity";
-import { ProofOfWork } from "../proof-of-work/proof-of-work.decorator";
+import { RequestWithSession } from "../auth/auth.middleware";
+import { SubmissionOperationService } from "../submission/submission-operation.service";
+import { ProofOfWork, ProofOfWorkContract } from "../proof-of-work/proof-of-work.decorator";
 import { ProofOfWorkAction } from "../proof-of-work/proof-of-work-action.enum";
 
 @ApiTags("Contest")
@@ -40,7 +42,8 @@ export class ContestController {
     private readonly contestSubmissions: ContestSubmissionService,
     private readonly statements: ContestStatementService,
     private readonly rejudges: ContestRejudgeService,
-    private readonly clarificationService: ContestClarificationService
+    private readonly clarificationService: ContestClarificationService,
+    private readonly operations: SubmissionOperationService
   ) {}
 
   @Post("list") list(@CurrentUser() u: UserEntity, @Body() r: ContestRequestDto) {
@@ -101,10 +104,13 @@ export class ContestController {
     return this.contestProblems.download(u, r.id, r.problemId, r.data?.filename);
   }
 
-  @ProofOfWork(ProofOfWorkAction.SubmitProblem)
+  @ProofOfWorkContract(ProofOfWorkAction.SubmitProblem)
   @Post("submit")
-  submit(@CurrentUser() u: UserEntity, @Body() r: ContestRequestDto) {
-    return this.contestSubmissions.submit(u, r.id, r.problemId, r.data ?? {});
+  submit(@CurrentUser() u: UserEntity, @Body() r: ContestRequestDto, @Req() req: RequestWithSession) {
+    if (r.id == null || r.problemId == null) throw new BadRequestException();
+    return this.operations.admit(u, { contestId: r.id, problemId: r.problemId }, r.data ?? {}, req, operation =>
+      this.contestSubmissions.submit(u, r.id, r.problemId, r.data ?? {}, false, operation)
+    );
   }
 
   @ProofOfWork(ProofOfWorkAction.PrepareSubmissionFileUpload)

@@ -15,7 +15,10 @@ export interface ProblemTypeSubmitViewProps<JudgeInfo, SubmissionContent = objec
 
   onCloseSubmitView: () => void;
   onUpdateSubmissionContent: (path: string, value: unknown) => void;
-  onSubmit: (onGetSubmitFile?: () => Promise<Blob>) => Promise<void>;
+  /** `asNew` sends another attempt although an earlier one may have been received */
+  onSubmit: (onGetSubmitFile?: () => Promise<Blob>, asNew?: boolean) => Promise<void>;
+  /** What became of a submission whose reply got lost; shown below the submit button */
+  receiptStatus: (sendAsNew: () => void) => React.ReactNode;
 }
 
 export interface ProblemTypeView<JudgeInfo, SubmissionContent = object> {

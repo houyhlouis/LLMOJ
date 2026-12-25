@@ -63,7 +63,7 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 
 **“N 个评测任务失去了评测机”**：某个后端进程在其评测机工作时停止了。这些任务会在约 15 秒内重新排队；如果数量一直不变，后端可能在反复停止，请查看其日志。
 
-**“过去一天有 N 个评测任务失败”**：在 **评测机状态** 页面的 **评测队列** 中查看每个任务的原因。任务在中断 5 次（例如导致评测机崩溃的提交）或准备失败 10 次（例如缺少测试数据）后失败，其提交显示 **System Error**。修正原因后重测。
+**“过去一天有 N 个评测任务失败”**：在 **评测机状态** 页面的 **评测队列** 中查看每个任务的原因。任务在中断 5 次（例如导致评测机崩溃的提交）或准备失败 10 次（例如缺少测试数据）后失败，其提交显示 **System Error**。修正原因后重测。如果评测机上报的完成结果缺少必需的测试点判定，任务会立即失败，而不会写入错误分数：提交状态设为 **System Error**（`SystemError`），得分记为 0，`systemMessage`（以及任务的 `lastError`，截断为 255 字符）记录 `Invalid submission evidence: <原因>`（例如 `Incomplete subtask results`、`Incomplete testcase references` 或 `Missing or invalid verdict for ...`），待审核的比赛重测候选也不会发布。请修复或更新该评测机后，再重新评测该提交。
 
 **“沙箱镜像与 config/judge.yaml 不一致”**、**“评测无法限制……”**或**“N 个评测工作目录未挂载”**：评测机安装后的设置发生了变化。[修改评测槽数量](Judge-Configuration.zh-CN.md#修改评测槽数量)（即使改为当前数量）会重新设置其工作目录和服务；然后运行 `sudo bash /opt/LLMOJ/deploy/sandbox/self-test.sh`。
 
@@ -72,6 +72,11 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 ## 统计数据
 
 **“题目和用户的统计数据落后提交……”**：统计变化会在一分钟内应用。如果一直落后，请查看后端日志，然后用 `deploy/rebuild-statistics.sh` 检查并修正（[提交数与通过数](Operations-Configuration.zh-CN.md#提交数与通过数)）。
+
+**`problem_cleanup` 或 `contest_score_change` 中有等待处理的记录**：
+- **`problem_cleanup`** 保存尚未确认的已退场评测任务取消（`kind='task'`）和未注册存储对象删除（`kind='file'`）。后台任务每分钟轮询一次（每批最多 250 条），认领时将 `availableAt` 顺延 60 秒以便中断后安全重试，确认完成后再删除该行。记录持续积压通常表示对象存储或评测队列暂时不可达或报错，请在后端日志中查找 `Problem cleanup deferred`。
+- **`contest_score_change`** 在每次成绩变更的事务内为正式或虚拟榜单追加一条独立记录。后台任务每 10 秒在 `READ COMMITTED` 事务中用 `FOR UPDATE SKIP LOCKED` 将最多 5,000 条已提交记录合并进 `contest_score_revision`（`officialRevision`、`virtualRevision`），再删除已合并的行。数据库恢复后积压会自行消化；请在后端日志中查找 `Contest score compaction deferred`。
+- **`submission_operation`** 保留 30 天内的操作回执（涵盖练习与比赛提交、Hack 创建与重试、单次自测），每分钟清理最多 5,000 条过期记录。Redis 键（`SubmissionOperation_<ownerId>_<uuid>_<resource>` 以及提交后的 `contest-score-revision` / `contest-virtual-score-revision` 通知键）仅用于协调和提示，以 SQL 为准。
 
 ## AI
 

@@ -41,7 +41,7 @@
 ## 回答与错误
 
 - **成功：** HTTP 200 或 201，回答为 JSON。
-- **预期内的失败**放在回答中，HTTP 状态仍为 200 或 201：`{"error": "NO_SUCH_PROBLEM"}`、`{"error": "PERMISSION_DENIED"}`、`{"error": "JUDGE_INFO_CONFLICT", "currentRevision": 4}`（`problem/updateProblemJudgeInfo` 的 `expectedRevision` 已过期时）、`{"error": "AMBIGUOUS_ZIP_PAIR"}` / `{"error": "AMBIGUOUS_TESTCASE_FILES"}` / `{"error": "EXPLICIT_TESTCASES_REQUIRED"}`、`{"error": "PLAN_CONFLICT"}` / `{"error": "PLAN_MISMATCH"}` / `{"error": "PLAN_EXPIRED"}`、`{"error": "AI_JOB_BUSY"}` / `{"error": "AI_REPLAY_BUSY"}`、`{"error": "CANDIDATE_FINISHED", "candidate": ...}` 等。生成的客户端列出了每个接口的错误码。
+- **预期内的失败**放在回答中，HTTP 状态仍为 200 或 201：`{"error": "NO_SUCH_PROBLEM"}`、`{"error": "PERMISSION_DENIED"}`、`{"error": "PROBLEM_IN_USE", "summary": ...}`、`{"error": "PROBLEM_ARCHIVED"}`、`{"error": "OPERATION_CONFLICT"}`、`{"error": "OPERATION_OWNER_CHANGED"}`、`{"error": "RECEIPT_NOT_FOUND"}`、`{"error": "JUDGE_INFO_CONFLICT", "currentRevision": 4}`（`problem/updateProblemJudgeInfo` 的 `expectedRevision` 已过期时）、`{"error": "AMBIGUOUS_ZIP_PAIR"}` / `{"error": "AMBIGUOUS_TESTCASE_FILES"}` / `{"error": "EXPLICIT_TESTCASES_REQUIRED"}`、`{"error": "PLAN_CONFLICT"}` / `{"error": "PLAN_MISMATCH"}` / `{"error": "PLAN_EXPIRED"}`、`{"error": "AI_JOB_BUSY"}` / `{"error": "AI_REPLAY_BUSY"}`、`{"error": "CANDIDATE_FINISHED", "candidate": ...}` 等。生成的客户端列出了每个接口的错误码。
 - **HTTP 错误：** 400 表示请求格式不对或当前状态拒绝该请求（例如 Hack 发起/重测或复制 STD 时目标绑定数据已缺失返回 `HACK_TARGET_DATA_UNAVAILABLE`、已有虚拟参赛记录后在 `contest/save` 中修改整秒 `startTime` 或 `endTime` 返回 `VIRTUAL_RUNS_EXIST`、`ai/jobsSummary` 收到无效游标返回 `INVALID_JOB_CURSOR`，或 `contest/applyRejudge` 未传 `confirm: true`）；403 表示站点权限、功能开关（`CLARIFICATIONS_DISABLED`、`CLARIFICATIONS_CLOSED`、`AI_MANIFEST_DISABLED`）或工作量证明拒绝了请求；404；409 表示请求与在途工作或并发修改冲突（例如 `REJUDGE_IN_PROGRESS`、`REJUDGE_OPERATION_MISMATCH`、`CANDIDATE_MODE_DISABLED`、`CANDIDATE_INCOMPLETE`、`CANDIDATE_STALE` 或 `CANDIDATE_DIGEST_MISMATCH`）；429 表示该地址请求过多（`security.rateLimit`：默认 10 秒 200 个，或 `contest/ask` 触发单用户 30 秒提问冷却返回 `RATE_LIMITED`）；500 表示意外服务器故障；503 表示底层存储暂时不可用：
   - `{"error": "INTERNAL_ERROR", "requestId": "..."}`（HTTP 500）表示意外故障。
   - `{"error": "LOCK_LEASE_LOST", "requestId": "..."}`（HTTP 500）表示操作失去了保护它的 Redis 锁（Redis 无法连接、变慢、重启或淘汰了锁，或后端进程暂停超过了锁的租期）。失锁之后该操作本来要写入的内容都不会写入，但在失锁前已完成的步骤可能已经保存，因此重试前请先重新加载该资源。
@@ -95,3 +95,58 @@ curl -s https://oj.example.com/api/problem/queryProblemSet \
 ```
 
 回答列出这个账号能看到的题目以及 `count`。想在不影响真实站点的情况下试验请求，请启动[开发环境](Development.zh-CN.md)并使用其中的后端。
+
+## 题目归档与删除
+
+- `problem/getProblem` 和 `problem/queryProblemSet` 在题目元数据中返回 `isArchived: boolean`；`contest/problem` 在顶层返回 `isArchived: boolean`，已归档时返回 `submittable: false`。两个提交接口和两个上传准备接口对已归档题目均返回 `{"error": "PROBLEM_ARCHIVED"}`。
+- `problem/queryProblemSet` 接受可选参数 `archived: boolean`（省略或 `false` 仅返回未归档题目，`true` 仅返回已归档题目）。`permissions.filterArchived`（普通非仅标题查询中返回）指示当前调用者是否可以筛选全部已归档题目；其他登录用户可通过传入自己的 `ownerId` 筛选自己的已归档题目。否则传 `archived: true` 返回 `PERMISSION_DENIED`。
+- `studyList/get` 会在 `list.items` 和详情中省略已归档条目，但在保存可见列表时服务端仍保留其笔记与原位置。归档、恢复或删除隐藏题目会推进题单编辑器版本；收到 HTTP 409 时请重新加载题单。
+- `problem/getProblemDeletionSummary`、`problem/archiveProblem`、`problem/restoreProblem` 和 `problem/deleteProblem` 均接受 `{"problemId": 42}`（内部 ID），要求具备 `ViewProblem` 和该题的 `Delete` 权限（仍受团队政策约束），返回 `{error?: "NO_SUCH_PROBLEM" | "PERMISSION_DENIED" | "PROBLEM_IN_USE", summary?: ...}`。归档与恢复都是幂等的，成功返回 `{}`。删除会在加锁下重新核对依赖；存在阻止项时返回 `PROBLEM_IN_USE` 和最新 `summary`。系统不提供强制删除或静默归档。`keptVersions` 为明确保留的数据版本数（大于 0 时阻止删除，直到取消保留）。`files` 统计去重后的关联文件 ID（包含数据快照）。
+
+```json
+// POST /api/problem/getProblemDeletionSummary {"problemId": 42}
+{"summary":{"isArchived":false,"canDelete":false,"contests":1,"retainedGrades":12,"keptVersions":0,"pendingWork":0,"practiceSubmissions":4,"hacks":1,"selfEvals":0,"selfEvalSets":0,"aiJobs":0,"teams":0,"studyLists":2,"discussions":3,"files":8}}
+```
+
+## 操作回执与账号核对
+
+提交、Hack 创建与重试以及单次自测接受可选的客户端 UUID `operationId` 和可选的数字 `expectedOwnerId`（与 `operationId` 相互独立）。在以下六个路由上，若提供了 `expectedOwnerId`，服务端会在 `ViewSite`、其他全局特权和 DTO 校验之前将其与当前登录会话比对；不一致或未登录时返回 HTTP 200 且仅包含 `{"error": "OPERATION_OWNER_CHANGED"}`。重试时切勿将 `expectedOwnerId` 替换为新账号的 ID。
+
+| POST 路由 | 请求字段 | 携带 key 时的成功响应 |
+| --- | --- | --- |
+| `submission/submit` | 顶层 `operationId`、`expectedOwnerId` | `{submissionId, operationId, acceptedAt, replayed}` |
+| `contest/submit` | `data.operationId`、`data.expectedOwnerId`（`problemId` 为**题位 ID**） | `{submissionId, operationId, acceptedAt, replayed}` |
+| `submission/getSubmissionReceipt` | 顶层 `operationId`、`expectedOwnerId`、`problemId`、可选 `contestId` | `{submissionId, operationId, acceptedAt, replayed}` |
+| `hack/create` | 顶层 `operationId`、`expectedOwnerId` | `{id, operationId, acceptedAt, replayed}` |
+| `hack/rejudge` | 顶层 `operationId`、`expectedOwnerId` | `{ok: true, id, operationId, acceptedAt, replayed}` |
+| `selfEval/create` | 顶层 `operationId`、`expectedOwnerId`（`problemId` 为内部 ID） | `{id, operationId, acceptedAt, replayed}` |
+
+`hack/get` 只接受 `{id}`，不包含 `operationId` 或 `expectedOwnerId`。
+
+- `acceptedAt` 为 UTC ISO 时间戳；首次成功时 `replayed` 为 `false`，恢复时为 `true`。省略 `operationId` 时保留旧版响应格式。
+- 回执从接收时起保留 **30 天**，作用域为所有者、操作类型与目标（练习为内部题目 ID，正式与虚拟参赛为比赛 ID + 题位 ID，`hack/create` 为提交 ID，`hack/rejudge` 为 Hack ID，`selfEval/create` 为比赛 ID + 内部题目 ID）。用相同 key 提交不同内容（或不同的预上传 `uploadInfo.uuid`）返回 `{"error": "OPERATION_CONFLICT"}`。
+- `submission/getSubmissionReceipt` 要求登录所有者、`ViewSubmission` 和当前提交可见性（比赛结束后同样有效；无需工作量证明、验证码、上传或 `SubmitProblem` 权限）。未知、已过期或仍在处理中的 key 返回 `{"error": "RECEIPT_NOT_FOUND"}`。无权读取可能返回 HTTP 403 或 404。回执仅确认已接收（不含评测结果或代码）。
+- Hack 与自测没有独立的查询接口：用原来的 key 重复发送原 `POST` 即可找回回执。重放时会重新检查对记录的当前访问权限；新操作仍需满足全部常规权限、挑战与配额要求。
+
+示例：
+
+```json
+// POST /api/submission/submit
+{"problemId":42,"operationId":"2d57e475-10cc-4e8b-a35d-ff76bd43b673","expectedOwnerId":21,"content":{"language":"cpp","code":"int main(){}","compileAndRunOptions":{}}}
+
+// POST /api/contest/submit（problemId 为题位 ID）
+{"id":3,"problemId":7,"data":{"operationId":"2d57e475-10cc-4e8b-a35d-ff76bd43b673","expectedOwnerId":21,"content":{},"uploadInfo":{"uuid":"70ef5349-4973-4465-b4b0-53490de541a2","size":123}}}
+
+// POST /api/submission/getSubmissionReceipt（练习省略 contestId）
+{"contestId":3,"problemId":7,"operationId":"2d57e475-10cc-4e8b-a35d-ff76bd43b673","expectedOwnerId":21}
+// -> {"submissionId":984,"operationId":"2d57e475-10cc-4e8b-a35d-ff76bd43b673","acceptedAt":"2026-12-24T13:08:01.452Z","replayed":true}
+
+// POST /api/hack/create
+{"submissionId":984,"inputData":"1\n","operationId":"2d57e475-10cc-4e8b-a35d-ff76bd43b673","expectedOwnerId":21}
+
+// POST /api/hack/rejudge
+{"id":17,"operationId":"2d57e475-10cc-4e8b-a35d-ff76bd43b673","expectedOwnerId":21}
+
+// POST /api/selfEval/create
+{"contestId":3,"problemId":42,"submissionId":984,"operationId":"2d57e475-10cc-4e8b-a35d-ff76bd43b673","expectedOwnerId":21}
+```

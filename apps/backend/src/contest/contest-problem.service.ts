@@ -28,6 +28,7 @@ import { ProblemFileType } from "../problem/problem-file.entity";
 import { SubmissionEntity } from "../submission/submission.entity";
 import { FileService, MinioSignFor } from "../file/file.service";
 import { FileEntity } from "../file/file.entity";
+import { LocalizedContentEntity, LocalizedContentType } from "../localized-content/localized-content.entity";
 import { Locale } from "../common/locale.type";
 import { logger } from "../logger";
 
@@ -65,15 +66,27 @@ export class ContestProblemService {
     };
   }
 
-  async problemList(contestId: number) {
-    const rows = await this.db
+  async problemList(contestId: number, snapshot?: EntityManager) {
+    const rows = await (snapshot ?? this.db)
       .getRepository(ContestProblemEntity)
       .find({ where: { contestId }, order: { position: "ASC", id: "ASC" } });
     return await Promise.all(
-      rows.map(async p => ({
-        ...this.problemMeta(p),
-        title: p.title || (await this.problems.getProblemLocalizedTitle(await p.problem, (await p.problem).locales[0]))
-      }))
+      rows.map(async p => {
+        const meta = this.problemMeta(p);
+        if (p.title) return meta;
+        const problem = snapshot ? await snapshot.findOneByOrFail(ProblemEntity, { id: p.problemId }) : await p.problem;
+        const locale = problem.locales[0];
+        meta.title = snapshot
+          ? (
+              await snapshot.findOneBy(LocalizedContentEntity, {
+                objectId: problem.id,
+                type: LocalizedContentType.ProblemTitle,
+                locale
+              })
+            )?.data
+          : await this.problems.getProblemLocalizedTitle(problem, locale);
+        return meta;
+      })
     );
   }
 
@@ -150,7 +163,8 @@ export class ContestProblemService {
         throw new BadRequestException("Problem already has contest submissions");
       const cleanup = await this.files.deleteFile(
         row.attachments.map(a => a.uuid),
-        manager
+        manager,
+        true
       );
       await manager.remove(row);
       return cleanup;
@@ -278,7 +292,8 @@ export class ContestProblemService {
         memoryLimit: (judgeInfo as Partial<ProblemJudgeInfoCommunication> & Partial<ProblemJudgeInfoTraditional>)
           ?.memoryLimit
       },
-      submittable: submittable && contestSubmissionsOpen(contest, manager, now)
+      isArchived: !!problem.isArchived,
+      submittable: !problem.isArchived && submittable && contestSubmissionsOpen(contest, manager, now)
     };
   }
 
@@ -346,7 +361,7 @@ export class ContestProblemService {
       if (!file) throw new NotFoundException();
       row.attachments = row.attachments.filter(a => a.uuid !== file.uuid);
       await manager.save(row);
-      remove = await this.files.deleteFile(file.uuid, manager);
+      remove = await this.files.deleteFile(file.uuid, manager, true);
     });
     remove().catch(e => logger.error(`Failed to remove an attachment for contest problem ${problemId}: ${e}`));
     return {};

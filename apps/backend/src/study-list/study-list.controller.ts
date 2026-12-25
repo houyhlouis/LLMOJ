@@ -110,7 +110,9 @@ export class StudyListController {
     await this.authorized(user);
     const list = await this.studyLists.findOwned(user, body.id);
     if (!list) throw new NotFoundException();
-    return { list, details: await this.studyLists.describeItems(user, list) };
+    const details = await this.studyLists.describeItems(user, list);
+    const shown = new Set(details.map(item => item.problemId));
+    return { list: { ...list, items: list.items.filter(item => shown.has(item.problemId)) }, details };
   }
 
   @Post("save")

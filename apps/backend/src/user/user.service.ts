@@ -3,9 +3,7 @@ import crypto from "crypto";
 import { Injectable, forwardRef, Inject } from "@nestjs/common";
 import { InjectRepository, InjectDataSource } from "@nestjs/typeorm";
 
-import { Repository, DataSource, Like, MoreThan, EntityManager } from "typeorm";
-
-import { SubmissionStatus } from "@libreoj/judge-protocol";
+import { Repository, DataSource, Like, MoreThan } from "typeorm";
 
 import { UserEntity } from "./user.entity";
 
@@ -28,7 +26,6 @@ import {
 } from "./dto";
 
 import { escapeLike } from "../database/database.utils";
-import { SubmissionEntity } from "../submission/submission.entity";
 import { ConfigService } from "../config/config.service";
 import {
   AuthEmailVerificationCodeService,
@@ -284,34 +281,6 @@ export class UserService {
       skip: skipCount,
       take: takeCount
     });
-  }
-
-  async onDeleteProblem(problemId: number, transactionalEntityManager: EntityManager): Promise<void> {
-    // submissionCount
-    await transactionalEntityManager.query(
-      "UPDATE `user` " +
-        "INNER JOIN " +
-        "(SELECT `submitterId`, COUNT(*) AS `count` FROM `submission` WHERE `problemId` = ? GROUP BY `submitterId`) `statistics`" +
-        "ON `user`.`id` = `statistics`.`submitterId` " +
-        "SET `submissionCount` = `submissionCount` - `statistics`.`count`",
-      [problemId]
-    );
-
-    // acceptedProblemCount
-    const queryAcceptedUsers = transactionalEntityManager
-      .createQueryBuilder()
-      .select("DISTINCT(submitterId)")
-      .from(SubmissionEntity, "submission")
-      .where("problemId = :problemId", { problemId })
-      .andWhere("status = :status", { status: SubmissionStatus.Accepted });
-    await transactionalEntityManager
-      .createQueryBuilder()
-      .update(UserEntity, {
-        acceptedProblemCount: () => "acceptedProblemCount - 1"
-      })
-      .where(() => `id IN (${queryAcceptedUsers.getQuery()})`)
-      .setParameters(queryAcceptedUsers.expressionMap.parameters)
-      .execute();
   }
 
   async getUserRank(user: UserEntity): Promise<number> {

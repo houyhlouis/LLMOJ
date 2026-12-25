@@ -37,7 +37,13 @@ test("the strict fixture, compiled scorer and both measured projections agree on
   const runner = ds.createQueryRunner();
   const stream = { bytesRead: 0 };
   runner.connect = async () => ({ stream });
+  const controls = [];
   runner.query = async (sql, params) => {
+    if (!sql.startsWith("SELECT ")) {
+      controls.push(sql);
+      if (sql === "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ") return;
+      return db.exec(sql === "START TRANSACTION" ? "BEGIN" : sql);
+    }
     const records = db
       .prepare(sql)
       .all(...params.map(v => (v instanceof Date ? DateUtils.mixedDateToDatetimeString(v) : v)));
@@ -46,6 +52,8 @@ test("the strict fixture, compiled scorer and both measured projections agree on
   };
   const full = await measureStrictScore(runner, plan, "full");
   const projected = await measureStrictScore(runner, plan, "projected");
+  const snapshot = ["SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", "START TRANSACTION", "COMMIT"];
+  assert.deepEqual(controls, [...snapshot, ...snapshot]);
   assert.equal(full.detailRows, 100);
   assert.equal(projected.detailRows, full.detailRows);
   assert.equal(projected.scoreSha256, full.scoreSha256);

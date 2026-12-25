@@ -17,6 +17,7 @@ import { archiveUploadPrefix, archiveUploadPartName, uploadPartCount, uploadPart
 
 import { FileUploadInfoDto, SignedFileUploadRequestDto } from "./dto";
 
+import { ProblemCleanupEntity, recordCleanup } from "../problem/problem-cleanup.entity";
 import { storageLeg, measure } from "../ai/observability/trace";
 import { AiManifestFileEntity } from "../ai/ai-testdata-manifest.entity";
 import { TeamFileUploadEntity } from "../team/team.entity";
@@ -298,16 +299,16 @@ export class FileService implements OnModuleInit {
     return await storageLeg(
       "readback",
       uuid,
-      () => this.readDigest(uuid, maximumBytes),
+      async () => await this.readDigest(await this.minioClient.getObject(this.bucket, uuid), maximumBytes),
       result => result.size
     );
   }
 
-  private async readDigest(uuid: string, maximumBytes = Infinity): Promise<{ sha256: string; size: number }> {
+  private async readDigest(source: Readable, maximumBytes: number): Promise<{ sha256: string; size: number }> {
     const hash = createHash("sha256");
     let size = 0;
     await pipeline(
-      await this.minioClient.getObject(this.bucket, uuid),
+      source,
       new Writable({
         write(chunk: Buffer, encoding, callback) {
           size += chunk.length;
@@ -475,13 +476,10 @@ export class FileService implements OnModuleInit {
     recordContentHash = true,
     expectedSha256?: string
   ): Promise<FileEntity | SignedFileUploadRequestDto | LimitCheckErrorType | "FILE_UUID_EXISTS" | "FILE_NOT_UPLOADED"> {
-    const prepared = await this.prepareUploadForRegistration(
-      uploadInfo,
-      checkLimit,
-      transactionalEntityManager,
+    const prepared = await this.prepareUploadForRegistration(uploadInfo, checkLimit, transactionalEntityManager, {
       recordContentHash,
       expectedSha256
-    );
+    });
     if ("response" in prepared) return prepared.response;
     const { sealed } = prepared;
     const file = await this.registerSealedUpload(sealed, transactionalEntityManager);
@@ -494,11 +492,12 @@ export class FileService implements OnModuleInit {
   async withPreparedUpload<E extends string, T>(
     uploadInfo: FileUploadInfoDto,
     checkLimit: (size: number) => E,
-    transact: (register: RegisterUpload<E>) => Promise<T>
+    transact: (register: RegisterUpload<E>, observedAt?: number) => Promise<T>,
+    purpose: "answer" | "attachment" = "attachment"
   ): Promise<T> {
-    const prepared = await this.prepareUploadForRegistration(uploadInfo, checkLimit, this.fileRepository.manager).catch(
-      (error: unknown) => ({ error })
-    );
+    const prepared = await this.prepareUploadForRegistration(uploadInfo, checkLimit, this.fileRepository.manager, {
+      purpose
+    }).catch((error: unknown) => ({ error }));
     // Surface storage errors only after the caller's admission and duplicate checks, just as for a missing upload.
     if ("error" in prepared)
       return await transact(async () => {
@@ -512,7 +511,7 @@ export class FileService implements OnModuleInit {
         const file = await this.registerSealedUpload(sealed, manager);
         registered = file instanceof FileEntity;
         return file;
-      });
+      }, prepared.observedAt);
       if (registered)
         await this.discardUploads([sealed.uploadUuid]).catch(e => logger.error(`Failed to delete upload: ${e}`));
       else await this.discardSealedUpload(sealed);
@@ -528,9 +527,16 @@ export class FileService implements OnModuleInit {
     uploadInfo: FileUploadInfoDto,
     checkLimit: (size: number) => Promise<E> | E,
     manager: EntityManager,
-    recordContentHash = true,
-    expectedSha256?: string
-  ): Promise<{ sealed: SealedUpload } | { response: UploadResponse<E> }> {
+    {
+      recordContentHash = true,
+      expectedSha256,
+      purpose
+    }: {
+      recordContentHash?: boolean;
+      expectedSha256?: string;
+      purpose?: "answer" | "attachment";
+    }
+  ): Promise<{ sealed: SealedUpload; observedAt?: number } | { response: UploadResponse<E> }> {
     if (!uploadInfo.uuid) return { response: await this.prepareUploadRequest(uploadInfo.size, checkLimit) };
 
     if (await this.isUploadRegistered(uploadInfo.uuid, manager)) return { response: "FILE_UUID_EXISTS" };
@@ -542,6 +548,18 @@ export class FileService implements OnModuleInit {
     const limitCheckError = await checkLimit(upload.size);
     if (limitCheckError) return { response: limitCheckError };
 
+    let observedAt: number;
+    if (purpose === "answer") {
+      // A signed form can still replace staging. GET fixes one response body even on
+      // unversioned buckets. Timestamp it after the response opens and verify the
+      // sealed copy against those bytes, independently of the store's ETag.
+      const source = await this.minioClient.getObject(this.bucket, upload.name);
+      observedAt = Date.now();
+      const content = await this.readDigest(source, upload.size);
+      if (content.size !== upload.size) throw new BadRequestException("FILE_SIZE_MISMATCH");
+      expectedSha256 = content.sha256;
+    }
+
     // A file judges don't use may leave its hash to the background (FileContentHashService), so that a large one
     // isn't read while the caller holds its locks. Its sealed copy can't change meanwhile.
     const sealed = await this.sealObjects(uploadInfo.uuid, upload.size, [upload], recordContentHash);
@@ -549,7 +567,7 @@ export class FileService implements OnModuleInit {
       await this.discardSealedUpload(sealed);
       throw new BadRequestException("FILE_HASH_MISMATCH");
     }
-    return { sealed };
+    return { sealed, observedAt };
   }
 
   /** Whether the upload was registered as a file: sealed (Part 25), or under its own UUID before that. */
@@ -954,9 +972,22 @@ export class FileService implements OnModuleInit {
   /**
    * @return A function to run after transaction, to delete the file(s) actually.
    */
-  async deleteFile(uuid: string | string[], transactionalEntityManager: EntityManager): Promise<() => Promise<void>> {
+  async deleteFile(
+    uuid: string | string[],
+    transactionalEntityManager: EntityManager,
+    durable = false
+  ): Promise<() => Promise<void>> {
     if (Array.isArray(uuid) && uuid.length === 0) return () => Promise.resolve();
     await transactionalEntityManager.delete(FileEntity, { uuid: typeof uuid === "string" ? uuid : In(uuid) });
+    if (durable) {
+      // The worker rechecks registration and retries object-store errors, including partial batch failures.
+      const ids = typeof uuid === "string" ? [uuid] : uuid;
+      await recordCleanup(transactionalEntityManager, "file", ids);
+      return async () => {
+        await this.discardUnregisteredObjects(ids);
+        await this.fileRepository.manager.delete(ProblemCleanupEntity, { kind: "file", uuid: In(ids) });
+      };
+    }
     return () =>
       writeWithCurrentLease(async () => {
         try {

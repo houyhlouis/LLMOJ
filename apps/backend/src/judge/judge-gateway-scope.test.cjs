@@ -257,6 +257,51 @@ test("progress is only accepted from the client the task was leased to, with tha
   ]);
 });
 
+test("final scoring uses the server's assigned weights even if the worker supplies different metadata", async () => {
+  const { gateway, queue, connect } = fixture();
+  const { client } = await connect(1);
+  const task = submissionTask("task-a", [uuid(1)]);
+  task.extraInfo.judgeInfo = { subtasks: [{points: 66.6}, {}] };
+  queue.push(task);
+  await gateway.onConsumeTask(client, 0);
+  gateway.judgeQueueService.onTaskProgress = async assigned => {
+    assert.equal(assigned, task);
+    return true;
+  };
+  assert.ok(await gateway.onProgress(client, {
+    taskMeta: { taskId: task.taskId, type: task.type, extraInfo: { judgeInfo: {subtasks: [{points: 100}]} } },
+    progress: { progressType: "Finished" }
+  }));
+});
+
+test("older workers can collect cases past an underflow without changing the assigned scoring settings", async () => {
+  for (const exact of [false, true]) {
+    const { gateway, queue, connect } = fixture();
+    const { client, emitted } = await connect(1);
+    if (exact) await gateway.onCapabilities(client, capabilities({exactSubmissionScoring: true}));
+    const task = submissionTask("fractional", [uuid(1)]);
+    const original = [
+      {scoringType:"GroupMul", testcases:[{}, {}, {}]},
+      {scoringType:"Sum", testcases:[{points:99.9}, {points:0.09999999999999999}, {points:0}, {}]},
+      {scoringType:"Sum", dependencies:[0,1], testcases:[{}]}
+    ];
+    task.extraInfo.judgeInfo = {subtasks: structuredClone(original)};
+    queue.push(task);
+    await gateway.onConsumeTask(client, 0);
+    const sent = emitted.find(([event]) => event === "task")[2].extraInfo.judgeInfo.subtasks;
+    if (exact) assert.deepEqual(sent, original);
+    else {
+      assert.equal(sent[0].scoringType, "GroupMin");
+      assert.equal(1e-200 * 1e-200, 0);
+      assert.ok(Math.min(1e-200, 1e-200) > 0);
+      assert.equal(99.9 + 0.09999999999999999, 100);
+      assert.deepEqual(sent[1].testcases.map(c => c.points), [undefined,undefined,0,undefined]);
+      assert.deepEqual(sent[2].dependencies, [0,1]);
+    }
+    assert.deepEqual(task.extraInfo.judgeInfo.subtasks, original);
+  }
+});
+
 test("an acknowledged task stays assigned for late progress from older clients, then its lease is released", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { gateway, queue, progress, released, connect } = fixture();
@@ -304,6 +349,8 @@ test("a disconnected client's leases are released, and only connected tasks are 
 
 test("canceling a task also cancels its job", async () => {
   const { gateway, canceled } = fixture();
+  await gateway.notifyCancellation("task-b");
+  assert.deepEqual(canceled, []);
   await gateway.cancelTask("task-a");
   assert.deepEqual(canceled, ["task-a"]);
 });

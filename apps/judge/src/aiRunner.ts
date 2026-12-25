@@ -18,6 +18,7 @@ import {
   AiProgressWindow,
   aiContractDigest,
   aiReplayRequestError,
+  fullCaseCredit,
   parseAiExecutionProfiles,
   type AiCorpusCase,
   type AiExecutionMeasure,
@@ -801,7 +802,7 @@ async function execute(
           !isOmittableString(verdict) &&
           verdict.score != null &&
           !(result.code !== 0 && stderr.startsWith("ok"));
-        if (!valid || verdict.score !== 100) {
+        if (!valid || !fullCaseCredit(verdict.score)) {
           const data = { input: files.input, actual: files.actual, expected: files.expected, diagnostics: stderrBytes };
           throw describe(
             referenceError(
@@ -947,7 +948,7 @@ async function executeProtocol(binaryDirectory: string, request: Request, input:
           true
         );
         transitions.push({ stage, event: "finished", status: result.status });
-        if (result.status !== TestcaseStatusInteraction.Accepted || result.score !== 100) {
+        if (!fullCaseCredit(result.score, result.status === TestcaseStatusInteraction.Accepted)) {
           const programFailed =
             result.status === TestcaseStatusInteraction.JudgementFailed || result.failureOrigin === "interactor";
           const kinds: Partial<Record<TestcaseStatusInteraction, AiFailureKind>> = {
@@ -1217,7 +1218,7 @@ async function compareOutputs(
           subject,
           data: { input, actual, expected }
         });
-      if (result.score !== 100)
+      if (!fullCaseCredit(result.score))
         throw describe(referenceError(`Output mismatch: ${label}`, true, "WA"), {
           kind: "solver_disagreement",
           verdict: "WA",

@@ -22,7 +22,8 @@ interface SubmitViewFrameProps {
   submissionContent: unknown;
   onCloseSubmitView: () => void;
   onUpdateSubmissionContent: (path: string, value: unknown) => void;
-  onSubmit: (onGetSubmitFile?: () => Promise<Blob>) => void;
+  onSubmit: (onGetSubmitFile?: () => Promise<Blob>, asNew?: boolean) => void;
+  receiptStatus: (sendAsNew: () => void) => React.ReactNode;
 }
 
 let SubmitViewFrame: React.FC<SubmitViewFrameProps> = props => {
@@ -88,6 +89,7 @@ let SubmitViewFrame: React.FC<SubmitViewFrameProps> = props => {
           content={_(".submit.submit")}
           onClick={() => props.onSubmit(props.onGetSubmitFile)}
         />
+        {props.inSubmitView && props.receiptStatus(() => props.onSubmit(props.onGetSubmitFile, true))}
         {props.lastSubmission && props.lastSubmission.lastSubmission && (
           <div className={style.lastSubmission}>
             <Header size="tiny" content={_(".submit.last_submission")} />

@@ -70,6 +70,20 @@ These are set only for a judge on the same server as the site; a remote judge le
 
 The site sends some limits when the judge connects: `limit.compilerMessage`, `limit.outputSize`, `limit.dataDisplay`, `limit.dataDisplayForSubmitAnswer` and `limit.stderrDisplay`. They aren't settings in `judge.yaml`. Neither are each problem's time and memory limits, which also come from the site.
 
+### Subtask and testcase weights
+
+Subtask and testcase weights may be decimal numbers from 0 to 100 and are evaluated as exact fractions. Empty weights split the remaining points equally as exact fractions. `Sum` subtasks add testcases in their original order; `GroupMin` and `GroupMul` ignore testcase weights. Dependencies unlock whenever the prerequisite's unrounded percentage is strictly positive, even when its subtask weight is 0 or a `GroupMul` product would underflow binary64. Only the final nonnegative total is rounded once, **half up**, and capped at 100, so a score displayed as 100 can still be a partial verdict. Identical test cases (matching hashes) within one submission run once and share their result on a new judge; on an older judge that executed them twice, the visible recorded verdict applies to every matching reference. A missing answer file (`FileError`) or a checker failure (`JudgementFailed`) on one test case gives that case 0 while the other cases keep their points.
+
+The backend computes each new submission's canonical score from the returned per-case verdicts and the assigned settings (and immutable contest overlay). Older remote judges that don't advertise `exactSubmissionScoring` keep working: they receive a compatibility copy of the execution groups only to decide which cases to run (`GroupMul` checked as `GroupMin` for zero detection, and `Sum` prerequisites with positive weights left unset and zero weights kept at 0), while the backend scores the returned verdicts using the original weights and products.
+
+Scores recorded previously remain unchanged. To inspect historical differences without modifying anything, run the read-only inventory script against a config file (defaults to `<root>/config/backend.yaml`):
+
+```bash
+node deploy/score-inventory.mjs --config /path/to/backend.yaml > score-inventory.ndjson
+```
+
+It also accepts `--root <dir>`. It scans current and replaced grades in a single read-only repeatable-read transaction (16 grades per page) and always rolls back. Output is NDJSON: one line per finding (with `submissionId`, `problemId`, `contestId`, `historyId`, `problemDataVersionId`, differences, `half`, `subtasks` or `unknown`), followed by a final `{counts: {scanned, flagged, unknown}}` line. Exit code `0` means no findings, `1` means differences, exact halves or unknowns were found, and `2` means the command failed (`SCORE_INVENTORY_UNAVAILABLE`). Do not regrade or alter standings without explicit human approval.
+
 ## The judge's environment
 
 - `LIBREOJ_JUDGE_CONFIG_FILE`: the configuration file, `<root>/config/judge.yaml`.

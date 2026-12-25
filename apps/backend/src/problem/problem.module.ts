@@ -19,6 +19,8 @@ import { ProblemDataVersionService } from "./problem-data-version.service";
 import { ProblemDataVersionEntity } from "./problem-data-version.entity";
 import { TestDataRetentionService } from "./test-data-retention.service";
 
+import { ProblemLifecycleService } from "./problem-lifecycle.service";
+import { ProblemCleanupService } from "./problem-cleanup.service";
 import { ProblemController } from "./problem.controller";
 
 import { ProblemTagMapEntity } from "./problem-tag-map.entity";
@@ -43,6 +45,7 @@ import { SubmissionModule } from "../submission/submission.module";
 import { ProblemTypeModule } from "../problem-type/problem-type.module";
 import { AuditModule } from "../audit/audit.module";
 import { DiscussionModule } from "../discussion/discussion.module";
+import { JudgeModule } from "../judge/judge.module";
 import { SettingsModule } from "../settings/settings.module";
 
 @Module({
@@ -64,9 +67,12 @@ import { SettingsModule } from "../settings/settings.module";
     forwardRef(() => ProblemTypeModule),
     forwardRef(() => AuditModule),
     forwardRef(() => DiscussionModule),
+    forwardRef(() => JudgeModule),
     SettingsModule
   ],
   providers: [
+    ProblemLifecycleService,
+    ProblemCleanupService,
     ProblemAccessService,
     ProblemLockService,
     ProblemTagService,

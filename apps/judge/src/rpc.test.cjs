@@ -220,6 +220,7 @@ test("after connecting, the judge client announces what it can judge, its capaci
       "capabilities",
       {
         protocolVersion: 9,
+        exactSubmissionScoring: true,
         aiQualityPolicyVersions: [2],
         aiReceiptVersions: [1],
         aiCapabilities: require("@libreoj/judge-protocol").AI_RUNNER_CAPABILITIES,

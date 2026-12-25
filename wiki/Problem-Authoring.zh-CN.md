@@ -64,8 +64,8 @@
 
 - **子任务。** `subtasks: null` 自动查找测试点（一个 `Sum` 子任务，配对规则见上文）。如果自动查找遇到歧义文件，请在编辑器中为每个有歧义的主文件选择配对文件（或留空忽略），保存为显式的 `subtasks`；未解决歧义就直接保存 `subtasks: null` 会因 `AMBIGUOUS_TESTCASE_FILES` 被拒绝。旧数据中如果已有含歧义文件的 `subtasks: null` 配置，评测会在运行任何测试点前直接给出 **Configuration Error** 并指出冲突文件。明确设置的子任务列出各自的测试点，每个测试点可以有自己的限制和分值。
 - **子任务计分方式**（`scoringType`）：`Sum` 把测试点得分相加，`GroupMin` 取最低分，`GroupMul` 把得分相乘（都按占满分的比例计算）。
-- **分值**是百分比：子任务占整题的比例，测试点占所在子任务的比例。如果所有子任务（或某个子任务内的所有测试点）都填写了 `points`，它们的精确小数之和必须恰好等于 **100**（不足或超过 100 会返回 `POINTS_SUM_UP_TO_LESS_THAN_100_*` 或 `POINTS_SUM_UP_TO_LARGER_THAN_100_*`，子任务编号从 1 开始）。如果至少有一项未填分值，已填写的分值之和不能超过 100，未填的项平分剩余分值。保存时对 `Sum`、`GroupMin` 和 `GroupMul` 的显式测试点分值使用相同的校验；评测已保存的题目时，子任务或 `Sum` 测试点总分不合法会返回 **Configuration Error**，而旧的 `GroupMin` 与 `GroupMul` 子任务按最低分或乘积计分，不会因遗留的测试点权重报错。
-- **依赖**（`dependencies: [0, 1]`：子任务的位置，从 0 开始）：只有所依赖的某个子任务未四舍五入的原始得分为 0 时，才跳过本子任务并记 0 分；只要未四舍五入的子任务得分百分比大于 0，依赖它的子任务就会继续运行（`GroupMin` 和 `GroupMul` 的提前终止判断同样如此）。子任务权重按未舍入的分数计算，只有整份提交的最终总分才四舍五入为最接近的整数（最高 100 分）。不允许循环依赖。
+- **分值**是百分比：子任务占整题的比例，测试点占所在子任务的比例。支持 0～100 的小数，按精确分数计算，不会出现浮点误差。如果所有子任务（或某个子任务内的所有测试点）都填写了 `points`，它们的精确小数之和必须恰好等于 **100**（不足或超过 100 会返回 `POINTS_SUM_UP_TO_LESS_THAN_100_*` 或 `POINTS_SUM_UP_TO_LARGER_THAN_100_*`，子任务编号从 1 开始）。如果至少有一项未填分值，已填写的分值之和不能超过 100，未填的项以精确分数平分剩余分值（包括三分之一等情况）。保存时对 `Sum`、`GroupMin` 和 `GroupMul` 的显式测试点分值使用相同的校验；评测已保存的题目时，子任务或 `Sum` 测试点总分不合法会返回 **Configuration Error**，而 `GroupMin` 与 `GroupMul` 子任务按最低分或乘积计分，忽略测试点权重。`Sum` 按测试点原有顺序累加。
+- **依赖**（`dependencies: [0, 1]`：子任务的位置，从 0 开始）：只有所依赖的某个子任务未四舍五入的原始得分为 0 时，才跳过本子任务并记 0 分；只要未四舍五入的子任务得分百分比大于 0，依赖它的子任务就会继续运行（即使子任务权重为 0，或 `GroupMul` 乘积小于浮点数精度）。子任务权重按精确分数计算，只有整份提交的最终总分才在最后四舍五入（逢 .5 进位）一次，上限为 100 分。因此显示为 100 分的成绩仍可能是部分通过。不允许循环依赖。历史已保存的成绩保持原样；运维人员可用只读脚本 `deploy/score-inventory.mjs` 检查历史差异（见[评测机配置](Judge-Configuration.zh-CN.md#子任务与测试点权重)）。
 - **限制**（`timeLimit`、`memoryLimit`）作用于整道题，子任务和测试点可以覆盖它们。
 
 ### 校验器
@@ -182,13 +182,31 @@ grader:                   # 可选：函数接口
 - **共享**隐藏题目：在题目页面的**权限管理**中给用户或用户组读取权限（可以打开）或写入权限（可以编辑）。所有者能否自己修改这些设置取决于 `preference.security.allowOwnerManageProblemPermission`；哪条规则优先，见[权限](Permissions.zh-CN.md)。
 - **公开**题目：**设置题目 ID**（它在题库中的编号），再**设为公开**。两者都需要**设置题目公开状态与编号**权限或**管理题目**特权。题目公开后，只有开启 `preference.security.allowNonPrivilegedUserEditPublicProblem` 时，所有者和有写入权限的人才能继续编辑它。
 - **在比赛中**，题目可以有不同的标题、计分权重、自己的输入输出文件名，以及**每个子任务必须全部通过才得分**（见[比赛赛制](Contest-Rules.zh-CN.md)）。这些只改变比赛，不改变题目。
-- **删除**会连同提交一起删除题目；只有开启 `preference.security.allowOwnerDeleteProblem` 时，所有者才能删除自己的题目。
+- **归档或删除**用于管理题目生命周期（见下节）；所有者只有在开启 `preference.security.allowOwnerDeleteProblem` 且权限允许时才能使用。
+
+### 归档或删除题目
+
+同时具备**查看题目**与该题 `Delete` 权限的用户（拥有**管理题目** / `DeleteAnyProblem` 的管理者，或开启 `preference.security.allowOwnerDeleteProblem` 且未被拒绝 `DeleteOwnProblem` 的所有者，公开题同时受 `allowNonPrivilegedUserEditPublicProblem` 限制）会在题目页看到**归档或删除**（已归档后显示为**恢复或删除**）。团队题目沿用团队管理流程，不能通过全局删除操作删除。
+
+- **归档题目**会将其从题库、首页最新更新、题单（服务端仍保留隐藏条目的笔记与原位置）和团队资源列表中隐藏，禁止加入题单或团队作业，并停止接收练习和比赛（正式与虚拟参赛）的新提交及上传准备。已有直达链接、题面、历史记录、权限、评测设置、已有比赛题位、成绩、排名、下载、讨论、Hack 访问与重测均不受影响。
+- **恢复题目**会按原有的可见性（`isPublic`）和提交规则重新开放。归档与恢复都是幂等的。
+- **筛选已归档题目：** 题库中的**仅显示已归档题目**（**仅已归档**）筛选对可查看未公开题目的管理者开放；普通登录用户可通过指定自己为拥有者来筛选自己的已归档题目。
+- **关联记录：** 打开**归档或删除**时会加载当前关联记录计数（计数之间可能重叠；**关联文件**统计去重后的关联文件 ID，包含数据快照，不代表物理删除数）：
+
+| 类别 | 关联记录 |
+| --- | --- |
+| 阻止永久删除 | **关联比赛**、**保留的比赛提交**、**明确保留的数据版本**、**等待中或运行中的任务** |
+| 其他关联记录 | **练习提交**、**Hack 记录**、**自测记录**、**固定自测集**、**AI 任务**、**团队**、**题单**、**讨论**、**关联文件** |
+
+系统不提供强制删除，也不会静默改为归档。只要任一阻止项非零，**永久删除**就会禁用。如果确认前关联记录发生变化，删除会返回 `PROBLEM_IN_USE` 并刷新计数（“关联记录已变化，请重新查看。”）。
+
+满足删除条件时，点击**永久删除**，输入对话框提示的题目编号（忽略开头的 `#` 和大小写）并确认。永久删除无法撤销，会移除此题、练习提交、讨论、多语言内容、关联权限、Hack 配置与记录以及自测记录与固定自测集；已完成的 AI 任务保留历史记录。
 
 ## 7. 导出与导入题目包
 
 **题目包**（`version: 1`）将整道题目——题面、样例、评测设置、测试数据和附加文件——打包为单个可在 LLMOJ 站点之间迁移的 ZIP 压缩包，内含 UTF-8 `manifest.json`（不超过 16 MiB）以及二进制文件 `assets/0`、`assets/1`……。它与测试数据 ZIP 共用 8 GiB 压缩包与解压总大小上限、单文件 256 MiB 上限以及 4,096 个条目上限（最多 4,095 个题目文件加 `manifest.json`，在 `HYHOJ_ARCHIVE_WORK_DIRECTORY` 中解包检查）。
 
-- **包含与排除的内容。** 清单保存题目类型（`Traditional`、`Interaction`、`Communication`、`SubmitAnswer`）、`submittable`、多语言标题与栏目（`en_US`、`zh_CN`）、有序样例、难度、清理后的评测设置（`time` 单位为 `"ms"`，`memory` 与 `sharedMemorySize` 精确换算为 `"bytes"`，`size` 为 `"bytes"`，`points` 为 `"percent"`，并记录校验器、交互程序、管理程序、grader、`extraSourceFiles` 与 `selfEval` 文件的 SHA-256）、测试数据文件以及允许导出的附加文件。站点特有字段与历史记录——题目编号、题库展示 ID、底层对象 UUID、站点标签、来源链接、权限与公开状态、提交记录、统计、AI 任务和审计历史——不包含在内，并列于 `package.omissions`。
+- **包含与排除的内容。** 清单保存题目类型（`Traditional`、`Interaction`、`Communication`、`SubmitAnswer`）、`submittable`、多语言标题与栏目（`en_US`、`zh_CN`）、有序样例、难度、清理后的评测设置（`time` 单位为 `"ms"`，`memory` 与 `sharedMemorySize` 精确换算为 `"bytes"`，`size` 为 `"bytes"`，`points` 为 `"percent"` 并保留小数权重为 JSON 数字，并记录校验器、交互程序、管理程序、grader、`extraSourceFiles` 与 `selfEval` 文件的 SHA-256）、测试数据文件以及允许导出的附加文件。站点特有字段与历史记录——题目编号、题库展示 ID、底层对象 UUID、站点标签、来源链接、权限与公开状态、提交记录、统计、AI 任务和审计历史——不包含在内，并列于 `package.omissions`。
 - **导出（**导出题目包**，`POST /api/problem/exportPackage`，传入 `{problemId}`）。** 在题目页面右侧菜单点击 **导出题目包**，或调用 `POST /api/problem/exportPackage`。导出需要 `ViewSite`、修改该题目的权限，以及**读取题目测试数据**（`ReadProblemData`）。包含附加文件还需要**下载题目附件**（`DownloadProblemAttachments`）；当题目有附加文件但导出者无此权限时，附加文件会被省略，`package.omissions` 记录通配项 `{path: "attachments/*", reason: "DownloadProblemAttachments permission required."}`，不会泄露受限附件的文件名。接口返回 `package`、语义摘要 `digest` 以及有效期 **10 分钟**的签名下载链接 `download`（`problem-<id>.zip`）。
 - **谁可以上传和导入。** 在**题库**页面（`/p`）点击 **导入题目包** 打开对话框。上传与导入题目包需要 `ViewSite`、`ViewProblem`、**`ManageProblem`（管理题目）特权或 `CreateProblem`（创建题目）的显式“允许”权限规则**，再加 `EditOwnProblem` 和 `EditProblemData`。仅开启全站开放建题（`preference.security.allowEveryoneCreateProblem: true`）**不能**上传或导入题目包。
 - **断点续传、检查、创建与丢弃。** 在你确认检查结果之前，不会创建任何题目记录：

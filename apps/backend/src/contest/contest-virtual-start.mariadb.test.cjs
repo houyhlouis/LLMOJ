@@ -33,6 +33,7 @@ const { ContestAccessService } = require("./contest-access.service.ts");
 const { ContestSubmissionService } = require("./contest-submission.service.ts");
 const { ContestService } = require("./contest.service.ts");
 const { ContestScoreService } = require("./contest-score.service.ts");
+const { ContestScoreChangeEntity, ContestScoreRevisionEntity } = require("../submission/contest-score-revision.entity.ts");
 
 const configPath = process.env.LLMOJ_CONTEST_VIRTUAL_TEST_DB_CONFIG;
 const errorCode = code => error => error.getResponse().error === code;
@@ -87,7 +88,7 @@ test("virtual contest transactions and replay queries in MariaDB", {
   const cfg = require("js-yaml").load(fs.readFileSync(configPath, "utf8")).services.database;
   assert.equal(cfg.database, "llmoj_test_contest_virtual", "The virtual contest suite requires its dedicated database");
   const entities = [UserEntity, UserAuthEntity, UserPrivilegeEntity, UserPermissionRuleEntity, TeamResourceEntity, AuditLogEntity,
-    ProblemEntity, ProblemSampleEntity, ProblemJudgeInfoEntity, SubmissionEntity, SubmissionDetailEntity, ContestEntity, ContestProblemEntity, Run];
+    ProblemEntity, ProblemSampleEntity, ProblemJudgeInfoEntity, SubmissionEntity, SubmissionDetailEntity, ContestEntity, ContestProblemEntity, Run, ContestScoreRevisionEntity, ContestScoreChangeEntity];
   const db = new DataSource({ ...cfg, entities, synchronize: false, dropSchema: false, migrationsRun: false, logging: false });
   await db.initialize();
   let ownsFixture = false;

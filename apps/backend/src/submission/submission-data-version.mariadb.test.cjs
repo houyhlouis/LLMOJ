@@ -37,6 +37,9 @@ const { SubmissionDetailEntity } = require("./submission-detail.entity.ts");
 const { SubmissionResultHistoryEntity } = require("./submission-result-history.entity.ts");
 const { StatisticsOutboxEntity } = require("./statistics-outbox.entity.ts");
 const { StatisticsOutboxService } = require("./statistics-outbox.service.ts");
+const { ContestScoreRevisionService } = require("./contest-score-revision.service.ts");
+const { ContestScoreChangeEntity, ContestScoreRevisionEntity } = require("./contest-score-revision.entity.ts");
+const { ContestVirtualParticipationEntity } = require("../contest/contest-virtual-participation.entity.ts");
 const { ProblemDataVersionService, canonicalJson } = require("../problem/problem-data-version.service.ts");
 const { ProblemDataVersionEntity } = require("../problem/problem-data-version.entity.ts");
 const { ProblemTypeFactoryService } = require("../problem-type/problem-type-factory.service.ts");
@@ -245,6 +248,8 @@ test(
         ProblemDataVersionEntity,
         DeferredFileDeletionEntity,
         StatisticsOutboxEntity,
+        ContestScoreRevisionEntity, ContestScoreChangeEntity,
+        ContestVirtualParticipationEntity,
         ContestEntity, ContestRejudgeBatchEntity, ContestRejudgeItemEntity, ContestRejudgeCandidateEntity, ContestRejudgeCandidateResultEntity,
         ProblemDataVersionKeepEntity,
         HackEntity,
@@ -339,7 +344,9 @@ test(
       await ds.query("REPLACE INTO settings (`key`, value) VALUES ('test-data-retention', ?)", [JSON.stringify(policy)]);
     // The priority each judge task was queued with
     const queued = new Map();
-    const outbox = Object.assign(Object.create(StatisticsOutboxService.prototype), { connection: ds });
+    const outbox = Object.assign(Object.create(StatisticsOutboxService.prototype), {
+      connection: ds, contestScores: new ContestScoreRevisionService(ds)
+    });
     const svc = Object.create(SubmissionService.prototype);
     Object.assign(svc, {
       connection: ds,
@@ -351,8 +358,8 @@ test(
       statisticsOutboxService: outbox,
       lockService: locks,
       submissionStatisticsService: { onSubmissionUpdated: async () => {} },
-      judgeGateway: { cancelTask() {} },
-      judgeQueueService: {
+      judgeGateway: { notifyCancellation() {} },
+      judgeQueueService: { cancel: async (_id, tx) => assert.ok(tx.queryRunner.isTransactionActive),
         enqueue: async (taskId, type, priority) => queued.set(taskId, priority),
         notifyJobsAvailable() {}
       },

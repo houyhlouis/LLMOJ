@@ -3,7 +3,6 @@ import { InjectDataSource } from "@nestjs/typeorm";
 
 import { DataSource, EntityManager, In } from "typeorm";
 
-import { candidateMode } from "./contest-rejudge-candidate.entity";
 import { ContestEntity } from "./contest.entity";
 import { ContestProblemEntity } from "./contest-problem.entity";
 import { scoreContest, ScoringSubmission } from "./contest-scoring";
@@ -44,9 +43,9 @@ const scoreColumns = [
 
 const officialWindow = "s.submitTime >= :start AND s.submitTime < :end";
 
-function parseSubtasks(value: unknown): ScoringSubmission["subtasks"] {
+function parseProjection<T>(value: T | string | null): T | undefined {
   if (value == null || value === "") return undefined;
-  return (typeof value === "string" ? JSON.parse(value) : value) as ScoringSubmission["subtasks"];
+  return typeof value === "string" ? JSON.parse(value) : value;
 }
 
 /** Everyone's scores in a contest, computed by its rule. ContestAccessService decides who may see them. */
@@ -60,10 +59,15 @@ export class ContestScoreService {
   private virtualCache: ScoreCache<ContestTimeline>;
 
   /** The official scoreboard, always restricted to the official window. */
-  async contestScores(contest: ContestEntity, problems: ScoreProblems, userId?: number): Promise<ContestScores> {
+  async contestScores(
+    contest: ContestEntity,
+    problems: ScoreProblems,
+    userId?: number,
+    snapshot?: EntityManager
+  ): Promise<ContestScores> {
     this.scoreCache ??= new Map();
-    return await this.cached(this.scoreCache, contest, problems, false, userId, () =>
-      this.scoreSnapshot(contest, async db => {
+    return await this.scoreSnapshot(snapshot, db =>
+      this.cached(db, this.scoreCache, contest, problems, false, userId, async () => {
         const query = db
           .getRepository(SubmissionEntity)
           .createQueryBuilder("s")
@@ -91,21 +95,25 @@ export class ContestScoreService {
     const fields = (key: "prior" | "judged") => {
       const image = key === "prior" ? "r.prior" : "COALESCE(r.judged,r.prior)";
       const field = (name: string) => `IF(${image} IS NULL,s.${name},JSON_VALUE(${image},'$.${name}'))`;
-      // Keep just the two numeric scoring fields for Strict IOI. Never load compiler output, source, or test details.
+      // Keep numeric projections as decimal text until JS parses them, including the
+      // last digit of legacy layout keys. Do not load compiler output, source or cases.
+      const result = `COALESCE(IF(${image} IS NULL,d.result,JSON_EXTRACT(${image},'$.result')),'{}')`;
       const subtasks =
         contest.rule === "strictioi"
           ? `(SELECT JSON_ARRAYAGG(JSON_OBJECT('score',t.score,'fullScore',t.fullScore) ORDER BY t.pos)
-             FROM JSON_TABLE(COALESCE(IF(${image} IS NULL,d.result,JSON_EXTRACT(${image},'$.result')),'{}'),
-               '$.subtasks[*]' COLUMNS(pos FOR ORDINALITY,score DOUBLE PATH '$.score',fullScore DOUBLE PATH '$.fullScore')) t)`
+             FROM JSON_TABLE(${result},
+               '$.subtasks[*]' COLUMNS(pos FOR ORDINALITY,score VARCHAR(64) PATH '$.score',fullScore VARCHAR(64) PATH '$.fullScore')) t)`
           : "NULL";
+      const scoring = contest.rule === "strictioi" ? `JSON_EXTRACT(${result},'$.completion.scoring')` : "NULL";
       return `${field("status")} ${key}Status,CAST(${field("score")} AS SIGNED) ${key}Score,
-        CAST(${field("problemDataVersionId")} AS SIGNED) ${key}Version,${subtasks} ${key}Subtasks`;
+        CAST(${field("problemDataVersionId")} AS SIGNED) ${key}Version,${subtasks} ${key}Subtasks,${scoring} ${key}Scoring`;
     };
     const rows: (Pick<ScoringSubmission, "id" | "submitterId" | "submitTime" | "contestProblemId"> & {
       username: string;
       virtualStart: Date;
     } & Record<"priorStatus" | "judgedStatus", string> &
       Record<"priorSubtasks" | "judgedSubtasks", string | ScoringSubmission["subtasks"] | null> &
+      Record<"priorScoring" | "judgedScoring", string | ScoringSubmission["scoring"] | null> &
       Record<"priorVersion" | "judgedVersion" | "priorScore" | "judgedScore", number | string | null>)[] =
       await manager.query(
         `SELECT s.id,s.submitterId,u.username,s.contestProblemId,s.submitTime,virtualRun.startTime virtualStart,
@@ -138,7 +146,11 @@ export class ContestScoreService {
             // text or already parsed
             score: r[`${key}Score`] == null ? null : Number(r[`${key}Score`]),
             problemDataVersionId: r[`${key}Version`] == null ? null : Number(r[`${key}Version`]),
-            subtasks: parseSubtasks(r[`${key}Subtasks`])
+            scoring: parseProjection(r[`${key}Scoring`]),
+            subtasks: parseProjection(r[`${key}Subtasks`])?.map(part => ({
+              score: Number(part.score),
+              fullScore: Number(part.fullScore)
+            }))
           }))
         );
       const before = new Map(scores("prior").map(r => [r.userId, r]));
@@ -161,8 +173,8 @@ export class ContestScoreService {
   }
 
   /** Empty runs and submissions whose contest problem was removed have no scored row. */
-  async hasVirtualParticipants(contest: ContestEntity): Promise<boolean> {
-    return !!(await this.db
+  async hasVirtualParticipants(contest: ContestEntity, snapshot?: EntityManager): Promise<boolean> {
+    return !!(await (snapshot ?? this.db)
       .getRepository(SubmissionEntity)
       .createQueryBuilder("s")
       .select("1")
@@ -182,11 +194,12 @@ export class ContestScoreService {
     problems: ScoreProblems,
     elapsedMs = Infinity,
     includeVirtual = true,
-    userId?: number
+    userId?: number,
+    snapshot?: EntityManager
   ): Promise<VirtualScores> {
     this.virtualCache ??= new Map();
-    const timeline = await this.cached(this.virtualCache, contest, problems, true, userId, () =>
-      this.scoreSnapshot(contest, db => this.loadTimeline(db, contest, userId))
+    const timeline = await this.scoreSnapshot(snapshot, db =>
+      this.cached(db, this.virtualCache, contest, problems, true, userId, () => this.loadTimeline(db, contest, userId))
     );
 
     // A prefix changes only when another submission is reached. Users with different start times can share it,
@@ -214,11 +227,13 @@ export class ContestScoreService {
     return scores;
   }
 
-  private scoreSnapshot<T>(contest: ContestEntity, read: (db: EntityManager | DataSource) => Promise<T>): Promise<T> {
-    // Strict IOI reads the summary and subtask grades separately. Use one MVCC view across a jury publication.
-    return candidateMode() && contest.rule === "strictioi"
-      ? this.db.transaction("REPEATABLE READ", read)
-      : read(this.db);
+  private scoreSnapshot<T>(
+    snapshot: EntityManager | undefined,
+    read: (db: EntityManager | DataSource) => Promise<T>
+  ): Promise<T> {
+    // Pin the cache revision, summary, data versions and subtask evidence to the same grade.
+    if (snapshot) return read(snapshot);
+    return this.db.transaction("REPEATABLE READ", read);
   }
 
   private async loadTimeline(
@@ -263,13 +278,20 @@ export class ContestScoreService {
       where: { submissionId: In(submissions.map(s => s.id)) }
     });
     // Cache only the scoring fields; judge output and testcase details are not part of a virtual timeline.
-    const subtasks = new Map(
-      rows.map(row => [row.submissionId, row.result?.subtasks?.map(({ score, fullScore }) => ({ score, fullScore }))])
+    const grades = new Map(
+      rows.map(row => [
+        row.submissionId,
+        {
+          scoring: row.result?.completion?.scoring,
+          subtasks: row.result?.subtasks?.map(({ score, fullScore }) => ({ score, fullScore }))
+        }
+      ])
     );
-    return submissions.map(s => ({ ...s, subtasks: subtasks.get(s.id) }));
+    return submissions.map(s => ({ ...s, ...grades.get(s.id) }));
   }
 
   private async cached<T>(
+    db: EntityManager | DataSource,
     cache: ScoreCache<T>,
     contest: ContestEntity,
     problems: ScoreProblems,
@@ -277,30 +299,15 @@ export class ContestScoreService {
     userId: number | undefined,
     compute: () => Promise<T>
   ): Promise<T> {
-    let revisions: string[];
+    let revision: string;
     try {
-      if (this.scoreRevisions) {
-        const officialRevision = this.scoreRevisions.revision(contest.id);
-        revisions = virtual
-          ? await Promise.all([officialRevision, this.scoreRevisions.revision(contest.id, true)])
-          : [await officialRevision];
-      }
+      revision = await this.scoreRevisions?.revision(contest.id, virtual, db);
     } catch {
       /* compute without the cache */
     }
-    if (!revisions || revisions.some(revision => revision == null)) return await compute();
-    // The audit revision commits alongside every official row. A crash before Redis invalidation cannot serve the old board.
-    const publication = candidateMode()
-      ? (
-          await this.db.query(
-            "SELECT MAX(c.revision) revision FROM contest_rejudge_candidate c JOIN contest_rejudge_batch b ON b.id=c.batchId WHERE b.contestId=?",
-            [contest.id]
-          )
-        )[0].revision
-      : null;
+    if (revision == null) return await compute();
     const key = JSON.stringify([
-      virtual ? revisions : revisions[0],
-      publication,
+      revision,
       contest.rule,
       +contest.startTime,
       +contest.endTime,

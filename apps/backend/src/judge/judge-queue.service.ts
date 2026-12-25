@@ -27,6 +27,9 @@ import { taskArchitectures } from "./judge-architecture";
 
 import { logger } from "../logger";
 import { ContestRejudgeItemEntity } from "../contest/contest-rejudge.entity";
+import { sqlIdEquals } from "../database/database.utils";
+import { type GradeAssignment, gradeSubmission } from "../submission/submission-grade";
+import type { SubmissionFinishedProgress } from "../submission/submission-progress.interface";
 import { RedisService } from "../redis/redis.service";
 import { assertLockLeasesHeld, LockLeaseLostError } from "../redis/lock-lease";
 import { MetricsService, sharedReading } from "../metrics/metrics.service";
@@ -791,7 +794,7 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
    * @return `false` means the task is canceled, or this connection's lease is not current.
    */
   async onTaskProgress(
-    taskMeta: JudgeTaskMeta,
+    taskMeta: JudgeTaskMeta & { extraInfo?: JudgeTaskExtraInfo },
     lease: { fence: number; connectionId: string; judgeRuntimeId?: number },
     progress: JudgeTaskProgress
   ): Promise<boolean> {
@@ -855,6 +858,23 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
         return confirmed;
       }
     };
+    // Keep the original wire hash for duplicate acknowledgements. Only the
+    // canonical result reaches the owner of a submission or private comparison.
+    if (type === JudgeTaskType.Submission) {
+      try {
+        const grade = gradeSubmission(progress as SubmissionFinishedProgress, taskMeta.extraInfo as GradeAssignment);
+        progress = grade.progress;
+        completion.scoring = grade.scoring;
+      } catch (error) {
+        // A deterministic omission will recur if the worker is simply leased the job again.
+        // End this attempt through normal failure recovery, keeping candidates unpublished.
+        await this.fail(taskId, `Invalid submission evidence: ${error.message}`.slice(0, 255), {
+          ...lease,
+          outcome: JudgeJobAttemptOutcome.Failed
+        });
+        return false;
+      }
+    }
     const accepted = await taskService.onTaskProgress(taskId, progress, completion);
     if (!accepted) {
       // The task is no longer active (e.g. canceled), or its result was invalid
@@ -880,13 +900,18 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** Cancels a task's job, e.g. when its submission is rejudged or deleted. */
-  async cancel(taskId: string, transaction?: EntityManager): Promise<void> {
+  async cancel(taskId: string, transaction?: EntityManager, type?: JudgeTaskType): Promise<void> {
     const cancel = async (manager: EntityManager) => {
-      const [job]: { fence: number }[] = await manager.query(
-        "SELECT fence FROM judge_job WHERE taskId = ? AND state IN (?, ?) FOR UPDATE",
-        [taskId, JudgeJobState.Queued, JudgeJobState.Leased]
-      );
-      if (!job) return;
+      const read = async (): Promise<{ state: JudgeJobState; fence: number }> =>
+        (await manager.query("SELECT state, fence FROM judge_job WHERE taskId = ? FOR UPDATE", [taskId]))[0];
+      let job = await read();
+      if (!job && type) {
+        // Recovery may have already listed an active legacy task whose job is missing.
+        // Leave a terminal row so its INSERT IGNORE cannot resurrect the retired task.
+        await this.enqueue(taskId, type, 0, manager);
+        job = await read();
+      }
+      if (!job || (job.state !== JudgeJobState.Queued && job.state !== JudgeJobState.Leased)) return;
       await manager
         .createQueryBuilder()
         .update(JudgeJobEntity)
@@ -963,7 +988,7 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
     const stillMissing = new Set<string>();
     /* eslint-disable no-await-in-loop */
     for (const [type, taskService] of this.taskServices) {
-      const active = await taskService.listActiveTasks();
+      const active = await taskService.listActiveTasks(type);
       for (let i = 0; i < active.length; i += 500) {
         const chunk = active.slice(i, i + 500);
         const jobs: { taskId: string; state: JudgeJobState; lastError: string }[] = await this.connection.query(
@@ -1005,7 +1030,8 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
     // Recovery can be offline longer than the queue's retention. Preserve the terminal outcome and retry fence
     // until its batch has recorded it; a failed job remains available for an explicit retry.
     const keepBatchJob = this.connection.hasMetadata(ContestRejudgeItemEntity)
-      ? " AND NOT EXISTS (SELECT 1 FROM contest_rejudge_item i WHERE i.taskId = judge_job.taskId AND i.status IN ('queued','dispatched','failed'))"
+      ? ` AND NOT EXISTS (SELECT 1 FROM contest_rejudge_item i
+          WHERE ${sqlIdEquals("i.taskId", "judge_job.taskId")} AND i.status IN ('queued','dispatched','failed'))`
       : "";
     await this.connection.query(
       `DELETE FROM judge_job WHERE state IN (?, ?, ?)

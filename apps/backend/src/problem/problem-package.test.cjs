@@ -21,6 +21,25 @@ async function golden(name, dir) {
   return await readPackageZip(zip, path.join(dir, "first"), types, false);
 }
 
+test("decimal subtask and testcase weights survive export and import", async t => {
+  const dir = await workspace(t);
+  const {data, paths, info} = await golden("traditional", dir);
+  const [a, b] = data.judgeInfo.subtasks;
+  a.points = 14.5;
+  b.points = 85.5;
+  a.scoringType = "Sum";
+  const testcase = a.testcases[0];
+  a.testcases = [{ ...testcase, points: 4.25 }, { ...testcase, points: 95.75 }];
+  await fs.mkdir(path.join(dir, "assets"));
+  for (const [i, file] of paths.entries()) await fs.copyFile(file, path.join(dir, "assets", String(i)));
+  const exported = await writePackageZip(dir, data, info.omissions);
+  const imported = await readPackageZip(exported, path.join(dir, "second"), types, false);
+  const subtasks = imported.data.judgeInfo.subtasks;
+  assert.deepEqual(subtasks.map(s => s.points), [14.5, 85.5]);
+  assert.deepEqual(subtasks[0].testcases.map(c => c.points), [4.25, 95.75]);
+  assert.equal(packageDigest(imported.data), packageDigest(data));
+});
+
 for (const [name, type, program] of [
   ["traditional", "Traditional", "checker"], ["interaction", "Interaction", "interactor"],
   ["communication", "Communication", "manager"], ["submit-answer", "SubmitAnswer", null]

@@ -55,6 +55,8 @@ The upgrader accepts only these changes, each in its exact expected form. Anythi
 
 **AI measurements and accounting:** the table `ai_job_event`, the nullable `ai_usage.accounting longtext` column, and the index `IDX_ai_usage_owner_job_created` on `ai_usage (ownerId, jobId, createdAt, id)` (`deploy/ai-measurements-schema.mjs`). Older readers ignore these additions, and they are kept across rollbacks.
 
+**Grades, score revisions, problem archiving/cleanup and submission receipts (`deploy/submission-integrity-schema.mjs`):** five additive changes with no destructive DDL or historical backfill — `contest_score_revision` (`contestId`, `officialRevision`, `virtualRevision`), `contest_score_change` (`id`, `contestId`, `isVirtual`, indexed on `(contestId, isVirtual)`), `problem.isArchived tinyint NOT NULL DEFAULT 0`, `problem_cleanup` (`kind`, `uuid`, `availableAt`, indexed on `availableAt`) and `submission_operation` (`ownerId`, `operationId`, `resource`, `digest`, `acceptedAt`, `submissionId`, indexed on `acceptedAt`). Include these four new tables in database backup and restore checks together with still-owned storage objects.
+
 Existing IDs, replies, accounts, problems and submitted code are never changed. When MariaDB rebuilds an index around a known change, the upgrader checks the index's definition first and never drops anything.
 
 ### Judge changes
@@ -104,6 +106,7 @@ Rolling back to code without one of these features is refused while data that de
 - reference code that uses its own input and output file names, which older code would replace with the contest's;
 - 10 GiB team space or uploads in progress, which the older upload code can't handle; finish or cancel uploads first;
 - files larger than 2 GiB, which don't fit the older file size columns;
-- pending `session_revocation` rows, unexpired `ai_job_action` reservations, running contest rejudge batches or dispatched rejudge items, pending or unfinished reviewed contest rejudge candidates, active resumable test-data ZIP or problem-package uploads, unexpired unapplied archive or package inspection plans, or staged/pending AI test-data manifests, pending judge-info cache invalidations or active candidate shadow comparisons (finish, cancel or discard that work and wait for pending revocations and leases to drain first).
+- pending `session_revocation` rows, unexpired `ai_job_action` reservations, running contest rejudge batches or dispatched rejudge items, pending or unfinished reviewed contest rejudge candidates, active resumable test-data ZIP or problem-package uploads, unexpired unapplied archive or package inspection plans, or staged/pending AI test-data manifests, pending judge-info cache invalidations or active candidate shadow comparisons (finish, cancel or discard that work and wait for pending revocations and leases to drain first);
+- archived problems (`problem.isArchived = 1`), waiting `problem_cleanup` rows, unexpired `submission_operation` receipts (within 30 days, covering submissions, Hacks and individual Self Eval runs), or pending/applied reviewed contest rejudge candidates in v2 revision-bearing format (`v2:...`) when the target backend lacks support for them (`contestCandidateRejudge` below version 2).
 
 Repair the new version instead. Old database backups are never loaded over current data, and the setting that stops the backend changing the database stays in place.

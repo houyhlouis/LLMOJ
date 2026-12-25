@@ -41,6 +41,7 @@ import { PermissionForGroupEntity } from "../permission/permission-for-group.ent
 import { PermissionObjectType } from "../permission/permission-object-type.enum";
 import { ProblemService } from "../problem/problem.service";
 import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-access.service";
+import { lockProblemRow } from "../problem/problem-row-lock";
 import { ProblemEntity, ProblemType } from "../problem/problem.entity";
 import { ProblemContentSectionType } from "../problem/problem-content.interface";
 import { ProblemFileEntity } from "../problem/problem-file.entity";
@@ -163,8 +164,8 @@ export class TeamService {
     return result;
   }
 
-  private async activeAccess(user: UserEntity, teamId: number, permission: TeamPermission, manager: EntityManager) {
-    const result = await this.access(user, teamId, permission, manager, true);
+  private async activeAccess(user: UserEntity, teamId: number, permission: TeamPermission, manager?: EntityManager) {
+    const result = await this.access(user, teamId, permission, manager, !!manager);
     if (result.team.archived) throw new ConflictException("Restore the team before changing its resources");
     return result;
   }
@@ -371,9 +372,10 @@ export class TeamService {
         ])
       ).filter(Boolean) as [string, string][]
     );
+    const archived = new Set(problemRows.filter(p => p.isArchived).map(p => p.id));
     const mapped = (kind: TeamResourceKind) =>
       visible
-        .filter(r => r.kind === kind)
+        .filter(r => r.kind === kind && (kind !== "problem" || !archived.has(r.resourceId)))
         .map(r => ({
           id: r.resourceId,
           resourceId: r.resourceId,
@@ -719,10 +721,7 @@ export class TeamService {
         await fs.unlink(local);
       }
       const problemId = await this.db.transaction("SERIALIZABLE", async manager => {
-        const lockedSource = await manager.findOne(ProblemEntity, {
-          where: { id: source.id },
-          lock: { mode: "pessimistic_read" }
-        });
+        const lockedSource = await lockProblemRow(manager, source.id);
         if (!lockedSource) throw new NotFoundException();
         const sourceResource = await manager.findOneBy(TeamResourceEntity, { kind: "problem", resourceId: source.id });
         const teamIds = [...new Set([team.id, ...(sourceResource ? [sourceResource.teamId] : [])])].sort(
@@ -954,13 +953,20 @@ export class TeamService {
   async archiveResource(user: UserEntity, data: TeamRequestDto) {
     if (!["problem", "contest", "discussion", "assignment"].includes(data.kind) || typeof data.archived !== "boolean")
       throw new BadRequestException();
-    await this.db.transaction(async manager => {
-      await this.activeAccess(user, data.teamId, this.resourcePermission(data.kind), manager);
-      const resource = await manager.findOneBy(TeamResourceEntity, {
-        teamId: data.teamId,
-        kind: data.kind,
-        resourceId: integer(data.resourceId)
-      });
+    const permission = this.resourcePermission(data.kind);
+    const key = { teamId: data.teamId, kind: data.kind, resourceId: integer(data.resourceId) };
+    if (data.kind === "problem") {
+      // Never acquire a problem lock on behalf of a caller without authority
+      // over this team, or for an ID belonging to someone else's team.
+      await this.activeAccess(user, data.teamId, permission);
+      if (!(await this.db.getRepository(TeamResourceEntity).existsBy(key))) throw new NotFoundException();
+    }
+    // The membership lookup must see changes committed while waiting for the team lock.
+    await this.db.transaction("READ COMMITTED", async manager => {
+      const missing = data.kind === "problem" && !(await lockProblemRow(manager, key.resourceId));
+      await this.activeAccess(user, data.teamId, permission, manager);
+      if (missing) throw new NotFoundException();
+      const resource = await manager.findOne(TeamResourceEntity, { where: key, lock: { mode: "pessimistic_write" } });
       if (!resource) throw new NotFoundException();
       resource.archived = data.archived;
       await manager.save(resource);
@@ -993,7 +999,13 @@ export class TeamService {
     const deadline = data.deadline ? new Date(data.deadline) : null;
     if (deadline && !Number.isFinite(+deadline)) throw new BadRequestException("Invalid deadline");
     return await this.db.transaction(async manager => {
+      const problems = await manager.find(ProblemEntity, {
+        where: { id: In(data.items.map(item => integer(item.problemId))) },
+        order: { id: "ASC" },
+        lock: { mode: "pessimistic_read" }
+      });
       const { team } = await this.activeAccess(user, data.teamId, "assignments", manager);
+      if (problems.length !== data.items.length) throw new ForbiddenException("Problem unavailable");
       const assignedUserIds = [...new Set(data.assignedUserIds ?? [])];
       const assignedGroupIds = [...new Set(data.assignedGroupIds ?? [])];
       if (
@@ -1014,11 +1026,9 @@ export class TeamService {
         })) !== assignedGroupIds.length
       )
         throw new BadRequestException("Unknown assignment group");
-      for (const item of data.items) {
-        // eslint-disable-next-line no-await-in-loop
-        const problem = await manager.findOneBy(ProblemEntity, { id: integer(item.problemId) });
+      for (const problem of problems) {
         let available = false;
-        if (problem) {
+        if (!problem.isArchived) {
           // eslint-disable-next-line no-await-in-loop -- Authorization uses this transaction's locking reads.
           available = await this.problemAccess.userHasPermission(
             user,
@@ -1076,6 +1086,7 @@ export class TeamService {
       const problem = await this.problems.findProblemById(item.problemId);
       const available =
         problem &&
+        !problem.isArchived &&
         // eslint-disable-next-line no-await-in-loop
         (await this.problemAccess.userHasPermission(user, problem, ProblemPermissionType.View));
       // eslint-disable-next-line no-await-in-loop -- Only fetch a title after its view authorization succeeds.

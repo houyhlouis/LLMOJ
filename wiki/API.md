@@ -41,7 +41,7 @@ Accounts with the privilege **Skip human verification** (set by an administrator
 ## Answers and errors
 
 - **Success:** HTTP 200 or 201 with a JSON answer.
-- **Expected failures** are part of the answer, with HTTP 200 or 201: `{"error": "NO_SUCH_PROBLEM"}`, `{"error": "PERMISSION_DENIED"}`, `{"error": "JUDGE_INFO_CONFLICT", "currentRevision": 4}` (when `expectedRevision` on `problem/updateProblemJudgeInfo` is stale), `{"error": "AMBIGUOUS_ZIP_PAIR"}` / `{"error": "AMBIGUOUS_TESTCASE_FILES"}` / `{"error": "EXPLICIT_TESTCASES_REQUIRED"}`, `{"error": "PLAN_CONFLICT"}` / `{"error": "PLAN_MISMATCH"}` / `{"error": "PLAN_EXPIRED"}`, `{"error": "AI_JOB_BUSY"}` / `{"error": "AI_REPLAY_BUSY"}`, `{"error": "CANDIDATE_FINISHED", "candidate": ...}`, and so on. The generated client lists each endpoint's codes.
+- **Expected failures** are part of the answer, with HTTP 200 or 201: `{"error": "NO_SUCH_PROBLEM"}`, `{"error": "PERMISSION_DENIED"}`, `{"error": "PROBLEM_IN_USE", "summary": ...}`, `{"error": "PROBLEM_ARCHIVED"}`, `{"error": "OPERATION_CONFLICT"}`, `{"error": "OPERATION_OWNER_CHANGED"}`, `{"error": "RECEIPT_NOT_FOUND"}`, `{"error": "JUDGE_INFO_CONFLICT", "currentRevision": 4}` (when `expectedRevision` on `problem/updateProblemJudgeInfo` is stale), `{"error": "AMBIGUOUS_ZIP_PAIR"}` / `{"error": "AMBIGUOUS_TESTCASE_FILES"}` / `{"error": "EXPLICIT_TESTCASES_REQUIRED"}`, `{"error": "PLAN_CONFLICT"}` / `{"error": "PLAN_MISMATCH"}` / `{"error": "PLAN_EXPIRED"}`, `{"error": "AI_JOB_BUSY"}` / `{"error": "AI_REPLAY_BUSY"}`, `{"error": "CANDIDATE_FINISHED", "candidate": ...}`, and so on. The generated client lists each endpoint's codes.
 - **HTTP errors:** 400 for a malformed request or a refused request state (such as `HACK_TARGET_DATA_UNAVAILABLE` when a hack or STD copy's pinned target data is gone, `VIRTUAL_RUNS_EXIST` on `contest/save` when changing whole-second `startTime` or `endTime` after virtual participation started, `INVALID_JOB_CURSOR` on `ai/jobsSummary`, or omitting `confirm: true` on `contest/applyRejudge`), 403 when a site permission, feature switch (`CLARIFICATIONS_DISABLED`, `CLARIFICATIONS_CLOSED`, `AI_MANIFEST_DISABLED`) or a proof of work refuses it, 404, 409 when the request conflicts with active or changed state (such as `REJUDGE_IN_PROGRESS`, `REJUDGE_OPERATION_MISMATCH`, `CANDIDATE_MODE_DISABLED`, `CANDIDATE_INCOMPLETE`, `CANDIDATE_STALE` or `CANDIDATE_DIGEST_MISMATCH`), 429 when the address sent too many requests (`security.rateLimit`: 200 in 10 seconds by default, or `RATE_LIMITED` within the 30-second per-user cooldown on `contest/ask`), 500 for an unexpected server failure, and 503 when a backing store is temporarily unavailable:
   - `{"error": "INTERNAL_ERROR", "requestId": "..."}` (HTTP 500) for an unexpected failure.
   - `{"error": "LOCK_LEASE_LOST", "requestId": "..."}` (HTTP 500) when an operation lost the Redis lock that protected it (Redis became unreachable, slow, restarted or evicted the lock, or the backend process paused past the lock's lease). Nothing the operation would have written after the loss is written; a step it completed before the loss may have been saved, so reload the resource before retrying.
@@ -95,3 +95,58 @@ curl -s https://oj.example.com/api/problem/queryProblemSet \
 ```
 
 The answer lists the problems this account can see, and `count`. To try requests without touching a real site, start a [development stack](Development.md) and use its backend.
+
+## Archiving and deleting problems
+
+- `problem/getProblem` and `problem/queryProblemSet` include `isArchived: boolean` in each problem's metadata; `contest/problem` adds top-level `isArchived: boolean` and returns `submittable: false` when archived. Both submit routes and both upload-preparation routes return `{"error": "PROBLEM_ARCHIVED"}` for archived problems.
+- `problem/queryProblemSet` accepts optional `archived: boolean` (absent or `false` returns active problems only; `true` returns archived only). `permissions.filterArchived` (returned in normal non-title-only queries) indicates whether the caller may filter all archived problems; other signed-in users may filter their own by passing their own `ownerId`. Otherwise `archived: true` returns `PERMISSION_DENIED`.
+- `studyList/get` omits archived items from `list.items` and details, while keeping their notes and original positions on the server when the visible list is saved. Archiving, restoring or deleting a hidden problem increments the list editor's version; handle the resulting HTTP 409 by reloading the list.
+- `problem/getProblemDeletionSummary`, `problem/archiveProblem`, `problem/restoreProblem` and `problem/deleteProblem` all take `{"problemId": 42}` (internal ID), require `ViewProblem` and the problem's `Delete` permission (team policy still applies), and return `{error?: "NO_SUCH_PROBLEM" | "PERMISSION_DENIED" | "PROBLEM_IN_USE", summary?: ...}`. Archive and restore are idempotent and return `{}` on success. Delete rechecks dependencies under lock; a blocking count returns `PROBLEM_IN_USE` with a fresh `summary`. There is no forced delete or silent archive. `keptVersions` counts explicitly kept data versions (positive blocks deletion until released). `files` counts distinct linked file IDs, including data snapshots.
+
+```json
+// POST /api/problem/getProblemDeletionSummary {"problemId": 42}
+{"summary":{"isArchived":false,"canDelete":false,"contests":1,"retainedGrades":12,"keptVersions":0,"pendingWork":0,"practiceSubmissions":4,"hacks":1,"selfEvals":0,"selfEvalSets":0,"aiJobs":0,"teams":0,"studyLists":2,"discussions":3,"files":8}}
+```
+
+## Operation receipts and account checks
+
+Submissions, Hack creation/retries and individual Self Eval runs accept an optional client UUID `operationId` and an optional numeric `expectedOwnerId` (independent of `operationId`). On all six routes below, a supplied `expectedOwnerId` is checked against the signed-in session before `ViewSite`, other global privileges and DTO validation; a mismatch or missing session returns HTTP 200 with only `{"error": "OPERATION_OWNER_CHANGED"}`. Never replace `expectedOwnerId` with a new user's ID on retry.
+
+| POST route | Request fields | Keyed success response |
+| --- | --- | --- |
+| `submission/submit` | top-level `operationId`, `expectedOwnerId` | `{submissionId, operationId, acceptedAt, replayed}` |
+| `contest/submit` | `data.operationId`, `data.expectedOwnerId` (`problemId` is the **slot ID**) | `{submissionId, operationId, acceptedAt, replayed}` |
+| `submission/getSubmissionReceipt` | top-level `operationId`, `expectedOwnerId`, `problemId`, optional `contestId` | `{submissionId, operationId, acceptedAt, replayed}` |
+| `hack/create` | top-level `operationId`, `expectedOwnerId` | `{id, operationId, acceptedAt, replayed}` |
+| `hack/rejudge` | top-level `operationId`, `expectedOwnerId` | `{ok: true, id, operationId, acceptedAt, replayed}` |
+| `selfEval/create` | top-level `operationId`, `expectedOwnerId` (`problemId` is the internal ID) | `{id, operationId, acceptedAt, replayed}` |
+
+`hack/get` accepts only `{id}` and has no `operationId` or `expectedOwnerId`.
+
+- `acceptedAt` is a UTC ISO timestamp; `replayed` is `false` on the initial response and `true` on recovery. Omitting `operationId` preserves the legacy response shape.
+- Receipts are retained for **30 days** from acceptance, scoped by owner, action and target (internal problem for practice, contest + slot for official/virtual contest, submission for `hack/create`, Hack for `hack/rejudge`, contest + internal problem for `selfEval/create`). Reusing a key with different request content (or a different prepared `uploadInfo.uuid`) returns `{"error": "OPERATION_CONFLICT"}`.
+- `submission/getSubmissionReceipt` requires the signed-in owner, `ViewSubmission` and current submission visibility (including after contest close; no proof of work, captcha, upload or `SubmitProblem` right is needed). An unknown, expired or still-in-progress key returns `{"error": "RECEIPT_NOT_FOUND"}`. Denied reads can return HTTP 403 or 404. Receipts confirm admission only (no verdict or code).
+- For Hack and Self Eval, there is no separate lookup route: repeat the original keyed `POST` to recover the receipt. Replays recheck current access to the record; fresh work still requires all normal permissions, challenges and quotas.
+
+Examples:
+
+```json
+// POST /api/submission/submit
+{"problemId":42,"operationId":"2d57e475-10cc-4e8b-a35d-ff76bd43b673","expectedOwnerId":21,"content":{"language":"cpp","code":"int main(){}","compileAndRunOptions":{}}}
+
+// POST /api/contest/submit (problemId is the slot ID)
+{"id":3,"problemId":7,"data":{"operationId":"2d57e475-10cc-4e8b-a35d-ff76bd43b673","expectedOwnerId":21,"content":{},"uploadInfo":{"uuid":"70ef5349-4973-4465-b4b0-53490de541a2","size":123}}}
+
+// POST /api/submission/getSubmissionReceipt (omit contestId for practice)
+{"contestId":3,"problemId":7,"operationId":"2d57e475-10cc-4e8b-a35d-ff76bd43b673","expectedOwnerId":21}
+// -> {"submissionId":984,"operationId":"2d57e475-10cc-4e8b-a35d-ff76bd43b673","acceptedAt":"2026-12-24T13:08:01.452Z","replayed":true}
+
+// POST /api/hack/create
+{"submissionId":984,"inputData":"1\n","operationId":"2d57e475-10cc-4e8b-a35d-ff76bd43b673","expectedOwnerId":21}
+
+// POST /api/hack/rejudge
+{"id":17,"operationId":"2d57e475-10cc-4e8b-a35d-ff76bd43b673","expectedOwnerId":21}
+
+// POST /api/selfEval/create
+{"contestId":3,"problemId":42,"submissionId":984,"operationId":"2d57e475-10cc-4e8b-a35d-ff76bd43b673","expectedOwnerId":21}
+```

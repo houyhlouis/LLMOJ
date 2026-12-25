@@ -88,3 +88,14 @@ test('source attestation and bounded C++ sources are validated before any public
     const f=fixture();await assert.rejects(f.service.configureProfile(f.user,{...manual,...bad}),BadRequestException);assert.equal(f.events.length,0);
   }
 });
+
+
+test("Self Eval checks access to a contest slot before inspecting private problem IDs", async () => {
+  const { service, user } = fixture();
+  let reads = 0;
+  service.problems.findProblemById = async id => { reads++; return id === 1 ? {id, type:"Traditional"} : null; };
+  service.db.getRepository = () => ({ findOneBy: async () => null });
+  for (const problemId of [1,2])
+    await assert.rejects(service.create(user, { ...manual, problemId }), e => e.getStatus() === 403);
+  assert.equal(reads,0);
+});

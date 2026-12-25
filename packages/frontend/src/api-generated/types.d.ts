@@ -1040,7 +1040,8 @@ declare namespace ApiTypes {
     problemId: number;
   }
   export interface DeleteProblemResponseDto {
-    error?: "PERMISSION_DENIED" | "NO_SUCH_PROBLEM";
+    error?: "PERMISSION_DENIED" | "NO_SUCH_PROBLEM" | "PROBLEM_IN_USE";
+    summary?: ApiTypes.ProblemDeletionSummaryDto;
   }
   export interface DeleteProblemTagRequestDto {
     id: number;
@@ -1464,6 +1465,9 @@ declare namespace ApiTypes {
     error?: "NO_SUCH_GROUP";
     groupMeta?: ApiTypes.GroupMetaDto;
   }
+  export interface GetHackRequestDto {
+    id: number;
+  }
   export interface GetHomepageResponseDto {
     notice: string;
     noticeLocale: "en_US" | "zh_CN";
@@ -1751,6 +1755,12 @@ declare namespace ApiTypes {
      */
     earlierResults?: ApiTypes.SubmissionEarlierResultDto[];
   }
+  export interface GetSubmissionReceiptRequestDto {
+    expectedOwnerId?: number;
+    operationId: string; // uuid
+    problemId: number;
+    contestId?: number;
+  }
   export interface GetTencentCaptchaAppIdResponseDto {
     appId: string;
     encryptedAppId: string;
@@ -1914,6 +1924,8 @@ declare namespace ApiTypes {
     memberCount: number;
   }
   export interface HackRequestDto {
+    operationId?: string; // uuid
+    expectedOwnerId?: number;
     mine?: string;
     id?: number;
     problemId?: number;
@@ -2278,6 +2290,7 @@ declare namespace ApiTypes {
   namespace Parameters {
     export type ContestId = number;
     export type Email = string; // email
+    export type ExpectedOwnerId = number;
     export type GroupId = string;
     export type Hacker = string;
     export type HackerId = number;
@@ -2287,6 +2300,7 @@ declare namespace ApiTypes {
     export type Locale = "en_US" | "zh_CN";
     export type MaintainceKey = string;
     export type Mine = string;
+    export type OperationId = string; // uuid
     export type Page = number;
     export type ProblemId = number;
     export type Query = string;
@@ -2399,6 +2413,23 @@ declare namespace ApiTypes {
     sampleId?: number;
     text?: string;
   }
+  export interface ProblemDeletionSummaryDto {
+    isArchived: boolean;
+    canDelete: boolean;
+    contests: number;
+    retainedGrades: number;
+    keptVersions: number;
+    pendingWork: number;
+    practiceSubmissions: number;
+    hacks: number;
+    selfEvals: number;
+    selfEvalSets: number;
+    aiJobs: number;
+    teams: number;
+    studyLists: number;
+    discussions: number;
+    files: number;
+  }
   export interface ProblemFileDownloadInfoDto {
     filename: string;
     downloadUrl: string;
@@ -2428,6 +2459,7 @@ declare namespace ApiTypes {
     displayId?: number;
     type: "Traditional" | "Interaction" | "SubmitAnswer" | "Communication";
     isPublic: boolean;
+    isArchived: boolean;
     publicTime: string; // date-time
     ownerId: number;
     locales: ("en_US" | "zh_CN")[];
@@ -2539,6 +2571,8 @@ declare namespace ApiTypes {
     titleLocale: "en_US" | "zh_CN";
   }
   export interface QueryParameters {
+    operationId?: ApiTypes.Parameters.OperationId; // uuid
+    expectedOwnerId?: ApiTypes.Parameters.ExpectedOwnerId;
     mine?: ApiTypes.Parameters.Mine;
     id?: ApiTypes.Parameters.Id;
     problemId?: ApiTypes.Parameters.ProblemId;
@@ -2569,6 +2603,7 @@ declare namespace ApiTypes {
     tagIds?: number[];
     ownerId?: number;
     nonpublic?: boolean;
+    archived?: boolean;
     /**
      * Pass true to return problem title only. For a preview in search bar.
      */
@@ -2596,6 +2631,7 @@ declare namespace ApiTypes {
     manageTags?: boolean;
     filterByOwner?: boolean;
     filterNonpublic?: boolean;
+    filterArchived?: boolean;
   }
   export interface QueryStudyListsRequestDto {}
   export interface QuerySubmissionRequestDto {
@@ -2875,6 +2911,8 @@ declare namespace ApiTypes {
     userMetas: ApiTypes.UserMetaDto[];
   }
   export interface SelfEvalRequestDto {
+    operationId?: string; // uuid
+    expectedOwnerId?: number;
     id?: number;
     problemId?: number;
     contestId?: number;
@@ -3354,12 +3392,26 @@ declare namespace ApiTypes {
     progressType?: "Preparing" | "Compiling" | "Running" | "Finished";
   }
   export interface SubmitRequestDto {
+    expectedOwnerId?: number;
+    operationId?: string; // uuid
     problemId: number;
     content: {};
     uploadInfo?: ApiTypes.FileUploadInfoDto;
   }
   export interface SubmitResponseDto {
-    error?: "PERMISSION_DENIED" | "NO_SUCH_PROBLEM" | "FILE_TOO_LARGE" | "FILE_UUID_EXISTS" | "FILE_NOT_UPLOADED";
+    error?:
+      | "PERMISSION_DENIED"
+      | "NO_SUCH_PROBLEM"
+      | "PROBLEM_ARCHIVED"
+      | "OPERATION_OWNER_CHANGED"
+      | "OPERATION_CONFLICT"
+      | "RECEIPT_NOT_FOUND"
+      | "FILE_TOO_LARGE"
+      | "FILE_UUID_EXISTS"
+      | "FILE_NOT_UPLOADED";
+    operationId?: string;
+    acceptedAt?: string; // date-time
+    replayed?: boolean;
     submissionId?: number;
     signedUploadRequest?: ApiTypes.SignedFileUploadRequestDto;
   }

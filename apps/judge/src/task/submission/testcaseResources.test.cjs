@@ -172,7 +172,7 @@ function communicationJudge(memoryBudget) {
         compiling() {},
         compiled() {},
         startedRunning() {},
-        testcaseWillEnqueue() {},
+        runTestcaseOnce(_i, _j, _programs, run) { return run(); },
         testcaseRunning() {},
         testcaseFinished(_subtask, _testcase, result) {
           assert.equal(result.runs.length, 2);
@@ -237,7 +237,7 @@ test("a Communication task larger than the whole memory budget waits, then takes
 
 // The stored settings go through the Traditional handler, common scorer and public submission error mapping.
 // Supply cached testcase verdicts so each allocation runs without a compiler or native sandbox.
-async function scoreCachedSubmission(allocations, cachedVerdicts) {
+async function scoreCachedSubmission(allocations, cachedVerdicts, onProgress = () => {}) {
   const file = { ensureFiles() {}, getFileHash: id => id, FileContentError: class extends Error {} };
   const common = load("./common.ts", { ".": protocol, "../../taskQueue": {}, winston: { verbose() {} } });
   const judgeInfoModule = load("./traditional/judgeInfo.ts", {
@@ -258,9 +258,9 @@ async function scoreCachedSubmission(allocations, cachedVerdicts) {
     "./traditional": {
       ...traditional,
       runTask(task) {
-        const lookup = task.events.testcaseWillEnqueue;
-        task.events.testcaseWillEnqueue = async (i, j, programs) =>
-          (await lookup(i, j, programs)) ?? cachedVerdicts[i][j];
+        const lookup = task.events.runTestcaseOnce;
+        task.events.runTestcaseOnce = (i, j, programs) =>
+          lookup(i, j, programs, async () => cachedVerdicts[i][j]);
         return traditional.runTask(task);
       }
     },
@@ -269,10 +269,11 @@ async function scoreCachedSubmission(allocations, cachedVerdicts) {
   });
 
   const testData = {};
-  const subtasks = allocations.map(({ points, testcasePoints, dependencies, scoringType = "Sum", allOrNothing, automaticPairingError }, i) => ({
+  const subtasks = allocations.map(({ points, testcasePoints, dependencies, scoringType = "Sum", allOrNothing, automaticPairingError, files }, i) => ({
     points, scoringType, dependencies, allOrNothing, automaticPairingError,
     testcases: testcasePoints.map((casePoints, j) => {
-      const inputFile = `${i}-${j}.in`, outputFile = `${i}-${j}.ans`;
+      const source = files?.[j] ?? `${i}-${j}`;
+      const inputFile = source + ".in", outputFile = source + ".ans";
       testData[inputFile] = inputFile;
       testData[outputFile] = outputFile;
       return { points: casePoints, inputFile, outputFile };
@@ -286,6 +287,7 @@ async function scoreCachedSubmission(allocations, cachedVerdicts) {
       judgeInfo: { subtasks, checker: { type: "binary" }, timeLimit: 1000, memoryLimit: 256 }
     },
     reportProgressRaw(progress) {
+      onProgress(progress);
       if (progress.progressType === protocol.SubmissionProgressType.Finished) finished = progress;
     }
   });
@@ -293,6 +295,227 @@ async function scoreCachedSubmission(allocations, cachedVerdicts) {
 }
 
 const accepted = { status: "Accepted", score: 100 };
+const partial = score => ({ status: "PartiallyCorrect", score });
+
+test("parallel and later references to an identical testcase share one execution per submission", async () => {
+  const groups = [
+    { testcasePoints: [25, 75], files: ["same", "same"] },
+    { testcasePoints: [100], files: ["same"] }
+  ];
+  const timeout = { status: "TimeLimitExceeded", score: 0 };
+  for (const chosen of [accepted, timeout]) {
+    const gate = Promise.withResolvers();
+    let runs = 0;
+    const execute = () => ++runs === 1 ? gate.promise : chosen === accepted ? timeout : accepted;
+    const row = { get 0() { return execute(); }, get 1() { return execute(); } };
+    const task = scoreCachedSubmission(groups, [row, row]);
+    await nextTurn();
+    assert.equal(runs, 1);
+    gate.resolve(chosen);
+    const final = await task;
+    assert.equal(runs, 1);
+    const hashes = final.subtasks.flatMap(part => part.testcases.map(ref => ref.testcaseHash));
+    assert.equal(hashes.length, 3);
+    assert.deepEqual(Object.keys(final.testcaseResult), [...new Set(hashes)]);
+    assert.deepEqual(Object.values(final.testcaseResult), [chosen]);
+    assert.deepEqual([final.status, final.score], [chosen.status, chosen.score]);
+    assert.deepEqual(final.subtasks.map(part => part.score), [chosen.score / 2, chosen.score / 2]);
+  }
+});
+
+test("finished progress from all four hashers and the common runner replays on the backend", async () => {
+  const { gradeSubmission } = require("../../../../backend/src/submission/submission-grade.ts");
+  const file = { ensureFiles() {}, getFileHash: id => id, FileContentError: class extends Error {} };
+  const common = load("./common.ts", {
+    ".": protocol, "../../taskQueue": { runTaskQueued: (_request, run) => run() }, winston: {verbose() {}}
+  });
+  const deps = { "..": protocol, "../common": common, "../../../file": file, "../../../compile": {},
+    "../../../utils": { hashData: data => data }, "../interaction": {} };
+  const interaction = load("./interaction/judgeInfo.ts", deps);
+  const hashers = {
+    Traditional: load("./traditional/judgeInfo.ts", deps),
+    SubmitAnswer: load("./submit-answer/judgeInfo.ts", deps),
+    Interaction: interaction,
+    Communication: load("./communication/index.ts", { ...deps, "../interaction/judgeInfo": interaction })
+  };
+  const run = async (problemType, error, failSample) => {
+    const executed = [];
+    const handler = {
+      ...hashers[problemType],
+      validateJudgeInfo() {},
+      runTask: task => common.runCommonTask({
+        task, extraParameters: [{compileTaskHash:"program"}, {compileTaskHash:"checker"}],
+        onTestcase: async (_task, _info, sampleId, _sample, _group, i) => {
+          executed.push(sampleId != null ? "sample-" + sampleId : "case-" + i);
+          if (sampleId != null && !(failSample && sampleId === 1)) return accepted;
+          return i === 1 ? partial(29) : { status: error, score: 0 };
+        }
+      })
+    };
+    const {default: submit} = load("./index.ts", {
+      "./traditional": handler, "./interaction": handler, "./communication": handler, "./submit-answer": handler,
+      "./submissionFile": {}, "../../file": file, winston: {error() {}}
+    });
+    const extraInfo = {
+      problemType, testData: { a:"in-a", b:"in-b", c:"out" }, submissionContent: {},
+      samples: [{inputData:"  "}, {inputData:"",outputData:"1"},
+        {hidden:true,inputFileUuid:"input",outputFileUuid:"output"}, {inputData:"",outputData:"1"}],
+      judgeInfo: { checker:{type:"binary"}, manager:{}, interactor:{}, timeLimit:1, memoryLimit:1,
+        runSamples:problemType !== "SubmitAnswer",
+        subtasks:[{scoringType:"Sum",testcases:[{inputFile:"a",outputFile:"c"}, {inputFile:"b",outputFile:"c"}]}] }
+    };
+    let finished;
+    await submit({taskId:"replay", extraInfo, reportProgressRaw(progress) {
+      if (progress.progressType === "Finished") finished = structuredClone(progress);
+    }});
+    assert.equal(finished.status,error,String(finished.systemMessage || problemType));
+    const expected = failSample ? 0 : 15;
+    assert.equal(finished.score,expected);
+    if (failSample) {
+      assert.deepEqual(executed,["sample-0","sample-1"]);
+      assert.deepEqual(finished.samples[2],{});
+      assert.deepEqual(finished.subtasks[0].testcases,[{},{}]);
+    } else if (extraInfo.judgeInfo.runSamples) {
+      assert.equal(finished.samples.length,3);
+      assert.equal(finished.samples[0].testcaseHash,finished.samples[2].testcaseHash);
+      assert.equal(executed.filter(key => key.startsWith("sample")).length,2);
+    } else assert.equal(finished.samples,undefined);
+    const {progress,scoring} = gradeSubmission({...finished,score:14},extraInfo);
+    assert.deepEqual([progress.status,progress.score,progress.subtasks[0].score], [error,expected,failSample ? 0 : 14.5]);
+    assert.equal(scoring.subtasks[0].accepted,false);
+  };
+  for (const type of Object.keys(hashers)) {
+    await run(type,"JudgementFailed",false);
+    if (type !== "SubmitAnswer") await run(type,"JudgementFailed",true);
+    if (type === "Traditional" || type === "SubmitAnswer") await run(type,"FileError",false);
+  }
+});
+
+for (const order of ["012", "021", "102", "120", "201", "210"]) {
+  test(`cached fractional checker scores finishing in order ${order} give exactly 52.5 and round to 53`, async () => {
+    const gates = [48, 92, 50].map(() => Promise.withResolvers());
+    const completed = new Set();
+    const done = scoreCachedSubmission(
+      [{ points: 100, testcasePoints: [1, 6, 93] }],
+      [gates.map(gate => gate.promise)],
+      progress => progress.subtasks?.[0].testcases.forEach((ref, i) => {
+        if (ref.testcaseHash) completed.add(i);
+      })
+    );
+    await nextTurn();
+    for (const i of order) {
+      gates[i].resolve(partial([48, 92, 50][i]));
+      await nextTurn();
+    }
+    const result = await done;
+    assert.equal([...completed].join(""), order);
+    assert.deepEqual([result.status, result.score, result.subtasks[0].score], ["PartiallyCorrect", 53, 52.5]);
+  });
+}
+
+test("random completion orders and cache hits agree with an independent fixed-point decimal calculation", async () => {
+  let seed = 17;
+  const random = n => ((seed = (seed * 48271) % 2147483647) % n);
+  const common = load("./common.ts", {
+    ".": protocol,
+    "../../taskQueue": { runTaskQueued: (_limits, execute) => execute() },
+    winston: { verbose() {} }
+  });
+  for (let trial = 0; trial < 72; trial++) {
+    const fixed = trial % 2 === 0;
+    const subtasks = ["Sum", "GroupMin", "GroupMul"].map((scoringType, i) => ({
+      scoringType,
+      testcases: [1, 6, 93].map(points => ({ points: i === 0 && fixed ? points : undefined }))
+    }));
+    // All inputs are exact hundredths. The unit is divisible by every denominator, including thirds
+    // and the three-factor product (10^6 for the inputs and another 10^4 for two percentages).
+    const values = subtasks.map(() => [0, 1, 2].map(() => 1 + random(9999)));
+    const unit = 30000000000;
+    const units = [
+      fixed
+        ? (values[0][0] + 6 * values[0][1] + 93 * values[0][2]) * (unit / 10000)
+        : values[0].reduce((a, b) => a + b) * (unit / 300),
+      Math.min(...values[1]) * (unit / 100),
+      values[2].reduce((a, b) => a * b) * (unit / 10000000000)
+    ];
+    const denominator = 3 * unit;
+    const expected = Math.floor((units.reduce((a, b) => a + b) + denominator / 2) / denominator);
+    const gates = values[0].map(() => Promise.withResolvers());
+    const started = [], completed = [], earned = [];
+    const verdict = (i, j) => {
+      if (i) return partial(values[i][j] / 100);
+      started.push(j);
+      return gates[j].promise;
+    };
+    const cached = (i, j) => trial % 3 === 0 || (trial % 3 === 1 && (i + j) % 2 === 0);
+    let final;
+    const done = common.runCommonTask({
+      task: {
+        extraInfo: { judgeInfo: { subtasks } },
+        events: {
+          startedRunning(_samples, fullScores) { assert.deepEqual(fullScores, Array(3).fill(100 / 3)); },
+          runTestcaseOnce(i, j, _programs, run) { return cached(i, j) ? verdict(i, j) : run(); },
+          testcaseRunning(i, j) { assert(!cached(i, j)); },
+          testcaseFinished(i, j) { if (i === 0) completed.push(j); },
+          subtaskScoreUpdated(i, points) { earned[i] = points; },
+          finished(status, score) { final = [status, score]; }
+        }
+      },
+      onTestcase(_task, _info, _sampleId, _sample, i, j) { return verdict(i, j); }
+    });
+    await nextTurn();
+    assert.deepEqual(started.toSorted(), [0, 1, 2], "all Sum cases start before any one completes");
+    const order = [];
+    const remaining = [0, 1, 2];
+    while (remaining.length) {
+      const [j] = remaining.splice(random(remaining.length), 1);
+      order.push(j);
+      gates[j].resolve(partial(values[0][j] / 100));
+      await nextTurn();
+    }
+    await done;
+    assert.deepEqual(completed, order);
+    assert.deepEqual(earned, units.map(n => n / denominator));
+    assert.deepEqual(final, ["PartiallyCorrect", expected]);
+  }
+});
+
+test("automatic shares and weighted products distinguish both sides of a half without epsilon", async () => {
+  for (const [score, expected] of [[52.49999999999999, 52], [52.5, 53], [52.50000000000001, 53]]) {
+    const result = await scoreCachedSubmission([{ testcasePoints: [100] }], [[partial(score)]]);
+    assert.equal(result.score, expected);
+  }
+  const split = await scoreCachedSubmission(
+    [0.0000001, 99.9999999].map(points => ({ points, testcasePoints: [100] })),
+    [[partial(0.49999999999999994)], [partial(0.5)]]
+  );
+  assert.equal(split.score, 0, "the subtask sum is just below 0.5, even if its wire approximation is exactly 0.5");
+  const auto = await scoreCachedSubmission(
+    [{ testcasePoints: [undefined, undefined, undefined] }], [[0.1, 0.2, 1.2].map(partial)]
+  );
+  assert.deepEqual([auto.subtasks[0].score, auto.score], [0.5, 1]);
+});
+
+test("a positive product below binary64 range still runs later cases and unlocks dependents", async () => {
+  const result = await scoreCachedSubmission([
+    { points: 0, scoringType: "GroupMul", testcasePoints: [undefined, undefined, undefined] },
+    { points: 100, testcasePoints: [100], dependencies: [0] }
+  ], [[partial(1e-200), partial(1e-200), accepted], [accepted]]);
+  assert.equal(result.status, "PartiallyCorrect");
+  assert.equal(result.score, 100);
+  assert(result.subtasks.every(group => group.testcases.every(ref => ref.testcaseHash)));
+});
+
+test("display values use decimal rounding and qualification requires the full verdict", () => {
+  assert.deepEqual(protocol.allocatedPoints([{ points: 99.9 }, {}, {}, {}]), [99.9, 1/30, 1/30, 1/30]);
+  assert.equal(protocol.roundedScore([5.52, 46.5, null, 0.48]), 53);
+  assert.equal(protocol.roundPoints(1.005, 2), 1.01);
+  assert.equal(protocol.fullCaseCredit(99.99999999999999), false);
+  assert.equal(protocol.stopsGroup({ allOrNothing: true }, { score: 100, status: "PartiallyCorrect" }), true);
+  assert.equal(protocol.stopsGroup({ allOrNothing: true }, { score: 100 }), true);
+  assert.equal(protocol.fullCaseCredit(100), true);
+});
+
 for (const [allocation, points, casePoints] of [["subtask", 80, 100], ["Sum testcase", 100, 80]]) {
   test(`an 80-point ${allocation} yields an actionable ConfigurationError before executing any case`, async () => {
     const result = await scoreCachedSubmission([{ points, testcasePoints: [casePoints] }], [[accepted]]);

@@ -94,6 +94,7 @@ test.before(async () => {
       files.push(record);
     }
   };
+  fileRepository.manager = manager;
   const endpoint = `http://127.0.0.1:${port}`;
   const service = new FileService(fileRepository, {
     config: {
@@ -120,6 +121,24 @@ async function download(uuid) {
   return Buffer.from(await (await fetch(await context.service.signDownloadLink({ uuid }))).arrayBuffer());
 }
 const noLimit = () => null;
+
+test("an answer is bound to the opened response even when the signed POST is reused during sealing", { skip }, async t => {
+  const { service, manager, files } = context;
+  const original = Buffer.from("1\n"), changed = Buffer.from("2\n");
+  const signed = await service.prepareUploadRequest(original.length, noLimit);
+  assert.ok((await post(signed, original)).ok);
+  const info = { uuid: signed.uuid, size: original.length };
+  const run = () => service.withPreparedUpload(info, noLimit, register => register(manager), "answer");
+  const compose = service.minioClient.composeObject.bind(service.minioClient);
+  const replace = t.mock.method(service.minioClient, "composeObject", async (...args) => {
+    assert.ok((await post(signed, changed)).ok);
+    return compose(...args);
+  });
+  await assert.rejects(run(), /FILE_CHANGED_DURING_UPLOAD|FILE_HASH_MISMATCH/);
+  assert.ok(!files.some(file => file.uploadUuid === signed.uuid));
+  replace.mock.restore();
+  assert.deepEqual(await download((await run()).uuid), changed);
+});
 
 test("an old upload form, used again after its upload became a file, doesn't change the file", { skip }, async () => {
   const { service, manager, client } = context;

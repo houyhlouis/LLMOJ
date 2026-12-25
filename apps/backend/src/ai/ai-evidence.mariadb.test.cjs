@@ -127,9 +127,10 @@ async function fixture(t, mode = "judges") {
     enqueued: [],
     registerTaskType() {},
     enqueue: async (taskId, type, priority) => queue.enqueued.push({ taskId, type, priority }),
+    cancel: async (_taskId, manager) => assert.ok(manager.queryRunner.isTransactionActive),
     notifyJobsAvailable() {}
   };
-  const gateway = { canceled: [], cancelTask: taskId => gateway.canceled.push(taskId) };
+  const gateway = { canceled: [], notifyCancellation: taskId => gateway.canceled.push(taskId) };
   const evidence = new AiEvidenceService(ds, files);
   // A backend: what restarting it makes anew
   const backend = () => new AiExecutionService(ds, files, queue, gateway, { takeTurn: async () => true }, evidence);

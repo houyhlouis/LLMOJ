@@ -11,11 +11,13 @@ import { SubmissionProgressService } from "./submission-progress.service";
 
 import { SubmissionProgressGateway, SubmissionProgressSubscriptionType } from "./submission-progress.gateway";
 
+import { submissionReceipt, SubmissionOperationService } from "./submission-operation.service";
 import { SubmissionService } from "./submission.service";
 import { SubmissionAccessService, SubmissionPermissionType } from "./submission-access.service";
 import { SubmissionJudgingService } from "./submission-judging.service";
 
 import {
+  GetSubmissionReceiptRequestDto,
   SubmitRequestDto,
   SubmitResponseDto,
   SubmitResponseError,
@@ -50,15 +52,14 @@ import {
   PrepareSubmissionFileUploadRequestDto
 } from "./dto";
 
-import { Captcha } from "../captcha/captcha.decorator";
+import { CaptchaContract } from "../captcha/captcha.decorator";
 import { CaptchaAction } from "../captcha/captcha-action.enum";
-import { ProofOfWork } from "../proof-of-work/proof-of-work.decorator";
+import { ProofOfWork, ProofOfWorkContract } from "../proof-of-work/proof-of-work.decorator";
 import { ProofOfWorkAction } from "../proof-of-work/proof-of-work-action.enum";
 
 import { RequestWithSession } from "../auth/auth.middleware";
 
 import { CurrentUser } from "../common/user.decorator";
-import { candidateMode } from "../contest/contest-rejudge-candidate.entity";
 import { UserEntity } from "../user/user.entity";
 import { ProblemService } from "../problem/problem.service";
 import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-access.service";
@@ -89,7 +90,8 @@ export class SubmissionController {
     private readonly auditService: AuditService,
     private readonly fileService: FileService,
     private readonly submissionAccessService: SubmissionAccessService,
-    private readonly submissionJudgingService: SubmissionJudgingService
+    private readonly submissionJudgingService: SubmissionJudgingService,
+    private readonly operations: SubmissionOperationService
   ) {}
 
   private async withSubmittableProblem(
@@ -98,15 +100,18 @@ export class SubmissionController {
     callback: (problem: ProblemEntity) => Promise<SubmitResponseDto>
   ): Promise<SubmitResponseDto> {
     if (!currentUser) return { error: SubmitResponseError.PERMISSION_DENIED };
+    // Unauthorized callers never take the lock
+    const current = await this.problemService.findProblemById(problemId);
+    if (!current) return { error: SubmitResponseError.NO_SUCH_PROBLEM };
+    if (!(await this.problemAccess.userHasPermission(currentUser, current, ProblemPermissionType.View)))
+      return { error: SubmitResponseError.PERMISSION_DENIED };
 
     return await this.problemLocks.lockProblemById<SubmitResponseDto>(problemId, "Read", async problem => {
       if (!problem) return { error: SubmitResponseError.NO_SUCH_PROBLEM };
-
-      // TODO: add "submit" permission
-      if (!(await this.problemAccess.userHasPermission(currentUser, problem, ProblemPermissionType.View))) {
+      if (!(await this.problemAccess.userHasPermission(currentUser, problem, ProblemPermissionType.View)))
         return { error: SubmitResponseError.PERMISSION_DENIED };
-      }
 
+      if (problem.isArchived) return { error: SubmitResponseError.PROBLEM_ARCHIVED };
       const [, submittable] = await this.problemService.getProblemJudgeInfo(problem);
       if (!submittable) return { error: SubmitResponseError.PERMISSION_DENIED };
       return await callback(problem);
@@ -130,37 +135,51 @@ export class SubmissionController {
     });
   }
 
-  @Captcha(CaptchaAction.SubmitProblem)
-  @ProofOfWork(ProofOfWorkAction.SubmitProblem)
+  @Post("getSubmissionReceipt")
+  @ApiBearerAuth()
+  async getSubmissionReceipt(
+    @CurrentUser() user: UserEntity,
+    @Body() request: GetSubmissionReceiptRequestDto
+  ): Promise<SubmitResponseDto> {
+    return await this.operations.lookup(user, request);
+  }
+
+  @CaptchaContract(CaptchaAction.SubmitProblem)
+  @ProofOfWorkContract(ProofOfWorkAction.SubmitProblem)
   @ApiOperation({
     summary: "Submit code to a problem."
   })
   @ApiBearerAuth()
   @Post("submit")
-  async submit(@CurrentUser() currentUser: UserEntity, @Body() request: SubmitRequestDto): Promise<SubmitResponseDto> {
-    return await this.withSubmittableProblem(currentUser, request.problemId, async problem => {
-      const validationErrors = await this.submissionService.validateSubmissionContent(problem, request.content);
-      if (validationErrors.length > 0) throw new BadRequestException(validationErrors);
+  async submit(
+    @CurrentUser() currentUser: UserEntity,
+    @Body() request: SubmitRequestDto,
+    @Req() req: RequestWithSession
+  ): Promise<SubmitResponseDto> {
+    return await this.operations.admit(currentUser, { problemId: request.problemId }, request, req, operation =>
+      this.withSubmittableProblem(currentUser, request.problemId, async problem => {
+        const validationErrors = await this.submissionService.validateSubmissionContent(problem, request.content);
+        if (validationErrors.length > 0) throw new BadRequestException(validationErrors);
 
-      const [fileErrorOrUploadRequest, submission] = await this.submissionService.createSubmission(
-        currentUser,
-        problem,
-        request.content,
-        request.uploadInfo
-      );
+        const [fileErrorOrUploadRequest, submission] = await this.submissionService.createSubmission(
+          currentUser,
+          problem,
+          request.content,
+          request.uploadInfo,
+          undefined,
+          operation
+        );
 
-      if (typeof fileErrorOrUploadRequest === "string")
-        return {
-          error: fileErrorOrUploadRequest as SubmitResponseError
-        };
-      else if (fileErrorOrUploadRequest)
-        throw new BadRequestException("File uploads must be prepared before submitting");
+        if (typeof fileErrorOrUploadRequest === "string")
+          return {
+            error: fileErrorOrUploadRequest as SubmitResponseError
+          };
+        else if (fileErrorOrUploadRequest)
+          throw new BadRequestException("File uploads must be prepared before submitting");
 
-      // Submitted successfully
-      return {
-        submissionId: submission.id
-      };
-    });
+        return submissionReceipt(submission, operation);
+      })
+    );
   }
 
   @ApiOperation({
@@ -306,7 +325,7 @@ export class SubmissionController {
       return {
         error: GetSubmissionDetailResponseError.PERMISSION_DENIED
       };
-    const reviewingContest = submission.contestId != null && candidateMode();
+    const reviewingContest = submission.contestId != null;
     const snapshot = reviewingContest ? await this.submissionService.contestGradeSnapshot(submission) : null;
     if (reviewingContest && !snapshot) return { error: GetSubmissionDetailResponseError.NO_SUCH_SUBMISSION };
     if (snapshot) submission = snapshot.submission;

@@ -118,7 +118,8 @@ JUDGE_REGRESSIONS = ('apps/judge/src/task/hack/hack.test.cjs', 'apps/judge/src/t
                      'apps/judge/src/selfTestConfig.test.cjs', 'apps/judge/src/fileContent.test.cjs',
                      'apps/judge/src/task/ai-execution/ai-execution.test.cjs', 'apps/judge/src/launcher/policy.test.cjs',
                      'apps/judge/src/checkers/builtin.test.cjs', 'apps/judge/src/checkers/score.test.cjs',
-                     'apps/judge/src/task/submission/submissionFile.test.cjs', 'apps/judge/src/architecture.test.cjs')
+                     'apps/judge/src/task/submission/submissionFile.test.cjs',
+                     'apps/judge/src/task/submission/testcaseResources.test.cjs', 'apps/judge/src/architecture.test.cjs')
 # A judge with the sandbox launcher runs as this account; only the launcher runs as root.
 LAUNCHER = 'apps/judge/src/launcher/main.ts'
 JUDGE_ACCOUNT = 'libreoj-judge'
@@ -1664,6 +1665,15 @@ class Upgrade:
 
         # An earlier backend would accept a session awaiting revocation and
         # could admit a second operator while the first still holds a reservation.
+        if not supports('dist/problem/problem-lifecycle.service.js') and requires('problem', 'isArchived=1', 'isArchived'):
+            fail('Rollback refused: archived problems require a backend that enforces their submission and visibility rules')
+        if not supports('dist/problem/problem-cleanup.service.js') and requires('problem_cleanup'):
+            fail('Rollback refused: wait for problem cleanup to finish')
+        if not supports('dist/submission/operation-receipt.js') and requires(
+            'submission_operation', 'acceptedAt > CURRENT_TIMESTAMP(3) - INTERVAL 30 DAY'
+        ):
+            fail('Rollback refused: active submission receipts (including Hack and Self Eval) require '
+                 'a backend with shared operation receipts. Keep this version or wait for the last receipt to expire (30 days).')
         if not supports('dist/auth/session-revocation.entity.js') and requires('session_revocation'):
             fail('Rollback refused: wait for pending session revocations to finish')
         if not supports('dist/ai/ai-job-action.entity.js') and requires('ai_job_action', 'expiresAt > CURRENT_TIMESTAMP(3)'):
@@ -1678,6 +1688,13 @@ class Upgrade:
             "WHERE i.batchId=contest_rejudge_candidate.batchId AND i.status IN ('queued','failed','dispatched'))"
         ):
             fail('Rollback refused: finish or discard candidate rejudges and drain their outstanding work')
+        if features.get('contestCandidateRejudge', 0) < 2 and requires(
+            'contest_rejudge_candidate', "(phase='pending' AND baseline LIKE 'v2:%') "
+            "OR (phase='applied' AND published LIKE 'v2:%')"
+        ):
+            fail('Rollback refused: the target cannot verify revision-bearing candidate rejudges. '
+                 'Discard pending candidates and revert applied candidates on this release first, '
+                 'or retain a backend with contestCandidateRejudge version 2 or newer.')
         if not features.get('nativeProblemPackage') and (
             requires('problem_archive_upload', 'problemId=0') or
             requires('problem_archive_plan', 'problemId=0 AND receipt IS NULL AND expiresAt > CURRENT_TIMESTAMP(3)')

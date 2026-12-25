@@ -42,6 +42,8 @@ const fixtures = [
   ['contest_rejudge', 'llmoj_test_contest_rejudge', { LLMOJ_CONTEST_REJUDGE_TEST_DB_CONFIG: ['backend'] }],
   ['problem_archive_plan', 'llmoj_test_problem_archive_plan', { LLMOJ_PROBLEM_ARCHIVE_PLAN_TEST_DB_CONFIG: ['backend'] }],
   ['ai_scheduler', 'llmoj_test_ai_scheduler', { LLMOJ_AI_SCHEDULER_TEST_DB_CONFIG: ['ai'] }],
+  ['problem_lifecycle', 'llmoj_test_problem_lifecycle', { LLMOJ_PROBLEM_LIFECYCLE_TEST_DB_CONFIG: ['backend'] }],
+  ['submission_operation', 'llmoj_test_submission_operation', { LLMOJ_SUBMISSION_OPERATION_TEST_DB_CONFIG: ['backend'] }],
   ['contest_admission', 'llmoj_test_contest_admission', { LLMOJ_CONTEST_ADMISSION_TEST_DB_CONFIG: ['backend'] }],
   ['diagnostic_bundle', 'llmoj_test_diagnostic_bundle', { LLMOJ_DIAGNOSTIC_BUNDLE_TEST_DB_CONFIG: ['backend'] }]
 ];

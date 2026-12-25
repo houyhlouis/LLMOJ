@@ -1,9 +1,8 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { InjectDataSource } from "@nestjs/typeorm";
 
-import { DataSource, EntityManager } from "typeorm";
+import { DataSource } from "typeorm";
 
-import { candidateMode } from "./contest-rejudge-candidate.entity";
 import { ContestEntity } from "./contest.entity";
 import { ContestProblemEntity } from "./contest-problem.entity";
 import { ContestAccessService } from "./contest-access.service";
@@ -25,6 +24,8 @@ import { UserEntity } from "../user/user.entity";
 import { UserPrivilegeType } from "../user/user-privilege.service";
 import { ProblemService } from "../problem/problem.service";
 import { ProblemLockService } from "../problem/problem-lock.service";
+import type { Operation } from "../submission/operation-receipt";
+import { submissionReceipt } from "../submission/submission-operation.service";
 import { SubmissionService } from "../submission/submission.service";
 import { SubmissionAccessService, SubmissionPermissionType } from "../submission/submission-access.service";
 import { SubmissionJudgingService } from "../submission/submission-judging.service";
@@ -47,7 +48,14 @@ export class ContestSubmissionService {
     private readonly rejudges: ContestRejudgeService
   ) {}
 
-  async submit(user: UserEntity, id: number, slotId: number, data: ContestRequestData, prepare = false) {
+  async submit(
+    user: UserEntity,
+    id: number,
+    slotId: number,
+    data: ContestRequestData,
+    prepare = false,
+    operation?: Operation
+  ) {
     await this.access.requirePrivilege(user, UserPrivilegeType.ParticipateContest);
     await this.access.requirePrivilege(user, UserPrivilegeType.SubmitProblem);
     const { contest, manager, virtualRun, now } = await this.access.get(user, id, true);
@@ -55,6 +63,7 @@ export class ContestSubmissionService {
     const row = await this.db.getRepository(ContestProblemEntity).findOneBy({ id: slotId, contestId: id });
     if (!row) throw new NotFoundException();
     return await this.problemLocks.lockProblemById(row.problemId, "Read", async problem => {
+      if (problem?.isArchived) return { error: "PROBLEM_ARCHIVED" };
       if (!problem || !(await this.problems.getProblemJudgeInfo(problem))[1])
         throw new BadRequestException("Problem cannot be submitted");
       const { content } = data;
@@ -74,11 +83,11 @@ export class ContestSubmissionService {
         problem,
         content,
         data.uploadInfo,
-        (transaction, uploadStartedAt) =>
-          this.access.admitSubmission(user, requestedSlot, content, transaction, uploadStartedAt)
+        (transaction, observedAt) => this.access.admitSubmission(user, requestedSlot, content, transaction, observedAt),
+        operation
       );
       if (error) return typeof error === "string" ? { error } : { signedUploadRequest: error };
-      return { submissionId: submission.id };
+      return submissionReceipt(submission, operation);
     });
   }
 
@@ -115,8 +124,8 @@ export class ContestSubmissionService {
   async submissionDetail(user: UserEntity, id: number, submissionId: number) {
     const { contest, manager, virtualRun, now } = await this.access.get(user, id, true);
     if (!Number.isSafeInteger(submissionId) || submissionId < 1) throw new BadRequestException();
-    const read = async (snapshot?: EntityManager) => {
-      const repository = (snapshot ?? this.db).getRepository(SubmissionEntity);
+    const grade = await this.db.transaction("REPEATABLE READ", async snapshot => {
+      const repository = snapshot.getRepository(SubmissionEntity);
       const s = virtualRun
         ? await applyContestElapsedCutoff(
             repository
@@ -131,8 +140,8 @@ export class ContestSubmissionService {
       if (!see.visible) throw new ForbiddenException();
       const detail = await this.submissions.getSubmissionDetail(s, snapshot);
       return { s, detail, see };
-    };
-    const { s, detail, see } = candidateMode() ? await this.db.transaction("REPEATABLE READ", read) : await read();
+    });
+    const { s, detail, see } = grade;
     // Full judge results contain filenames and checker output, which are never public contest metadata.
     const { result } = detail;
     const subtasks = see.results

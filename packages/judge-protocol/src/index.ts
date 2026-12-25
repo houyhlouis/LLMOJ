@@ -12,6 +12,7 @@ export * from "./ai-task-contract";
 export * from "./ai-abi";
 export * from "./testcase-pairing";
 export * from "./point-allocation";
+export * from "./submission-samples";
 
 export enum JudgeTaskType {
   Submission = "Submission",
@@ -57,6 +58,8 @@ export interface JudgeRuntimeInfo {
 /** Sent by a judge client after "ready", as the "capabilities" event. */
 export interface JudgeClientCapabilities {
   protocolVersion: number;
+  /** Uses exact unrounded scores for early exits and dependency checks. */
+  exactSubmissionScoring?: true;
   aiCapabilities?: import("./ai-task-contract").AiRunnerCapabilities;
   aiQualityPolicyVersions?: number[];
   aiReceiptVersions?: number[];

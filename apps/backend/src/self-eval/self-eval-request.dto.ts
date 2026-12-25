@@ -1,6 +1,9 @@
+import { ApiPropertyOptional } from "@nestjs/swagger";
+
 import {
   IsBoolean,
   IsInt,
+  IsUUID,
   IsObject,
   IsOptional,
   IsString,
@@ -13,6 +16,10 @@ import {
 import { Type } from "class-transformer";
 
 export class SelfEvalRequestDto {
+  @ApiPropertyOptional() @IsOptional() @IsUUID() operationId?: string;
+
+  @ApiPropertyOptional() @IsOptional() @IsInt() @Min(1) expectedOwnerId?: number;
+
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) id?: number;
 
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) problemId?: number;

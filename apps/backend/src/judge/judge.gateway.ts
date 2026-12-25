@@ -9,8 +9,6 @@ import {
   OnGatewayDisconnect
 } from "@nestjs/websockets";
 
-import { currentRunnerCapabilities, type AiRunnerCapabilities } from "@libreoj/judge-protocol";
-
 import { Server, Socket } from "socket.io"; // eslint-disable-line import/no-extraneous-dependencies
 import SocketIOParser from "socket.io-msgpack-parser";
 import { Redis } from "ioredis";
@@ -22,10 +20,15 @@ import {
   AI_RECEIPT_VERSION,
   AiExecutionProgress,
   AiProgressWindow,
+  type AiRunnerCapabilities,
+  currentRunnerCapabilities,
   JudgeClientCapabilities,
   JudgeClientSystemInfo,
   JudgeTaskMeta,
+  type JudgeTaskPayload,
   JudgeTaskType,
+  legacyExecutionGroups,
+  type ScoringSubtask,
   JudgeUploadRequest,
   JudgeUploadTarget
 } from "@libreoj/judge-protocol";
@@ -167,6 +170,7 @@ function parseCapabilities(value: unknown): JudgeClientCapabilities {
     return null;
   return {
     protocolVersion: capabilities.protocolVersion,
+    ...(capabilities.exactSubmissionScoring === true && { exactSubmissionScoring: true as const }),
     ...(currentRunnerCapabilities(capabilities.aiCapabilities) ? { aiCapabilities: capabilities.aiCapabilities } : {}),
     ...(Array.isArray(capabilities.aiQualityPolicyVersions)
       ? { aiQualityPolicyVersions: capabilities.aiQualityPolicyVersions.filter(v => isCount(v, 1000)).slice(0, 32) }
@@ -294,20 +298,27 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
       .map(capabilities => capabilities.aiCapabilities);
   }
 
-  // Send the cancel task operation to ALL nodes
-  async cancelTask(taskId: string): Promise<void> {
+  // The resource transaction has already ended the lease. Notify connected workers after commit.
+  async notifyCancellation(taskId: string): Promise<void> {
     assertLockLeasesHeld();
-    await Promise.all(
-      [
-        writeWithLockLeases(this.redis, "publish", REDIS_CHANNEL_CANCEL_TASK, taskId),
-        this.judgeQueueService.cancel(taskId)
-      ].map(operation =>
-        operation.catch(e => {
-          if (e instanceof LockLeaseLostError) throw e;
-          logger.error(`Failed to cancel judge task ${taskId}: ${e}`);
-        })
-      )
-    );
+    try {
+      await writeWithLockLeases(this.redis, "publish", REDIS_CHANNEL_CANCEL_TASK, taskId);
+    } catch (e) {
+      if (e instanceof LockLeaseLostError) throw e;
+      logger.error(`Failed to announce cancellation of judge task ${taskId}: ${e}`);
+    }
+  }
+
+  // Cleanup may encounter a retired task whose old backend never canceled its job.
+  async cancelTask(taskId: string, retryOnFailure = false): Promise<void> {
+    assertLockLeasesHeld();
+    try {
+      await this.judgeQueueService.cancel(taskId);
+      await writeWithLockLeases(this.redis, "publish", REDIS_CHANNEL_CANCEL_TASK, taskId);
+    } catch (e) {
+      if (retryOnFailure || e instanceof LockLeaseLostError) throw e;
+      logger.error(`Failed to cancel judge task ${taskId}: ${e}`);
+    }
   }
 
   // A revoked judge client (its key was reset, or it was deleted) is disconnected at once, in every backend process;
@@ -688,7 +699,17 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
       if (!(await this.checkConnection(client)) || state.judgeClient.draining) return false;
       state.assignedTasks.set(task.taskId, assignment);
       this.mapTaskIdToSocket.set(task.taskId, client);
-      client.emit("task", threadId, task, () => this.onTaskAcknowledged(client, state, assignment));
+      let payload: JudgeTaskPayload<unknown> = task;
+      if (task.type === JudgeTaskType.Submission && !state.capabilities?.exactSubmissionScoring) {
+        // Change only the provisional arithmetic on the wire. Keep the assigned
+        // judge info intact for scoring, acknowledgements and recovery.
+        const { judgeInfo } = (task.extraInfo ?? {}) as { judgeInfo?: { subtasks?: ScoringSubtask[] } };
+        if (judgeInfo?.subtasks?.length) {
+          const subtasks = legacyExecutionGroups(judgeInfo.subtasks);
+          payload = { ...task, extraInfo: { ...task.extraInfo, judgeInfo: { ...judgeInfo, subtasks } } };
+        }
+      }
+      client.emit("task", threadId, payload, () => this.onTaskAcknowledged(client, state, assignment));
       delivered = true;
       assignment.observation?.delivered?.();
       return true;
@@ -808,7 +829,8 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
       assignment.observation?.report?.(value);
       if (!(await assignment.aiProgress.finish())) return false;
     }
-    const notCanceled = await this.judgeQueueService.onTaskProgress(message.taskMeta, lease, message.progress);
+    // Only the server's assignment contains the pinned settings, including the contest overlay.
+    const notCanceled = await this.judgeQueueService.onTaskProgress(assignment.task, lease, message.progress);
     // Keep the assignment for idempotent final acknowledgements, but its durable lease has ended.
     if (isFinalProgress(message.progress)) assignment.finished = true;
     if (!notCanceled) {

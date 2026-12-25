@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { randomUUID } = require("node:crypto");
 const ts = require("typescript");
 const src = path.join(__dirname, "../../src");
 
@@ -127,6 +128,7 @@ function componentHarness(file, options = {}) {
   api.user = api.auth;
   api.judgeClient = api.auth;
   api.problem = api.auth;
+  api.submission = api.auth;
   for (const name of ["createGetApi", "createPostApi"]) {
     api[name] = endpoint => async body => {
       calls.push({ name: endpoint, body });
@@ -140,6 +142,7 @@ function componentHarness(file, options = {}) {
     "semantic-ui-react": widgets,
     "mobx-react": { observer: value => (observedComponent = value) },
     navi: { route: value => value },
+    uuid: { v4: () => randomUUID() },
     "react-navi": { useCurrentRoute: () => ({ url: { query: {} } }) },
     "@/AppRouter": { defineRoute: value => value, RouteError: Error },
     "@/appState": { appState: state },
@@ -161,6 +164,15 @@ function componentHarness(file, options = {}) {
       useLoginOrRegisterNavigation: () => () => {},
       useFieldCheck: value => [() => {}, async () => true, () => false, () => "", () => value],
       useAsyncCallbackPending: callback => [false, callback],
+      // Every reply arrives, so there is never a receipt to look up
+      useSubmissionReceipt: () => ({
+        status: null,
+        submit: (content, send) => send("00000000-0000-4000-8000-000000000001", request => request()),
+        repeat: async () => null,
+        check: async () => {}
+      }),
+      useModalFocus: () => ({ current: null }),
+      useScreenWidthWithin: () => false,
       // With options.dialogs, an open dialog's parts are found in the tree
       useDialog(props, ...parts) {
         const [open, setOpen] = useState(false);
@@ -193,6 +205,7 @@ function componentHarness(file, options = {}) {
     },
     "@/initApp": { refreshSession: async () => calls.push({ name: "refreshSession" }) },
     "@/components/PseudoLink": { name: "PseudoLink" },
+    "@/components/SubmissionReceiptStatus": { __esModule: true, default: { name: "SubmissionReceiptStatus" } },
     "@/components/TwoFactorPrompt": { name: "TwoFactorPrompt" },
     "@/components/UserSearch": { name: "UserSearch" },
     "@/utils/extensionApi": {
@@ -297,6 +310,8 @@ function componentHarness(file, options = {}) {
     for (const slot of slots) if (slot?.cleanup) slot.cleanup();
   }
   return {
+    // What the component's module exports
+    exports: exported,
     state,
     calls,
     timers,
@@ -305,6 +320,8 @@ function componentHarness(file, options = {}) {
     confirmations,
     find,
     all,
+    // What the component rendered last; a hook tested on its own returns its value here
+    tree: () => tree,
     settle,
     click,
     render,

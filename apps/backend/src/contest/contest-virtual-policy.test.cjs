@@ -42,6 +42,7 @@ function fixture(t, rule = "ioi") {
       findOneBy: async where => findBy(runs, where),
       existsBy: async where => !!findBy(runs, where)
     };
+    if (entity.name === "ProblemEntity") return { findOneBy: async where => findBy([problem], where) };
     if (entity.name === "ContestProblemEntity") return { findOneBy: async where => findBy([slot], where) };
     if (entity.name === "SubmissionEntity") return {
       createQueryBuilder() {
@@ -63,7 +64,10 @@ function fixture(t, rule = "ioi") {
   };
   const transaction = {
     getRepository: repo,
-    findOne: async (entity, { where }) => repo(entity).findOneBy(where),
+    findOne: async (entity, { where, lock }) => {
+      if (entity.name === "ProblemEntity") assert.equal(lock.mode, "pessimistic_read");
+      return repo(entity).findOneBy(where);
+    },
     insert: async (entity, row) => { assert.equal(entity.name, "ContestVirtualParticipationEntity"); runs.push(row); },
     save: async (entity, row) => { assert.equal(entity.name, "AuditLogEntity"); audits.push(row); }
   };

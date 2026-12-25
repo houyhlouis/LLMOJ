@@ -9,6 +9,10 @@ export const prepareFileUpload = createPostApi<
   ApiTypes.SubmitResponseDto,
   { proofOfWorkAction: "prepare_submission_file_upload" }
 >("submission/prepareFileUpload", { proofOfWorkAction: "prepare_submission_file_upload" });
+export const getSubmissionReceipt = createPostApi<ApiTypes.GetSubmissionReceiptRequestDto, ApiTypes.SubmitResponseDto>(
+  "submission/getSubmissionReceipt",
+  {}
+);
 export const submit = createPostApi<
   ApiTypes.SubmitRequestDto,
   ApiTypes.SubmitResponseDto,

@@ -1,13 +1,14 @@
 import { Entity, PrimaryColumn, OneToOne, Column, JoinColumn, Index, Unique } from "typeorm";
 
 import { SubmissionProgress } from "./submission-progress.interface";
+import type { GradeEvidence } from "./submission-grade";
 import { SubmissionEntity } from "./submission.entity";
 
 import { JsonColumn } from "../database/json-column";
 
 /** Local result metadata, stored with the verdict so a rejudge assigns a new time and machine. */
 export type StoredSubmissionProgress = SubmissionProgress & {
-  completion?: { judgedAt: string; judgeMachineId: number | null; taskId?: string };
+  completion?: { judgedAt: string; judgeMachineId: number | null; taskId?: string; scoring?: GradeEvidence };
 };
 
 @Entity("submission_detail")

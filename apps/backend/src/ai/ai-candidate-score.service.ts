@@ -127,6 +127,11 @@ export class AiCandidateScoreService implements ShadowSubmissionHandler, OnModul
   async failed(taskId: string) {
     if (enabled()) await this.db.manager.update(AiCandidateScoreEntity, { taskId, active: true }, { active: false });
   }
+  async cancel(manager: EntityManager, taskId: string) {
+    // Completion also takes the comparison row before the job.
+    const { affected } = await manager.update(AiCandidateScoreEntity, { taskId, active: true }, { active: false });
+    if (affected) await this.queue.cancel(taskId, manager, JudgeTaskType.Submission);
+  }
   async prepare(taskId: string, taskPriority: number) {
     if (!enabled()) return null;
     return await this.db.transaction("REPEATABLE READ", async manager => {
@@ -137,7 +142,7 @@ export class AiCandidateScoreService implements ShadowSubmissionHandler, OnModul
         state: "pending"
       });
       if (!manifest || +manifest.expiresAt <= Date.now()) {
-        await manager.update(AiCandidateScoreEntity, { taskId, active: true }, { active: false });
+        await this.cancel(manager, taskId);
         return null;
       }
       const job = await manager.findOneBy(AiJobEntity, { id: manifest.jobId });
@@ -156,20 +161,20 @@ export class AiCandidateScoreService implements ShadowSubmissionHandler, OnModul
         submission.score !== score.before.score ||
         !(await this.access.userHasPermission(user, submission, SubmissionPermissionType.View, problem))
       ) {
-        await manager.update(AiCandidateScoreEntity, { taskId, active: true }, { active: false });
+        await this.cancel(manager, taskId);
         return null;
       }
       try {
         await this.coordinator.assertEvidenceAccess(user, job);
       } catch (e) {
         if (!(e instanceof AiError)) throw e;
-        await manager.update(AiCandidateScoreEntity, { taskId, active: true }, { active: false });
+        await this.cancel(manager, taskId);
         return null;
       }
       const snapshot = await this.publisher.snapshot(problem, manager);
       const prior = await manager.findBy(ProblemFileEntity, { problemId: problem.id });
       if (publicationBase(snapshot, prior, problem) !== manifest.base) {
-        await manager.update(AiCandidateScoreEntity, { taskId, active: true }, { active: false });
+        await this.cancel(manager, taskId);
         return null;
       }
       const entries = await manager.findBy(AiManifestFileEntity, { manifestId: manifest.id });
@@ -191,7 +196,7 @@ export class AiCandidateScoreService implements ShadowSubmissionHandler, OnModul
         : null;
       const detail = await manager.findOneBy(SubmissionDetailEntity, { submissionId: submission.id });
       if (!detail) {
-        await manager.update(AiCandidateScoreEntity, { taskId, active: true }, { active: false });
+        await this.cancel(manager, taskId);
         return null;
       }
       return await this.judging.buildSubmissionTask(taskId, taskPriority, detail, {

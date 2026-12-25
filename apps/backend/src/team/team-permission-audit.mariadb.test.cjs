@@ -30,7 +30,7 @@ test("team direct links, list counts, archival, disqualified work and removal re
     [TeamEntity, "team", { id: { ...n, primary: true }, ownerId: n, archived: flag, permissionGroupId: n }],
     [TeamMemberEntity, "member", { id: { ...n, primary: true }, teamId: n, userId: n, status: str, permissions: json, groupId: { ...n, nullable: true } }],
     [TeamResourceEntity, "resource", { id: { ...n, primary: true }, teamId: n, resourceId: n, kind: str, visibility: str, invitedUserIds: json, archived: flag }],
-    [ProblemEntity, "problem", { id: { ...n, primary: true }, ownerId: n, isPublic: flag, displayId: { ...n, nullable: true }, difficulty: n, locales: json, type: str }],
+    [ProblemEntity, "problem", { id: { ...n, primary: true }, ownerId: n, isPublic: flag, isArchived: { ...flag, default: false }, displayId: { ...n, nullable: true }, difficulty: n, locales: json, type: str }],
     [ProblemJudgeInfoEntity, "judge_info", { problemId: { ...n, primary: true }, judgeInfo: json, submittable: flag }],
     [ProblemFileEntity, "problem_file", { problemId: { ...n, primary: true }, type: { ...str, primary: true }, filename: { ...str, primary: true }, uuid: str }],
     [DiscussionEntity, "discussion", { id: { ...n, primary: true }, publisherId: n, problemId: { ...n, nullable: true }, isPublic: flag, type: str, title: str, sortTime: { type: Date }, publishTime: { type: Date }, editTime: { type: Date, nullable: true }, replyCount: n }],
@@ -111,6 +111,9 @@ test("team direct links, list counts, archival, disqualified work and removal re
     });
     await t.test("list predicates apply before counting and cannot be bypassed through legacy OR branches", async () => {
       const [p, pc] = await problems.queryProblemsAndCount(former, true, null, [], 2, false, 0, 20); assert.deepEqual(p.map(x => x.id), [2]); assert.equal(pc, 1);
+      await db.getRepository(ProblemEntity).update(2, { isArchived: true });
+      assert.deepEqual(await problems.queryProblemsAndCount(former, true, null, [], 2, false, 0, 20), [[], 0]);
+      await db.getRepository(ProblemEntity).update(2, { isArchived: false });
       const [d, dc] = await discussions.queryDiscussionsAndCount(former, true, null, -2, 2, false, 0, 20); assert.deepEqual(d.map(x => x.id), [12]); assert.equal(dc, 1);
       assert.deepEqual((await submissions.querySubmissions(null, 2, null, null, null, null, false, 20, former)).result.map(s => s.id), [32]);
       for (const restrictManagement of [false, true]) {

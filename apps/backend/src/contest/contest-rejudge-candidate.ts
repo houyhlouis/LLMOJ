@@ -18,6 +18,7 @@ import { SubmissionEntity } from "../submission/submission.entity";
 import { SubmissionDetailEntity } from "../submission/submission-detail.entity";
 import { SubmissionProgress, SubmissionProgressType } from "../submission/submission-progress.interface";
 import { SubmissionJudgingService } from "../submission/submission-judging.service";
+import { contestScoreRevision } from "../submission/contest-score-revision.service";
 import { ShadowSubmissionHandler, shadowTaskId } from "../submission/shadow-submission";
 import { makeSubmissionPriority } from "../submission/submission-priority";
 import { JudgeTaskPriorityType } from "../judge/judge-queue.service";
@@ -78,8 +79,12 @@ export class ContestRejudgeCandidates implements ShadowSubmissionHandler {
        WHERE s.contestId=? ORDER BY s.id${lock ? " FOR UPDATE" : ""}`,
       [contestId]
     );
-    return hash([
+    // On publication, read after locking the submissions. A concurrent rejudge may have
+    // restored the same values while we waited. Preserve existing reviews until the first change.
+    const grades = await contestScoreRevision(manager, contestId);
+    const digest = hash([
       revision,
+      ...(grades ? [grades] : []),
       contest.rule,
       contest.ruleOptions,
       +contest.startTime,
@@ -88,6 +93,9 @@ export class ContestRejudgeCandidates implements ShadowSubmissionHandler {
       runs.map(run => [run.userId, +run.startTime, +run.endTime]),
       rows.map(row => row.signature)
     ]);
+    // Keep a zero-revision baseline byte-compatible. The tag lets rollback recognize
+    // live reviews that require revision-aware comparisons. Both forms contain all 256 bits.
+    return grades ? `v2:contest-revisions:${Buffer.from(digest, "hex").toString("base64url")}` : digest;
   }
 
   async capture(manager: EntityManager, batch: Batch) {
@@ -197,8 +205,8 @@ export class ContestRejudgeCandidates implements ShadowSubmissionHandler {
   async summary(manager: EntityManager, batch: Batch, candidate: Candidate): Promise<CandidateSummary> {
     const rows: { submissionId: number; fingerprint: string; changed: number }[] = await manager.query(
       `SELECT submissionId, SHA2(judged,256) fingerprint, IF(judged IS NOT NULL AND NOT (
-        JSON_VALUE(prior,'$.status') <=> JSON_VALUE(judged,'$.status') AND
-        JSON_VALUE(prior,'$.score') <=> JSON_VALUE(judged,'$.score')),1,0) changed
+        CAST(JSON_VALUE(prior,'$.status') AS BINARY) <=> CAST(JSON_VALUE(judged,'$.status') AS BINARY) AND
+        CAST(JSON_VALUE(prior,'$.score') AS SIGNED) <=> CAST(JSON_VALUE(judged,'$.score') AS SIGNED)),1,0) changed
        FROM contest_rejudge_candidate_result WHERE batchId=? ORDER BY submissionId`,
       [batch.id]
     );
@@ -246,7 +254,8 @@ export class ContestRejudgeCandidates implements ShadowSubmissionHandler {
         JSON_VALUE(r.judged,'$.status') judgedStatus,CAST(JSON_VALUE(r.judged,'$.score') AS SIGNED) judgedScore
        FROM contest_rejudge_candidate_result r JOIN contest_rejudge_item i USING(batchId,submissionId)
        LEFT JOIN user u ON u.id=i.submitterId WHERE r.batchId=? AND r.judged IS NOT NULL) grades
-       WHERE NOT (priorStatus <=> judgedStatus AND priorScore <=> judgedScore) ORDER BY submissionId LIMIT 51 OFFSET ?`,
+       WHERE NOT (CAST(priorStatus AS BINARY) <=> CAST(judgedStatus AS BINARY) AND priorScore <=> judgedScore)
+       ORDER BY submissionId LIMIT 51 OFFSET ?`,
       [batchId, offset]
     );
     return rows.map(

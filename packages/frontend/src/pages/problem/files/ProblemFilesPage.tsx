@@ -55,7 +55,7 @@ import { onEnterPress } from "@/utils/onEnterPress";
 import { isValidFilename } from "@/utils/validators";
 import { Localizer, makeToBeLocalizedText } from "@/locales";
 import { EmojiRenderer } from "@/components/EmojiRenderer";
-import { actsAsButton, keyboardMenu } from "@/utils/keyboard";
+import { actsAsButton, focusInPopup, keyboardMenu } from "@/utils/keyboard";
 
 export async function downloadProblemFile(
   problemId: number,
@@ -697,7 +697,7 @@ let FileTable: React.FC<FileTableProps> = props => {
                             </EmojiRenderer>
                           ))}
                         </List>
-                        <Ref innerRef={button => button && window.requestAnimationFrame(() => button.focus())}>
+                        <Ref innerRef={focusInPopup}>
                           <Button
                             onClick={() => {
                               setOverridingFiles([]);

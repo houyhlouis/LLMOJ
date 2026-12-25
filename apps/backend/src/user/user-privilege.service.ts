@@ -1,7 +1,7 @@
 import { Injectable, Inject, forwardRef } from "@nestjs/common";
 import { InjectRepository, InjectDataSource } from "@nestjs/typeorm";
 
-import { Repository, DataSource, EntityManager } from "typeorm";
+import { Repository, DataSource } from "typeorm";
 
 import { UserEntity } from "./user.entity";
 import { UserPrivilegeEntity, UserPrivilegeType } from "./user-privilege.entity";
@@ -9,6 +9,7 @@ import { UserService } from "./user.service";
 
 import { SetUserPrivilegesResponseError } from "./dto";
 
+import { AccessTransaction, accessLock, accessManager } from "../access/access-transaction";
 import { defaultUserPermissions, guestPermissions } from "../access/permission-catalog";
 import { UserPermissionRuleEntity } from "../access/user-permission-rule.entity";
 import { requestContext } from "../common/request-context";
@@ -52,7 +53,7 @@ export class UserPrivilegeService {
     user: UserEntity,
     privilegeType: UserPrivilegeType,
     fallback: boolean,
-    manager?: EntityManager
+    transaction?: AccessTransaction
   ): Promise<boolean> {
     if (!user) {
       // Public test data followed the problem View ACL upstream. Preserve that contextual
@@ -62,6 +63,7 @@ export class UserPrivilegeService {
     // Management of detailed permissions is always restricted to site administrators.
     if (privilegeType === UserPrivilegeType.ManagePermissions) return user.isAdmin;
     if (user.isAdmin) return true;
+    const manager = accessManager(transaction);
     const request = answeringRequest();
     if (!manager && request) {
       const { rules, privileges } = await this.requestCapabilities(request, user.id);
@@ -72,13 +74,13 @@ export class UserPrivilegeService {
     // earlier snapshot exists, and keep an accepted grant stable through commit.
     const ruleMatch = { userId: user.id, permission: privilegeType };
     const rule = manager
-      ? await manager.findOne(UserPermissionRuleEntity, { where: ruleMatch, lock: { mode: "pessimistic_read" } })
+      ? await manager.findOne(UserPermissionRuleEntity, { where: ruleMatch, ...accessLock(transaction) })
       : await this.connection.getRepository(UserPermissionRuleEntity).findOneBy(ruleMatch);
     if (rule) return rule.allowed;
     const privilegeMatch = { userId: user.id, privilegeType };
     if (
       manager
-        ? await manager.findOne(UserPrivilegeEntity, { where: privilegeMatch, lock: { mode: "pessimistic_read" } })
+        ? await manager.findOne(UserPrivilegeEntity, { where: privilegeMatch, ...accessLock(transaction) })
         : await this.userPrivilegeRepository.countBy(privilegeMatch)
     )
       return true;
@@ -120,13 +122,13 @@ export class UserPrivilegeService {
   async userHasPrivilege(
     user: UserEntity,
     privilegeType: UserPrivilegeType,
-    manager?: EntityManager
+    transaction?: AccessTransaction
   ): Promise<boolean> {
     return await this.permissionDecision(
       user,
       privilegeType,
       user ? defaultUserPermissions.has(privilegeType) : guestPermissions.has(privilegeType),
-      manager
+      transaction
     );
   }
 

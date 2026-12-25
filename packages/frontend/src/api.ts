@@ -22,6 +22,8 @@ export interface ApiResponse<T> {
   requestErrorCode?: string;
   /** The server's ID for a failed request; its error log quotes the same ID. */
   requestId?: string;
+  /** The request never left this page: its captcha or proof of work couldn't be fetched. */
+  requestNotSent?: boolean;
   response?: T;
 }
 
@@ -195,7 +197,8 @@ export function createPostApi<BodyType, ResponseType>(path: string, options: Pos
       } catch (error) {
         console.error("Captcha acquisition failed", error);
         return {
-          requestError: makeToBeLocalizedText("common.request_error.403")
+          requestError: makeToBeLocalizedText("common.request_error.403"),
+          requestNotSent: true
         };
       }
     }
@@ -210,7 +213,8 @@ export function createPostApi<BodyType, ResponseType>(path: string, options: Pos
         }
       } catch (error) {
         console.error("Proof-of-work acquisition failed", error);
-        if (error instanceof ProofOfWorkAcquisitionError) return { requestError: error.requestError };
+        if (error instanceof ProofOfWorkAcquisitionError)
+          return { requestError: error.requestError, requestNotSent: true };
         throw error;
       }
 

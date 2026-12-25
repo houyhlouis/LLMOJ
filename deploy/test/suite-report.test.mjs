@@ -299,7 +299,10 @@ test('run evidence uses the checkout SHA when available and unknown in an extrac
 test('the explicit Native plan runs the compiled probes and both delegated units', () => {
   assert.ok(!Object.hasOwn(suiteGroups, 'native')); // pnpm test stays portable.
   const plan = planSuites(suiteGroups, ['native'], true);
-  assert.equal(plan.length, 8);
+  assert.equal(plan.length, 9);
+  const scoring = plan.find(suite => suite.file.endsWith('/testcaseResources.test.cjs'));
+  assert.equal(scoring.requiredCases.filter(name => name.includes('52.5 and round to 53')).length, 6);
+  assert.ok(scoring.requiredCases.some(name => name.includes('independent fixed-point decimal calculation')));
   assert.deepEqual(plan.filter(suite => suite.asRoot).map(suite => [suite.file, suite.program]), [
     ['packages/simple-sandbox/demo/demo.js', 'systemd-run'], ['apps/judge/test/launcher-server.root.cjs', 'systemd-run']
   ]);

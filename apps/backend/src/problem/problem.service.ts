@@ -1,7 +1,7 @@
 import { Injectable, forwardRef, Inject, BadRequestException, ConflictException } from "@nestjs/common";
 import { InjectDataSource, InjectRepository } from "@nestjs/typeorm";
 
-import { DataSource, Repository, EntityManager, Brackets } from "typeorm";
+import { DataSource, Repository, EntityManager, Brackets, In } from "typeorm";
 
 import { judgeInfoRevision, changedJudgeInfoFields } from "./problem-judge-info-revision";
 import { normalizeProblemSource, problemSourceLabel } from "./problem-source";
@@ -11,14 +11,13 @@ import { ProblemSampleData } from "./problem-sample-data.interface";
 import { ProblemContentSection } from "./problem-content.interface";
 import { ProblemTagMapEntity } from "./problem-tag-map.entity";
 import { ProblemTagEntity } from "./problem-tag.entity";
-import { ProblemFileType, ProblemFileEntity } from "./problem-file.entity";
+import { ProblemFileType } from "./problem-file.entity";
 import { ProblemSampleEntity } from "./problem-sample.entity";
 import { ProblemJudgeInfoEntity } from "./problem-judge-info.entity";
 import { ProblemEntity, ProblemType } from "./problem.entity";
-import { ProblemAccessService, ProblemPermissionLevel } from "./problem-access.service";
+import { ProblemAccessService, ProblemPermissionLevel, ProblemPermissionType } from "./problem-access.service";
 import { ProblemFileService } from "./problem-file.service";
 import { ProblemTagService } from "./problem-tag.service";
-import { ProblemLockService } from "./problem-lock.service";
 import {
   invalidatePreprocessedJudgeInfo,
   JUDGE_INFO_CACHE_SECONDS,
@@ -40,8 +39,6 @@ import { LocalizedContentService } from "../localized-content/localized-content.
 import { LocalizedContentEntity, LocalizedContentType } from "../localized-content/localized-content.entity";
 import { Locale } from "../common/locale.type";
 import { PermissionService, PermissionObjectType } from "../permission/permission.service";
-import { UserService } from "../user/user.service";
-import { FileService } from "../file/file.service";
 import { RedisService } from "../redis/redis.service";
 import { SubmissionService } from "../submission/submission.service";
 import { AuditLogObjectType, AuditService } from "../audit/audit.service";
@@ -56,7 +53,7 @@ function assertProblemHasTitle(contents: { title?: string }[]): void {
 
 /**
  * The problem catalog: finding and listing problems, creating them, their statements, samples and judge info, who
- * has explicit permissions on them, their publicness, and deleting them or changing their type. Permission rules,
+ * has explicit permissions on them, their publicness, and changing their type. Permission rules,
  * files, tags and the problem lock have services of their own.
  */
 @Injectable()
@@ -72,18 +69,14 @@ export class ProblemService {
     private readonly problemSampleRepository: Repository<ProblemSampleEntity>,
     private readonly problemTypeFactoryService: ProblemTypeFactoryService,
     private readonly localizedContentService: LocalizedContentService,
-    @Inject(forwardRef(() => UserService))
-    private readonly userService: UserService,
     private readonly permissionService: PermissionService,
-    private readonly fileService: FileService,
     @Inject(forwardRef(() => SubmissionService))
     private readonly submissionService: SubmissionService,
     private readonly redisService: RedisService,
     private readonly auditService: AuditService,
     private readonly problemAccess: ProblemAccessService,
     private readonly problemFiles: ProblemFileService,
-    private readonly problemTags: ProblemTagService,
-    private readonly problemLocks: ProblemLockService
+    private readonly problemTags: ProblemTagService
   ) {
     this.auditService.registerObjectTypeQueryHandler(AuditLogObjectType.Problem, async (problemId, locale) => {
       const problem = await this.findProblemById(problemId);
@@ -108,6 +101,12 @@ export class ProblemService {
     return problemIds.map(problemId => map[problemId]);
   }
 
+  async archivedProblemIds(ids: number[]): Promise<Set<number>> {
+    if (!ids.length) return new Set();
+    const hidden = await this.problemRepository.find({ where: { id: In(ids), isArchived: true }, select: ["id"] });
+    return new Set(hidden.map(row => row.id));
+  }
+
   async findProblemByDisplayId(displayId: number): Promise<ProblemEntity> {
     return await this.problemRepository.findOneBy({
       displayId
@@ -121,6 +120,7 @@ export class ProblemService {
       type: problem.type,
       publicTime: problem.publicTime,
       isPublic: problem.isPublic,
+      isArchived: !!problem.isArchived,
       ownerId: problem.ownerId,
       locales: problem.locales,
       difficulty: problem.difficulty,
@@ -157,9 +157,11 @@ export class ProblemService {
     skipCount: number,
     takeCount: number,
     difficultyMin?: number,
-    difficultyMax?: number
+    difficultyMax?: number,
+    archived = false
   ): Promise<[problems: ProblemEntity[], count: number]> {
     const queryBuilder = this.problemRepository.createQueryBuilder("problem").select("problem.id", "id");
+    queryBuilder.andWhere("problem.isArchived = :archived", { archived });
     queryBuilder.andWhere(teamResourceVisibilitySql("problem", "problem.id", currentUser));
     if (difficultyMin != null) queryBuilder.andWhere("problem.difficulty >= :difficultyMin", { difficultyMin });
     if (difficultyMax != null) queryBuilder.andWhere("problem.difficulty <= :difficultyMax", { difficultyMax });
@@ -219,13 +221,15 @@ export class ProblemService {
       .addOrderBy("problem.displayId", "ASC")
       .addOrderBy("problem.id", "ASC");
     const result = await queryBuilder.limit(takeCount).offset(skipCount).getRawMany();
-    return [await this.findProblemsByExistingIds(result.map(row => row.id)), count];
+    const rows = await this.findProblemsByExistingIds(result.map(row => row.id));
+    return [rows.filter(row => row && !!row.isArchived === archived), count];
   }
 
   async getLatestUpdatedProblems(takeCount: number): Promise<ProblemEntity[]> {
     return await this.problemRepository.find({
       where: {
-        isPublic: true
+        isPublic: true,
+        isArchived: false
       },
       order: {
         publicTime: "DESC"
@@ -623,26 +627,33 @@ export class ProblemService {
     );
   }
 
-  /**
-   * @param problem Should be locked by `ProblemService.lockProblemById(id, "Read")`.
-   */
+  /** The controller holds the problem read lock throughout validation and this write. */
   async setProblemPermissions(
     problem: ProblemEntity,
+    actor: UserEntity,
     userPermissions: [user: UserEntity, permission: ProblemPermissionLevel][],
     groupPermissions: [group: GroupEntity, permission: ProblemPermissionLevel][]
-  ): Promise<void> {
-    await this.problemLocks.lockProblemById(
-      problem.id,
-      "Read",
-      // eslint-disable-next-line @typescript-eslint/no-shadow
-      async problem =>
-        await this.permissionService.replaceUsersAndGroupsPermissionForObject(
+  ): Promise<boolean> {
+    return await this.connection.transaction("READ COMMITTED", async manager => {
+      if (
+        !(await this.problemAccess.lockAndCheckPermission(
+          manager,
           problem.id,
-          PermissionObjectType.Problem,
-          userPermissions,
-          groupPermissions
-        )
-    );
+          actor.id,
+          ProblemPermissionType.ManagePermission,
+          "pessimistic_write"
+        ))
+      )
+        return false;
+      await this.permissionService.replaceUsersAndGroupsPermissionForObject(
+        problem.id,
+        PermissionObjectType.Problem,
+        userPermissions,
+        groupPermissions,
+        manager
+      );
+      return true;
+    });
   }
 
   async getProblemPermissionsWithId(
@@ -693,54 +704,15 @@ export class ProblemService {
   /**
    * @param problem Must be locked by `ProblemService.lockProblemById(id, "Write")`.
    */
-  async deleteProblem(problem: ProblemEntity): Promise<void> {
-    const problemId = problem.id; // TypeORM clears the primary key on remove.
-    let deleteFilesActually: () => Promise<void> = null;
-    let cancelTasks: () => Promise<void>;
-    await this.connection.transaction("REPEATABLE READ", async transactionalEntityManager => {
-      // update user submission count and accepted problem count
-      await this.userService.onDeleteProblem(problem.id, transactionalEntityManager);
-
-      // delete files
-      const problemFiles = await transactionalEntityManager.findBy(ProblemFileEntity, {
-        problemId: problem.id
-      });
-      deleteFilesActually = await this.fileService.deleteFile(
-        problemFiles.map(problemFile => problemFile.uuid),
-        transactionalEntityManager
-      );
-      await transactionalEntityManager.remove(problemFiles);
-
-      // delete permissions
-      await this.permissionService.replaceUsersAndGroupsPermissionForObject(
-        problem.id,
-        PermissionObjectType.Problem,
-        [],
-        [],
-        transactionalEntityManager
-      );
-
-      // cancel submissions
-      cancelTasks = await this.submissionService.onDeleteProblem(problem.id, transactionalEntityManager);
-
-      // delete everything
-      await transactionalEntityManager.remove(problem);
-    });
-    await Promise.all([
-      this.submissionService.onProblemDeleted(problemId),
-      invalidatePreprocessedJudgeInfo(this.redisService.generationCache, problemId)
-    ]);
-    await cancelTasks();
-    if (deleteFilesActually) await deleteFilesActually();
-  }
-
-  /**
-   * @param problem Must be locked by `ProblemService.lockProblemById(id, "Write")`.
-   */
   async changeProblemType(problem: ProblemEntity, type: ProblemType, actingUser?: UserEntity): Promise<boolean> {
     if (await this.submissionService.problemHasAnySubmission(problem)) return false;
     await this.connection.transaction("READ COMMITTED", async transactionalEntityManager => {
-      await this.problemAccess.authorizeProblemMutation(transactionalEntityManager, problem, actingUser);
+      await this.problemAccess.authorizeProblemMutation(
+        transactionalEntityManager,
+        problem,
+        actingUser,
+        "pessimistic_write"
+      );
       await this.setProblemTypeDefaults(transactionalEntityManager, problem.id, type);
     });
     problem.type = type;

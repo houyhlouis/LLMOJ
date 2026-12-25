@@ -1,6 +1,7 @@
 import { Module, forwardRef } from "@nestjs/common";
 import { TypeOrmModule } from "@nestjs/typeorm";
 
+import { SubmissionOperationService } from "./submission-operation.service";
 import { SubmissionEntity } from "./submission.entity";
 
 import { SubmissionDetailEntity } from "./submission-detail.entity";
@@ -19,6 +20,7 @@ import { StatisticsOutboxService } from "./statistics-outbox.service";
 import { ContestScoreRevisionService } from "./contest-score-revision.service";
 import { SubmissionStatisticsService } from "./submission-statistics.service";
 
+import { ContestModule } from "../contest/contest.module";
 import { AuthModule } from "../auth/auth.module";
 
 import { RedisModule } from "../redis/redis.module";
@@ -40,11 +42,13 @@ import { MetricsModule } from "../metrics/metrics.module";
     forwardRef(() => JudgeModule),
     forwardRef(() => UserModule),
     forwardRef(() => AuthModule),
+    forwardRef(() => ContestModule),
     forwardRef(() => AuditModule),
     forwardRef(() => FileModule),
     forwardRef(() => MetricsModule)
   ],
   providers: [
+    SubmissionOperationService,
     SubmissionService,
     SubmissionAccessService,
     SubmissionJudgingService,
@@ -55,6 +59,13 @@ import { MetricsModule } from "../metrics/metrics.module";
     ContestScoreRevisionService
   ],
   controllers: [SubmissionController],
-  exports: [SubmissionService, SubmissionAccessService, SubmissionJudgingService, ContestScoreRevisionService]
+  exports: [
+    SubmissionOperationService,
+    StatisticsOutboxService,
+    SubmissionService,
+    SubmissionAccessService,
+    SubmissionJudgingService,
+    ContestScoreRevisionService
+  ]
 })
 export class SubmissionModule {}

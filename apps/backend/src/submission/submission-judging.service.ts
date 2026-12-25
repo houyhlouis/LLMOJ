@@ -194,7 +194,7 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
     return async () => {
       await this.submissionStatisticsService.onSubmissionUpdated(oldSubmission, submission);
       if (oldSubmission.taskId && oldSubmission.taskId !== retryTaskId)
-        await this.judgeGateway.cancelTask(oldSubmission.taskId);
+        await this.judgeGateway.notifyCancellation(oldSubmission.taskId);
       this.judgeQueueService.notifyJobsAvailable();
       await this.statisticsOutboxService.apply(countChanges);
     };
@@ -223,7 +223,7 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
   }
 
   async cancelShadow(manager: EntityManager, taskId: string) {
-    await this.judgeQueueService.cancel(taskId, manager);
+    await this.judgeQueueService.cancel(taskId, manager, JudgeTaskType.Submission);
   }
 
   async publishContestResult(
@@ -327,6 +327,8 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
     transactionalEntityManager: EntityManager,
     retryTaskId?: string
   ): Promise<void> {
+    if (submission.taskId && submission.taskId !== retryTaskId)
+      await this.judgeQueueService.cancel(submission.taskId, transactionalEntityManager, JudgeTaskType.Submission);
     submission.taskId = retryTaskId ?? uuid();
     submission.score = null;
     submission.status = SubmissionStatus.Pending;
@@ -461,12 +463,13 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
 
       let countChanges: number[] = [];
       await this.connection.transaction("READ COMMITTED", async transactionalEntityManager => {
+        await this.judgeQueueService.cancel(oldSubmission.taskId, transactionalEntityManager, JudgeTaskType.Submission);
         await transactionalEntityManager.save(submission);
         await transactionalEntityManager.save(submissionDetail);
         countChanges = await this.statisticsOutboxService.record(transactionalEntityManager, oldSubmission, submission);
       });
       await this.submissionStatisticsService.onSubmissionUpdated(oldSubmission, submission);
-      await this.judgeGateway.cancelTask(oldSubmission.taskId);
+      await this.judgeGateway.notifyCancellation(oldSubmission.taskId);
       await this.statisticsOutboxService.apply(countChanges);
 
       return true;
@@ -526,6 +529,7 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
       completion: {
         judgedAt: new Date().toISOString(),
         judgeMachineId: completion?.judgeClientId ?? null,
+        ...(completion?.scoring && { scoring: completion.scoring }),
         taskId
       }
     };

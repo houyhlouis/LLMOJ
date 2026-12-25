@@ -27,8 +27,10 @@ import {
   RejudgeItemStatus
 } from "./contest-rejudge.entity";
 
+import { AccessTransaction, accessLock, accessManager } from "../access/access-transaction";
 import { AuditLogEntity } from "../audit/audit-log.entity";
 import { getCurrentRequest } from "../auth/auth.middleware";
+import { sqlIdEquals, sqlTextId } from "../database/database.utils";
 import { logger } from "../logger";
 import { UserEntity } from "../user/user.entity";
 import { SubmissionEntity } from "../submission/submission.entity";
@@ -88,12 +90,12 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
       });
   }
 
-  private async authorize(userId: number, id: number, tx?: EntityManager, exclusive = false) {
+  private async authorize(userId: number, id: number, tx?: AccessTransaction, exclusive = false) {
     if (!userId) throw denied();
-    const manager = tx ?? this.db.manager;
+    const manager = accessManager(tx) ?? this.db.manager;
     const actor = await manager.findOne(UserEntity, {
       where: { id: userId },
-      ...(tx ? { lock: { mode: "pessimistic_read" as const } } : {})
+      ...accessLock(tx)
     });
     if (!actor) throw denied();
     if (
@@ -175,8 +177,23 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
     problemIds?: number[],
     mode: "candidate" | "official" = "official"
   ) {
+    // Reject unauthorized requests before acquiring locks on every selected problem.
+    await this.authorize(user?.id, contestId);
     const selection = problemIds ? [...new Set(problemIds)].sort((a, b) => a - b) : null;
     const create = async (manager: EntityManager) => {
+      // Discover all possible pins without locks, including removed slots with historical submissions.
+      // Verify the set again under the contest lock before taking any data versions.
+      const observed: { problemId: number }[] = await manager.query(
+        `SELECT problemId FROM contest_problem WHERE contestId=?
+         UNION SELECT problemId FROM submission WHERE contestId=?`,
+        [contestId, contestId]
+      );
+      const locked = await manager.find(ProblemEntity, {
+        where: { id: In(observed.map(row => row.problemId).filter(id => !selection || selection.includes(id))) },
+        select: ["id"],
+        order: { id: "ASC" },
+        lock: { mode: "pessimistic_read" }
+      });
       const actor = await this.authorize(user?.id, contestId, manager, true);
       if (mode === "candidate" && !candidateMode()) throw candidateConflict("CANDIDATE_MODE_DISABLED");
       const same = await manager.findOneBy(Batch, { operationId });
@@ -223,6 +240,9 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
       );
       /* eslint-disable no-await-in-loop -- Lock problems in a fixed order; each gets one immutable data version. */
       const problems = [...new Set([...slots, ...groups].map(p => p.problemId))].sort((a, b) => a - b);
+      const lockedIds = new Set(locked.map(row => row.id));
+      if (problems.some(id => !lockedIds.has(id)))
+        throw new ConflictException("Contest problems changed. Retry the rejudge.");
       for (const problemId of problems) {
         const version = await this.judging.dataVersionToPin(manager.create(ProblemEntity, { id: problemId }), manager);
         batch.pins.push({ problemId, dataVersionId: version.id });
@@ -396,7 +416,8 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
 
   async candidatePage(user: UserEntity, contestId: number, batchId: number, cursor?: string) {
     return await this.db.transaction("REPEATABLE READ", async manager => {
-      const actor = await this.authorize(user?.id, contestId, manager);
+      const view = { snapshot: manager };
+      const actor = await this.authorize(user?.id, contestId, view);
       const batch = await manager.findOneBy(Batch, { id: batchId, contestId });
       if (!batch) throw new NotFoundException();
       const record = await manager.findOneBy(Candidate, { batchId });
@@ -408,7 +429,7 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
       const changes = await this.candidates.changes(manager, batchId, offset);
       const contest = await manager.findOneByOrFail(ContestEntity, { id: contestId });
       const ranks =
-        (await this.access.scoreboard(actor, contest, true)) === "allowed"
+        (await this.access.scoreboard(actor, contest, true, Date.now(), undefined, view)) === "allowed"
           ? await ContestScoreService.candidateRanks(manager, contest, batchId)
           : [];
       return {
@@ -578,13 +599,14 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
     // Finished is committed in the judge's fenced result transaction. A failed job becomes retryable once the
     // submission's SystemError has committed; queue reconciliation finishes that step after a crash.
     await this.db.query(
-      "UPDATE contest_rejudge_item i JOIN contest_rejudge_batch b ON b.id=i.batchId JOIN judge_job j ON j.taskId=i.taskId " +
+      "UPDATE contest_rejudge_item i JOIN contest_rejudge_batch b ON b.id=i.batchId " +
+        `JOIN judge_job j ON ${sqlIdEquals("j.taskId", "i.taskId")} ` +
         "LEFT JOIN submission s ON s.id=i.submissionId " +
         "SET i.status=CASE j.state WHEN 'Finished' THEN 'done' WHEN 'Failed' THEN 'failed' ELSE 'skipped' END," +
         "i.reason=CASE WHEN j.state='Canceled' THEN 'SUBMISSION_SUPERSEDED' WHEN j.state='Failed' THEN " +
         "IF(j.lastError LIKE '%Pinned data version%', 'DATA_VERSION_UNAVAILABLE','JUDGE_TASK_FAILED') ELSE NULL END,i.finishedAt=j.finishedAt " +
         "WHERE i.batchId=? AND b.leaseToken=? AND b.workAfter>NOW(3) AND i.status='dispatched' AND " +
-        "(j.state IN ('Finished','Canceled') OR (j.state='Failed' AND NOT (s.taskId <=> j.taskId)))",
+        `(j.state IN ('Finished','Canceled') OR (j.state='Failed' AND NOT (${sqlTextId("s.taskId")} <=> ${sqlTextId("j.taskId")})))`,
       [id, token]
     );
   }
@@ -690,8 +712,6 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async available(manager: EntityManager, row: Item) {
-    // UUIDs are ASCII. Extract them in that charset so MariaDB uses file.uuid's Unicode collation
-    // for the indexed comparison even when the connection has a different default collation.
     if (!row.dataVersionId) return false;
     const version = await manager
       .createQueryBuilder(ProblemDataVersionEntity, "v")
@@ -699,7 +719,7 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
       .where({ id: row.dataVersionId, problemId: row.problemId })
       .andWhere(
         "NOT EXISTS (SELECT 1 FROM JSON_TABLE(v.testData,'$[*]' COLUMNS(uuid CHAR(36) CHARACTER SET ascii PATH '$.uuid')) d " +
-          "LEFT JOIN file f ON f.uuid=d.uuid WHERE f.uuid IS NULL)"
+          `LEFT JOIN file f ON ${sqlIdEquals("f.uuid", "d.uuid")} WHERE f.uuid IS NULL)`
       )
       .getRawOne();
     return !!version;

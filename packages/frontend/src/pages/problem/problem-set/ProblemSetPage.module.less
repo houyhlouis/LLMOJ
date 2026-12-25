@@ -1,6 +1,6 @@
 // PC
 .headerRow {
-  height: 68px;
+  min-height: 68px;
   margin-top: -15px;
   display: flex;
   align-items: center;
@@ -11,6 +11,16 @@
   align-items: center;
   justify-content: flex-end;
   flex-grow: 1;
+  min-width: 0;
+  margin-left: 12px;
+}
+
+.showTagsCheckbox {
+  flex-shrink: 0;
+
+  > label {
+    white-space: nowrap;
+  }
 }
 
 // Mobile
@@ -20,7 +30,14 @@
   align-items: center;
 }
 
+.headerSearchRow {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
 .headerControlRow {
+  flex-wrap: wrap;
+  gap: 12px;
   margin-top: 16px;
   margin-bottom: 7px;
 }
@@ -135,8 +152,15 @@
   margin-left: auto;
 }
 
-.headerButtons :global(.ui.button):not(:first-child) {
-  margin-left: 10px !important;
+.headerButtons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px 10px;
+
+  > :global(.ui.button) {
+    margin: 0;
+  }
 }
 
 @media only screen and (min-width: 1024px) {
@@ -160,8 +184,9 @@
 }
 
 @media only screen and (max-width: 1023px) {
+  // The filters go below rather than leave no room to type
   .search {
-    flex-grow: 1;
+    flex: 1 1 160px;
   }
 
   .headerButtons {

@@ -9,6 +9,8 @@ import type { FileUploadInfoDto } from "../file/dto";
 import type { Locale } from "../common/locale.type";
 
 export interface ContestRequestData {
+  operationId?: string;
+  expectedOwnerId?: number;
   title?: string;
   subtitle?: string;
   description?: string;

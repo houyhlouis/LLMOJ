@@ -75,6 +75,20 @@ test("ambiguous sets and exact totals survive display truncation", () => {
   assert.deepEqual(r.ambiguous, [{input:"amb.in",candidates:["amb.ans","amb.out"]}]);
 });
 
+test("the settings preview uses exact automatic weights and reports a decimal total for invalid drafts", () => {
+  const info = {
+    ...types.type("Traditional").getDefaultJudgeInfo(),
+    subtasks: [{ scoringType: "Sum", testcases: [99.9, undefined].map((points, i) => ({
+      inputFile: i + ".in", outputFile: i + ".out", points
+    })) }]
+  };
+  const names = ["0.in", "0.out", "1.in", "1.out"];
+  assert.deepEqual(report("Traditional", info, names).subtasks[0].testcases.map(c => c.points), [99.9, 0.1]);
+  info.subtasks[0].testcases[0].points = 0.1;
+  info.subtasks[0].testcases[1].points = 0.2;
+  assert.equal(report("Traditional", info, names).subtasks[0].testcasePointsTotal, 0.3);
+});
+
 test("an old browser ZIP export opens, the review preserves its mapping and omits archive metadata", async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "zip-plan-"));
   t.after(() => fs.rm(dir, {recursive:true, force:true}));

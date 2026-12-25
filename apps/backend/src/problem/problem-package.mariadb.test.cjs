@@ -174,9 +174,29 @@ test("native package review, transfer, semantic readback and transactional rollb
       assert.notEqual(second.problemId,first.id);
       assert.equal((await repo(Problem).findOneByOrFail({id:second.problemId})).ownerId,importer.id);
       assert.equal((await api().export(importer,second)).digest, exported.digest);
-      if (name === "traditional") traditional={problemId:first.id,session,fixture};
+      if (name === "traditional") traditional={problemId:first.id,session,fixture,copy:second.problemId};
     });
   }
+
+  await t.test("decimal weights survive export, review and storage by the next owner", async () => {
+    const problemId = traditional.copy;
+    const {judgeInfo} = await repo(Settings).findOneByOrFail({problemId});
+    const [first, second] = judgeInfo.subtasks;
+    first.points = 14.5;
+    second.points = 85.5;
+    first.scoringType = "Sum";
+    first.testcases = [4.25,95.75].map(points => ({...first.testcases[0], points}));
+    await repo(Settings).update({problemId}, {judgeInfo});
+    const exported = await api().export(importer,{problemId});
+    const bytes = objects.get(exported.download.url.slice(8));
+    const plan = await inspect(setter,await sealed(setter,bytes));
+    assert.deepEqual(plan.report.subtasks.map(group => group.points), [14.5,85.5]);
+    assert.deepEqual(plan.report.subtasks[0].testcases.map(c => c.points), [4.25,95.75]);
+    const received = await apply(setter,plan);
+    const stored = await repo(Settings).findOneByOrFail({problemId:received.problemId});
+    assert.deepEqual(stored.judgeInfo.subtasks, judgeInfo.subtasks);
+    assert.equal((await api().export(setter,received)).digest, exported.digest);
+  });
 
   await t.test("after a lost commit acknowledgement every registered object survives and the receipt works without the upload",async () => {
     const session=await sealed(setter,traditional.fixture), plan=await inspect(setter,session);

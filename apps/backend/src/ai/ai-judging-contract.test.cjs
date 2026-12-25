@@ -255,3 +255,10 @@ test("AI import preflight refuses a stored allocation that cannot award full cre
     });
   }
 });
+
+test("scoring review assigns the same decimal remainder as the judge", () => {
+  const current = existingScoring({
+    subtasks: [99.9, undefined].map((points, i) => ({ points, testcases: old(i + 1, 1) }))
+  });
+  assert.deepEqual(current.policy.subtasks.map(s => s.points), [99.9, 0.1]);
+});

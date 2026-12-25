@@ -16,6 +16,13 @@ export const actsAsButton = {
   onKeyDown: clickOnEnterOrSpace
 } as const;
 
+// For <Ref innerRef={focusInPopup}> around the button or text box that takes the focus when a popup opens. (`autoFocus`
+// focuses it before the popup is put beside its trigger, and the page jumps to the top to show it there.)
+export function focusInPopup(element: HTMLElement | null) {
+  const control = element?.matches("button, input") ? element : element?.querySelector<HTMLElement>("button, input");
+  if (control) requestAnimationFrame(() => control.focus({ preventScroll: true }));
+}
+
 // A Semantic UI dropdown built from <Dropdown.Item> children (instead of `options`) opens from the keyboard, but its
 // items can't be chosen: the arrow keys and Enter only work with `options`. Spread this on such a <Dropdown> to make
 // the arrow keys move through its items and Enter or Space choose one, while the focus stays on the dropdown.

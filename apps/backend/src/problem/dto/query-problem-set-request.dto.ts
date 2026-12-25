@@ -64,6 +64,11 @@ export class QueryProblemSetRequestDto {
   @IsOptional()
   nonpublic?: boolean;
 
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsBoolean()
+  archived?: boolean;
+
   @ApiProperty({
     description: "Pass true to return problem title only. For a preview in search bar."
   })

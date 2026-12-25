@@ -5,6 +5,7 @@
  * publishes give them the same.
  */
 import {
+  allocatedPoints,
   judgeInfoAllocationError,
   AI_DEFAULT_COMPILE_OPTIONS,
   AI_PROFILE_LIMITS,
@@ -303,14 +304,6 @@ function without<T extends object>(object: T, keys: string[]): T {
   return copy;
 }
 
-// The judge's automatic points: what the subtasks without points share of what's left of 100
-function effectivePoints(subtasks: { points?: number }[]) {
-  const specified = subtasks.filter(subtask => subtask.points != null);
-  const left = 100 - specified.reduce((sum, subtask) => sum + subtask.points, 0);
-  const share = left / (subtasks.length - specified.length || 1);
-  return subtasks.map(subtask => (subtask.points != null ? subtask.points : share));
-}
-
 /** The digest of a scoring policy: unchanged by regenerated cases that keep it. */
 export function scoringDigest(policy: AiScoringPolicy): string {
   return aiContractDigest(policy);
@@ -325,7 +318,7 @@ export function existingScoring(judgeInfo: any): AiExistingScoring | null {
   const { timeLimit, memoryLimit } = judgeInfo;
   const error = judgeInfoAllocationError(judgeInfo.subtasks);
   if (error) throw new AiError("INVALID_JUDGE_INFO", error.join(", "));
-  const points = effectivePoints(judgeInfo.subtasks);
+  const points = allocatedPoints(judgeInfo.subtasks);
   const unsupported: AiScoringReason[] = [];
   const policy: AiScoringPolicy = {
     version: 1,

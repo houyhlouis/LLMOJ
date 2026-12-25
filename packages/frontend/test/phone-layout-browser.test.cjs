@@ -8,7 +8,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 const { skip, launchChrome } = require("./helpers/chrome.cjs");
-const { LONG_NAME, SAMPLE, JOB_ID, startPhoneSite } = require("./helpers/phone-site.cjs");
+const { AT, LONG_NAME, LOST, SAMPLE, JOB_ID, startPhoneSite } = require("./helpers/phone-site.cjs");
 
 // [width, height]: phones upright and turned, then both sides of every width the layout changes at
 const SCREENS = [
@@ -33,6 +33,7 @@ const PAGES = [
   ["/", /Latest Problems|最新题目/],
   ["/u", /Username|用户名/],
   ["/p", /1001/],
+  ["/p?archived", /Archived only|仅已归档/],
   ["/s", /Submit Time|提交时间/],
   ["/p/1001", /Input|输入/],
   ["/p/1001/files", /Upload ZIP|上传 ZIP/],
@@ -120,6 +121,8 @@ async function openTab(browser, site, locale) {
   tab.visit = async (page, shown) => {
     await tab.open(site.origin + page);
     await tab.until(`${shown}.test(document.getElementById("root").innerText)`, true);
+    // A statement takes the place of its grey lines when it's ready, and what is beside it moves
+    await tab.until(`!!document.querySelector(".ui.placeholder:not(.segment)")`, false);
     // Its folded parts are part of the page too
     await tab.evaluate(`document.querySelectorAll("details").forEach(element => (element.open = true))`);
   };
@@ -157,8 +160,8 @@ async function received(site, matches) {
   throw new Error(`Not among the requests: ${JSON.stringify(site.requests)}`);
 }
 
-async function fixture(t) {
-  const [site, browser] = await Promise.all([startPhoneSite(t), launchChrome(t)]);
+async function fixture(t, answers) {
+  const [site, browser] = await Promise.all([startPhoneSite(t, answers), launchChrome(t)]);
   return { site, browser };
 }
 const options = { skip, timeout: 600000 };
@@ -211,21 +214,30 @@ test("pages reflow at 200% zoom of a 1280 pixel wide window", options, async t =
 const tap = async (tab, find) => {
   const spot = await tab.evaluate(`(async () => {
     const element = ${find};
-    element.scrollIntoView({ block: "center" });
-    await new Promise(resolve => setTimeout(resolve, 100));
-    const { left, top, width, height } = element.getBoundingClientRect();
+    // Until it stands still: a phone also scrolls to a text box that just got the focus
+    let before, spot;
+    for (let i = 0; i < 30 && (!before || before.top !== spot.top || before.left !== spot.left); i++) {
+      before = spot;
+      element.scrollIntoView({ block: "center" });
+      await new Promise(resolve => setTimeout(resolve, 100));
+      spot = element.getBoundingClientRect();
+    }
+    const { left, top, width, height } = spot;
     const x = left + width / 2, y = top + height / 2;
     const hit = document.elementFromPoint(x, y);
     return { x, y, width, height, hit: !!hit && (element.contains(hit) || hit.contains(element)), over: hit?.outerHTML.slice(0, 120) };
   })()`);
   assert.ok(spot.hit, `${find} is covered by ${spot.over}`);
-  await tab.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: spot.x, y: spot.y }] });
-  await tab.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  // Both at once: on a busy machine the pause between two steps would make it a long press
+  await Promise.all([
+    tab.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: spot.x, y: spot.y }] }),
+    tab.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] })
+  ]);
   return spot;
 };
-const press = async (tab, key, keyCode) => {
+const press = async (tab, key, keyCode, modifiers = 0) => {
   for (const type of ["keyDown", "keyUp"])
-    await tab.send("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: keyCode });
+    await tab.send("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: keyCode, modifiers });
 };
 const byText = (selector, text) =>
   `[...document.querySelectorAll(${JSON.stringify(selector)})].find(element => element.innerText.trim() === ${JSON.stringify(text)} && element.checkVisibility())`;
@@ -244,6 +256,192 @@ test("the menu opens by touch beside the longest name, and closes with Escape", 
   await tab.until(`Math.round(${drawer}) >= 320`, true);
   await tab.until(`document.activeElement === ${bars}`, true);
 });
+
+test("a reader keeps their place while the code editor arrives", options, async t => {
+  const { site, browser } = await fixture(t);
+  const tab = await openTab(browser, site, "en_US");
+  // A phone held sideways and a tablet: a narrower page loads the editor with the submit form
+  for (const [width, height] of [
+    [844, 390],
+    [768, 1024]
+  ]) {
+    await tab.resize(width, height);
+    await tab.visit("/p/1001", /Input/);
+    // The heading they read, and the widths the page has had meanwhile
+    const { moved, widths, editor } = await tab.evaluate(`(async () => {
+      const heading = [...document.querySelectorAll("h2, h3, .header")].filter(element => element.innerText.trim() === "Input").at(-1);
+      heading.scrollIntoView({ block: "center" });
+      const place = () => heading.getBoundingClientRect().top;
+      const start = place(), widths = new Set(), until = performance.now() + 20000;
+      let arrived;
+      while (performance.now() < (arrived ? arrived + 700 : until)) {
+        await new Promise(requestAnimationFrame);
+        widths.add(innerWidth);
+        if (!arrived && document.querySelector(".monaco-editor")) arrived = performance.now();
+      }
+      return { moved: Math.abs(place() - start), widths: [...widths], editor: !!arrived };
+    })()`);
+    assert.equal(editor, true, "the editor came");
+    assert.ok(moved < 100, `moved by ${moved} pixels at ${width}x${height}`);
+    assert.deepEqual(widths, [width]);
+  }
+});
+
+test("a confirmation opens where it was asked for, with the focus, and the page stays there", options, async t => {
+  const { site, browser } = await fixture(t);
+  const tab = await openTab(browser, site, "en_US");
+  const item = text => `[...document.querySelectorAll("a.item")].find(element => ${text}.test(element.textContent))`;
+  for (const [width, height] of [
+    [320, 568],
+    [844, 390]
+  ]) {
+    await tab.resize(width, height);
+    await tab.visit("/p/1001", /Input/);
+    for (const [text, control] of [
+      ["/make non.public/i", "Confirm make non-public"],
+      ["/^\\s*set id/i", "New ID (empty or 0 to clear ID)"]
+    ]) {
+      const { y } = await tap(tab, item(text));
+      const focused = `(({ innerText, placeholder }) => innerText?.trim() || placeholder)(document.activeElement)`;
+      await tab.until(focused, control);
+      await new Promise(resolve => setTimeout(resolve, 300));
+      const { trigger, top, bottom } = await tab.evaluate(`(() => {
+        const { top, bottom } = document.activeElement.getBoundingClientRect(), item = ${item(text)}.getBoundingClientRect();
+        return { trigger: item.top + item.height / 2, top, bottom };
+      })()`);
+      assert.ok(Math.abs(trigger - y) < 2, `the page moved by ${trigger - y} at ${width}x${height}`);
+      assert.ok(top >= 0 && bottom <= height, `"${control}" lies at ${top} to ${bottom} of ${height}`);
+      await press(tab, "Escape", 27);
+      await tab.until(`!!document.querySelector(".ui.popup")`, false);
+    }
+  }
+});
+
+test("the archive dialog fits a phone, holds the keyboard while it's open, and gives it back", options, async t => {
+  const { site, browser } = await fixture(t);
+  const tab = await openTab(browser, site, "en_US");
+  const opener = `[...document.querySelectorAll("a.item")].find(element => /archive or delete/i.test(element.textContent))`;
+  const dialog = `document.querySelector(".ui.modal")`;
+  for (const [width, height] of [
+    [320, 568],
+    [844, 390]
+  ]) {
+    await tab.resize(width, height);
+    await tab.visit("/p/1001", /Input/);
+    await tap(tab, opener);
+    await tab.until(`/Practice submissions/.test(${dialog}?.innerText)`, true);
+    assert.equal(await tab.evaluate(`${dialog}.contains(document.activeElement)`), true);
+    fits(await tab.settled(), `the dialog at ${width}x${height}`);
+    // Every button can be reached and lies whole in the dialog
+    for (const name of ["Delete permanently", "Cancel", "Archive problem"])
+      assert.equal(
+        await tab.evaluate(`(async () => {
+          const button = ${byText(".ui.modal button", name)};
+          button.scrollIntoView({ block: "nearest" });
+          await new Promise(resolve => setTimeout(resolve, 100));
+          const inner = button.getBoundingClientRect(), outer = ${dialog}.getBoundingClientRect();
+          return inner.left >= outer.left && inner.right <= outer.right && inner.bottom < outer.bottom &&
+            button.contains(document.elementFromPoint((inner.left + inner.right) / 2, (inner.top + inner.bottom) / 2));
+        })()`),
+        true,
+        `${name} at ${width}x${height}`
+      );
+    // Tab never reaches the page behind, both ways. (The dialog's text takes the focus too where it scrolls; after the
+    // last control comes the browser's own bar.)
+    const visited = new Set();
+    for (const modifiers of [0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 8, 8]) {
+      await press(tab, "Tab", 9, modifiers);
+      visited.add(
+        await tab.evaluate(`(({ activeElement: element }) => element === document.body ? "the browser" :
+          !${dialog}.contains(element) ? "behind: " + element.outerHTML.slice(0, 80) :
+          element.tagName === "BUTTON" ? element.innerText.trim() : "the dialog")(document)`)
+      );
+    }
+    for (const place of ["the browser", "the dialog"]) visited.delete(place);
+    assert.deepEqual([...visited].sort(), ["Archive problem", "Cancel", "Delete permanently"]);
+    // The last question puts the focus on the safe answer
+    await tap(tab, byText(".ui.modal button", "Delete permanently"));
+    await tab.until(`!!document.getElementById("problem-delete-confirmation")`, true);
+    await tab.until(`document.activeElement.innerText?.trim()`, "Cancel");
+    fits(await tab.settled(), `the last question at ${width}x${height}`);
+    await press(tab, "Escape", 27);
+    await tab.until(`!${dialog}`, true);
+    await tab.until(`document.activeElement === ${opener}`, true);
+    assert.deepEqual(await tab.evaluate("pageErrors"), []);
+  }
+  assert.equal(
+    site.requests.some(({ name }) => ["problem/deleteProblem", "problem/archiveProblem"].includes(name)),
+    false
+  );
+});
+
+test(
+  "a submission whose reply is lost is found after a reload; one that never arrived is repeated as it was",
+  options,
+  async t => {
+    // What the connection loses: the server's "answer", or the "request" before it arrives; and every receipt meanwhile
+    let lost = "answer",
+      offline = true;
+    const stored = new Map();
+    const receipt = operationId => ({
+      submissionId: stored.get(operationId),
+      operationId,
+      acceptedAt: AT,
+      replayed: true
+    });
+    const { site, browser } = await fixture(t, {
+      "contest/submit": (state, { data: { operationId } }) => {
+        if (lost === "request") return LOST;
+        if (!stored.has(operationId)) stored.set(operationId, 900 + stored.size);
+        return lost ? LOST : receipt(operationId);
+      },
+      "submission/getSubmissionReceipt": (state, { operationId }) =>
+        offline ? LOST : stored.has(operationId) ? receipt(operationId) : { error: "RECEIPT_NOT_FOUND" }
+    });
+    const tab = await openTab(browser, site, "en_US");
+    await tab.resize(320, 568);
+    const page = "/contest/3/problem/1";
+    await tab.visit(page, /Source code/);
+    const editor = `document.getElementById("contest-source-code")`;
+    const write = async code => {
+      await tab.until(`!!${editor}`, true);
+      await tap(tab, editor);
+      await tab.send("Input.insertText", { text: code });
+    };
+    const submit = `[...document.querySelectorAll("form button[type=submit]")].at(-1)`;
+    const shows = text => tab.until(`${text}.test(document.getElementById("root").innerText)`, true);
+    await write("int main() {}");
+    await tap(tab, submit);
+    await shows(/Checking whether your submission was received/);
+
+    offline = false;
+    await tab.visit(page, /Source code/);
+    await shows(/Submission #900 was received at .* No need to submit again/);
+    fits(await tab.settled(), "with the receipt");
+    assert.equal(stored.size, 1);
+    assert.equal(
+      await tab.evaluate("Object.keys(sessionStorage).filter(key => /submissionOperation/.test(key)).length"),
+      0
+    );
+
+    lost = "request";
+    await write("// again\n");
+    await tap(tab, submit);
+    await shows(/No receipt yet/);
+    fits(await tab.settled(), "without a receipt");
+    assert.equal(stored.size, 1);
+    lost = null;
+    await tap(tab, byText("button", "Retry this submission"));
+    await tab.until("location.pathname", "/contest/3/submission/901");
+    const [operationId] = [...stored.keys()].slice(1);
+    const attempts = site.requests.filter(
+      ({ name, body }) => name === "contest/submit" && body.data.operationId === operationId
+    );
+    assert.ok(attempts.length >= 2);
+    // Whether the page or the browser itself sent it again, it was the same request
+    assert.equal(new Set(attempts.map(({ body }) => JSON.stringify(body))).size, 1);
+  }
+);
 
 test("a 160 character sample scrolls in its own box to its end and can be copied", options, async t => {
   const { site, browser } = await fixture(t);

@@ -219,6 +219,13 @@ test('team creation, membership, private resources, assignments and files (real 
       assert.equal(await problems.userHasPermission(banned, copy, ProblemPermissionType.View), false);
       assert.equal(await problems.userHasPermission(member, copy, ProblemPermissionType.Modify), false);
       await assert.rejects(teams.createProblem(member, { teamId, sourceProblemId: source.id }), /permission required/);
+      const outside = await db.getRepository(ProblemEntity).save({ ...source, id: undefined, ownerId: banned.id });
+      const archiveAs = (user, resourceId) => teams.archiveResource(user, { teamId, kind: 'problem', resourceId, archived: true });
+      for (const resourceId of [outside.id, 2147483647])
+        await assert.rejects(archiveAs(member, resourceId), error => error.getStatus() === 403 && error.message === 'Team permission required');
+      for (const resourceId of [outside.id, 2147483647])
+        await assert.rejects(archiveAs(owner, resourceId), error => error.getStatus() === 404);
+      assert.equal(await problems.userHasPermission(member, copy, ProblemPermissionType.View), true);
       await teams.archiveResource(owner, { teamId, kind: 'problem', resourceId: copy.id, archived: true });
       assert.equal(await problems.userHasPermission(member, copy, ProblemPermissionType.View), false);
       await teams.archiveResource(owner, { teamId, kind: 'problem', resourceId: copy.id, archived: false });

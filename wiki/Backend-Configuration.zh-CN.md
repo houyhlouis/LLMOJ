@@ -134,7 +134,7 @@ LLMOJ 不会检查邮件能否真正发出。开启邮箱验证之前，请先�
 | `preference.security.allowEveryoneCreateProblem` | `true` | 已登录用户可以创建题目，除非权限规则另有规定 |
 | `preference.security.allowNonPrivilegedUserEditPublicProblem` | `true` | 题目公开后，题目所有者或有写权限的用户仍可编辑 |
 | `preference.security.allowOwnerManageProblemPermission` | `false` | 题目所有者可以修改谁能访问该题（公开题目还需开启上一项） |
-| `preference.security.allowOwnerDeleteProblem` | `true` | 题目所有者可以删除该题（公开题目还需允许编辑公开题目） |
+| `preference.security.allowOwnerDeleteProblem` | `true` | 题目所有者可在无阻止关联时归档、恢复或永久删除该题（公开题目还需允许编辑公开题目；见[归档或删除题目](Problem-Authoring.zh-CN.md#归档或删除题目)） |
 | `preference.security.discussionDefaultPublic` | `true` | 新讨论默认公开 |
 | `preference.security.discussionReplyDefaultPublic` | `true` | 新回复默认公开。设为 `false` 时，新回复在被批准之前只有作者和管理者能看到；团队中的回复由团队的讨论管理者批准（见[团队](Teams.zh-CN.md)）。 |
 | `preference.security.allowEveryoneCreateDiscussion` | `true` | 已登录用户可以发起讨论，除非权限规则另有规定 |

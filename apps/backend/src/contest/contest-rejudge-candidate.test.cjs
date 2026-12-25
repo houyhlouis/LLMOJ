@@ -155,7 +155,7 @@ test("review digest covers grade evidence and the baseline; previews paginate ch
     sub.run(id,owner,time);item.run(id,owner);image.run(id,prior,id===4?null:judged);
   }
   const manager={
-    async query(sql,args){return db.prepare(sql.replaceAll("<=>"," IS ")).all(...args.map(a=>a instanceof Date?+a:a));},
+    async query(sql,args){return db.prepare(sql.replaceAll("<=>"," IS ").replaceAll("AS BINARY","AS BLOB")).all(...args.map(a=>a instanceof Date?+a:a));},
     async findBy(){return [{id:42,weight:1}];}
   };
   const service=new ContestRejudgeCandidates({manager},judgingFixture());

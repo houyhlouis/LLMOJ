@@ -153,14 +153,16 @@ test("the administrator exports real stored jobs, queue counts, judge lifecycle 
   });
   const queue = Object.assign(Object.create(JudgeQueueService.prototype), { connection: db, taskServices: new Map([["Submission", judge]]) });
   const progress = { progressType: "Finished", status: "WrongAnswer", score: 0, totalOccupiedTime: 2,
+    subtasks: [{ score: 0, fullScore: 100, testcases: [{testcaseHash: "PRIVATE_FIXTURE_HASH"}] }],
     compile: { success: true, message: "PRIVATE_FIXTURE_COMPILER" }, testcaseResult: {
-      PRIVATE_FIXTURE_HASH: { status: "WrongAnswer", input: "PRIVATE_FIXTURE_BYTES", checkerMessage: "PRIVATE_FIXTURE_MSG",
+      PRIVATE_FIXTURE_HASH: { status: "WrongAnswer", score: 0, input: "PRIVATE_FIXTURE_BYTES", checkerMessage: "PRIVATE_FIXTURE_MSG",
         testcaseInfo: { inputFile: "PRIVATE_FIXTURE_INPUT_NAME", timeLimit: 3000, memoryLimit: 9000 } }
     } };
   const lease = { fence: 2, connectionId: "fixture-socket" };
-  assert.equal(await queue.onTaskProgress({ taskId, type: "Submission" }, { ...lease, fence: 1 }, progress), false);
-  assert.equal(await queue.onTaskProgress({ taskId, type: "Submission" }, lease, progress), true);
-  assert.equal(await queue.onTaskProgress({ taskId, type: "Submission" }, lease, progress), true);
+  const assigned = { taskId, type: "Submission", extraInfo: { judgeInfo: { subtasks: [{ testcases: [{}] }] } } };
+  assert.equal(await queue.onTaskProgress(assigned, { ...lease, fence: 1 }, progress), false);
+  assert.equal(await queue.onTaskProgress(assigned, lease, progress), true);
+  assert.equal(await queue.onTaskProgress(assigned, lease, progress), true);
 
   const aiId = randomUUID(), runToken = randomUUID();
   await db.getRepository(AiJobEntity).save({ id: aiId, ownerId: 4, problemId: 5, action: "testdata", status: "failed",

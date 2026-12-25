@@ -251,6 +251,8 @@ test('the requested groups require the same database variables CI provisions and
   assert.ok(backend.includes('HYHOJ_COUNT_TEST_DB_CONFIG'));
   assert.ok(backend.includes('LLMOJ_SESSION_REVOCATION_TEST_DB_CONFIG'));
   assert.ok(backend.includes('LLMOJ_PROBLEM_PACKAGE_TEST_DB_CONFIG'));
+  assert.ok(backend.includes('LLMOJ_PROBLEM_LIFECYCLE_TEST_DB_CONFIG'));
+  assert.ok(backend.includes('LLMOJ_SUBMISSION_OPERATION_TEST_DB_CONFIG'));
   assert.ok(backend.includes('LLMOJ_CONTEST_CLARIFICATION_TEST_DB_CONFIG'));
   const services = ['redis-server', 'LLMOJ_REGISTRATION_TEST_DATABASE', 'LLMOJ_MINIO_BINARY'];
   assert.deepEqual(missingRequiredServices(['backend'], env), [...backend, ...services]);

@@ -34,9 +34,14 @@ function fixture(rule = "strictioi") {
       find: async ({ select, where }) => details.filter(row => where.submissionId.value.includes(row.submissionId))
         .map(row => Object.fromEntries(Object.keys(select).map(key => [key, row[key]])))
     };
-    if (entity.name === "UserEntity") return { findBy: async () => [{ id: 7, username: "owner" }] };
+    if (entity.name === "UserEntity") return { find: async () => [{ id: 7, username: "owner" }] };
     throw new Error("Unexpected repository: " + entity.name);
   } };
+  db.findOne = async (entity, { where }) => { assert.equal(entity.name, "UserEntity"); return where.id === user.id ? user : null; };
+  db.transaction = (isolation, read) => {
+    assert.equal(isolation, "REPEATABLE READ");
+    return read(db);
+  };
   const access = Object.assign(Object.create(ContestAccessService.prototype), { db, privileges });
   access.get = async who => ({ contest, manager: !!who?.manager });
   const scores = Object.assign(Object.create(ContestScoreService.prototype), { db });
@@ -135,4 +140,44 @@ test("NOI and Strict IOI cannot expose live records through a configured hack wi
     f.contest.ruleOptions.hackEnabled = false;
     assert.equal((await f.access.hackAccess(f.user, f.contest)).allowed, false);
   }
+});
+
+test("a slow viewer lookup cannot open a private board across the old deadline", async t => {
+  const f = fixture("noi");
+  f.contest.isPublic = true;
+  f.contest.adminIds = [];
+  const actor = { id: 7, isAdmin: false, allowed: [P.ViewContest, P.ViewContestScoreboard] };
+  const staleSession = { ...actor, isAdmin: true };
+  let clock = +f.contest.endTime - 1;
+  t.mock.method(Date, "now", () => clock);
+  const snapshot = {
+    async findOne(entity, options) {
+      assert.equal(options.lock, undefined);
+      if (entity.name === "UserEntity") {
+        clock += 2;
+        return actor;
+      }
+      assert.equal(entity.name, "ContestEntity");
+      return f.contest;
+    },
+    getRepository(entity) {
+      assert.equal(entity.name, "TeamResourceEntity", "no grade or virtual run may be read");
+      return { findOne: async options => {
+        assert.equal(options.lock, undefined);
+        return null;
+      } };
+    }
+  };
+  f.service.db.transaction = (isolation, read) => {
+    assert.equal(isolation, "REPEATABLE READ");
+    return read(snapshot);
+  };
+  delete f.access.get;
+  f.access.privileges.userHasPrivilege = async (user, privilege, view) => {
+    assert.equal(user, actor);
+    assert.equal(view.snapshot, snapshot);
+    return actor.allowed.includes(privilege);
+  };
+  await assert.rejects(f.service.ranklist(staleSession, 1), /Ranklist is hidden/);
+  assert.ok(clock > +f.contest.endTime);
 });

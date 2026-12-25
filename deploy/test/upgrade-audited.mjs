@@ -14,6 +14,7 @@ import { CONTEST_REJUDGE_SQL } from '../contest-rejudge-schema.mjs';
 import { PROBLEM_ARCHIVE_PLAN_SQL } from '../problem-archive-plan-schema.mjs';
 import { AI_MEASUREMENTS_SQL } from '../ai-measurements-schema.mjs';
 import { PROBLEM_ARCHIVE_UPLOAD_SQL } from '../problem-archive-upload-schema.mjs';
+import { SUBMISSION_INTEGRITY_SQL } from '../submission-integrity-schema.mjs';
 import { REVIEW_PUBLICATION_SQL } from '../review-publication-schema.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -21,7 +22,7 @@ const backend = createRequire(path.join(root, 'apps/backend/package.json'));
 const original = 'efd20690c1b68b8207629aca13a087bb8b9b067f';
 const tree = 'cb8d5281d72d8cbb27813f8eb1d23e42c124e440';
 const adjacent = [...JOB_SESSION_STATE_SQL, ...CONTEST_REJUDGE_SQL, ...PROBLEM_ARCHIVE_PLAN_SQL, ...PROBLEM_ARCHIVE_UPLOAD_SQL];
-const required = [...adjacent, ...REVIEW_PUBLICATION_SQL, ...AI_MEASUREMENTS_SQL];
+const required = [...adjacent, ...REVIEW_PUBLICATION_SQL, ...AI_MEASUREMENTS_SQL, ...SUBMISSION_INTEGRITY_SQL];
 const tables = required.flatMap(sql => /^CREATE TABLE /.test(sql) ? [sql.split('\x60')[1]] : []);
 const sha = text => createHash('sha256').update(text).digest('hex');
 
@@ -137,6 +138,8 @@ async function guardCases(ds, work, mysql) {
     { cwd: path.join(root, 'deploy'), encoding: 'utf8', timeout: 30000 }).trim();
   const batch = "INSERT INTO contest_rejudge_batch (id,operationId,contestId,operatorId,operatorName,actingOperatorId,pins,cutoff,state,createdAt) VALUES (1,UUID(),1,1,'fixture',1,'[]',1,?,NOW())";
   const cases = [
+    ['problem_cleanup', "INSERT INTO problem_cleanup VALUES ('file',UUID(),NOW())", /problem cleanup/],
+    ['submission_operation', "INSERT INTO submission_operation VALUES (1,UUID(),'practice:1',REPEAT('a',64),NOW(),1)", /submission receipts/],
     ['session_revocation', 'INSERT INTO session_revocation VALUES (1,1,NOW())', /session revocations/],
     ['ai_job_action', "INSERT INTO ai_job_action VALUES (UUID(),1,'replay',UUID(),NOW()+INTERVAL 1 HOUR)", /AI job actions/],
     ['problem_archive_upload', "INSERT INTO problem_archive_upload VALUES (UUID(),1,1,16,NULL,NULL,'uploading',NOW(),NOW()+INTERVAL 1 HOUR)", /archive uploads/],
@@ -153,7 +156,17 @@ async function guardCases(ds, work, mysql) {
     await ds.query('DELETE FROM ' + table);
   }
   assert.equal(check(), 'drained');
-  return cases.length;
+  // All operations use the same receipt table. Only live keys need a compatible reader.
+  await ds.query("INSERT INTO submission_operation VALUES (1,UUID(),'hack:1',REPEAT('a',64),NOW(),1)");
+  assert.match(check(), /Hack and Self Eval/);
+  await ds.query('UPDATE submission_operation SET acceptedAt=NOW()-INTERVAL 31 DAY');
+  assert.equal(check(), 'drained');
+  await ds.query('DELETE FROM submission_operation');
+  await ds.query('UPDATE problem SET isArchived=1 WHERE id=1');
+  assert.match(check(), /archived problems/);
+  await ds.query('UPDATE problem SET isArchived=0 WHERE id=1');
+  assert.equal(check(), 'drained');
+  return cases.length + 2;
 }
 
 export async function rehearseAuditedUpgrade({ clone, caseRun, mysql }) {

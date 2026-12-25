@@ -134,7 +134,7 @@ LLMOJ doesn't check that mail can actually be sent. Send yourself a test message
 | `preference.security.allowEveryoneCreateProblem` | `true` | Signed-in users may create problems unless a permission rule says otherwise |
 | `preference.security.allowNonPrivilegedUserEditPublicProblem` | `true` | A problem's owner, or users with write access to it, may still edit it once it's public |
 | `preference.security.allowOwnerManageProblemPermission` | `false` | A problem's owner may change who can access it (for public problems, only if the previous setting is on) |
-| `preference.security.allowOwnerDeleteProblem` | `true` | A problem's owner may delete it (for public problems, only if editing public problems is allowed) |
+| `preference.security.allowOwnerDeleteProblem` | `true` | A problem's owner may archive, restore or permanently delete it when no blocking links exist (for public problems, only if editing public problems is allowed; see [Archiving or deleting a problem](Problem-Authoring.md#archiving-or-deleting-a-problem)) |
 | `preference.security.discussionDefaultPublic` | `true` | New discussions are public by default |
 | `preference.security.discussionReplyDefaultPublic` | `true` | New replies are public by default. With `false`, a new reply is seen only by its author and moderators until approved; in a team, the team's discussion moderators approve it (see [Teams](Teams.md)). |
 | `preference.security.allowEveryoneCreateDiscussion` | `true` | Signed-in users may start discussions unless a permission rule says otherwise |

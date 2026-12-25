@@ -1102,6 +1102,8 @@ class RecoverableWorkDowngradeTests(unittest.TestCase):
     def test_open_work_refuses_old_readers_until_drained(self):
         active = {}
         conditions = {
+            'problem_cleanup': '1=1',
+            'submission_operation': 'acceptedAt > CURRENT_TIMESTAMP(3) - INTERVAL 30 DAY',
             'session_revocation': '1=1',
             'ai_job_action': 'expiresAt > CURRENT_TIMESTAMP(3)',
             'contest_rejudge_batch': "state='running'",
@@ -1117,6 +1119,8 @@ class RecoverableWorkDowngradeTests(unittest.TestCase):
                 return str(int(any(f"TABLE_NAME='{name}'" in query for name in conditions)))
             # This fixture is an ordinary (positive-ID) D3 upload, outside the package scope.
             if 'problemId=0' in query:
+                return '0'
+            if "baseline LIKE 'v2:%'" in query:
                 return '0'
             for name, condition in conditions.items():
                 if f'FROM `{name}`' in query:
@@ -1134,6 +1138,41 @@ class RecoverableWorkDowngradeTests(unittest.TestCase):
                 active[table] = 0
             up.assert_safe_downgrade()
 
+
+    def test_revision_aware_candidate_reader_required_for_live_digests(self):
+        import sqlite3
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.execute('CREATE TABLE contest_rejudge_candidate(phase TEXT, baseline TEXT, published TEXT)')
+        def sql(query, database=None):
+            if 'information_schema.TABLES' in query:
+                return str(int("TABLE_NAME='contest_rejudge_candidate'" in query))
+            if 'FROM `contest_rejudge_candidate`' in query:
+                return str(db.execute(query).fetchone()[0])
+            return '0'
+        with tempfile.TemporaryDirectory() as tmp:
+            up = object.__new__(u.Upgrade)
+            up.root, up.backup = Path(tmp)/'site', Path(tmp)/'backup'
+            up.role, up.manifest, up.sql = 'web', {}, sql
+            cap = up.root/'apps/backend/dist/database/backend-capabilities.json'
+            cap.parent.mkdir(parents=True)
+            old, new = 'f'*64, 'v2:contest-revisions:'+'a'*43
+            for phase, baseline, published, blocked in [
+                ('pending', old, None, False), ('pending', new, None, True),
+                ('applied', old, old, False), ('applied', old, new, True),
+                ('discarded', new, None, False), ('reverted', new, new, False), ('stale', new, None, False)
+            ]:
+                with self.subTest(phase=phase, blocked=blocked):
+                    db.execute('DELETE FROM contest_rejudge_candidate')
+                    db.execute('INSERT INTO contest_rejudge_candidate VALUES (?,?,?)', (phase, baseline, published))
+                    cap.write_text('{"version":1,"features":{"contestCandidateRejudge":1}}')
+                    if blocked:
+                        with self.assertRaisesRegex(u.UpgradeError, 'Discard pending candidates and revert applied'):
+                            up.assert_safe_downgrade()
+                    else:
+                        up.assert_safe_downgrade()
+                    cap.write_text('{"version":1,"features":{"contestCandidateRejudge":2}}')
+                    up.assert_safe_downgrade()
 
     def test_package_scope_and_versioned_capabilities(self):
         live = {'table': None}

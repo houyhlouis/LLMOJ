@@ -24,6 +24,58 @@ const { TeamService } = require("./team.service.ts");
 const { TeamAssignmentEntity, TeamMemberEntity } = require("./team.entity.ts");
 const { SubmissionEntity } = require("../submission/submission.entity.ts");
 
+test("problem archival checks team authority and membership of the resource before locking and again inside", async () => {
+  const { ForbiddenException } = require("@nestjs/common");
+  const events = [];
+  let allowed = false, bound = false;
+  const user = { id: 3 }, problem = { id: 11 };
+  const manager = {
+    async findOne(entity, options) {
+      events.push(entity.name);
+      assert.ok(options.lock);
+      if (entity.name === "ProblemEntity") return problem;
+      assert.equal(entity.name, "TeamResourceEntity");
+      return bound ? {} : null;
+    },
+    async save(resource) { assert.equal(resource.archived, true); events.push("saved"); }
+  };
+  const teams = Object.assign(Object.create(TeamService.prototype), {
+    async access(_actor, _id, permission, db, lock) {
+      assert.equal(permission, "problems");
+      events.push(lock ? "recheck" : "authorize");
+      if (!allowed || (lock && allowed === "revoked")) throw new ForbiddenException("Team permission required");
+      return { team: { archived:false } };
+    },
+    db: {
+      getRepository: () => ({ existsBy: async key => {
+        events.push("binding"); return bound && key.resourceId === problem.id;
+      }}),
+      transaction: async (level, run) => {
+        assert.equal(level, "READ COMMITTED");
+        return run(manager);
+      }
+    }
+  });
+  const archive = resourceId => teams.archiveResource(user, {teamId:5, kind:"problem", resourceId, archived:true});
+  for (const id of [11,12]) {
+    await assert.rejects(archive(id), e => e.getStatus() === 403 && e.message === "Team permission required");
+    assert.deepEqual(events.splice(0), ["authorize"]);
+  }
+  allowed = true;
+  for (const id of [11,12]) {
+    await assert.rejects(archive(id), e => e.getStatus() === 404);
+    assert.deepEqual(events.splice(0), ["authorize","binding"]);
+  }
+  bound = true;
+  allowed = "revoked";
+  await assert.rejects(archive(11), e => e.getStatus() === 403);
+  const prefix = ["authorize","binding","ProblemEntity","recheck"];
+  assert.deepEqual(events.splice(0), prefix);
+  allowed = true;
+  assert.deepEqual(await archive(11), {});
+  assert.deepEqual(events, [...prefix,"TeamResourceEntity","saved"]);
+});
+
 const members = [10, 20, 30].map(userId => ({ userId, status: "member", groupId: 1, permissions: [] }));
 const deadline = new Date("2025-01-31T00:00:00Z");
 const visible = [1, 2, 3, 4, 5];

@@ -39,6 +39,9 @@ export class ProblemEntity {
   @Column({ type: "boolean" })
   isPublic: boolean;
 
+  @Column({ type: "boolean", default: false })
+  isArchived: boolean;
+
   @Column({ type: "datetime", nullable: true })
   publicTime: Date;
 

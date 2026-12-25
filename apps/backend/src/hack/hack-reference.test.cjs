@@ -45,7 +45,8 @@ function fixture(repositories = new Map()) {
     submissionAccess: { userHasPermission: async () => view, userHasTeamResourceAccess: async () => true },
     languages: new CodeLanguageService(), files: {}
   });
-  service.problemAccess = service.problemFiles = service.problemTags = service.problemLocks = service.problems;
+  service.problemAccess = service.problemFiles = service.problemTags = service.problems;
+  service.problemLocks = { lockProblemById: (_id, _mode, work) => work(problem) };
   service.problems.getProblemPreprocessedJudgeInfo = (...args) => service.problems.getProblemJudgeInfo(...args);
   service.submissionJudging = Object.assign(Object.create(SubmissionJudgingService.prototype), {
     lockService: { lock: (_key, work) => work() }, problemLocks: { lockProblemById: (_id, _mode, work) => work(problem) },
@@ -232,12 +233,20 @@ function editedTargetFixture() {
   const removed = [{ uuid: 'checker-A' }];
   service.files.fileExistsInMinio = async () => true;
   service.db.transaction = async (_isolation, write) => write({
+    findOne(_entity, { where, lock }) { assert.equal(lock.mode, 'pessimistic_read'); return where; },
     find(entity) { assert.equal(entity, DeferredFileDeletionEntity); return removed; },
     countBy(entity, { uuid }) { assert.equal(entity, FileEntity); return uuid.value.filter(id => registered.has(id)).length; },
     save: row => repositories.get(HackEntity).save(row),
     update: (entity, id, fields) => repositories.get(entity).update(id, fields)
   });
-  service.queue = { enqueue: (taskId, type, priority) => queued.push({ taskId, type, priority }) };
+  service.queue = { cancel: (taskId, manager) => {
+    assert.equal(typeof manager.update, 'function');
+    const job = queued.find(row => row.taskId === taskId);
+    job.canceled = true;
+  }, enqueue: (taskId, type, priority, manager) => {
+    assert.equal(typeof manager.save, 'function');
+    queued.push({ taskId, type, priority });
+  }, notifyJobsAvailable() {} };
   return {
     ...f, hacks, queued, registered, retained, repositories,
     async challenge() {
@@ -365,6 +374,7 @@ test('a same-score rejudge invalidates the captured attempt before dispatch and 
   assert.equal(await mutations.markSubmissionHacked(target, 1, hack.id, hack.targetFingerprint), false);
   assert.equal(await f.service.getTaskToBeSentToJudgeByTaskId(hack.taskId, 7), null);
   assert.equal(hack.status, 'Canceled');
+  assert.equal(f.queued[0].canceled, true);
   assert.deepEqual([target.status, target.score], ['Accepted', 100]);
 });
 

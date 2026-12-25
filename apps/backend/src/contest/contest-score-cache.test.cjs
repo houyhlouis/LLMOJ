@@ -1,5 +1,5 @@
 // A contest's scores are computed from all its submissions once, then reused until a submission of the contest, the
-// contest's timing or rule, or its problems change. Without Redis they're computed every time.
+// contest's timing or rule, or its problems change. Without a committed revision they're computed every time.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const { test } = require("node:test");
@@ -37,6 +37,12 @@ const problems = [
 ];
 const at = minutes => new Date(+start + minutes * 60000);
 
+function revisionRepository(name) {
+  const tables = { ContestScoreRevisionEntity: "contest_score_revision", ContestScoreChangeEntity: "contest_score_change" };
+  assert.ok(tables[name]);
+  return { metadata: { tableName: tables[name], connection: { driver: { escape: value => value } } } };
+}
+
 function fixture({ revisions } = {}) {
   const rows = [
     { id: 1, submitterId: 7, contestProblemId: 1, submitTime: at(10), status: "WrongAnswer", score: 0 },
@@ -46,6 +52,7 @@ function fixture({ revisions } = {}) {
   const reads = { count: 0, selected: null };
   const service = Object.assign(Object.create(ContestScoreService.prototype), {
     db: {
+      transaction(isolation, read) { assert.equal(isolation, "REPEATABLE READ"); return read(this); },
       getRepository: () => ({
         createQueryBuilder: () => {
           const builder = {
@@ -100,12 +107,12 @@ test("requests at the same time share one computation; a failed one isn't kept",
   await Promise.all([1, 2, 3, 4].map(() => service.contestScores(contest, problems)));
   assert.equal(reads.count, 1);
   const failing = fixture({ revisions: { revision: async () => "1" } });
-  failing.service.db = { getRepository: () => ({ createQueryBuilder: () => { throw new Error("database unavailable"); } }) };
+  failing.service.db.getRepository = () => ({ createQueryBuilder: () => { throw new Error("database unavailable"); } });
   await assert.rejects(failing.service.contestScores(contest, problems), /database unavailable/);
   assert.equal(failing.service.scoreCache.size, 0);
 });
 
-test("without Redis, or without the revision service, scores are computed every time", async () => {
+test("without a readable revision, scores are computed every time", async () => {
   const down = fixture({ revisions: { revision: async () => Promise.reject(new Error("connection refused")) } });
   await down.service.contestScores(contest, problems);
   await down.service.contestScores(contest, problems);
@@ -114,6 +121,59 @@ test("without Redis, or without the revision service, scores are computed every 
   await none.service.contestScores(contest, problems);
   await none.service.contestScores(contest, problems);
   assert.equal(none.reads.count, 2);
+});
+
+test("a rejudge between the Strict IOI reads keeps each board on one revision, even with stale Redis", async t => {
+  const previous = process.env.LLMOJ_CONTEST_REJUDGE_CANDIDATES;
+  t.after(() => {
+    if (previous == null) delete process.env.LLMOJ_CONTEST_REJUDGE_CANDIDATES;
+    else process.env.LLMOJ_CONTEST_REJUDGE_CANDIDATES = previous;
+  });
+  const strict = { ...contest, rule: "strictioi" };
+  const details = (...scores) => ({ subtasks: scores.map(score => ({ score, fullScore: 50 })) });
+  const first = { revision: "0", pin: null, result: details(20, 0), score: 20 };
+  const next = { revision: "1", pin: 7, result: details(50, 49.6), score: 100 };
+  for (const mode of ["0", "1"]) for (const method of ["contestScores", "virtualScores"]) {
+    process.env.LLMOJ_CONTEST_REJUDGE_CANDIDATES = mode;
+    let current = first;
+    const view = state => ({
+      query: async () => [{ official: state().revision, virtual: "0" }],
+      getRepository({ name }) {
+        if (name.startsWith("ContestScore")) return revisionRepository(name);
+        if (name === "SubmissionDetailEntity") return {
+          find: async () => [{ submissionId: 1, result: state().result }, { submissionId: 2, result: details(0, 50) }]
+        };
+        assert.equal(name, "SubmissionEntity");
+        const query = {
+          select: () => query, where: () => query, leftJoinAndMapOne: () => query,
+          async getMany() {
+            const { score, pin } = state();
+            current = next;
+            const row = { submitterId: 7, contestProblemId: 1, status: "PartiallyCorrect" };
+            return [{ ...row, id: 1, submitTime: at(1), score, problemDataVersionId: pin },
+              { ...row, id: 2, submitTime: at(2), score: 50, problemDataVersionId: null }];
+          }
+        };
+        return { createQueryBuilder: () => query };
+      }
+    });
+    const db = {
+      ...view(() => current),
+      transaction(isolation, read) {
+        assert.equal(isolation, "REPEATABLE READ");
+        const snapshot = current;
+        return read(view(() => snapshot));
+      }
+    };
+    const scores = new ContestScoreService(db);
+    scores.scoreRevisions = new ContestScoreRevisionService(db, { cacheGet: async () => "stale" });
+    const read = async () => {
+      const item = (await scores[method](strict, problems))[0].problems[1];
+      return [item.score, item.status, item.versions, item.subtasks.map(s => s.submissionId)];
+    };
+    assert.deepEqual(await read(), [70, "PartiallyCorrect", undefined, [1, 2]]);
+    assert.deepEqual(await read(), [100, "PartiallyCorrect", 2, [1, 1]]);
+  }
 });
 
 test("strict IOI projects only submissionId and result and scores exactly as a full detail read", async t => {
@@ -158,7 +218,10 @@ test("strict IOI projects only submissionId and result and scores exactly as a f
   const { service, rows } = fixture();
   rows.splice(0, rows.length, ...runs);
   const submissions = service.db.getRepository();
-  service.db = { getRepository: entity => entity === SubmissionDetailEntity ? repo : submissions };
+  service.db = { transaction: (isolation, read) => {
+    assert.equal(isolation, "REPEATABLE READ");
+    return read({ getRepository: entity => entity === SubmissionDetailEntity ? repo : submissions });
+  } };
   const actual = await service.contestScores({ ...contest, rule: "strictioi" }, problems);
   assert.deepEqual(actual, expected);
   assert.equal(actual[0].problems[1].score, 100);
@@ -170,23 +233,37 @@ test("strict IOI projects only submissionId and result and scores exactly as a f
   assert.doesNotMatch(queries[0], /`content`|`fileUuid`/);
 });
 
-test("a contest's revision moves on only once the transaction that changed its submission commits", async () => {
+test("a contest's revision is announced only once the transaction that changed its submission commits", async () => {
   const increments = [];
+  const writes = [];
   let fail = false;
+  const db = {
+    getRepository: ({ name }) => revisionRepository(name),
+    query: async () => [{ official: "9007199254740993", virtual: "5" }]
+  };
+  const manager = queryRunner => ({
+    ...db, queryRunner,
+    query: async (sql, [contestId, virtual]) => {
+      assert.match(sql, /^INSERT INTO contest_score_change \(contestId, isVirtual\) VALUES \(\?, \?\)$/);
+      assert.equal(virtual, 0);
+      writes.push(contestId);
+    }
+  });
   const revisions = new ContestScoreRevisionService(
-    { subscribers: [] },
+    db,
     {
       increment: async (key, seconds) => {
         if (fail) throw new Error("Redis down");
         increments.push([key, seconds]);
       },
-      cacheGet: async () => null
+      cacheGet: async () => "stale"
     }
   );
   const runner = { isTransactionActive: true, data: {} };
-  revisions.noteChange({ queryRunner: runner }, 29);
-  revisions.noteChange({ queryRunner: runner }, 29);
-  revisions.noteChange({ queryRunner: runner }, 12);
+  await revisions.noteChange(manager(runner), 29);
+  await revisions.noteChange(manager(runner), 29);
+  await revisions.noteChange(manager(runner), 12);
+  assert.deepEqual(writes, [29, 29, 12]);
   assert.deepEqual(increments, []);
   // A released savepoint isn't the commit
   revisions.afterTransactionCommit({ queryRunner: runner });
@@ -199,20 +276,21 @@ test("a contest's revision moves on only once the transaction that changed its s
   // A rolled-back transaction moves nothing on
   increments.length = 0;
   const rolledBack = { isTransactionActive: true, data: {} };
-  revisions.noteChange({ queryRunner: rolledBack }, 29);
+  await revisions.noteChange(manager(rolledBack), 29);
   rolledBack.isTransactionActive = false;
   revisions.afterTransactionRollback({ queryRunner: rolledBack });
   revisions.afterTransactionCommit({ queryRunner: rolledBack });
   // Outside a transaction, right away
-  revisions.noteChange({}, 7);
+  await revisions.noteChange(manager(), 7);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(increments.map(([key]) => key), ["contest-score-revision:7"]);
   // Redis failing never fails the commit
   fail = true;
   const runner2 = { isTransactionActive: true, data: {} };
-  revisions.noteChange({ queryRunner: runner2 }, 29);
+  await revisions.noteChange(manager(runner2), 29);
   runner2.isTransactionActive = false;
   assert.doesNotThrow(() => revisions.afterTransactionCommit({ queryRunner: runner2 }));
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(await revisions.revision(29), "0");
+  assert.equal(await revisions.revision(29), "9007199254740993");
+  assert.equal(await revisions.revision(29, true), "9007199254740993:5");
 });

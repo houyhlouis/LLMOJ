@@ -16,7 +16,8 @@ import {
   Form,
   Message,
   Loader,
-  List
+  List,
+  Ref
 } from "semantic-ui-react";
 import { observer } from "mobx-react";
 import update from "immutability-helper";
@@ -32,18 +33,19 @@ import { appState } from "@/appState";
 import {
   useLocalizer,
   useLoginOrRegisterNavigation,
-  useDialog,
   useAsyncCallbackPending,
   CaptchaAction,
   useCaptcha,
   useScreenWidthWithin,
   useNavigationChecked,
   Link,
-  useConfirmNavigation
+  useConfirmNavigation,
+  useSubmissionReceipt,
+  SubmissionReply
 } from "@/utils/hooks";
 import toast from "@/utils/toast";
 import SampleView from "@/components/SampleView";
-import { submissionReplyUnknown } from "@/utils/submissionReply";
+import SubmissionReceiptStatus from "@/components/SubmissionReceiptStatus";
 import { isValidDisplayId } from "@/utils/validators";
 import PermissionManager from "@/components/LazyPermissionManager";
 import { sortTags } from "../problemTag";
@@ -53,13 +55,14 @@ import { ProblemType } from "@/interfaces/ProblemType";
 import { ProblemTypeView } from "./common/interface";
 import MarkdownContent, { MarkdownContentPatcher } from "@/markdown/MarkdownContent";
 import { callApiWithFileUpload } from "@/utils/callApiWithFileUpload";
-import { getProblemDisplayName, getProblemUrl } from "../utils";
+import { getProblemDisplayName, getProblemIdString, getProblemUrl } from "../utils";
 import { onEnterPress } from "@/utils/onEnterPress";
 import { downloadProblemFile, downloadProblemFilesAsArchive } from "../files/ProblemFilesPage";
 import { makeToBeLocalizedText } from "@/locales";
 import { EmojiRenderer } from "@/components/EmojiRenderer";
-import { actsAsButton, keyboardMenu } from "@/utils/keyboard";
+import { actsAsButton, focusInPopup, keyboardMenu } from "@/utils/keyboard";
 import { problemSetPreferences } from "../problem-set/problemSetPreferences";
+import ProblemLifecycleDialog from "./ProblemLifecycleDialog";
 import ProblemSolutions from "./ProblemSolutions";
 import { saveBlob } from "@/utils/downloadFile";
 import { exportProblemPackage } from "../package/problemPackage";
@@ -305,49 +308,20 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
   );
   // End Permission Manager
 
-  // Begin delete
-  const [deletePending, onDelete] = useAsyncCallbackPending(async () => {
-    const { requestError, response } = await api.problem.deleteProblem({
-      problemId: props.problem.meta.id
-    });
-    if (requestError) toast.error(requestError(_));
-    else if (response.error) toast.error(_(`.error.${response.error}`));
-    else {
-      toast.success(_(".action.delete_success"));
-      navigation.unconfirmed.navigate("/p");
-    }
-  });
-  const deleteDialog = useDialog(
-    {
-      basic: true
-    },
-    () => (
-      <>
-        <Header icon="delete" className={style.dialogHeader} content={_(".action.delete_confirm_title")} />
-      </>
-    ),
-    () => _(".action.delete_confirm_content"),
-    () => (
-      <>
-        <Button
-          basic
-          inverted
-          negative
-          content={_(".action.delete_confirm")}
-          loading={deletePending}
-          onClick={onDelete}
-        />
-        <Button
-          basic
-          inverted
-          content={_(".action.delete_cancel")}
-          disabled={deletePending}
-          onClick={() => deleteDialog.close()}
-        />
-      </>
-    )
+  // Begin archive, restore and delete
+  const [lifecycleOpen, setLifecycleOpen] = useState(false);
+  const lifecycleDialog = props.problem.permissionOfCurrentUser.includes("Delete") && (
+    <ProblemLifecycleDialog
+      problemId={props.problem.meta.id}
+      name={`${idString}. ${title}`}
+      confirmation={getProblemIdString(props.problem.meta, { hideHashTagOnDisplayId: true })}
+      open={lifecycleOpen}
+      onClose={() => setLifecycleOpen(false)}
+      onChanged={() => navigation.refresh()}
+      onDeleted={() => navigation.unconfirmed.navigate("/p")}
+    />
   );
-  // End delete
+  // End archive, restore and delete
 
   // Begin download statement
   const [exportPackagePending, onExportPackage] = useAsyncCallbackPending(async () => {
@@ -377,6 +351,10 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
   // End download statement
 
   const ProblemTypeView = props.ProblemTypeView;
+  const submittable =
+    props.problem.submittable &&
+    !props.problem.meta.isArchived &&
+    ProblemTypeView.isSubmittable(props.problem.judgeInfo);
 
   // Begin submit
   const [inSubmitView, setInSubmitView] = useState(false);
@@ -412,42 +390,65 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
 
   const [submitPending, setSubmitPending] = useState(false);
 
-  async function onSubmit(onGetSubmitFile?: () => Promise<Blob>) {
+  // A submission whose reply got lost is looked up, instead of being sent a second time
+  const receipt = useSubmissionReceipt({
+    problemId: props.problem.meta.id,
+    onReceived: () => setModified(false)
+  });
+
+  async function sendSubmission(send: () => Promise<SubmissionReply>) {
     if (submitPending) return;
     setSubmitPending(true);
+    try {
+      const reply = await send();
+      // The receipt's status says what happened, or the person cancelled
+      if (!reply || reply.uploadCancelled) return;
+      const { uploadError, requestError, response } = reply;
+      if (uploadError) toast.error(_(".upload_error", { error: String(uploadError) }));
+      else if (requestError) toast.error(requestError(_));
+      else if (response.error) toast.error(_(`.error.${response.error}`));
+      else {
+        setModified(false);
+        navigation.navigate(`/s/${response.submissionId}`);
+      }
+    } finally {
+      setSubmitPending(false);
+    }
+  }
 
-    const { uploadCancelled, uploadError, requestError, requestErrorStatus, response } = await callApiWithFileUpload({
-      api: (request: ApiTypes.SubmitRequestDto) => api.submission.submit(request, captcha),
-      prepareUploadApi: (request, file) =>
-        api.submission.prepareFileUpload({
-          problemId: request.problemId,
-          content: request.content,
-          fileSize: file.size
-        }),
-      request: {
-        problemId: props.problem.meta.id,
-        content: submissionContent
-      },
-      file: onGetSubmitFile ? await onGetSubmitFile() : null
+  const onSubmit = (onGetSubmitFile?: () => Promise<Blob>, asNew?: boolean) =>
+    sendSubmission(async () => {
+      const problemId = props.problem.meta.id;
+      const file = onGetSubmitFile ? await onGetSubmitFile() : null;
+      return await receipt.submit(
+        // A file is packed anew each time, so it counts as other content
+        file ?? JSON.stringify(submissionContent),
+        (operation, final) =>
+          callApiWithFileUpload({
+            api: (request: ApiTypes.SubmitRequestDto) =>
+              final(() => api.submission.submit(request, captcha)) as ReturnType<typeof api.submission.submit>,
+            prepareUploadApi: (request, file) =>
+              api.submission.prepareFileUpload({
+                problemId: request.problemId,
+                content: request.content,
+                fileSize: file.size
+              }),
+            request: { problemId, content: submissionContent, ...operation },
+            file
+          }),
+        asNew
+      );
     });
 
-    if (uploadCancelled) {
-      setSubmitPending(false);
-      return;
-    }
-    if (uploadError) toast.error(_(".upload_error", { error: String(uploadError) }));
-    // No reply: the submission may have been received, so this is not a rejection
-    else if (submissionReplyUnknown({ requestError, requestErrorStatus })) toast.error(_(".submit.reply_unknown"));
-    else if (requestError) toast.error(requestError(_));
-    else if (response.error) {
-      toast.error(_(`.error.${response.error}`));
-    } else {
-      setModified(false);
-      navigation.navigate(`/s/${response.submissionId}`);
-    }
-
-    setSubmitPending(false);
-  }
+  const receiptStatus = (sendAsNew?: () => void) => (
+    <SubmissionReceiptStatus
+      receipt={receipt}
+      submissionHref={id => `/s/${id}`}
+      historyHref={`/s?problemId=${props.problem.meta.id}&submitter=${appState.currentUser?.username}`}
+      onRepeat={() => sendSubmission(receipt.repeat)}
+      onSendAsNew={sendAsNew}
+    />
+  );
   // End submit
 
   const navigateToLogin = useLoginOrRegisterNavigation("login");
@@ -470,7 +471,7 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
   return (
     <>
       {permissionManager}
-      {deleteDialog.element}
+      {lifecycleDialog}
       <div className={style.topContainer}>
         <div className={style.titleSection}>
           <Header as="h1" className={style.header}>
@@ -516,6 +517,12 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
             )}
           </Header>
           <div className={style.labels}>
+            {props.problem.meta.isArchived && (
+              <Label size={isMobile ? "small" : null} color="grey">
+                <Icon name="archive" />
+                {_(".meta_labels.archived")}
+              </Label>
+            )}
             {!props.problem.meta.isPublic && (
               <Label size={isMobile ? "small" : null} color="red" basic>
                 <Icon name="eye slash" />
@@ -602,9 +609,13 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
         onCloseSubmitView={closeSubmitView}
         onUpdateSubmissionContent={updateSubmissionContent}
         onSubmit={onSubmit}
+        receiptStatus={receiptStatus}
       />
       <div className={style.statementView} style={{ display: inSubmitView ? "none" : null }}>
         <div className={style.leftContainer}>
+          {props.problem.meta.isArchived && <Message icon="archive" size="small" content={_(".archived_notice")} />}
+          {/* A submission from before a reload is looked up without opening the submit view */}
+          {!inSubmitView && receiptStatus()}
           {props.showSolutions ? (
             <ProblemSolutions problemId={props.problem.meta.id} page={props.solutionPage} />
           ) : (
@@ -684,7 +695,7 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
         <div className={style.rightContainer}>
           <div className={style.actionMenusWrapper}>
             <Menu pointing secondary vertical className={style.actionMenu}>
-              {props.problem.submittable && props.ProblemTypeView.isSubmittable(props.problem.judgeInfo) && (
+              {submittable && (
                 <Popup
                   trigger={
                     <Menu.Item
@@ -698,12 +709,9 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
                   }
                   disabled={!!appState.currentUser}
                   content={
-                    <Button
-                      primary
-                      autoFocus
-                      content={_(".action.login_to_submit")}
-                      onClick={() => navigateToLogin()}
-                    />
+                    <Ref innerRef={focusInPopup}>
+                      <Button primary content={_(".action.login_to_submit")} onClick={() => navigateToLogin()} />
+                    </Ref>
                   }
                   on="click"
                   position="top left"
@@ -837,16 +845,19 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
                   trigger={<Menu.Item {...actsAsButton} name={_(".action.set_display_id")} icon="hashtag" />}
                   content={
                     <Form>
-                      <Form.Input
-                        style={{ width: 230 }}
-                        placeholder={_(".action.set_display_id_new")}
-                        aria-label={_(".action.set_display_id_new")}
-                        autoFocus
-                        value={setDisplayIdInputValue}
-                        autoComplete="username"
-                        onChange={(e: React.ChangeEvent<HTMLInputElement>) => setSetDisplayIdInputValue(e.target.value)}
-                        onKeyPress={onEnterPress(() => onSetDisplayId())}
-                      />
+                      <Ref innerRef={focusInPopup}>
+                        <Form.Input
+                          style={{ width: 230 }}
+                          placeholder={_(".action.set_display_id_new")}
+                          aria-label={_(".action.set_display_id_new")}
+                          value={setDisplayIdInputValue}
+                          autoComplete="username"
+                          onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                            setSetDisplayIdInputValue(e.target.value)
+                          }
+                          onKeyPress={onEnterPress(() => onSetDisplayId())}
+                        />
+                      </Ref>
                       <Button loading={setDisplayIdPending} onClick={onSetDisplayId}>
                         {_(".action.set_display_id_submit")}
                       </Button>
@@ -866,17 +877,18 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
                     />
                   }
                   content={
-                    <Button
-                      autoFocus
-                      loading={setPublicPending}
-                      color={props.problem.meta.isPublic ? null : "green"}
-                      content={
-                        props.problem.meta.isPublic
-                          ? _(".action.set_non_public_confirm")
-                          : _(".action.set_public_confirm")
-                      }
-                      onClick={() => onSetPublic(!props.problem.meta.isPublic)}
-                    />
+                    <Ref innerRef={focusInPopup}>
+                      <Button
+                        loading={setPublicPending}
+                        color={props.problem.meta.isPublic ? null : "green"}
+                        content={
+                          props.problem.meta.isPublic
+                            ? _(".action.set_non_public_confirm")
+                            : _(".action.set_public_confirm")
+                        }
+                        onClick={() => onSetPublic(!props.problem.meta.isPublic)}
+                      />
+                    </Ref>
                   }
                   on="click"
                   position="top left"
@@ -886,9 +898,9 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
                 <Menu.Item
                   {...actsAsButton}
                   className={style.menuItemDangerous}
-                  name={_(".action.delete")}
-                  icon="delete"
-                  onClick={deleteDialog.open}
+                  name={props.problem.meta.isArchived ? _(".action.restore_or_delete") : _(".action.archive_or_delete")}
+                  icon="archive"
+                  onClick={() => setLifecycleOpen(true)}
                 />
               )}
             </Menu>

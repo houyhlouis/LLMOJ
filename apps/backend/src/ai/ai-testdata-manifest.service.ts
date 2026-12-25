@@ -330,7 +330,15 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     row: AiTestdataManifestEntity,
     state: "discarded" | "expired" | "stale"
   ) {
-    await manager.update(AiCandidateScoreEntity, { manifestId: row.id, active: true }, { active: false });
+    const active = await manager.find(AiCandidateScoreEntity, {
+      where: { manifestId: row.id, active: true },
+      select: ["taskId"],
+      order: { taskId: "ASC" }
+    });
+    for (const { taskId } of active) {
+      // eslint-disable-next-line no-await-in-loop -- Retire jobs in a consistent order before removing the manifest.
+      await this.scores.cancel(manager, taskId);
+    }
     await manager.update(AiTestdataManifestEntity, row.id, {
       state,
       review: row.review && row.state === "pending",

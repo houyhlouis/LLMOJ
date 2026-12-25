@@ -42,6 +42,97 @@ test("results are recognized in both progress formats", () => {
   assert.equal(isFinalProgress(null), false);
 });
 
+test("the assignment determines required samples and incomplete evidence ends the lease exactly once", async () => {
+  const samples = [
+    { inputData: "  ", outputData: "" }, { inputData: "", outputData: "answer" },
+    { hidden: true, inputFileUuid: "hidden-in", outputFileUuid: "hidden-out" }, { inputData: "last" }
+  ];
+  const info = { runSamples: true, subtasks: [{ testcases: [{}] }] };
+  const message = {
+    ...result("Accepted"), score: 100,
+    samples: ["first", "hidden", "last"].map(testcaseHash => ({ testcaseHash })),
+    subtasks: [{ testcases: [{ testcaseHash: "first" }] }],
+    testcaseResult: Object.fromEntries(["first", "hidden", "last"].map(hash => [hash, { status: "Accepted", score: 100 }]))
+  };
+  const submit = async (change, expected) => {
+    const task = { ...meta("samples"), extraInfo: structuredClone({ judgeInfo: info, samples, submissionContent: {} }) };
+    const wire = structuredClone(message);
+    change(wire, task.extraInfo, task);
+    const lease = { fence: 7, connectionId: "current" };
+    const job = { state: "Leased", fence: 7, leaseOwner: "current", type: task.type };
+    const accepted = [], failed = [], attempts = [];
+    const queue = Object.assign(Object.create(JudgeQueueService.prototype), {
+      connection: { query: async () => [job], transaction: async (_level, run) => run({}) },
+      async endLease(_manager, taskId, fence, owner, state, outcome, fields) {
+        assert.deepEqual([taskId, fence, owner, job.state], [task.taskId, 7, "current", "Leased"]);
+        Object.assign(job, { state }, fields);
+        attempts.push(outcome);
+        return true;
+      },
+      taskServices: new Map([[task.type, {
+        async onTaskProgress(_id, progress, completion) {
+          assert.ok(await completion.confirm({}));
+          accepted.push([progress, completion.scoring]);
+          return true;
+        },
+        async onTaskFailed(id, reason) { failed.push([id, reason]); }
+      }]])
+    });
+    const original = structuredClone(wire);
+    for (let i = 0; i < 2; i++)
+      assert.equal(await queue.onTaskProgress(task, lease, wire), !(expected instanceof RegExp));
+    if (expected instanceof RegExp) {
+      assert.deepEqual(attempts, ["Failed"]);
+      assert.equal(job.state, "Failed");
+      assert.match(job.lastError, expected);
+      assert.deepEqual(failed, [[task.taskId, job.lastError]]);
+      assert.deepEqual(accepted, []);
+      assert.equal(await queue.onTaskProgress(task, lease, message), false);
+    } else {
+      assert.deepEqual(attempts, ["Finished"]);
+      assert.equal(accepted.length, 1);
+      const [[progress, evidence]] = accepted;
+      assert.deepEqual([progress.status, progress.score, !!evidence], expected);
+      assert.equal(await queue.onTaskProgress(task, lease, { ...wire, score: 39 }), false);
+      assert.deepEqual(failed, []);
+    }
+    assert.deepEqual(wire, original);
+  };
+  const full = ["Accepted", 100, true];
+  await submit(() => {}, full);
+  await submit((_p, _assignment, task) => delete task.extraInfo, /Missing assignment/);
+  await submit(p => delete p.samples, /sample references/);
+  await submit(p => p.samples.pop(), /sample references/);
+  await submit(p => { p.samples[0] = {}; }, /sample 1/);
+  await submit(p => delete p.testcaseResult.hidden, /sample 2/);
+  await submit(p => delete p.testcaseResult.last.score, /sample 3/);
+  await submit(p => { p.testcaseResult.first.score = 0; }, /sample 1/);
+  await submit(p => delete p.subtasks[0].testcases[0].testcaseHash, /subtask 1, testcase 1/);
+  await submit(p => delete p.subtasks, /subtask results/);
+  await submit(p => { p.status = "SystemError"; }, /failure diagnostic/);
+  await submit((p, task) => { delete p.samples; task.submissionContent.skipSamples = true; }, full);
+  await submit((p, task) => { delete p.samples; task.judgeInfo.runSamples = false; }, full);
+  await submit((p, task) => { delete p.samples; task.samples.length = 1; }, full);
+  await submit(p => {
+    p.testcaseResult.hidden = {status: "JudgementFailed", score: 0};
+    p.samples[2] = {};
+    p.subtasks[0].testcases = [{}];
+  }, ["JudgementFailed", 0, true]);
+  for (const status of ["CompilationError", "SystemError", "ConfigurationError", "Canceled"]) {
+    await submit(p => {
+      p.status = status;
+      p.score = 0;
+      if (status === "SystemError" || status === "ConfigurationError") {
+        p.systemMessage = "preparation or execution failed";
+        p.samples[1] = { running: true };
+        p.subtasks[0].testcases = [{waiting:true}];
+      } else {
+        delete p.samples; delete p.subtasks; delete p.testcaseResult;
+      }
+    }, [status, 0, false]);
+  }
+});
+
 async function startRedis(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llmoj-judge-queue-redis-"));
   const server = net.createServer();
@@ -119,8 +210,12 @@ function fakeTaskService(ds) {
   return service;
 }
 
-const result = status => ({ progressType: "Finished", status, score: 0, totalOccupiedTime: 1 });
-const meta = taskId => ({ taskId, type: "Submission" });
+const result = status => {
+  const score = status === "Accepted" ? 100 : 0;
+  return { progressType: "Finished", status, score, totalOccupiedTime: 1,
+    subtasks: [{ score, fullScore: 100, testcases: [{testcaseHash:"one"}] }], testcaseResult:{one:{status,score}} };
+};
+const meta = taskId => ({ taskId, type: "Submission", extraInfo: { judgeInfo: { subtasks: [{testcases: [{}]}] } } });
 
 test(
   "durable judge queue: ordering, single lease, fenced results, recovery after crashes",
@@ -491,6 +586,23 @@ test(
     assert(
       status.jobs.some(value => value.taskId === poison && value.state === "Failed" && value.unfinishedLeases === 4)
     );
+
+    const incomplete = await newTask(c, 0.1);
+    const assigned = await c.claim(owner(32));
+    assert.equal(assigned.task.taskId, incomplete);
+    assigned.task.extraInfo = { judgeInfo: { runSamples: true, subtasks: [{testcases: [{}]}] },
+      samples: [{inputData:"required"}], submissionContent: {} };
+    const invalid = { ...result("Accepted"), score: 100, subtasks: [{ testcases: [{ testcaseHash:"case" }] }],
+      testcaseResult: { case: {status:"Accepted", score:100} } };
+    for (let i = 0; i < 2; i++)
+      assert.equal(await c.onTaskProgress(assigned.task, lease(assigned,32), invalid), false);
+    await c.reconcile(true);
+    const rejected = await job(incomplete);
+    assert.equal(rejected.state, "Failed");
+    assert.match(rejected.lastError, /sample references/);
+    assert.deepEqual(tasks.failed.filter(([id]) => id === incomplete), [[incomplete, rejected.lastError]]);
+    assert.deepEqual(await attempts(incomplete), [[1, "Failed"]]);
+    assert.deepEqual(await results(incomplete), []);
   }
 );
 

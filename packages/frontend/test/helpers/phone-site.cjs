@@ -306,10 +306,42 @@ const api = {
   },
   "ai/deploymentIdentity": () => null,
   "judgeClient/getJudgeQueueStatus": () => ({ status: { queued: 3, leased: 1, failedRecently: 0, jobs: [] } }),
-  "problem/queryProblemSet": () => ({
-    result: [{ meta: problemMeta, title: problemTitle, tags: [], submission: submission(12) }],
+  "problem/queryProblemSet": (state, { archived }) => ({
+    result: [
+      {
+        meta: { ...problemMeta, isArchived: !!archived, isPublic: !archived },
+        title: problemTitle,
+        tags: [],
+        submission: submission(12)
+      }
+    ],
     count: 1,
-    permissions: { createProblem: true, manageTags: true, filterByOwner: true, filterNonpublic: true }
+    permissions: {
+      createProblem: true,
+      manageTags: true,
+      filterByOwner: true,
+      filterNonpublic: true,
+      filterArchived: true
+    }
+  }),
+  "problem/getProblemDeletionSummary": () => ({
+    summary: {
+      isArchived: false,
+      canDelete: true,
+      contests: 0,
+      retainedGrades: 0,
+      pendingWork: 0,
+      practiceSubmissions: 1284,
+      hacks: 3,
+      selfEvals: 12,
+      selfEvalSets: 1,
+      keptVersions: 0,
+      aiJobs: 5,
+      teams: 1,
+      studyLists: 2,
+      discussions: 3,
+      files: 48
+    }
   }),
   "user/getUserList": () => ({ userMetas: [user, user], count: 2 }),
   "contest/list": () => ({ contests: [contest], total: 1, canCreate: true }),
@@ -524,6 +556,9 @@ function builtFrontend() {
   return built;
 }
 
+/** An answer that never reaches the page: the connection breaks instead */
+const LOST = Symbol("lost");
+
 /** Serves the built frontend with the API above (and the test's own answers). */
 async function startPhoneSite(t, answers = {}) {
   const dist = builtFrontend();
@@ -545,7 +580,9 @@ async function startPhoneSite(t, answers = {}) {
         requests.push({ name, body });
         const answer = answers[name] || api[name];
         if (!answer) unanswered.add(name);
-        send(answer ? 200 : 404, "application/json", JSON.stringify(answer ? answer(state, body) : {}));
+        const reply = answer ? answer(state, body) : {};
+        if (reply === LOST) request.socket.destroy();
+        else send(answer ? 200 : 404, "application/json", JSON.stringify(reply));
       });
       return;
     }
@@ -566,4 +603,4 @@ async function startPhoneSite(t, answers = {}) {
   return { origin: `http://127.0.0.1:${server.address().port}`, requests, unanswered, state };
 }
 
-module.exports = { AT, LONG_NAME, SAMPLE, JOB_ID: UUID(1), startPhoneSite };
+module.exports = { AT, LONG_NAME, LOST, SAMPLE, JOB_ID: UUID(1), startPhoneSite };

@@ -1,5 +1,6 @@
 import React from "react";
 import { Table } from "semantic-ui-react";
+import { roundPoints } from "@judge-protocol/point-allocation";
 import { aiText, AiJob, AiScoringPolicy, AiScoringReason } from "./api";
 import style from "./Ai.module.less";
 
@@ -10,7 +11,7 @@ const scoringTypeName = (type: string) =>
     GroupMul: aiText("测试点得分相乘", "Product of test cases")
   })[type] || type;
 
-const points = (value: number) => String(Math.round(value * 100) / 100);
+const points = (value: number) => String(roundPoints(value, 2));
 
 const reasonText = (reason: AiScoringReason) => {
   switch (reason.code) {

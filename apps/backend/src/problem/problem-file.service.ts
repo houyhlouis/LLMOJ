@@ -82,6 +82,10 @@ export class ProblemFileService {
     private readonly problemLocks: ProblemLockService
   ) {}
 
+  async detachAll(manager: EntityManager, problemId: number): Promise<void> {
+    await manager.delete(ProblemFileEntity, { problemId });
+  }
+
   // Upload immutable objects first, then register the whole batch in one transaction.
   // No existing object is removed until registration commits successfully.
   async addProblemFilesFromDisk(

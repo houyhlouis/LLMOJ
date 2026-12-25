@@ -17,6 +17,24 @@ The preview shows the submission's normal page (1100 × 720 pixels, smaller on s
 
 A submission's page and the submission list update while the submission is judged. If the connection drops, the page says so and retries, and offers to reload when it can't reconnect. Screen readers hear the result when judging finishes. See [Keyboard and screen readers](Accessibility.md#live-updates).
 
+## When a submission's reply is lost
+
+If the network drops or a server error occurs while you submit, the page keeps a random operation ID for that attempt and checks with the server automatically (immediately, then after 1.5, 4 and 8 seconds) to see whether the submission arrived:
+
+- **Found:** The page shows “Submission #{id} was received at {time}. No need to submit again.” with a **View submission #{id}** link. A receipt confirms admission only, not the verdict.
+- **Not found yet or unreachable:** The page shows “No receipt yet. Your original request may still be processing.” (or “Could not check the receipt.”) with **Check again** and **Retry this submission**. Both keep the same attempt and never create a second submission.
+- **After a page reload:** Only the operation ID and timestamps are kept in the tab's session storage; your code, files, captcha and proof of work are never stored. Because the page no longer has the code, it shows “No receipt yet for the submission you sent at {time}. That request may still be processing.” with **Check again** and **Stop checking**. The page never forgets an unresolved attempt on its own.
+- **Changed content:** If you edit your submission while an earlier attempt is still unresolved, the page warns “Your earlier submission may have been received. Sending this content creates another attempt and may affect penalties or attempt limits.” and offers **Check again** and (while submissions are open) **Send as a new submission**.
+- **Conflict:** If the same operation ID was sent with different content or a different prepared upload, the page reports “This operation ID was used for different content. Check the original submission first.” and links to the original submission when available.
+- **Account changed:** If another account signs in meanwhile in the same browser, the page refuses to send the old attempt for the new account and shows “This browser is now signed in to another account, so this page can't submit any more. Copy your work, then reload the page.”
+- **Expired:** The server keeps receipts for 30 days from acceptance. To allow for clock differences, the page treats an attempt as too old after 29 days, shows “Your earlier submission is too old to look up. Check your submissions before you send it again.”, and lets you send it as a new submission (if submissions are still open). After 30 days, only **Your submissions** tells whether it arrived.
+
+Recovery also works after a contest ends, as long as you still have permission to view the submission. Older API clients that omit `operationId` do not get receipt recovery; check the submission list before submitting again.
+
+For **Submit answer** files, the server records the submission time when it observes the uploaded bytes, not when upload preparation started. Sealing the copy may finish later without affecting that time. An upload whose bytes arrive after a contest deadline is too late. Replacing the file with different bytes requires a fresh observation and counts as different content.
+
+Archived problems accept no new submissions or upload preparation. Existing links, submission records and rankings remain visible. See [Authoring a problem](Problem-Authoring.md#archiving-or-deleting-a-problem).
+
 ## Answer archives
 
 For a **Submit answer** problem, the submitted ZIP archive holds the output files. The judge reads only the files the problem asks for, by their names in the archive: UTF-8 names, or GB18030 names from Chinese Windows. A test case gets:
@@ -46,7 +64,7 @@ A custom checker gives each test case a score from 0 to 100:
 | QDUOJ (`qduoj`) | Exit code `0` scores 100 (**Accepted**); `1` scores 0 (**Wrong Answer**); `255` or any other normal exit is **Judgement Failed** (with `message.txt` when written). |
 | HUSTOJ (`hustoj`) | Exit code `0` scores 100 (**Accepted**); any other normal exit scores 0 (**Wrong Answer**). |
 
-For every custom checker interface, termination by a signal, exceeding time, memory or output limits, or failing to start is **Judgement Failed** rather than **Wrong Answer**. For testlib, Lemon and legacy checkers, the score must be a whole token, ended by a space or the end of the message. A malformed score (`points 37abc`, `1e2`, `-5`, a decimal for Lemon) or one above 100 (`points 100.9`) is the checker's failure: **Judgement Failed**, with the reason. Before, such a score was cut short (37, 100). A testlib checker that reports `ok` must also exit with 0, as before. Scores already judged don't change until the submission is rejudged.
+For every custom checker interface, termination by a signal, exceeding time, memory or output limits, or failing to start is **Judgement Failed** rather than **Wrong Answer**. For testlib, Lemon and legacy checkers, the score must be a whole token, ended by a space or the end of the message. A malformed score (`points 37abc`, `1e2`, `-5`, a decimal for Lemon) or one above 100 (`points 100.9`) is the checker's failure: **Judgement Failed**, with the reason. Before, such a score was cut short (37, 100). A testlib checker that reports `ok` must also exit with 0, as before. Scores already judged don't change until the submission is rejudged. New submissions compute subtask weights and sums exactly as fractions and round only the final total once, half up (capped at 100), so a score shown as 100 can still be a partial verdict (see [Judge configuration](Judge-Configuration.md#subtask-and-testcase-weights)).
 
 ## Test data versions and earlier results
 

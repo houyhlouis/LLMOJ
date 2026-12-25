@@ -43,6 +43,7 @@ import { AiPolicy, AiPolicyService, DEFAULT_AI_POLICY } from "../settings/ai-pol
 import { AiEndpointPolicyService, aiEndpointRefusal } from "../settings/ai-endpoint-policy.service";
 import { ProblemService } from "../problem/problem.service";
 import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-access.service";
+import { lockProblemRow } from "../problem/problem-row-lock";
 import { ProblemEntity } from "../problem/problem.entity";
 import { logger } from "../logger";
 import { MetricsService, sharedReading } from "../metrics/metrics.service";
@@ -139,11 +140,24 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
       workflowActions(input.action, input.workflow || "default").includes("testdata")
     )
       throw new AiError("AI_MANIFEST_DISABLED");
-    return await this.db.transaction(async manager => {
-      await manager.findOne(UserEntity, { where: { id: user.id }, lock: { mode: "pessimistic_write" } });
+    return await this.db.transaction("READ COMMITTED", async manager => {
+      const problem = input.problemId ? await lockProblemRow(manager, input.problemId, "pessimistic_write") : null;
+      if (input.problemId && !problem) throw new AiError("NO_SUCH_PROBLEM");
+      const owner = await manager.findOne(UserEntity, { where: { id: user.id }, lock: { mode: "pessimistic_write" } });
+      if (
+        !owner ||
+        (problem &&
+          !(await this.problemAccess.userHasPermission(
+            owner,
+            problem,
+            ProblemPermissionType.Modify,
+            undefined,
+            manager
+          )))
+      )
+        throw new AiError("PERMISSION_DENIED");
       const repository = manager.getRepository(AiJobEntity);
       if (input.problemId) {
-        await manager.findOne(ProblemEntity, { where: { id: input.problemId }, lock: { mode: "pessimistic_write" } });
         const existing = await repository.findOneBy({ problemId: input.problemId, status: In(["queued", "running"]) });
         if (existing) {
           if (existing.ownerId === user.id && (input.automatic || existing.action === input.action)) return existing;
@@ -247,14 +261,11 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     work: (manager: EntityManager, job: AiJobEntity, problem: ProblemEntity, token: string) => Promise<T>
   ): Promise<T> {
     return await this.db.transaction("READ COMMITTED", async manager => {
+      const problem = observed.problemId
+        ? await lockProblemRow(manager, observed.problemId, "pessimistic_write")
+        : null;
       const owner = await manager.findOne(UserEntity, { where: { id: user.id }, lock: { mode: "pessimistic_write" } });
       if (!owner) throw new AiError("PERMISSION_DENIED");
-      const problem = observed.problemId
-        ? await manager.findOne(ProblemEntity, {
-            where: { id: observed.problemId },
-            lock: { mode: "pessimistic_write" }
-          })
-        : null;
       const job = await manager.findOne(AiJobEntity, {
         where: { id: observed.id, ownerId: user.id },
         lock: { mode: "pessimistic_write" }
@@ -611,6 +622,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
       where: { id: job.id },
       select: { id: true, ownerId: true, problemId: true, action: true, status: true, runToken: true } as const
     };
+    if (manager && !problem && job.problemId) problem = await lockProblemRow(manager, job.problemId);
     const current = manager
       ? await manager.findOne(AiJobEntity, { ...options, lock: { mode: "pessimistic_write" } })
       : await this.jobs.findOne(options);
@@ -625,12 +637,8 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
       await this.requirePrivilege(user, UserPrivilegeType.GenerateTestdata, manager);
     if (current.problemId) {
       if (manager) {
-        problem ||= await manager.findOne(ProblemEntity, {
-          where: { id: current.problemId },
-          lock: { mode: "pessimistic_read" }
-        });
         if (
-          !problem ||
+          problem?.id !== current.problemId ||
           !(await this.problemAccess.userHasPermission(user, problem, ProblemPermissionType.Modify, undefined, manager))
         )
           throw new AiError("PERMISSION_DENIED");

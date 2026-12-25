@@ -11,6 +11,8 @@ import CodeLanguageAndOptions from "@/components/CodeLanguageAndOptions";
 import { CodeLanguage, getPreferredCodeLanguage, getPreferredCompileAndRunOptions } from "@/interfaces/CodeLanguage";
 import { errorText, reasonText, tr } from "@/pages/hack/api";
 import { contestStatusText } from "@/pages/contest/api";
+import { useOperation } from "@/utils/hooks";
+import { roundPoints } from "@judge-protocol/point-allocation";
 import style from "./SelfEvalPage.module.less";
 
 export interface SelfEvalContent {
@@ -54,6 +56,7 @@ export default observer(function SelfEvalPanel({
     [standardInputFilename, setStandardInputFilename] = useState(""),
     [standardOutputFilename, setStandardOutputFilename] = useState(""),
     [attested, setAttested] = useState(false);
+  const run = useOperation();
   async function refresh() {
     const [nextInfo, list] = await Promise.all([
       selfEvalApi("info", context),
@@ -100,10 +103,11 @@ export default observer(function SelfEvalPanel({
     setBusy(true);
     setError("");
     try {
-      const created = await selfEvalApi("create", {
-        ...context,
-        content: { language, code, compileAndRunOptions: options }
-      });
+      const created = await run({ ...context, content: { language, code, compileAndRunOptions: options } }, request =>
+        selfEvalApi("create", request)
+      );
+      // It exists from here on, even if asking for it fails
+      setResult({ id: created.id, status: "Pending" });
       setResult(await selfEvalApi("get", { id: created.id }));
       await refresh();
     } catch (e) {
@@ -389,7 +393,7 @@ export default observer(function SelfEvalPanel({
                   <Table.Row key={index}>
                     <Table.Cell>#{index + 1}</Table.Cell>
                     <Table.Cell>
-                      {subtask.score} / {subtask.fullScore}
+                      {roundPoints(subtask.score || 0, 1)} / {roundPoints(subtask.fullScore || 0, 1)}
                     </Table.Cell>
                   </Table.Row>
                 ))}

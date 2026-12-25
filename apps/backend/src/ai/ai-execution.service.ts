@@ -1078,15 +1078,22 @@ export class AiExecutionService
 
   // Stops an unfinished run, also on the judge machine running it
   private async cancelExecution(taskId: string): Promise<void> {
-    const { affected } = await this.repository.update(
-      { taskId, state: In(ACTIVE_STATES) },
-      { state: AiExecutionState.Canceled, finishedAt: new Date() }
-    );
-    if (affected) await this.judgeGateway.cancelTask(taskId);
+    const { affected } = await this.connection.transaction("READ COMMITTED", async manager => {
+      await this.judgeQueueService.cancel(taskId, manager, JudgeTaskType.AiExecution);
+      return await manager.update(
+        AiExecutionEntity,
+        { taskId, state: In(ACTIVE_STATES) },
+        { state: AiExecutionState.Canceled, finishedAt: new Date() }
+      );
+    });
+    if (affected) await this.judgeGateway.notifyCancellation(taskId);
   }
 
   private async removeExecution(taskId: string): Promise<void> {
-    await this.repository.delete({ taskId });
+    await this.connection.transaction("READ COMMITTED", async manager => {
+      await this.judgeQueueService.cancel(taskId, manager);
+      await manager.delete(AiExecutionEntity, { taskId });
+    });
     const objects = await this.fileService.listTemporaryObjects(`${OBJECT_PREFIX}${taskId}/`);
     if (objects.length) await this.fileService.removeTemporaryObjects(objects.map(object => object.name));
   }

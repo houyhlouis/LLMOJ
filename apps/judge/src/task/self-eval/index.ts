@@ -1,7 +1,7 @@
 import fs from "fs";
 import { createHash } from "crypto";
 
-import { SelfEvalCase, SelfEvalProgress, SubmissionStatus } from "@libreoj/judge-protocol";
+import { scorePrediction, SelfEvalCase, SelfEvalProgress, SubmissionStatus } from "@libreoj/judge-protocol";
 import { SandboxStatus } from "simple-sandbox";
 import winston from "winston";
 
@@ -205,19 +205,10 @@ export async function onSelfEval(task: Task<ExtraInfo, SelfEvalProgress>) {
       );
       compiled.push(checker);
     }
-    let total = 0;
     let maxTime = 0;
     let maxMemory = 0;
     let failedStatus: string;
-    const subtasks: { score: number; fullScore: number }[] = [];
-    const specified = judgeInfo.subtasks
-      .filter(subtask => subtask.points != null)
-      .reduce((sum, subtask) => sum + subtask.points, 0);
-    const unspecified = judgeInfo.subtasks.filter(subtask => subtask.points == null).length;
-    const weights = cases.map(
-      testcase => judgeInfo.subtasks[testcase.subtask - 1]?.points ?? (100 - specified) / (unspecified || 1)
-    );
-    const weightTotal = weights.reduce((sum, weight) => sum + weight, 0);
+    const results: { subtask: number; score: number }[] = [];
     for (const testcase of cases) {
       const input = Buffer.from(testcase.input, "base64");
       const answer = Buffer.from(testcase.output, "base64");
@@ -276,20 +267,19 @@ export async function onSelfEval(task: Task<ExtraInfo, SelfEvalProgress>) {
         failedStatus ||= status;
       }
       if ((subtask as { allOrNothing?: boolean })?.allOrNothing && score < 100) score = 0;
-      const fullScore = weightTotal > 0 ? (100 * weights[subtasks.length]) / weightTotal : 100 / cases.length;
-      total += (score * fullScore) / 100;
-      subtasks.push({ score: (score * fullScore) / 100, fullScore });
+      results.push({ subtask: testcase.subtask, score });
     }
+    const prediction = scorePrediction(judgeInfo.subtasks, results);
     let status = failedStatus || SubmissionStatus.WrongAnswer;
-    if (total > 0) status = SubmissionStatus.PartiallyCorrect;
-    if (Math.round(total) === 100) status = SubmissionStatus.Accepted;
+    if (prediction.positive) status = SubmissionStatus.PartiallyCorrect;
+    if (prediction.score === 100) status = SubmissionStatus.Accepted;
     task.reportProgressRaw({
       status,
       finished: true,
-      score: total,
+      score: prediction.score,
       timeUsed: maxTime,
       memoryUsed: maxMemory,
-      subtasks
+      subtasks: prediction.subtasks
     });
   } catch (error) {
     let status = SubmissionStatus.SystemError;

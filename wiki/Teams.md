@@ -59,7 +59,7 @@ Team problems and discussions get their access from the team. The old per-proble
 
 **Hidden replies.** When the site makes new replies hidden until approved (`discussionReplyDefaultPublic: false`, see [Backend configuration](Backend-Configuration.md)), a reply in a team discussion is seen only by its author and by the team's moderators until one of them approves it: members with the **Discussions** permission, the owner, users with **Manage all teams and private resources**, and members who may moderate discussions site-wide. A site-wide deny of moderating discussions or their replies still applies to them. Approving a reply (or hiding it again) publishes it to the team's members only; it never makes the discussion visible outside the team. In an archived team or discussion, moderators can still read hidden replies but nobody can approve or hide them until it's restored.
 
-Problems, contests, discussions and assignments can be archived and restored. Archived items are hidden from ordinary members; managers restore them through **Show archived**. A whole team can be archived with all its content, and its owner or a site-wide team manager can restore it.
+Problems, contests, discussions and assignments can be archived and restored. Archived items are hidden from ordinary members; managers restore them through **Show archived**. A whole team can be archived with all its content, and its owner or a site-wide team manager can restore it. Problems archived through the problem page are also hidden from team resource listings and cannot be added to team assignments.
 
 ## Study lists and assignments
 

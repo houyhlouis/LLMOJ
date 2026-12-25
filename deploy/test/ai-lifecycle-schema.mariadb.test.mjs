@@ -20,9 +20,10 @@ import { PROBLEM_ARCHIVE_PLAN_SQL } from '../problem-archive-plan-schema.mjs';
 import { AI_MEASUREMENTS_SQL } from '../ai-measurements-schema.mjs';
 import { PROBLEM_ARCHIVE_UPLOAD_SQL } from '../problem-archive-upload-schema.mjs';
 import { REVIEW_PUBLICATION_SQL, REVIEW_TABLES } from '../review-publication-schema.mjs';
+import { SUBMISSION_INTEGRITY_SQL } from '../submission-integrity-schema.mjs';
 const expectedPlan = [...AI_LIFECYCLE_SQL, ...CONTEST_VIRTUAL_SQL, ...JOB_SESSION_STATE_SQL,
   ...CONTEST_REJUDGE_SQL, ...PROBLEM_ARCHIVE_PLAN_SQL, ...PROBLEM_ARCHIVE_UPLOAD_SQL, ...REVIEW_PUBLICATION_SQL,
-  ...AI_MEASUREMENTS_SQL];
+  ...AI_MEASUREMENTS_SQL, ...SUBMISSION_INTEGRITY_SQL];
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const require = createRequire(path.join(root, 'apps/backend/package.json'));
 const configPath = process.env.LLMOJ_SCHEMA_TEST_DB_CONFIG;
@@ -32,6 +33,8 @@ async function prepareLegacySchema(ds) {
   assert.match(ds.options.database, /^libreoj_upgrade_[0-9a-f]{16}$/);
   await ds.synchronize(false);
   assert.deepEqual((await ds.driver.createSchemaBuilder().log()).upQueries, []);
+  await ds.query('DROP TABLE `contest_score_revision`, `contest_score_change`, `problem_cleanup`, `submission_operation`');
+  await ds.query('ALTER TABLE `problem` DROP COLUMN `isArchived`');
   await ds.query('DROP TABLE `ai_job_event`');
   await ds.query('DROP INDEX `IDX_ai_usage_owner_job_created` ON `ai_usage`');
   await ds.query('ALTER TABLE `ai_usage` DROP COLUMN `accounting`');

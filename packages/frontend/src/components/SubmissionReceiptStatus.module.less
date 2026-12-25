@@ -1,0 +1,18 @@
+.receipt {
+  overflow-wrap: anywhere;
+
+  &:not(:empty) {
+    margin: 14px 0;
+  }
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+
+  :global(.ui.button) {
+    margin: 0;
+  }
+}

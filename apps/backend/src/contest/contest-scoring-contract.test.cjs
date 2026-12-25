@@ -10,6 +10,7 @@ const { test } = require("node:test");
 
 const filename = path.join(__dirname, "contest-scoring.ts");
 const loaded = new Module(filename, module);
+loaded.paths = module.paths;
 loaded._compile(
   ts.transpileModule(fs.readFileSync(filename, "utf8"), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
@@ -39,6 +40,19 @@ const half = (first, second) => [
   { score: second, fullScore: 50 }
 ];
 const strict = submissions => scoreContest("strictioi", start, problems, submissions)[0].problems[1];
+
+test("a newly judged half point survives storage and the strict board alongside a legacy result", () => {
+  const { submissionScorer } = require("@libreoj/judge-protocol");
+  const scorer = submissionScorer([{ testcases: [6, 93, 1].map(points => ({ points })) }]);
+  const group = scorer.record(0, [92, 50, 48].map(score => ({ score, status: "PartiallyCorrect" })));
+  const wire = JSON.parse(JSON.stringify({ score: group.score, fullScore: scorer.fullScores[0] }));
+  const current = sub(2, [wire], { score: scorer.finish().score });
+  const earlier = sub(1, half(25, 25), { version: null });
+  assert.deepEqual([current.score, wire.score], [53, 52.5]);
+  const entry = strict([earlier, current]);
+  assert.deepEqual([entry.score, entry.status, entry.submissionId, entry.versions], [53, "PartiallyCorrect", 2, 2]);
+  assert.deepEqual(earlier.subtasks, half(25, 25));
+});
 
 test("a total of 99.6 shows as 100 but isn't Accepted (review reproduction)", () => {
   const entry = strict([sub(1, half(50, 49.6))]);

@@ -4,6 +4,7 @@ import { DataSource, EntityManager, In } from "typeorm";
 
 import { TeamEntity, TeamMemberEntity, TeamPermission, TeamResourceEntity, TeamResourceKind } from "./team.entity";
 
+import { AccessTransaction, accessLock } from "../access/access-transaction";
 import { UserPrivilegeEntity, UserPrivilegeType } from "../user/user-privilege.entity";
 import { UserPermissionRuleEntity } from "../access/user-permission-rule.entity";
 
@@ -36,14 +37,15 @@ export function teamCapabilitySql(userId: number, permission: "ViewTeam" | "Mana
 }
 
 async function teamCapability(
-  db: DataSource | EntityManager,
+  source: DataSource | AccessTransaction,
   user: UserEntity,
   permission: UserPrivilegeType,
   fallback: boolean
 ): Promise<boolean> {
   if (user?.isAdmin) return true;
   if (!user) return fallback;
-  const lock = db instanceof EntityManager ? { lock: { mode: "pessimistic_read" as const } } : {};
+  const db = "snapshot" in source ? source.snapshot : source;
+  const lock = source instanceof EntityManager ? accessLock(source) : {};
   const rule = await db
     .getRepository(UserPermissionRuleEntity)
     .findOne({ where: { userId: user.id, permission }, ...lock });
@@ -89,26 +91,27 @@ export async function prefetchTeamResources(db: DataSource, kind: TeamResourceKi
 
 /** A team ACL takes precedence over the resource's old public/owner/ACL fields. null identifies ordinary resources. */
 async function evaluateTeamResourceAccess(
-  db: DataSource | EntityManager,
+  source: DataSource | AccessTransaction,
   user: UserEntity,
   kind: TeamResourceKind,
   resourceId: number,
   permission: TeamPermission | "read" | "post" | "reviewReplies" = "read"
 ): Promise<boolean | null> {
-  const lock = db instanceof EntityManager ? { lock: { mode: "pessimistic_read" as const } } : {};
-  if (!(db instanceof EntityManager)) {
+  const db = "snapshot" in source ? source.snapshot : source;
+  const lock = source instanceof EntityManager ? accessLock(source) : {};
+  if (!(db instanceof EntityManager) && !("snapshot" in source)) {
     const known = answeringRequest()?.[REQUEST_TEAM_RESOURCES]?.get(kind);
     if (known?.checked.has(resourceId) && !known.owned.has(resourceId)) return null;
   }
   let resource = await db.getRepository(TeamResourceEntity).findOne({ where: { kind, resourceId } });
   if (!resource) return null;
-  if (!(await teamCapability(db, user, UserPrivilegeType.ViewTeam, true))) return false;
-  const globalManager = await teamCapability(db, user, UserPrivilegeType.ManageTeams, false);
+  if (!(await teamCapability(source, user, UserPrivilegeType.ViewTeam, true))) return false;
+  const globalManager = await teamCapability(source, user, UserPrivilegeType.ManageTeams, false);
   const team = await db.getRepository(TeamEntity).findOne({ where: { id: resource.teamId }, ...lock });
   if (!team) return false;
   // Mutations consistently lock team -> resource -> member, matching TeamService.
   // Locating the team without a lock is safe because resource ownership is immutable.
-  if (db instanceof EntityManager) {
+  if (source instanceof EntityManager) {
     const current = await db.getRepository(TeamResourceEntity).findOne({ where: { kind, resourceId }, ...lock });
     if (!current || current.teamId !== team.id) return false;
     resource = current;
@@ -157,14 +160,14 @@ export function rethrowTeamConflict(error: unknown): never {
 }
 
 export async function teamResourceAccess(
-  db: DataSource | EntityManager,
+  source: DataSource | AccessTransaction,
   user: UserEntity,
   kind: TeamResourceKind,
   resourceId: number,
   permission: TeamPermission | "read" | "post" | "reviewReplies" = "read"
 ): Promise<boolean | null> {
   try {
-    return await evaluateTeamResourceAccess(db, user, kind, resourceId, permission);
+    return await evaluateTeamResourceAccess(source, user, kind, resourceId, permission);
   } catch (error) {
     return rethrowTeamConflict(error);
   }

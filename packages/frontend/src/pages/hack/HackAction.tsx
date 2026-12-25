@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { observer } from "mobx-react";
 import { Button, Form, Message, Modal } from "semantic-ui-react";
 import { appState } from "@/appState";
-import { Link } from "@/utils/hooks";
+import { Link, useOperation } from "@/utils/hooks";
 import { errorText, hackApi, reasonText, tr } from "./api";
 import style from "./HackPages.module.less";
 
@@ -15,6 +15,7 @@ export default observer(function HackAction({ submissionId }: { submissionId: nu
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
     [createdId, setCreatedId] = useState<number>();
+  const run = useOperation();
   useEffect(() => {
     if (!open) return;
     setBusy(true);
@@ -114,7 +115,8 @@ export default observer(function HackAction({ submissionId }: { submissionId: nu
                 setBusy(true);
                 setError("");
                 try {
-                  setCreatedId((await hackApi("create", { submissionId, inputData })).id);
+                  const created = await run({ submissionId, inputData }, request => hackApi("create", request));
+                  setCreatedId(created.id);
                 } catch (e) {
                   setError(errorText(e));
                 } finally {

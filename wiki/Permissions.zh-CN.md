@@ -117,7 +117,7 @@
 | 管理特权 | 管理注册审核（含拒绝后批准） | `ManageRegistrationReviews` | 拒绝 | 拒绝 |
 | 管理特权 | 详细权限管理（仅管理员） | `ManagePermissions` | 拒绝 | 拒绝 |
 
-**读取题目测试数据**也是如此：没有规则时，能打开题目的人（包括访客）都能读取它的测试数据；**拒绝**规则可以对某个用户收回。上传或导入可迁移的[题目包](Problem-Authoring.zh-CN.md#7-导出与导入题目包)需要**管理题目**特权或**创建题目**（`CreateProblem`）的显式**允许**规则，并同时具备 `EditOwnProblem` 和 `EditProblemData`（仅开启 `preference.security.allowEveryoneCreateProblem` 不能导入题目包）。私人题单、比赛总结和 AI 密钥只属于其所有者：任何规则或特权都不能向他人开放。
+**读取题目测试数据**也是如此：没有规则时，能打开题目的人（包括访客）都能读取它的测试数据；**拒绝**规则可以对某个用户收回。**删除自己的题目**和**删除所有题目**用于授权**归档或删除** / **恢复或删除**操作（查看关联记录汇总、归档、恢复与永久删除，所有者同时受 `preference.security.allowOwnerDeleteProblem` 约束）；团队政策仍会拒绝全局删除，团队管理者也不例外。题库中的**仅显示已归档题目**筛选向可查看未公开题目的管理者开放，普通登录用户也可在限定自己为拥有者时筛选。上传或导入可迁移的[题目包](Problem-Authoring.zh-CN.md#7-导出与导入题目包)需要**管理题目**特权或**创建题目**（`CreateProblem`）的显式**允许**规则，并同时具备 `EditOwnProblem` 和 `EditProblemData`（仅开启 `preference.security.allowEveryoneCreateProblem` 不能导入题目包）。私人题单、比赛总结和 AI 密钥只属于其所有者：任何规则或特权都不能向他人开放。
 
 ## 另见
 

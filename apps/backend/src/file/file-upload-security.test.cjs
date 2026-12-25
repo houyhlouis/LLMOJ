@@ -94,6 +94,38 @@ const upload = crypto.randomUUID;
 const staging = uuid => `staging/${uuid}`;
 const sha256 = data => crypto.createHash("sha256").update(data).digest("hex");
 
+test("answer time follows opening the response and precedes reading and sealing the bytes", async t => {
+  const uuid = upload(), key = staging(uuid), bytes = Buffer.from("123");
+  const { service, manager, check, store } = fixture({ objects: { [key]: bytes } });
+  service.fileRepository.manager = manager;
+  let now = 1;
+  t.mock.method(Date, "now", () => now);
+  const get = service.minioClient.getObject;
+  service.minioClient.getObject = async (bucket, name) => {
+    if (name !== key) return get(bucket, name);
+    now = 2;
+    return Readable.from((async function* () { now = 3; yield bytes; })());
+  };
+  const file = await service.withPreparedUpload({ uuid, size: bytes.length }, check, (register, observedAt) => {
+    assert.equal(now, 3);
+    assert.equal(observedAt, 2);
+    return register(manager);
+  }, "answer");
+  assert.deepEqual(store.get(file.uuid).data, bytes);
+  assert.equal(file.sha256, sha256(bytes));
+});
+
+test("answer replacement with the same size and storage validator cannot inherit the original observation", async () => {
+  const uuid = upload(), key = staging(uuid), bytes = Buffer.from("123");
+  const { service, manager, check, store, files } = fixture({ objects: { [key]: bytes },
+    onCompose: objects => { objects.get(key).data = Buffer.from("456"); } });
+  service.fileRepository.manager = manager;
+  await assert.rejects(service.withPreparedUpload({ uuid, size: bytes.length }, check, register => register(manager), "answer"),
+    /FILE_HASH_MISMATCH/);
+  assert.deepEqual(files, []);
+  assert.deepEqual([...store.keys()], [key]);
+});
+
 test("preparing an upload leaves registration and staging cleanup to the admitting transaction", async () => {
   const uuid = upload(), bytes = Buffer.from("answer for the judging fixture");
   const { service, calls, store, files, manager, check } = fixture({ objects: { [staging(uuid)]: bytes } });

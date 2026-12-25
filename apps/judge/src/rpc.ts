@@ -96,6 +96,7 @@ export class RPC {
           // Older servers ignore it
           const announced: JudgeClientCapabilities = {
             protocolVersion: JUDGE_PROTOCOL_VERSION,
+            exactSubmissionScoring: true,
             aiCapabilities: AI_RUNNER_CAPABILITIES,
             aiQualityPolicyVersions: [AI_QUALITY_POLICY_VERSION],
             aiReceiptVersions: [AI_RECEIPT_VERSION],

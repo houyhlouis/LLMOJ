@@ -236,7 +236,6 @@ function page({
       "@/utils/contestDrafts": drafts,
       "@/components/SourceEditor": { __esModule: true, default: { name: "CodeEditor" } },
       "@/components/SampleView": { __esModule: true, default: { name: "SampleView" } },
-      "@/utils/submissionReply": load("utils/submissionReply.ts", {}, {}),
       "@/utils/copyToClipboard": { __esModule: true, default: async () => true },
       "@/markdown/MarkdownContent": { __esModule: true, default: { name: "MarkdownContent" } },
       "@/utils/callApiWithFileUpload": { callApiWithFileUpload: async () => ({}) },
@@ -361,7 +360,11 @@ test("F26: moving a draft to another language keeps the old one until the new on
   const roomy = loadDrafts({ localStorage: room });
   roomy.saveDraft({ ...owner, problemId: 1 }, "cpp", "y".repeat(100), {}, 1);
   roomy.saveDraft(owner, "cpp", code, {}, 1000);
-  assert.equal(roomy.moveDraft(owner, "cpp", "python", code, {}, 2000), "saved", "an older draft of another problem went");
+  assert.equal(
+    roomy.moveDraft(owner, "cpp", "python", code, {}, 2000),
+    "saved",
+    "an older draft of another problem went"
+  );
   assert.equal(draftKeys(room).length, 1);
   assert.equal(roomy.loadDraft(owner, "python", 2500).code, code);
 
@@ -456,20 +459,7 @@ test("submitting keeps the draft; discarding asks first, then deletes it and emp
   assert.deepEqual(draftKeys(storage), [], "a save already scheduled doesn't bring it back");
 });
 
-test("a submission whose reply is lost says it may have been received; a rejected one says why", async () => {
-  const lost = page({ storage: fakeStorage(), api: { submit: () => ({ requestError: () => "network" }) } });
-  await lost.h.settle();
-  lost.editor().props.onChange("int main() {}");
-  await lost.h.settle();
-  lost.h.find("Form", props => typeof props.onSubmit === "function").props.onSubmit();
-  await lost.h.settle();
-  const warning = lost.h.all(node => node.type?.name === "Message" && node.props.warning && node.props.role === "alert")[0];
-  assert.ok(warning, "not shown as a rejection");
-  const link = lost.h.all(node => node.type?.name === "Link")[0];
-  assert.equal(link.props.href, "/contest/3/submissions");
-  assert.equal(lost.h.all(node => node.type?.name === "Message" && node.props.negative).length, 0);
-  assert.equal(lost.calls.length, 1, "nothing is sent again by itself");
-
+test("a rejected submission says why, and the code stays", async () => {
   const rejected = page({
     storage: fakeStorage(),
     api: { submit: () => ({ requestError: () => "bad request", requestErrorStatus: 400 }) }
@@ -480,21 +470,8 @@ test("a submission whose reply is lost says it may have been received; a rejecte
   rejected.h.find("Form", props => typeof props.onSubmit === "function").props.onSubmit();
   await rejected.h.settle();
   assert.equal(rejected.h.all(node => node.type?.name === "Message" && node.props.negative).length, 1);
-  assert.equal(
-    rejected.h.all(node => node.type?.name === "Message" && node.props.warning && node.props.role === "alert").length,
-    0
-  );
-  // A gateway that gave up waiting for the server also leaves the outcome unknown
-  const gateway = page({ storage: fakeStorage(), api: { submit: () => ({ requestError: () => "x", requestErrorStatus: 504 }) } });
-  await gateway.h.settle();
-  gateway.editor().props.onChange("int main() {}");
-  await gateway.h.settle();
-  gateway.h.find("Form", props => typeof props.onSubmit === "function").props.onSubmit();
-  await gateway.h.settle();
-  assert.equal(
-    gateway.h.all(node => node.type?.name === "Message" && node.props.warning && node.props.role === "alert").length,
-    1
-  );
+  assert.equal(rejected.editor().props.value, "int main() {}");
+  assert.equal(rejected.calls.length, 1);
 });
 
 test("after submissions close, the draft can still be read and copied", async () => {

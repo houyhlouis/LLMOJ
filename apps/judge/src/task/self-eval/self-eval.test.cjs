@@ -10,7 +10,7 @@ const ts = require("typescript");
 const protocol = require("@libreoj/judge-protocol");
 class ConfigurationError extends Error {}
 class CanceledError extends Error {}
-function fixture(root) {
+function fixture(root, scores = []) {
   const calls = [],
     downloads = [],
     compiles = [],
@@ -58,7 +58,7 @@ function fixture(root) {
     "../../checkers/builtin": {
       runBuiltinChecker: async () => {
         checkerCalls.push("builtin");
-        return { score: 100 };
+        return { score: scores[checkerCalls.length - 1] ?? 100 };
       }
     },
     "../../checkers/custom": {
@@ -157,6 +157,26 @@ test("the official SPJ file and metadata are reused and checker diagnostics stay
   } finally {
     await fsp.rm(root, { recursive: true, force: true });
   }
+});
+test("the fixed prediction's rescaled cases and final score share the exact calculation", async t => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), "prediction-fraction-"));
+  t.after(() => fsp.rm(root, { recursive: true, force: true }));
+  const f = fixture(root, [92, 50, 48]);
+  const job = f.task({
+    judgeInfo: {
+      checker: { type: "binary" }, timeLimit: 1000, memoryLimit: 128,
+      subtasks: [0.5, 3, 46.5, 50].map(points => ({ points, scoringType: "Sum" }))
+    },
+    testData: {},
+    content: { language: "cpp", code: "participant", compileAndRunOptions: {} },
+    cases: [2, 3, 1].map(subtask => ({ subtask, input: "", output: "" }))
+  });
+  await f.onSelfEval(job);
+  const result = job.progress.at(-1);
+  assert.deepEqual([result.status, result.score], ["PartiallyCorrect", 53]);
+  assert.deepEqual(structuredClone(result.subtasks), [
+    { score: 5.52, fullScore: 6 }, { score: 46.5, fullScore: 93 }, { score: 0.48, fullScore: 1 }
+  ]);
 });
 test("source hash drift refuses preparation before any generator can run", async () => {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), "llmoj-selfeval-hash-unit-"));

@@ -41,10 +41,12 @@ export async function measureStrictScore(runner, manifest, mode) {
       return rows;
     }
   };
-  // A new service without a revision cache, using this connection for both real scoring queries.
-  const service = new ContestScoreService({
+  // The measured detail repository and both snapshot reads must use the same leased connection.
+  const measured = {
+    transaction: (level, read) => runner.manager.transaction(level, () => read(measured)),
     getRepository: entity => (entity === SubmissionDetailEntity ? details : runner.manager.getRepository(entity))
-  });
+  };
+  const service = new ContestScoreService(measured);
   const rssBeforeBytes = process.memoryUsage.rss();
   const started = performance.now();
   const scores = await service.contestScores(contest, problems);

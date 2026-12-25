@@ -137,7 +137,7 @@ test("import admission checkpoints explicit source candidates before the model c
   service.problems = { userHasCreateProblemPermission: async () => true };
   service.config = async () => ({ llm: { apiKey: "synthetic-not-used", model: "fixture" } });
   const repository = { countBy: async () => 0, save: async row => { stored = row; return row; } };
-  service.db = { transaction: async run => run({ findOne: async () => ({}), getRepository: () => repository }) };
+  service.db = { transaction: async (_isolation, run) => run({ findOne: async () => ({}), getRepository: () => repository }) };
   service.recordAiAudit = async () => {};service.work = async () => {};
   await service.start({ id: 4 }, { action: "import", markdown: "原题：https://www.luogu.com.cn/problem/P7077\nRead input and call functions.", count: 5 });
   assert.deepEqual(stored.state.sourceHints, ["https://www.luogu.com.cn/problem/P7077"]);
