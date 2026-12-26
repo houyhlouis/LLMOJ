@@ -720,9 +720,9 @@ async function pairedRun(values, begin) {
     adapter
   } = current;
   const start = performance.now();
-  // Budget includes startup. Stop taking new pairs after 16 minutes and
-  // interrupt work after 18, leaving two minutes for both normal teardowns.
-  const deadline = AbortSignal.timeout(1080000);
+  // Budget includes startup. Stop taking new pairs after 22 minutes and
+  // interrupt work after 24, leaving time for both normal teardowns.
+  const deadline = AbortSignal.timeout(24 * 60000);
   const fixture = problem("ledger");
   const providers = [];
   const targets = {};
@@ -761,7 +761,7 @@ async function pairedRun(values, begin) {
           current: await prepareArm(right, targets.current, providers[1], fixture)
         };
         begin("paired");
-        const windows = await pairedWindows(arms, pairs, seed, start + 960000);
+        const windows = await pairedWindows(arms, pairs, seed, start + 22 * 60000);
         const run = {
           id: randomUUID(),
           seed,

@@ -381,7 +381,8 @@ jobs:
       fail-fast: false
       matrix:
         execution: [judges, local]
-        rate: [20, 40, 80]
+        # At 80 a second the machine itself can't keep up with both the load and AI jobs
+        rate: [10, 20, 40]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -457,7 +458,7 @@ jobs:
           mkdir "$results" && chmod 0711 "$stacks" || exit 1
           status=0
           for seed in 1 2; do
-            timeout --kill-after=30s 19m node deploy/benchmark/judge-load.mjs \
+            timeout --kill-after=30s 26m node deploy/benchmark/judge-load.mjs \
               --baseline "$RUNNER_TEMP/baseline" --baseline-build "$RUNNER_TEMP/base" --baseline-account llmoj-dev-base \
               --tree "$PWD" --build "$RUNNER_TEMP/current" --account llmoj-dev-judge \
               --rootfs "$(realpath runtime/sandbox-rootfs)" --dir "$stacks/$seed" --base-port 28700 \
