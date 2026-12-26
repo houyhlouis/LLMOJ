@@ -173,12 +173,13 @@ gh workflow run ci.yml --ref BRANCH -f baseline=COMMIT
 ```
 
 - **Prerequisite:** the workflow restores the tested amd64 sandbox image from cache (`native-rootfs-v1-amd64-<rootfs>`, `fail-on-cache-miss: true`). A run of `main` must have cached that image first.
-- **Matrix:** `execution` (`judges`, `local`) × `rate` (`20`, `40`, `80` page views/s). Each cell runs two repetitions (`--seed 1` and `--seed 2`) and merges them into `combined.json`, using `--slots 2 --memory-mib 1024 --ai-slots 1 --pairs 8 --seconds 7 --submissions 13 --jobs 2 --timing fast`.
+- **Matrix:** `execution` (`judges`, `local`) × `rate` (`10`, `20`, `40` page views/s). Each cell runs two repetitions (`--seed 1` and `--seed 2`) and merges them into `combined.json`, using `--slots 2 --memory-mib 1024 --ai-slots 1 --pairs 8 --seconds 6 --submissions 13 --jobs 2 --timing fast`.
+- **Timing and pacing:** one run stops taking new pairs after 22 minutes and is interrupted after 24 minutes (the workflow applies a 26-minute timeout wrapper). A version's next window starts at the earliest 10.5 seconds after the start of its last one (because a person gets 20 proof-of-work challenges in 10 seconds), and a window with AI jobs starts only once one of their programs is running (`runningAi > 0`).
 - **Artifacts:** download `judging-<execution>-<rate>`, containing `1.json`, `2.json`, `combined.json` and `logs.txt`.
 
 ### Running on your own machine
 
-Run paired comparisons only on an isolated machine with disposable services and the build toolchain—**never beside a live site**. It starts two private stacks at the same time (ports `28700` and `28710` plus offsets), needs two dedicated idle non-login judge accounts (`llmoj-dev-judge` and `llmoj-dev-base` or similar), a read-only standalone sandbox rootfs, `LLMOJ_MINIO_BINARY` and a valid `sudo` ticket. Build both snapshots first (outside timed runs), then invoke `judge-load.mjs` and merge repetitions:
+Run paired comparisons only on an isolated machine with disposable services and the build toolchain—**never beside a live site**. It starts two private stacks at the same time (ports `28700` and `28710` plus offsets), needs two dedicated idle non-login judge accounts (`llmoj-dev-judge` and `llmoj-dev-base` or similar) whose UIDs differ from the sandbox user's inside the image (`999`; the workflow uses `761` and `762`—otherwise the judge refuses to start and logs the reason in `judge.log`), a read-only standalone sandbox rootfs, `LLMOJ_MINIO_BINARY` and a valid `sudo` ticket. Build both snapshots first (outside timed runs), then invoke `judge-load.mjs` and merge repetitions:
 
 ```bash
 for arm in base current; do
@@ -195,7 +196,7 @@ for seed in 1 2; do
     --tree "$PWD" --build "$results/current" --account llmoj-dev-judge \
     --rootfs "$image" --dir "$batch/judges-20-$seed" --base-port 28700 \
     --slots 2 --memory-mib 1024 --ai-slots 1 --execution judges --rate 20 \
-    --pairs 8 --seconds 7 --submissions 13 --jobs 2 --timing fast --seed "$seed" \
+    --pairs 8 --seconds 6 --submissions 13 --jobs 2 --timing fast --seed "$seed" \
     --out "$results/judges-20-$seed.json"
 done
 node deploy/benchmark/judge-load.mjs \

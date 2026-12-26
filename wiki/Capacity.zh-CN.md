@@ -173,12 +173,13 @@ gh workflow run ci.yml --ref BRANCH -f baseline=COMMIT
 ```
 
 - **前提条件：** 工作流会从缓存恢复经过测试的 amd64 沙箱镜像（`native-rootfs-v1-amd64-<rootfs>`，`fail-on-cache-miss: true`）。须先由 `main` 分支的运行生成该缓存。
-- **矩阵：** `execution`（`judges`、`local`）× `rate`（`20`、`40`、`80` 次页面访问/秒）。每格运行两次重复（`--seed 1` 和 `--seed 2`）并合并为 `combined.json`，参数为 `--slots 2 --memory-mib 1024 --ai-slots 1 --pairs 8 --seconds 7 --submissions 13 --jobs 2 --timing fast`。
+- **矩阵：** `execution`（`judges`、`local`）× `rate`（`10`、`20`、`40` 次页面访问/秒）。每格运行两次重复（`--seed 1` 和 `--seed 2`）并合并为 `combined.json`，参数为 `--slots 2 --memory-mib 1024 --ai-slots 1 --pairs 8 --seconds 6 --submissions 13 --jobs 2 --timing fast`。
+- **耗时与间隔：** 单次运行在 22 分钟后不再接收新配对，24 分钟后中断（工作流外层超时为 26 分钟）。同一版本的下一个窗口最早在上一个窗口开始 10.5 秒后启动（每人每 10 秒最多获取 20 次工作量证明挑战），含 AI 任务的窗口会在至少一个 AI 程序开始运行（`runningAi > 0`）后才启动。
 - **产物：** 下载 `judging-<execution>-<rate>`，内含 `1.json`、`2.json`、`combined.json` 和 `logs.txt`。
 
 ### 在自己的机器上运行
 
-仅在装有一次性服务和构建工具链的隔离机器上运行配对对比——**切勿与线上站点并排运行**。它会同时启动两套私有测试栈（端口 `28700` 和 `28710` 及各自偏移），需要两个专用、空闲且不可登录的评测账号（例如 `llmoj-dev-judge` 与 `llmoj-dev-base`）、只读的独立沙箱镜像、`LLMOJ_MINIO_BINARY` 以及有效的 `sudo` 凭据。先在计时之外构建两份快照，再运行 `judge-load.mjs` 并合并重复结果：
+仅在装有一次性服务和构建工具链的隔离机器上运行配对对比——**切勿与线上站点并排运行**。它会同时启动两套私有测试栈（端口 `28700` 和 `28710` 及各自偏移），需要两个专用、空闲且不可登录的评测账号（例如 `llmoj-dev-judge` 与 `llmoj-dev-base`），且两者的 UID 必须不同于沙箱镜像内的沙箱用户（`999`；工作流使用 `761` 和 `762`——否则评测机会拒绝启动，并在 `judge.log` 中说明原因）、只读的独立沙箱镜像、`LLMOJ_MINIO_BINARY` 以及有效的 `sudo` 凭据。先在计时之外构建两份快照，再运行 `judge-load.mjs` 并合并重复结果：
 
 ```bash
 for arm in base current; do
@@ -195,7 +196,7 @@ for seed in 1 2; do
     --tree "$PWD" --build "$results/current" --account llmoj-dev-judge \
     --rootfs "$image" --dir "$batch/judges-20-$seed" --base-port 28700 \
     --slots 2 --memory-mib 1024 --ai-slots 1 --execution judges --rate 20 \
-    --pairs 8 --seconds 7 --submissions 13 --jobs 2 --timing fast --seed "$seed" \
+    --pairs 8 --seconds 6 --submissions 13 --jobs 2 --timing fast --seed "$seed" \
     --out "$results/judges-20-$seed.json"
 done
 node deploy/benchmark/judge-load.mjs \
