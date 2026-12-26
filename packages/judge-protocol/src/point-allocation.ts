@@ -28,7 +28,7 @@ export class Points {
   }
 
   static fromRatio([n, d]: PointRatio) {
-    return new Points(BigInt("0x" + n), BigInt("0x" + d));
+    return new Points(BigInt(`0x${n}`), BigInt(`0x${d}`));
   }
 
   ratio(): PointRatio {
@@ -74,7 +74,9 @@ export class Points {
     const { numerator: n, denominator: d } = this;
     if (!n || (n <= Number.MAX_SAFE_INTEGER && d <= Number.MAX_SAFE_INTEGER)) return Number(n) / Number(d);
     let shift = Math.min(1074, 52 + d.toString(2).length - n.toString(2).length);
+    // eslint-disable-next-line no-bitwise -- Compare the exact binary exponents before rounding.
     if (shift < 1074 && n << BigInt(shift) < d << BigInt(52)) shift++;
+    // eslint-disable-next-line no-bitwise -- Scale a BigInt mantissa, including negative shifts.
     const scaled = n << BigInt(shift);
     let bits = scaled / d;
     const remainder = (scaled % d) * BigInt(2);
@@ -119,6 +121,26 @@ export interface ScoringSubtask extends Weighted {
   scoringType?: "Sum" | "GroupMin" | "GroupMul";
   dependencies?: readonly number[];
   allOrNothing?: boolean;
+}
+
+export type AllocationError = { kind: "under" | "over"; sum: number } | { kind: "invalid"; index: number; sum: number };
+
+/** Compare the exact decimal percentages supplied by the editor, including numbers written in scientific notation. */
+export function allocationError(items: readonly Weighted[]): AllocationError | null {
+  let total = empty;
+  let omitted = false;
+  for (const [index, { points }] of items.entries()) {
+    if (points == null) {
+      omitted = true;
+      continue;
+    }
+    if (!Number.isFinite(points) || points < 0 || points > 100) return { kind: "invalid", index, sum: points };
+    total = total.add(Points.from(points));
+  }
+  const limit = hundred * total.denominator;
+  if (total.numerator > limit) return { kind: "over", sum: total.toNumber() };
+  if (items.length && !omitted && total.numerator < limit) return { kind: "under", sum: total.toNumber() };
+  return null;
 }
 
 /** A legacy worker only needs to determine which cases to execute. The backend
@@ -233,26 +255,6 @@ export function scorePrediction(subtasks: readonly Weighted[], cases: readonly {
     ...totalScore(weighted),
     subtasks: weighted.map((score, index) => ({ score: score.toNumber(), fullScore: shares[index].toNumber() }))
   };
-}
-
-export type AllocationError = { kind: "under" | "over"; sum: number } | { kind: "invalid"; index: number; sum: number };
-
-/** Compare the exact decimal percentages supplied by the editor, including numbers written in scientific notation. */
-export function allocationError(items: readonly Weighted[]): AllocationError | null {
-  let total = empty;
-  let omitted = false;
-  for (const [index, { points }] of items.entries()) {
-    if (points == null) {
-      omitted = true;
-      continue;
-    }
-    if (!Number.isFinite(points) || points < 0 || points > 100) return { kind: "invalid", index, sum: points };
-    total = total.add(Points.from(points));
-  }
-  const limit = hundred * total.denominator;
-  if (total.numerator > limit) return { kind: "over", sum: total.toNumber() };
-  if (items.length && !omitted && total.numerator < limit) return { kind: "under", sum: total.toNumber() };
-  return null;
 }
 
 /** The editor/API error tuple for an explicit allocation, with one-based subtask and testcase numbers. */

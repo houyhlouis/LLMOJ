@@ -1139,6 +1139,80 @@ class RecoverableWorkDowngradeTests(unittest.TestCase):
             up.assert_safe_downgrade()
 
 
+    def test_unfinished_imports_with_attachments_need_a_review_aware_worker(self):
+        import sqlite3
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.execute('CREATE TABLE ai_job(action TEXT, status TEXT, input TEXT, state TEXT)')
+        # Match the MariaDB JSON representation of scalar strings and booleans.
+        def extract(document, path):
+            fields = json.loads(document)
+            key = path[2:]
+            return json.dumps(fields[key]) if key in fields else None
+        db.create_function('JSON_EXTRACT', 2, extract)
+        def sql(query, database=None):
+            if 'information_schema.TABLES' in query:
+                return str(int("TABLE_NAME='ai_job'" in query))
+            if 'FROM `ai_job`' in query:
+                return str(db.execute(query).fetchone()[0])
+            return '0'
+        with tempfile.TemporaryDirectory() as tmp:
+            up = object.__new__(u.Upgrade)
+            up.root, up.backup = Path(tmp)/'site', Path(tmp)/'backup'
+            up.role, up.manifest, up.sql = 'web', {}, sql
+            module = Path('apps/backend/dist/ai/ai-attachment-review.js')
+            (up.root/module).parent.mkdir(parents=True)
+            (up.root/module).touch()
+            target = up.backup/'previous'/module
+            target.parent.mkdir(parents=True)
+            upload = {'attachmentToken': 'fixture'}
+            for action, status, fields, state, blocked in [
+                ('import', 'queued', upload, {}, True),
+                ('import', 'running', upload, {'attachmentOriginalDone': True}, True),
+                ('import', 'failed', upload, {'attachmentInstalled': False}, True),
+                ('import', 'failed', upload, {'attachmentInstalled': True}, False),
+                ('import', 'cancelled', upload, {}, False),
+                ('import', 'completed', upload, {}, False),
+                ('import', 'queued', {}, {}, False),
+                ('import', 'queued', {'attachmentToken': None}, {}, False),
+                ('import', 'queued', {'attachmentToken': ''}, {}, False),
+                ('testdata', 'failed', upload, {}, False)
+            ]:
+                with self.subTest(action=action, status=status, state=state):
+                    db.execute('DELETE FROM ai_job')
+                    db.execute('INSERT INTO ai_job VALUES (?,?,?,?)',
+                               (action, status, json.dumps(fields), json.dumps(state)))
+                    if blocked:
+                        with self.assertRaisesRegex(u.UpgradeError, 'finish or cancel .*imports with attachments'):
+                            up.assert_safe_downgrade()
+                    else:
+                        up.assert_safe_downgrade()
+            db.execute("INSERT INTO ai_job VALUES ('import','queued',?,'{}')", (json.dumps(upload),))
+            target.touch()
+            up.assert_safe_downgrade()
+
+    def test_problem_receipt_needs_a_reader_even_when_ordinary_submission_replay_exists(self):
+        def sql(query, database=None):
+            if 'information_schema.TABLES' in query:
+                return str(int("TABLE_NAME='submission_operation'" in query))
+            if 'FROM `submission_operation`' in query:
+                self.assertIn("resource='problem-create'", query)
+                self.assertIn("acceptedAt > CURRENT_TIMESTAMP(3) - INTERVAL 30 DAY", query)
+                return '1'
+            return '0'
+        with tempfile.TemporaryDirectory() as tmp:
+            up = object.__new__(u.Upgrade)
+            up.root, up.backup = Path(tmp)/'site', Path(tmp)/'backup'
+            up.role, up.manifest, up.sql = 'web', {}, sql
+            dist = up.root/'apps/backend/dist'
+            (dist/'submission').mkdir(parents=True)
+            (dist/'submission/operation-receipt.js').touch()
+            with self.assertRaisesRegex(u.UpgradeError, 'active problem creation receipts'):
+                up.assert_safe_downgrade()
+            (dist/'problem').mkdir()
+            (dist/'problem/problem-statement-revision.entity.js').touch()
+            up.assert_safe_downgrade()
+
     def test_revision_aware_candidate_reader_required_for_live_digests(self):
         import sqlite3
         db = sqlite3.connect(':memory:')

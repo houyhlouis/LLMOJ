@@ -187,7 +187,25 @@ test("observe all four storage legs over the disposable object endpoint and reta
     { taskId, fence: 1, outcome: "Expired" },
     { taskId, fence: 2, outcome: "Finished" }
   ];
-  const [row] = remoteOperations([{ taskId }, remote], attempts);
+  const privateHash = createHash("sha256").update("private checker").digest("hex");
+  const records = [];
+  subscriber(
+    value => records.push(value),
+    () => {}
+  ).afterUpdate({
+    metadata: { tableName: "ai_execution" },
+    entity: { taskId, operationKey: privateHash, operation: "generate" }
+  });
+  assert.equal(records[0].taskId, taskId);
+  assert(!JSON.stringify(records).includes(privateHash));
+  const [row] = remoteOperations([{ taskId, operationKey: privateHash }, remote], attempts);
+  assert(!JSON.stringify(row).includes(privateHash));
+  assert.equal(
+    row.leaseTask,
+    createHash("sha256")
+      .update("judge-task/" + taskId)
+      .digest("hex")
+  );
   assert.equal(row.attemptId, remote.attemptId);
   assert.equal(row.attempts.length, 2);
   assert.equal(
@@ -344,6 +362,7 @@ test("the driver retries a failed compile through the API, then grades both dire
           problemId: 1,
           result: {
             generatedCount: 10,
+            corpus: { digest: "9".repeat(64) },
             workflow: {
               stages: [{ stage: "testdata.execution", status: "completed", finishedAt: new Date(42).toISOString() }]
             },
@@ -439,6 +458,7 @@ test("the driver retries a failed compile through the API, then grades both dire
   assert.equal(storage.get("probe0.in"), bank.inputs[0]);
   assert.equal(storage.get("probe0.out"), bank.outputs[0]);
   assert.equal(result.corpus.inputBytes, 120);
+  assert(!JSON.stringify(result).includes("9".repeat(64)));
   assert.ok(!JSON.stringify(result).includes("#include"));
   assert.ok(!JSON.stringify(result).includes(encodeURIComponent(bank.inputs[0])));
   assert.equal((await collect(stack, id, "local", 0)).judgeOperations[0].attemptId, id);

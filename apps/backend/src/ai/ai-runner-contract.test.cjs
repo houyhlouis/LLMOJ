@@ -103,6 +103,7 @@ function runnerFixture(t) {
           else if (name === "validator") output = "";
           else if (name === "quality-challenge-0" && Number(input) > 10) output = "wrong\n";
           else output = `${2 * Number(input)}\n`;
+          if (calls.transform) output = calls.transform(name, output, input);
           fs.writeFileSync(outside(options.stdout), output);
           fs.writeFileSync(outside(options.stderr), "");
         }
@@ -492,3 +493,85 @@ for (const remote of [false,true]) {
     await releaseSamples(job);
   });
 }
+
+test("an installed sample imported under another name stays a holdout at the runner and on a legacy reply",async t=>{
+  const {classifySamples,workerSnapshot}=require("./ai-sample-provenance.ts");
+  const {bindOrigin}=require("./ai-evidence-policy.ts");
+  const hash=data=>crypto.createHash("sha256").update(data).digest("hex");
+  const marker="protected-"+crypto.randomUUID();
+  const text={"1.in":marker,"1.out":"0\n"};
+  const snapshot={id:crypto.randomUUID(),hashes:{"1.in":hash(marker),"1.out":hash(text["1.out"])}};
+  const files=[{inputFile:"1.in",outputFile:"1.out",inputUuid:crypto.randomUUID(),outputUuid:crypto.randomUUID()}];
+  await classifySamples({findBy:async table=>table.name==="AiGeneratedFileEntity"?[{sha256:hash(marker)}]:[]},1,{files,snapshot});
+  const current=protocol.AI_RUNNER_CAPABILITIES;
+  const legacy={...current,protectedSamples:undefined};
+  assert.equal(workerSnapshot(snapshot,[current,legacy]),snapshot);
+  for(const capabilities of [current,legacy]){
+    const fixture=runnerFixture(t);
+    const wire=workerSnapshot(snapshot,[capabilities]);
+    const request={...requestFor("generate"),sampleSnapshot:wire,sampleFiles:files};
+    const dir=fixture.layout.sampleDirectory;
+    for(const [filename,bytes] of Object.entries(text)) fs.writeFileSync(path.join(dir,"s-"+snapshot.id+"-"+filename),bytes);
+    fixture.layout.openSample=async name=>fs.openSync(path.join(dir,name),"r");
+    fixture.calls.transform=(program,data,input)=>{
+      if(program==="validator" && input===marker) throw new Error(marker);
+      return data;
+    };
+    const failure=await consume(fixture,request).then(()=>null,error=>error.failure);
+    assert(failure);
+    const observation=failure.observations[0];
+    assert(observation.artifacts.some(file=>file.preview.includes(marker)));
+    if(capabilities===current) {
+      assert.equal(observation.caseOrigin,"protected_holdout");
+      assert(observation.artifacts.every(file=>file.classification==="hidden-test"));
+    }
+    assert.equal(bindOrigin(observation,failure,{sampleSnapshot:snapshot,sampleFiles:files}),"protected_holdout");
+  }
+});
+
+test("a retired input gets no new credit through cached operations, identical draws or a legacy worker", async t => {
+  const fixture = runnerFixture(t);
+  const hash = input => crypto.createHash("sha256").update(input).digest("hex");
+  const request = requestFor("generate");
+  const first = await consume(fixture, request);
+  assert(first.corpus.every(row => row.caseOrigin === "protected_holdout"));
+  const input = first.corpus[0].input.sha256;
+  const job = { id: request.jobId, state: { holdoutExclusion: {version: 1, retired: [input]} }, input: {}, progress: 0 };
+  const run = () => fixture.workflow.runSandbox(job, request, async () => {});
+  await assert.rejects(run, /Independent replacement unavailable/);
+  const execution = fixture.workflow.execution;
+  const local = execution.runLocal;
+  execution.runLocal = async () => ({...first, holdoutProof: undefined});
+  await assert.rejects(run, /EVIDENCE_UNAVAILABLE/);
+  execution.runLocal = local;
+  fixture.calls.transform = (name, data) => name === "make" && hash(data) === input ? "701\n" : data;
+  const fresh = await run();
+  assert.equal(fresh.execution.reuse.inputs, 0);
+  assert.equal(fresh.corpus[0].input.sha256, hash("701\n"));
+  assert.notEqual(fresh.operation.key, first.operation.key);
+  assert.equal((await run()).execution.attemptId, fresh.execution.attemptId);
+  job.state.holdoutExclusion.retired.push(hash("1\n"));
+  await assert.rejects(run, /Independent replacement unavailable/);
+  const qualify = requestFor("qualify");
+  qualify.jobId = request.jobId;
+  await assert.rejects(fixture.workflow.runSandbox(job, qualify, async () => {}), /Independent replacement unavailable/);
+});
+
+test("real differential and final failures mark the entire evidence as independent, down to validator stderr", async t => {
+  for (const name of ["quality-small-make", "make"]) {
+    const fixture = runnerFixture(t);
+    const request = requestFor("generate");
+    const marker = "sealed-" + crypto.randomUUID();
+    fixture.calls.transform = (program, data, input) => {
+      if (program === name) return marker;
+      if (program === "validator" && input === marker) throw new Error(marker);
+      return data;
+    };
+    const error = await consume(fixture, request).then(() => null, e => e);
+    assert(error?.failure);
+    const [failure] = error.failure.observations;
+    assert.equal(failure.caseOrigin, "protected_holdout");
+    assert(failure.artifacts.some(file => file.preview.includes(marker)));
+    assert(failure.artifacts.every(file => file.caseOrigin === "protected_holdout" && file.classification === "hidden-test"));
+  }
+});

@@ -8,6 +8,8 @@ import { Transform } from "stream";
 
 import {
   AI_RUNNER_CAPABILITIES,
+  validHoldoutExclusion,
+  type AiHoldoutExclusion,
   aiAbiProbe,
   taskCapabilityGaps,
   type AiTaskContract,
@@ -92,6 +94,7 @@ import {
 } from "./sandbox";
 
 export interface Request {
+  holdoutExclusion?: AiHoldoutExclusion;
   operation?: "generate" | "cleanup" | "validate-reference" | "replay" | "capabilities" | "qualify";
   taskContract?: AiTaskContract;
   qualification?: "candidate";
@@ -342,6 +345,8 @@ export function validate(request: Request) {
   )
     throw new Error("AI_CAPABILITY_UNSUPPORTED");
   if (request.operation === "cleanup" || request.operation === "capabilities") return;
+  if (request.holdoutExclusion !== undefined && !validHoldoutExclusion(request.holdoutExclusion))
+    throw new Error("Invalid holdout exclusion");
   if (request.taskContract && taskCapabilityGaps(request.taskContract, AI_RUNNER_CAPABILITIES).length)
     throw new Error("Unsupported task contract");
   if (request.operation && !["generate", "validate-reference", "replay", "qualify"].includes(request.operation))
@@ -721,6 +726,7 @@ async function buildSource(
               step.candidate && result.termination === "exited"
             ),
             {
+              caseOrigin: "program_source",
               kind: result.status === SandboxStatus.Unknown ? "infrastructure_error" : "compile_error",
               role: step.label === "grader" ? "grader" : name,
               execution: measureOf(result),
@@ -889,7 +895,12 @@ async function execute(
   });
 }
 
-async function executeProtocol(binaryDirectory: string, request: Request, input: Buffer) {
+async function executeProtocol(
+  binaryDirectory: string,
+  request: Request,
+  input: Buffer,
+  caseOrigin: "public_example" | "protected_holdout"
+) {
   const communication = request.problemType === "Communication";
   const program = communication ? "manager" : "interactor";
   const solution = roleProfile(request.profiles, "std");
@@ -960,7 +971,7 @@ async function executeProtocol(binaryDirectory: string, request: Request, input:
             [TestcaseStatusInteraction.OutputLimitExceeded]: "output_limit",
             [TestcaseStatusInteraction.JudgementFailed]: "checker_failure"
           };
-          const diagnostics = protocolDiagnostics(stage, program, result, transitions);
+          const diagnostics = protocolDiagnostics(stage, program, result, transitions, caseOrigin);
           throw describe(
             referenceError(
               `Reference protocol failed at run ${stage}: ${result.status}`,
@@ -1089,7 +1100,8 @@ export async function generate(
       lease?.directory || temporary,
       hashes,
       layout,
-      temporary
+      temporary,
+      new Set(binding?.protectedInputs)
     );
     discardSamples = !request.operation || request.operation === "generate";
     return result;
@@ -1245,7 +1257,8 @@ async function generateWithSamples(
   snapshot: string,
   sampleHashes: string[],
   layout: GenerationLayout,
-  operationFiles: string
+  operationFiles: string,
+  independent: ReadonlySet<string>
 ) {
   checkCanceled();
   const prepared = startTiming("preparation");
@@ -1303,7 +1316,17 @@ async function generateWithSamples(
   const inputs = new Map<string, GeneratorInputs>();
   const buildKeys = new Map<string, string>();
   const receipts = new AiReceipts(config.dataStore, request.jobId);
-  let freshQualification = false;
+  const retired = new Set(request.holdoutExclusion?.retired);
+  // Only a successful full run can attest to the exclusion. A replay never returns this proof.
+  const exclusion = request.holdoutExclusion
+    ? {
+        holdoutProof: aiContractDigest({
+          policy: request.holdoutExclusion,
+          operation: request.operationKey
+        })
+      }
+    : {};
+  let freshQualification = retired.size > 0;
   const hashData = async (data: Buffer | { path: string }) => {
     if (Buffer.isBuffer(data)) return crypto.createHash("sha256").update(data).digest("hex");
     const contentHash = crypto.createHash("sha256");
@@ -1387,15 +1410,22 @@ async function generateWithSamples(
   // A generator's input for a case: the one an interrupted attempt of this operation generated, or a new one
   let freshSeeds = 0;
   async function generated(name: string, subtask: number, caseIndex: number) {
-    const kept = await inputs.get(name)?.take(name, subtask, caseIndex);
+    // Retirement invalidates input and successful-verdict caches, even for an unchanged generator build.
+    const kept = !retired.size && (await inputs.get(name)?.take(name, subtask, caseIndex));
     if (kept) return kept;
-    freshSeeds++;
-    const input = await execute(binaryDirectory, name, request, Buffer.from(`${subtask} ${caseIndex}\n`), [
-      String(subtask),
-      String(caseIndex)
-    ]);
-    await inputs.get(name)?.keep(name, subtask, caseIndex, input);
-    return input;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      freshSeeds++;
+      // eslint-disable-next-line no-await-in-loop -- Retry only a retired random draw, never accept a duplicate.
+      const input = await execute(binaryDirectory, name, request, Buffer.from(`${subtask} ${caseIndex}\\n`), [
+        String(subtask),
+        String(caseIndex)
+      ]);
+      if (retired.size && retired.has(fileHash(input).sha256)) continue;
+      // eslint-disable-next-line no-await-in-loop -- Only the accepted draw can be retained.
+      if (!retired.size) await inputs.get(name)?.keep(name, subtask, caseIndex, input);
+      return input;
+    }
+    throw new Error("Independent replacement unavailable");
   }
   // A generator's build: the inputs it made are kept by it, for an operation the backend keeps track of
   const generator = (name: string, key: string | null) => {
@@ -1538,6 +1568,7 @@ async function generateWithSamples(
         {
           phase: "validate-samples",
           subject: `sample ${samplesPassed + 1}`,
+          caseOrigin: "public_example",
           classification: "public",
           role: "std",
           expectedBasis: "official_sample",
@@ -1583,7 +1614,8 @@ async function generateWithSamples(
         {
           phase: "validate-samples",
           subject: `sample ${sampleNumber}`,
-          classification: "author-private",
+          caseOrigin: independent.has(sample.inputFile) ? "protected_holdout" : "author_validation",
+          classification: independent.has(sample.inputFile) ? "hidden-test" : "author-private",
           role: "std",
           expectedBasis: "official_sample",
           data: { input, expected }
@@ -1609,7 +1641,7 @@ async function generateWithSamples(
               input,
               expected,
               sampleNumber,
-              "author_validation",
+              independent.has(sample.inputFile) ? "protected_holdout" : "author_validation",
               request.operation === "qualify"
             );
         }
@@ -1625,6 +1657,7 @@ async function generateWithSamples(
         {
           phase: "validate-protocol-samples",
           subject: `protocol sample ${protocolSamplesPassed + 1}`,
+          caseOrigin: "public_example",
           classification: "public",
           data: { input }
         },
@@ -1634,7 +1667,7 @@ async function generateWithSamples(
             await validateInput(input, 0, protocolSamplesPassed + 1, "protocol sample");
             sampleInputsPassed++;
           }
-          await executeProtocol(binaryDirectory, request, input);
+          await executeProtocol(binaryDirectory, request, input, "public_example");
         }
       );
       protocolSamplesPassed++;
@@ -1661,6 +1694,7 @@ async function generateWithSamples(
         files: [],
         execution,
         validation: { profiles: aiContractDigest(request.profiles), samplesPassed, sampleInputsPassed },
+        ...exclusion,
         qualification: {
           baselines: quality.baselines,
           ...(sharedPreflight ? { sharedQualification: 1, cohort: aiContractDigest(request.quality.fuzzCases) } : {}),
@@ -1703,6 +1737,7 @@ async function generateWithSamples(
             subject: boundary.family,
             subtask: boundary.subtask,
             scenarioIndex: boundary.seed,
+            caseOrigin: "protected_holdout",
             classification: "hidden-test"
           },
           async () => {
@@ -1710,7 +1745,7 @@ async function generateWithSamples(
             await within({ data: { input } }, async () => {
               await validateInput(input, boundary.subtask, boundary.seed, boundary.family);
               const output = protocol ? Buffer.alloc(0) : await executeKept("std", input);
-              if (protocol) await executeProtocol(binaryDirectory, request, input);
+              if (protocol) await executeProtocol(binaryDirectory, request, input, "protected_holdout");
               if (quality) await quality.checkCorrect(input, output, boundary.subtask, boundary.family);
             });
           }
@@ -1725,7 +1760,7 @@ async function generateWithSamples(
         });
       }
     }
-    freshQualification = false;
+    freshQualification = retired.size > 0;
     const finalCases = request.cases.map(testcase => ({ ...testcase }));
     for (let index = 0; index < request.cases.length; index++) {
       checkCanceled();
@@ -1736,6 +1771,7 @@ async function generateWithSamples(
         subject,
         subtask,
         scenarioIndex: seed,
+        caseOrigin: "protected_holdout" as const,
         classification: "hidden-test" as const
       };
       const input = await within(details, async () => await generated("make", subtask, seed));
@@ -1750,7 +1786,7 @@ async function generateWithSamples(
         }
         const output = protocol ? Buffer.alloc(0) : await executeKept("std", input);
         if (protocol) {
-          await executeProtocol(binaryDirectory, request, input);
+          await executeProtocol(binaryDirectory, request, input, "protected_holdout");
           protocolCasesPassed++;
         }
         checkCanceled();
@@ -1780,6 +1816,7 @@ async function generateWithSamples(
         index: index + 1,
         subtask,
         scenarioIndex: seed,
+        caseOrigin: "protected_holdout",
         origin: "generated",
         input: fileHash(input),
         output: fileHash(answer)
@@ -1809,6 +1846,7 @@ async function generateWithSamples(
             : `adversarial search (subtask ${subtask}, case index ${seed})`,
           subtask,
           scenarioIndex: seed,
+          caseOrigin: "protected_holdout" as const,
           classification: "hidden-test" as const
         };
         const input = promoted
@@ -1829,6 +1867,7 @@ async function generateWithSamples(
             index: index + 1,
             subtask,
             scenarioIndex: seed,
+            caseOrigin: "protected_holdout",
             origin: "adversarial",
             input: fileHash(input),
             output: fileHash(answer)
@@ -1851,6 +1890,7 @@ async function generateWithSamples(
       directory,
       files,
       ...(quality ? { finalCases } : {}),
+      ...exclusion,
       // The exact bytes of every case, and how the run was made
       corpus,
       execution,
@@ -1995,7 +2035,7 @@ async function replayFailure(
           outcome: "failed",
           kind: details.kind,
           ...(details.verdict ? { verdict: details.verdict } : {}),
-          summary: String(error?.message || error).slice(0, 2000),
+          summary: replay.check === "compile" ? String(error?.message || error).slice(0, 2000) : "Replay failed",
           ...(details.execution ? { execution: details.execution } : {})
         });
       }
@@ -2163,7 +2203,7 @@ function pruneCheckpoints() {
     pruneAiCheckpoints(active),
     pruneSampleSnapshots(config.dataStore),
     config.aiRunnerSocket && config.aiGeneratedDirectory && pruneSampleSnapshots(config.aiGeneratedDirectory)
-  ]).catch(error => winston.warn(`Could not clean up what AI runs kept: ${String(error?.message || error)}`));
+  ]).catch(() => winston.warn("Could not clean up what AI runs kept"));
 }
 
 /** Buffer only interim frames. Socket writes preserve ordering even when their callbacks lag behind. */
@@ -2270,7 +2310,7 @@ export async function startAiRunner() {
         } catch (error) {
           emit({
             type: "error",
-            message: error.message || String(error),
+            message: "AI execution failed",
             telemetry: error.telemetry,
             candidateFailure: request?.operation === "validate-reference" && error.candidateFailure === true,
             // What failed, with its evidence in the job's failure directory
@@ -2279,7 +2319,7 @@ export async function startAiRunner() {
         } finally {
           socket.end();
         }
-      })().catch(error => winston.error(`AI socket completion failed: ${String(error)}`));
+      })().catch(() => winston.error("AI socket completion failed"));
     });
   });
   server.maxConnections = 32;

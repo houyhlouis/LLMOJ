@@ -8,7 +8,7 @@ import { Link } from "@/utils/hooks";
 import { readBrowserFile } from "@/utils/readBrowserFile";
 import { aiCall, aiText, uploadAiAttachment } from "./api";
 import AiJobs from "./AiJobs";
-import { AiImportPreflight, AiImportPreflightResult } from "./AiImportPreflight";
+import { AiAttachmentSelection, AiImportPreflight, AiImportPreflightResult } from "./AiImportPreflight";
 import AiStartOptions, { defaultStartOptions, labelledBy, startOptionFields } from "./AiStartOptions";
 import style from "./Ai.module.less";
 
@@ -17,6 +17,10 @@ interface ImportPhoto {
   size: number;
   data: string;
 }
+
+// Errors after which the archive has to be uploaded once more, or reviewed once more
+const UPLOAD_AGAIN = ["INVALID_ATTACHMENT_TOKEN", "ATTACHMENT_SIZE_LIMIT", "ATTACHMENT_SIZE_MISMATCH"];
+const REVIEW_AGAIN = ["ATTACHMENT_REVIEW_CHANGED", "INVALID_ATTACHMENT_SELECTION"];
 
 /**
  * Exactly what the import will be given, each with a way to take it back, before anything is paid for. Text from a file
@@ -216,8 +220,26 @@ export const AiImportPage = observer(function AiImportPage() {
   };
   const [startOptions, setStartOptions] = useState(defaultStartOptions);
   // What the import would do: shown before anything starts (and before anything is paid for)
-  const [preflight, setPreflight] = useState<{ fields: Record<string, unknown>; plan: AiImportPreflightResult }>(null);
-  const start = async (confirmed?: { fields: Record<string, unknown> }) => {
+  const [preflight, setPreflight] = useState<{
+      fields: Record<string, unknown>;
+      plan: AiImportPreflightResult;
+      /** How often the archive had to be shown again */
+      again: number;
+    }>(null),
+    [checking, setChecking] = useState(false);
+  const check = async (fields: Record<string, unknown>, signal: AbortSignal) => {
+    setChecking(!!fields.attachmentToken);
+    try {
+      // The server reads all of the archive for it
+      return await aiCall<AiImportPreflightResult>("importPreflight", fields, {
+        signal,
+        timeout: fields.attachmentToken ? 120000 : 30000
+      });
+    } finally {
+      if (mounted.current) setChecking(false);
+    }
+  };
+  const start = async (confirmed?: { fields: Record<string, unknown>; selection?: AiAttachmentSelection }) => {
     // A ref also prevents a second click before React renders the loading state.
     if (activeImport.current || reads.current.statement || reads.current.attachment) return;
     const controller = new AbortController();
@@ -254,14 +276,23 @@ export const AiImportPage = observer(function AiImportPage() {
           ...(token ? { attachmentToken: token } : {}),
           ...startOptionFields(startOptions)
         };
-        const plan = await aiCall<AiImportPreflightResult>("importPreflight", fields, {
+        const plan = await check(fields, controller.signal);
+        if (isCurrent()) setPreflight({ fields, plan, again: 0 });
+        return;
+      }
+      const { fields, selection } = confirmed;
+      try {
+        await aiCall("start", selection ? { ...fields, attachmentSelection: selection } : fields, {
           signal: controller.signal,
           timeout: 30000
         });
-        if (isCurrent()) setPreflight({ fields, plan });
+      } catch (error) {
+        if (!REVIEW_AGAIN.includes(error.code) || !isCurrent()) throw error;
+        // Nothing was started. The files are shown as they are now, and none of them is selected.
+        const plan = await check(fields, controller.signal);
+        if (isCurrent()) setPreflight(({ again }) => ({ fields, plan, again: again + 1 }));
         return;
       }
-      await aiCall("start", confirmed.fields, { signal: controller.signal, timeout: 30000 });
       if (!isCurrent()) return;
       setPreflight(null);
       setRefreshKey(value => value + 1);
@@ -271,7 +302,13 @@ export const AiImportPage = observer(function AiImportPage() {
       setAttachment(null);
       setAttachmentToken(null);
     } catch (error) {
-      if (isCurrent()) setError(error.message);
+      if (isCurrent()) {
+        setError(error.message);
+        if (UPLOAD_AGAIN.includes(error.code)) {
+          setAttachmentToken(null);
+          setPreflight(null);
+        }
+      }
     } finally {
       if (activeImport.current === controller) {
         activeImport.current = null;
@@ -294,16 +331,23 @@ export const AiImportPage = observer(function AiImportPage() {
       <p>
         <Link href="/ai/configuration">{aiText("AI API 配置", "AI API Configuration")}</Link>
       </p>
-      {error && <Message negative>{error}</Message>}
+      {error && !preflight && <Message negative>{error}</Message>}
       {preflight && (
         <AiImportPreflight
+          key={preflight.again}
           plan={preflight.plan}
           pending={pending}
-          onConfirm={() => start(preflight)}
-          onCancel={() => setPreflight(null)}
+          changed={preflight.again > 0}
+          error={error}
+          onConfirm={selection => start({ fields: preflight.fields, selection })}
+          onCancel={() => {
+            setPreflight(null);
+            setError("");
+          }}
         />
       )}
       {(readingStatement || readingAttachment) && <Message info>{aiText("正在读取文件…", "Reading file…")}</Message>}
+      {pending && checking && <Message info>{aiText("正在检查压缩包…", "Checking the archive…")}</Message>}
       {pending && uploadProgress != null && (
         <Button type="button" onClick={() => activeImport.current?.abort()}>
           {aiText("取消上传", "Cancel upload")}
@@ -386,8 +430,8 @@ export const AiImportPage = observer(function AiImportPage() {
         />
         <p className={style.notes}>
           {aiText(
-            "可包含官方评测程序、接口头文件和大样例。适用的样例会用于标程校验和提交时的样例评测，题面页面不会直接展开大样例。",
-            "May include official judging programs, interface headers and large samples. Applicable samples validate the reference solution and are used in submission sample tests; large samples are not expanded in the statement."
+            "可包含官方评测程序、接口头文件和大样例。适用的样例会用于标程校验和提交时的样例评测，题面页面不会直接展开大样例。压缩包中的内容默认保密，开始导入前你可以选择公开哪些文件。",
+            "May include official judging programs, interface headers and large samples. Applicable samples validate the reference solution and are used in submission sample tests; large samples are not expanded in the statement. Everything in the ZIP stays private, except for the files that you choose to make public before the import starts."
           )}
         </p>
         <AiStartOptions value={startOptions} onChange={setStartOptions} disabled={pending} />

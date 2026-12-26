@@ -1,5 +1,7 @@
 import {
+  Allow,
   IsString,
+  IsObject,
   IsArray,
   ArrayMaxSize,
   ArrayUnique,
@@ -22,6 +24,8 @@ import { AI_PROGRAM_ROLE } from "@libreoj/judge-protocol";
 import { AiAction } from "./ai.entity";
 import { AiRetryFrom } from "./ai.types";
 import { MAX_CONFIGURED_OUTPUT_TOKENS } from "./ai-validation";
+
+import { Locale } from "../common/locale.type";
 
 export class LlmConfigurationDto {
   @IsOptional() @IsIn(["off", "json_schema"]) structuredOutput?: "off" | "json_schema";
@@ -75,7 +79,14 @@ export class SaveAiConfigurationDto {
 
   @IsOptional() @IsBoolean() clearSearchKey?: boolean;
 }
+export class AiAttachmentSelectionDto {
+  @IsString() digest: string;
+  @IsArray() @ArrayMaxSize(4096) @IsString({ each: true }) publicFileIds: string[];
+}
+
 export class StartAiJobDto {
+  @IsOptional() @IsIn(Object.values(Locale)) translationTarget?: Locale;
+  @IsOptional() @IsIn(["fill_missing", "review"]) translationMode?: "fill_missing" | "review";
   @IsOptional() @IsBoolean() candidatePreview?: boolean;
   @IsOptional()
   @IsArray()
@@ -96,6 +107,12 @@ export class StartAiJobDto {
   action: AiAction;
 
   @IsOptional() @IsString() @Length(1, 4096) attachmentToken?: string;
+
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => AiAttachmentSelectionDto)
+  attachmentSelection?: AiAttachmentSelectionDto;
 
   @IsOptional() @IsInt() @Min(5) @Max(1000) count?: number;
 
@@ -135,8 +152,14 @@ export class AiRetryJobDto extends AiJobIdDto {
 export class AiFailuresDto {
   @IsString() @Length(36, 36) jobId: string;
 }
+export class AiComparisonWaiverDto {
+  digest: string;
+  reason: string;
+}
 export class AiCandidateApprovalDto extends AiFailuresDto {
   @IsString() @Matches(/^[a-f0-9]{64}$/) digest: string;
+  // Validate the whole waiver with the locked outcome set so invalid requests get the candidate error code.
+  @Allow() waiver?: AiComparisonWaiverDto;
 }
 export class AiFailureArtifactDto extends AiFailuresDto {
   // The observation

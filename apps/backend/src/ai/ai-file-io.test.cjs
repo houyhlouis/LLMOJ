@@ -17,6 +17,7 @@ require.extensions[".ts"] = (module, filename) =>
     filename
   );
 const { resolveAiFileIo, detectAiFileIo } = require("./ai-file-io.ts");
+const importedIo = (contents, proposal) => detectAiFileIo(contents, proposal).fileIo;
 const files = { inputFilename: "homework.in", outputFilename: "homework.out" };
 const statement = instruction => [
   {
@@ -38,7 +39,7 @@ test("negated standard-I/O mentions preserve named input and output", () => {
     "不要使用标准输入和标准输出。",
     "禁止使用标准输入、标准输出。"
   ])
-    assert.deepEqual(resolveAiFileIo({}, statement(instruction)), files, instruction);
+    assert.deepEqual(importedIo(statement(instruction)), files, instruction);
 });
 test("positive standard-I/O adaptation still overrides historical file declarations", () => {
   for (const instruction of [
@@ -48,7 +49,7 @@ test("positive standard-I/O adaptation still overrides historical file declarati
     "本题不使用文件，使用标准输入和标准输出。",
     "本题采用标准输入和标准输出。"
   ])
-    assert.equal(resolveAiFileIo({}, statement(instruction)), null, instruction);
+    assert.equal(importedIo(statement(instruction)), null, instruction);
 });
 
 const only = (text, title = "Description") => [
@@ -87,11 +88,11 @@ test("sample, archive and code references cannot turn local files into submissio
     "```text\nInput file: example.in\nOutput file: example.out\n```",
     "Source: https://example.org/input-file/homework.in https://example.org/output-file/homework.out"
   ])
-    assert.equal(resolveAiFileIo({}, only(text)), null, text);
+    assert.equal(importedIo(only(text)), null, text);
   for (const title of ["附件", "样例说明", "Samples", "Local testing", "Attachments"])
-    assert.equal(resolveAiFileIo({}, only("Input file: sample.in\nOutput file: sample.out", title)), null, title);
+    assert.equal(importedIo(only("Input file: sample.in\nOutput file: sample.out", title)), null, title);
   assert.deepEqual(
-    resolveAiFileIo({}, only("Input file: sample.in\nOutput file: sample.out")),
+    importedIo(only("Input file: sample.in\nOutput file: sample.out")),
     { inputFilename: "sample.in", outputFilename: "sample.out" },
     "filename alone does not imply example context"
   );
@@ -103,7 +104,7 @@ test("explicit standard stream aliases override historical names without confusi
     "| Input file | stdin |\n| Output file | stdout |"
   ]) {
     assert.deepEqual(detectAiFileIo([...statement(""), ...only(text)]), { kind: "standard", fileIo: null });
-    assert.equal(resolveAiFileIo({}, only(text), files), null);
+    assert.equal(importedIo(only(text), files), null);
   }
   assert.deepEqual(
     resolveAiFileIo({ fileIo: files }, only("Use standard input and standard output.")),
@@ -125,12 +126,12 @@ test("named file detection keeps ambiguity, partial names and path validation st
       invalid
     );
   assert.throws(
-    () => resolveAiFileIo({}, only("Read n integers and print the result."), files),
+    () => importedIo(only("Read n integers and print the result."), files),
     /UNVERIFIED_AI_FILE_IO/
   );
   assert.throws(
     () =>
-      resolveAiFileIo({}, only("Input file: homework.in\nOutput file: homework.out"), {
+      importedIo(only("Input file: homework.in\nOutput file: homework.out"), {
         inputFilename: "guessed.in",
         outputFilename: "guessed.out"
       }),
@@ -144,12 +145,12 @@ test("code fences of different lengths stay non-evidence and quoted filenames ar
     "~~~\nInput file: fake.in\nOutput file: fake.out\n~~~~",
     "```\nInput file: fake.in\nOutput file: fake.out"
   ])
-    assert.equal(resolveAiFileIo({}, only(fenced)), null);
-  assert.deepEqual(resolveAiFileIo({}, only('Input file: "my data.in"\nOutput file: “my data.out”')), {
+    assert.equal(importedIo(only(fenced)), null);
+  assert.deepEqual(importedIo(only('Input file: "my data.in"\nOutput file: “my data.out”')), {
     inputFilename: "my data.in",
     outputFilename: "my data.out"
   });
-  assert.deepEqual(resolveAiFileIo({}, only("输入文件（`homework.in`）\n输出文件（`homework.out`）")), files);
+  assert.deepEqual(importedIo(only("输入文件（`homework.in`）\n输出文件（`homework.out`）")), files);
 });
 
 test("OCR preserves same-line Chinese and English input/output declarations", () => {
@@ -160,18 +161,18 @@ test("OCR preserves same-line Chinese and English input/output declarations", ()
       ["Input file: a.in", "Output file: a.out"]
     ]) {
       const line = input + separator + output;
-      assert.deepEqual(resolveAiFileIo({}, only(line), expected), expected, line);
+      assert.deepEqual(importedIo(only(line), expected), expected, line);
     }
   }
-  assert.deepEqual(resolveAiFileIo({}, only("输入文件：a.in 输出文件：a.out fileio: a"), expected), expected);
-  assert.deepEqual(resolveAiFileIo({}, only("输入文件：“a.in” 输出文件：“a.out”"), expected), expected);
-  assert.deepEqual(resolveAiFileIo({}, only("输入文件：stdin 输出文件：stdout")), null);
+  assert.deepEqual(importedIo(only("输入文件：a.in 输出文件：a.out fileio: a"), expected), expected);
+  assert.deepEqual(importedIo(only("输入文件：“a.in” 输出文件：“a.out”"), expected), expected);
+  assert.deepEqual(importedIo(only("输入文件：stdin 输出文件：stdout")), null);
   for (const line of [
     "Sample input file: sample.in; Output file: sample.out",
     "Input file: sample.in, Output file: sample.out (attachment example)",
     "附件中的输入文件：sample.in；输出文件：sample.out"
   ])
-    assert.equal(resolveAiFileIo({}, only(line)), null, line);
+    assert.equal(importedIo(only(line)), null, line);
 });
 
 

@@ -71,6 +71,7 @@ test('team creation, membership, private resources, assignments and files (real 
     const objectData = new Map(), objectSizes = new Map(), signedSizes = new Map(), storageHooks = {};
     // Forms write staging/<upload UUID>; a completed file is a sealed copy with a UUID of its own
     const staged = id => 'staging/' + id;
+    let linkSeconds = 60;
     const storage = {
       statObject: async (_bucket, id) => { if (!objectData.has(id) && !objectSizes.has(id)) throw new Error('The specified key does not exist.'); return { size: objectSizes.get(id) ?? objectData.get(id).length, etag: 'test-etag' }; },
       getObject: async (_bucket, id) => Readable.from(objectData.get(id)),
@@ -83,7 +84,7 @@ test('team creation, membership, private resources, assignments and files (real 
         if (sources.some(source => !objectData.has(source.Object) && !objectSizes.has(source.Object))) throw new Error('The specified key does not exist.');
         objectSizes.set(destination.Object, sources.reduce((sum, source) => sum + (objectSizes.get(source.Object) ?? objectData.get(source.Object).length), 0));
       },
-      presignedGetObject: async (_bucket, id, seconds) => { assert.equal(seconds, 60); return 'https://storage.example.invalid/' + id; }
+      presignedGetObject: async (_bucket, id, seconds) => { assert.equal(seconds, linkSeconds); return 'https://storage.example.invalid/' + id; }
     };
     const files = Object.create(FileService.prototype);
     Object.assign(files, { fileRepository: db.getRepository(FileEntity), bucket: 'test', minioClient: storage, minioSigner: { [MinioSignFor.UserDownload]: { client: storage, replaceUrl: url => url } } });
@@ -103,7 +104,14 @@ test('team creation, membership, private resources, assignments and files (real 
       findUsersByExistingIds: async ids => { const found = await userRepo.find(); return ids.map(id => found.find(user => user.id === id)); },
       getUserMeta: async user => ({ id: user.id, username: user.username, nickname: user.nickname })
     };
-    const audit = { log: async () => {} };
+    const committed = [];
+    const audit = {
+      log: async () => {},
+      logInTransaction: async (manager, userId, action, details, object) => {
+        assert(manager.queryRunner.isTransactionActive, 'the record belongs to the change it is about');
+        committed.push({ userId, action, details, object });
+      }
+    };
     const contestAccess = new ContestAccessService(db, privilege);
     const teams = new TeamService(db, userService, privilege, problems, problems, discussions, files, audit, contestAccess);
     const contestProblems = new ContestProblemService(db, contestAccess, problems, problems, problems, files);
@@ -112,7 +120,12 @@ test('team creation, membership, private resources, assignments and files (real 
     Object.assign(groups, { groupRepository: db.getRepository(GroupEntity), groupMembershipRepository: db.getRepository(GroupMembershipEntity) });
     const teamRepo = db.getRepository(TeamEntity), membershipRepo = db.getRepository(TeamMemberEntity);
     let teamId, privateProblemId, assignmentId, fileId, copiedProblemId;
-    async function run(name, callback) { await t.test(name, async () => { await callback(); report.cases.push({ name, passed: true }); }); }
+    // Each section goes on with what the ones before it created
+    async function run(name, callback) {
+      let passed = false;
+      await t.test(name, async () => { await callback(); report.cases.push({ name, passed: true }); passed = true; });
+      assert(passed, `Later sections need: ${name}`);
+    }
     const savedSettings = async extras => { const team = await teamRepo.findOneBy({ id: teamId }); return teams.save(owner, { teamId, name: team.name, description: team.description, announcement: team.announcement, joinPolicy: team.joinPolicy, groupChangeLocked: team.groupChangeLocked, ...extras }); };
     await run('create a team and atomically hide its permission group from generic group management', async () => {
       teamId = (await teams.create(owner, { name: 'Workflow Team', description: 'Private description', joinPolicy: 'approval' })).teamId;
@@ -206,6 +219,7 @@ test('team creation, membership, private resources, assignments and files (real 
       await db.getRepository(ProblemJudgeInfoEntity).update(source.id, { judgeInfo: { timeLimit: 2000, memoryLimit: 256000, testcases: ['1.in'] }, submittable: true });
       const tag = await db.getRepository(ProblemTagEntity).save({ locales: ['zh_CN'], color: 'red' });
       await db.getRepository(ProblemTagMapEntity).save({ problemId: source.id, problemTagId: tag.id });
+      await db.getRepository(ProblemEntity).update(source.id, { privateTestData: true });
       copiedProblemId = (await teams.createProblem(owner, { teamId, sourceProblemId: source.id })).problemId;
       const copy = await problems.findProblemById(copiedProblemId);
       assert.equal(copy.isPublic, false); assert.equal(copy.displayId, null); assert.equal(copy.submissionCount, 0);
@@ -215,7 +229,38 @@ test('team creation, membership, private resources, assignments and files (real 
       assert.deepEqual(await problems.getProblemAllLocalizedContents(copy), await problems.getProblemAllLocalizedContents(source));
       const copiedFile = await db.getRepository(ProblemFileEntity).findOneBy({ problemId: copy.id, filename: '1.in' });
       assert.notEqual(copiedFile.uuid, objectId); assert.deepEqual(objectData.get(copiedFile.uuid), objectData.get(objectId));
+      assert.equal(copy.privateTestData, true);
+      const originalUpload = files.uploadFile.bind(files);
+      let denied = false;
+      files.uploadFile = async (...args) => {
+        const hash = await originalUpload(...args);
+        await ruleRepo.save({ userId: owner.id, permission: P.ReadProblemData, allowed: false });
+        denied = true;
+        return hash;
+      };
+      try {
+        const before = await db.getRepository(ProblemEntity).count();
+        await assert.rejects(teams.createProblem(owner, { teamId, sourceProblemId: source.id }), e => e.getStatus?.() === 403);
+        assert(denied);
+        assert.equal(await db.getRepository(ProblemEntity).count(), before);
+      } finally {
+        files.uploadFile = originalUpload;
+        await ruleRepo.delete({ userId: owner.id, permission: P.ReadProblemData });
+      }
+      const { backfillPrivateTestData } = await import('../../../../deploy/problem-authoring-schema.mjs');
+      await backfillPrivateTestData(db);
+      await backfillPrivateTestData(db);
+      assert.equal((await problems.findProblemById(copy.id)).privateTestData, true);
       assert.equal(await problems.userHasPermission(member, copy, ProblemPermissionType.View), true);
+      const downloads = Object.assign(Object.create(ProblemController.prototype), {
+        problemService: problems, problemAccess: problems, problemFiles: problems, fileService: files
+      });
+      const download = actor => downloads.downloadProblemFiles(actor, { problemId: copy.id, type: 'TestData', filenameList: [] });
+      assert.deepEqual(await download(member), { error: 'PERMISSION_DENIED' });
+      // Links to a problem's files last longer than those to a team's
+      linkSeconds = 20 * 60 * 60;
+      try { assert.equal((await download(owner)).downloadInfo[0].filename, '1.in'); }
+      finally { linkSeconds = 60; }
       assert.equal(await problems.userHasPermission(banned, copy, ProblemPermissionType.View), false);
       assert.equal(await problems.userHasPermission(member, copy, ProblemPermissionType.Modify), false);
       await assert.rejects(teams.createProblem(member, { teamId, sourceProblemId: source.id }), /permission required/);
@@ -226,10 +271,12 @@ test('team creation, membership, private resources, assignments and files (real 
       for (const resourceId of [outside.id, 2147483647])
         await assert.rejects(archiveAs(owner, resourceId), error => error.getStatus() === 404);
       assert.equal(await problems.userHasPermission(member, copy, ProblemPermissionType.View), true);
+      assert.deepEqual(await download(member), { error: 'PERMISSION_DENIED' });
       await teams.archiveResource(owner, { teamId, kind: 'problem', resourceId: copy.id, archived: true });
       assert.equal(await problems.userHasPermission(member, copy, ProblemPermissionType.View), false);
       await teams.archiveResource(owner, { teamId, kind: 'problem', resourceId: copy.id, archived: false });
       assert.equal(await problems.userHasPermission(member, copy, ProblemPermissionType.View), true);
+      assert.deepEqual(await download(member), { error: 'PERMISSION_DENIED' });
     });
     await run('team contests support private, public, explicit invite and shared invitations without exposing source problems', async () => {
       const contestId = (await teams.createContest(owner, { teamId, title: 'Team Contest', rule: 'ioi', startTime: '2026-01-01T00:00:00Z', endTime: '2099-01-01T00:00:00Z', visibility: 'private' })).contestId;
@@ -261,6 +308,16 @@ test('team creation, membership, private resources, assignments and files (real 
       const restored = (await contests.summaries(stranger)).summaries[0];
       assert.equal(restored.title, 'Renamed while private'); assert.equal(restored.unavailable, undefined);
       await assert.rejects(contests.delete(owner, contestId), /Archive team contests/);
+    });
+    await run('team copy preserves removed and active generated hashes through validation and repair', async () => {
+      const {seedValidation,checkTransferredValidation} = require('../ai/ai-transfer-validation.fixture.cjs');
+      const {AiGeneratedFileEntity} = require('../ai/ai-generated-file.entity.ts');
+      const source = await teams.createProblem(owner, {teamId});
+      const expected = await seedValidation(db,source.problemId,objectData);
+      const copy = await teams.createProblem(owner, {teamId,sourceProblemId:source.problemId});
+      const history = await db.getRepository(AiGeneratedFileEntity).findBy(copy);
+      assert.deepEqual(history.map(row=>row.sha256).sort(),expected.sort());
+      await checkTransferredValidation(db,copy.problemId,objectData);
     });
     await run('copy and source editing keep one lock order and safely retry serialization conflicts', async () => {
       const transaction = db.transaction.bind(db);

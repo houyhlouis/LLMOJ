@@ -297,14 +297,13 @@ export default async function onSubmission<JudgeInfo, SubmissionContent, Testcas
     // Not a bug of the judge: no stack
     else if (e instanceof FileContentError) systemMessage = e.message;
     finish(isConfigurationError ? SubmissionStatus.ConfigurationError : SubmissionStatus.SystemError, 0, systemMessage);
-    if (!isConfigurationError) winston.error(`Error on submission task ${task.taskId}, ${e.stack || e}`);
+    // Only the access-controlled result may carry a diagnostic or a test-data binding.
+    if (!isConfigurationError) winston.error(`Submission task ${task.taskId} failed`);
   } finally {
     // Remove this attempt's copy of the submitted file before the task counts as done
     if (task.file)
       await task.file
         .dispose()
-        .catch(error =>
-          winston.error(`Failed to remove the submitted file of task ${task.taskId}: ${error.stack || error}`)
-        );
+        .catch(() => winston.error(`Failed to remove the submitted file of task ${task.taskId}`));
   }
 }

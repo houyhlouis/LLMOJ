@@ -339,6 +339,22 @@ export function ObservationView({
 }) {
   const { execution, difference, search } = observation;
   const program = programName(observation.role, observation.candidate);
+  if (observation.protected)
+    return (
+      <div className={style.observation}>
+        <p className={style.observationHeading}>
+          <strong>{failureKindName(observation.kind)}</strong>
+          {` · ${actionName(observation.phase)}`}
+          {observation.current && ` · ${aiText("使本次运行失败的原因", "ended the latest run")}`}
+        </p>
+        <p className={style.notes}>
+          {aiText(
+            "此验证用例受保护，因此不显示详情。它的内容也不会发给模型。",
+            "This validation case is protected, so its details aren't shown. They aren't sent to a model either."
+          )}
+        </p>
+      </div>
+    );
   return (
     <div className={style.observation}>
       <p className={style.observationHeading}>

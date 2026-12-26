@@ -14,6 +14,6 @@ export class SubmissionOperationEntity {
 
   @Column({ type: "datetime", precision: 3 }) acceptedAt: Date;
 
-  // The resource prefix determines whether the ID identifies a submission, Hack or evaluation.
+  // The resource prefix determines whether the ID identifies a submission, Hack, evaluation or problem.
   @Column({ type: "int", name: "submissionId" }) recordId: number;
 }

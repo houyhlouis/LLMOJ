@@ -38,11 +38,16 @@ import { measure, currentSpan, judgeSeries } from "./observability/trace";
 import { observeAssignment, collectedSeries } from "./observability/remote";
 import { withJobEvents } from "./observability/events";
 import { recordExecutionWork, recordJudgeCoverage, recordObjectBytes } from "./ai-job-metrics";
+import { AiJobCoordinator } from "./ai-job-coordinator.service";
+import { protectedInputs, workerSnapshot } from "./ai-sample-provenance";
 import { localSampleName, pruneSampleInputs } from "./ai-sample-snapshot";
 import { promotionEnabled, PROMOTIONS, type PromotedCase } from "./ai-promotion";
 import { AiExecutionMode, defaultAiExecutionMode, localRunnerSocket } from "./ai-execution-mode";
 import { AiExecutionEntity, AiExecutionState } from "./ai-execution.entity";
 import { AiJobEntity } from "./ai.entity";
+import { confirmExclusion, exclusionRequest } from "./ai-holdout";
+import { routingFailure, runnerStatus } from "./ai-evidence-policy";
+import { requestSources } from "./ai-repair";
 import { AiError } from "./ai.types";
 import { aiCancellationError, currentAiRuntime } from "./ai-runtime";
 import { AiEvidenceService, EvidenceSource, RecordOptions } from "./ai-evidence.service";
@@ -188,6 +193,8 @@ export class AiExecutionService
 
   private sweepTimer: ReturnType<typeof setInterval>;
 
+  @Inject(AiJobCoordinator) private readonly coordinator: AiJobCoordinator;
+
   constructor(
     @InjectDataSource()
     private readonly connection: DataSource,
@@ -204,10 +211,10 @@ export class AiExecutionService
 
   onModuleInit(): void {
     this.sweepTimer = setInterval(() => {
-      this.sweepTurn().catch(e => logger.error(`Failed to clean up AI runs on judge machines: ${e}`));
+      this.sweepTurn().catch(() => logger.error(`Failed to clean up AI runs on judge machines`));
       // This host's input directory isn't shared with the backend that wins the distributed sweep.
-      pruneSampleInputs(id => this.connection.manager.existsBy(AiJobEntity, { id, status: "running" })).catch(e =>
-        logger.error(`Failed to clean up local AI samples: ${e}`)
+      pruneSampleInputs(id => this.connection.manager.existsBy(AiJobEntity, { id, status: "running" })).catch(() =>
+        logger.error(`Failed to clean up local AI samples`)
       );
     }, SWEEP_INTERVAL);
     this.sweepTimer.unref();
@@ -273,8 +280,18 @@ export class AiExecutionService
       (request.requiredReceiptVersion !== undefined && request.requiredReceiptVersion !== AI_RECEIPT_VERSION)
     )
       throw new AiError("AI_CAPABILITY_UNSUPPORTED");
+    const exclusions = ["qualify", "generate"].includes(request.operation || "generate")
+      ? exclusionRequest(job)
+      : undefined;
+    if (
+      exclusions &&
+      this.mode(job.id) === "judges" &&
+      !(await this.availableCapabilities(job)).some(c => c.holdoutExclusion === 1)
+    )
+      throw new AiError("AI_CAPABILITY_UNSUPPORTED");
     request = {
       ...request,
+      ...(exclusions && { holdoutExclusion: exclusions }),
       requiredQualityPolicy: AI_QUALITY_POLICY_VERSION,
       requiredReceiptVersion: AI_RECEIPT_VERSION
     };
@@ -282,6 +299,7 @@ export class AiExecutionService
     const key = aiOperationKey(job.id, request);
     return await measure("judge", { logicalId: key, role: request.operation || "generate" }, async span => {
       const result = await this.runOperation(job, request, progress, checkJob, key);
+      confirmExclusion(exclusions, key, result.holdoutProof);
       if (span && result.operation?.result !== "new") span.reuse = result.operation?.result;
       return result;
     });
@@ -352,8 +370,8 @@ export class AiExecutionService
     if (!this.evidence) return undefined;
     try {
       return await this.evidence.record(job, failure, source, options);
-    } catch (e) {
-      logger.error(`Failed to record the failure of an AI run of job ${job.id}: ${e}`);
+    } catch {
+      logger.error(`Failed to record the failure of an AI run of job ${job.id}`);
       return undefined;
     }
   }
@@ -372,7 +390,7 @@ export class AiExecutionService
         {
           kind,
           phase,
-          summary: error.message,
+          summary: error.code,
           ...(kind === "unclassified"
             ? {
                 evidenceError:
@@ -385,8 +403,8 @@ export class AiExecutionService
         operation,
         this.recordOptions(job, operation, error.candidateFailure === true)
       );
-    } catch (e) {
-      logger.error(`Failed to record the failure of an AI run of job ${job.id}: ${e}`);
+    } catch {
+      logger.error(`Failed to record the failure of an AI run of job ${job.id}`);
     }
   }
 
@@ -443,8 +461,8 @@ export class AiExecutionService
         await this.evidence.record(job, failure, this.localEvidence(job.id), {
           ...(failure.operation === "validate-reference" ? { context: "tutorial-reference" as const } : {})
         });
-    } catch (e) {
-      logger.error(`Failed to record an earlier failure of an AI run of job ${job.id}: ${e}`);
+    } catch {
+      logger.error(`Failed to record an earlier failure of an AI run of job ${job.id}`);
     } finally {
       await file.close();
     }
@@ -470,8 +488,8 @@ export class AiExecutionService
               ? { context: "tutorial-reference" as const }
               : {})
           });
-        } catch (e) {
-          logger.error(`Failed to record the failure of AI run ${execution.taskId}: ${e}`);
+        } catch {
+          logger.error(`Failed to record the failure of AI run ${execution.taskId}`);
           unrecorded.push(execution.taskId);
           continue;
         }
@@ -626,19 +644,17 @@ export class AiExecutionService
         judgeSeries(message.telemetry, "local", currentExecution(message)?.runtime.judgeProgram);
         delete message.telemetry;
         if (message.type === "error") {
-          const error = new AiError("SANDBOX_GENERATION_FAILED", String(message.message || "").slice(0, 2000));
+          const error = new AiError("SANDBOX_GENERATION_FAILED");
           error.candidateFailure = message.candidateFailure === true;
           // Keep the evidence before the job's output directory is cleaned up.
           const failure = parseAiRunFailure(message.failure);
           if (failure) {
             this.reported.add(error);
-            [error.failure] = failure.observations;
-            error.observationId = await this.recordFailure(
-              job,
-              failure,
-              this.localEvidence(job.id),
-              this.recordOptions(job, request.operation, error.candidateFailure)
-            );
+            error.failure = routingFailure(failure.observations[0]);
+            error.observationId = await this.recordFailure(job, failure, this.localEvidence(job.id), {
+              ...this.recordOptions(job, request.operation, error.candidateFailure),
+              request: { ...request, sources: requestSources(request) }
+            });
           }
           throw error;
         }
@@ -667,6 +683,7 @@ export class AiExecutionService
                 message.type !== "capabilities" ||
                 !(message.protocolVersion >= AI_EXECUTION_PROTOCOL_VERSION) ||
                 !currentRunnerCapabilities(message.aiCapabilities) ||
+                (request.holdoutExclusion && message.aiCapabilities.holdoutExclusion !== 1) ||
                 (request.taskContract && taskCapabilityGaps(request.taskContract, message.aiCapabilities).length) ||
                 !message.aiQualityPolicyVersions?.includes(AI_QUALITY_POLICY_VERSION) ||
                 !message.aiReceiptVersions?.includes(AI_RECEIPT_VERSION)
@@ -674,7 +691,13 @@ export class AiExecutionService
                 throw new AiError("AI_CAPABILITY_UNSUPPORTED");
               admitted = true;
               clearTimeout(handshakeTimer);
-              socket.write(serialized);
+              const snapshot = workerSnapshot(request.sampleSnapshot, [message.aiCapabilities]);
+              const wire =
+                snapshot === request.sampleSnapshot
+                  ? serialized
+                  : `${JSON.stringify({ ...request, sampleSnapshot: snapshot })}\n`;
+              if (Buffer.byteLength(wire) > MAX_REQUEST) throw new AiError("SAMPLES_TOO_LARGE");
+              socket.write(wire);
             } else if (message.type === "progress") counters.push(message);
             else if (message.type === "complete" || message.type === "error") finish(message).catch(fail);
           } catch (error) {
@@ -711,6 +734,9 @@ export class AiExecutionService
     }
     const runnerRequest = {
       ...request,
+      ...(protectedInputs(request.sampleSnapshot).length && {
+        sampleSnapshot: workerSnapshot(request.sampleSnapshot, await this.availableCapabilities(job))
+      }),
       ...(request.sampleFiles
         ? { sampleFiles: request.sampleFiles.map(({ inputFile, outputFile }) => ({ inputFile, outputFile })) }
         : {})
@@ -846,7 +872,7 @@ export class AiExecutionService
       // A job that lost its lease (another backend runs it now) attaches to the run again; otherwise nobody waits for
       // it any more. A no-op once it has finished.
       if (!(error instanceof AiError && error.code === "JOB_LEASE_LOST"))
-        await this.cancelExecution(taskId).catch(e => logger.error(`Failed to cancel AI run ${taskId}: ${e}`));
+        await this.cancelExecution(taskId).catch(() => logger.error(`Failed to cancel AI run ${taskId}`));
       throw error;
     }
   }
@@ -856,18 +882,16 @@ export class AiExecutionService
   private async takeFailure(job: AiJobEntity, request: RunnerRequest, execution: AiExecutionEntity): Promise<never> {
     recordJudgeCoverage(job, execution.result);
     collectedSeries(execution);
-    const error = new AiError("SANDBOX_GENERATION_FAILED", String(execution.result?.message || "").slice(0, 2000));
+    const error = new AiError("SANDBOX_GENERATION_FAILED", runnerStatus(execution.result?.message));
     error.candidateFailure = execution.result?.candidateFailure === true;
     const failure = parseAiRunFailure(execution.result?.failure);
     if (failure) {
       this.reported.add(error);
-      [error.failure] = failure.observations;
-      error.observationId = await this.recordFailure(
-        job,
-        failure,
-        this.judgeEvidence(execution.taskId),
-        this.recordOptions(job, request.operation, error.candidateFailure)
-      );
+      error.failure = routingFailure(failure.observations[0]);
+      error.observationId = await this.recordFailure(job, failure, this.judgeEvidence(execution.taskId), {
+        ...this.recordOptions(job, request.operation, error.candidateFailure),
+        request: { ...request, sources: requestSources(request) }
+      });
     }
     if (error.observationId) await this.removeExecution(execution.taskId);
     else await this.repository.update({ taskId: execution.taskId }, { collectedAt: new Date() });
@@ -1012,6 +1036,7 @@ export class AiExecutionService
   ): Promise<RunnerMessage> {
     const keyed = { ...request, operationKey: key, cases: [] };
     if (this.mode(job.id) === "local") {
+      if (transfers.length) await this.coordinator.assertReplayAccess(job.id);
       const directory = path.join(REPLAY_DIRECTORY(), job.id);
       await fs.mkdir(directory, { recursive: true, mode: 0o700 });
       try {
@@ -1057,7 +1082,7 @@ export class AiExecutionService
           recordJudgeCoverage(job, execution.result);
           collectedSeries(execution);
           if (execution.state === AiExecutionState.Failed)
-            throw new AiError("SANDBOX_GENERATION_FAILED", String(execution.result?.message || "").slice(0, 2000));
+            throw new AiError("SANDBOX_GENERATION_FAILED", runnerStatus(execution.result?.message));
           const operation: RunnerOperation = {
             key,
             origin: "judge",
@@ -1072,7 +1097,7 @@ export class AiExecutionService
         }
       );
     } finally {
-      await this.removeExecution(taskId).catch(e => logger.error(`Failed to remove AI replay ${taskId}: ${e}`));
+      await this.removeExecution(taskId).catch(() => logger.error(`Failed to remove AI replay ${taskId}`));
     }
   }
 
@@ -1132,10 +1157,12 @@ export class AiExecutionService
       throw new AiError("AI_CAPABILITY_UNSUPPORTED");
     // A replay's kept files: links for this judge, signed now
     const transfers: AiExecutionExtraInfo["transfers"] = [];
-    if (execution.operation === "replay")
-      for (const transfer of JSON.parse(
+    if (execution.operation === "replay") {
+      const pending = JSON.parse(
         (await this.fileService.readObject(transfersObject(taskId), 64 * 1024)).toString()
-      ) as AiReplayTransfer[])
+      ) as AiReplayTransfer[];
+      if (pending.length) await this.coordinator.assertReplayAccess(execution.jobId);
+      for (const transfer of pending)
         transfers.push({
           name: transfer.name,
           size: transfer.size,
@@ -1148,6 +1175,7 @@ export class AiExecutionService
             signFor: MinioSignFor.Judge
           })
         });
+    }
     await this.repository.update({ taskId, state: AiExecutionState.Queued }, { state: AiExecutionState.Running });
     return new JudgeTask<AiExecutionExtraInfo>(
       taskId,
@@ -1203,7 +1231,7 @@ export class AiExecutionService
           ...(progress.status === "Complete"
             ? { result: progress.result, files: progress.files }
             : {
-                message: String(progress.message || "").slice(0, 2000),
+                message: "AI execution failed",
                 candidateFailure: progress.candidateFailure === true,
                 ...(parseAiRunFailure(progress.failure) ? { failure: parseAiRunFailure(progress.failure) } : {})
               })
@@ -1243,7 +1271,7 @@ export class AiExecutionService
         { taskId, state: In(ACTIVE_STATES) },
         {
           state: AiExecutionState.Failed,
-          result: { finished: true, status: "Failed", message },
+          result: { finished: true, status: "Failed", message: runnerStatus(message) || "AI execution failed" },
           finishedAt: new Date()
         }
       )
@@ -1367,8 +1395,8 @@ export class AiExecutionService
     for (const { taskId } of failed)
       retried.push(
         // eslint-disable-next-line no-await-in-loop -- Few
-        ...(await this.harvestFailed({ taskId }).catch(e => {
-          logger.error(`Failed to record AI run ${taskId}: ${e}`);
+        ...(await this.harvestFailed({ taskId }).catch(() => {
+          logger.error(`Failed to record AI run ${taskId}`);
           return [taskId];
         }))
       );

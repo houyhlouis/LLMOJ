@@ -264,11 +264,12 @@ test("the job view shows runs and spending, each repair's size, and its change o
         version: 1,
         automatic: 1,
         infrastructure: 0,
-        revisions: [{ round: 1, role: "std", by: "automatic", signature: "s", from: "a", to: "b", diff }]
+        revisions: [{ round: 1, role: "std", caseOrigin: "program_source", by: "automatic", signature: "s", from: "a", to: "b", diff }]
       }
     }
   };
-  const services = aiServices({}, {}, { find: async () => [job], findOneBy: async () => job }, {});
+  const services = aiServices({}, {}, { find: async () => [job], findOneBy: async () => job },
+    { userHasPrivilege:async()=>true, permissionDecision:async()=>true });
   services.usage = {
     jobTotals: async (ownerId, ids) => {
       assert.deepEqual([ownerId, ids], [1, [job.id]]);

@@ -1,5 +1,8 @@
 import { ApiExtraModels, ApiProperty, ApiSchema, getSchemaPath } from "@nestjs/swagger";
 
+import type { Entry, Review } from "./ai-attachment-review";
+import type { TranslationReview } from "./ai-translation";
+
 import { AiMeasurementsDto } from "./observability/measurement.dto";
 
 import { BuildProvenanceDto, WorkerProvenanceDto } from "../health/build-provenance.dto";
@@ -62,8 +65,16 @@ export class AiRelevantActionDto {
 
   jobId: string;
 }
+export class AiPublicationDto {
+  @ApiProperty({ enum: ["none", "pending", "active", "stale", "superseded", "discarded", "expired", "unknown"] })
+  state: string;
+
+  @ApiProperty({ nullable: true }) activated: number;
+}
 export class AiJobSummaryDto {
   id: string;
+
+  @ApiProperty({ type: AiPublicationDto, required: false }) publication?: AiPublicationDto;
 
   @ApiProperty({ nullable: true, type: AiJobProblemDto }) problem: AiJobProblemDto;
 
@@ -317,6 +328,20 @@ export class AiJobAdministratorDetailDto {
   @ApiProperty({ nullable: true, type: AiJobMetricsDto }) metrics: AiJobMetricsDto | null;
 }
 
+class AiTranslationChangeDto {
+  @ApiProperty({ enum: ["title", "sectionTitle", "text"] }) field: "title" | "sectionTitle" | "text";
+  @ApiProperty({ required: false }) sectionIndex?: number;
+  @ApiProperty() current: string;
+  @ApiProperty() proposed: string;
+}
+
+class AiTranslationReviewDto implements TranslationReview {
+  @ApiProperty() revision: string;
+  @ApiProperty({ enum: ["zh_CN", "en_US"] }) locale: TranslationReview["locale"];
+  @ApiProperty({ enum: ["absent", "untouched", "partial", "complete"] }) state: TranslationReview["state"];
+  @ApiProperty({ type: [AiTranslationChangeDto] }) changes: AiTranslationChangeDto[];
+}
+
 // Retain the common envelope's fields for clients generated from the object schema.
 const detailVariants = {
   description: "Job detail, administrator metrics, an unchanged revision or an expected error.",
@@ -343,6 +368,10 @@ const detailVariants = {
 @ApiExtraModels(AiJobAdministratorDetailDto)
 @ApiSchema(detailVariants)
 export class AiJobDetailResponseDto extends AiViewResponseDto {
+  @ApiProperty({ required: false }) testDataWithheld?: boolean;
+  @ApiProperty({ type: AiPublicationDto, required: false }) publication?: AiPublicationDto;
+  @ApiProperty({ type: AiTranslationReviewDto, required: false }) translationReview?: AiTranslationReviewDto;
+
   @ApiProperty({ nullable: true, required: false, type: AiMeasurementsDto }) measurements?: AiMeasurementsDto;
 
   @ApiProperty({ nullable: true, required: false, type: AiJobMetricsDto }) metrics?: AiJobMetricsDto;
@@ -480,6 +509,18 @@ class AiGenerationRangeDto {
   max: number;
 }
 
+class AiGenerationContingencyDto {
+  step: string;
+  max: number;
+}
+
+class AiGenerationEstimateDto extends AiGenerationRangeDto {
+  ordinary: AiGenerationRangeDto;
+  contingent: AiGenerationRangeDto;
+  maximum: number;
+  contingencies: AiGenerationContingencyDto[];
+}
+
 class AiImportPhaseDto {
   action: string;
   purpose: string;
@@ -492,12 +533,32 @@ class AiImportSourcesDto {
   attachment: boolean;
 }
 
+class AiAttachmentEntryDto implements Entry {
+  @ApiProperty() id: string;
+  @ApiProperty() archivePath: string;
+  @ApiProperty() filename: string;
+  @ApiProperty() size: number;
+  @ApiProperty({ enum: ["public_attachment", "public_header", "private_helper", "validation_pair", "unknown"] })
+  kind: Entry["kind"];
+  @ApiProperty() selectable: boolean;
+  @ApiProperty({ required: false }) pairId?: string;
+  @ApiProperty({ enum: ["input", "output"], required: false }) role?: Entry["role"];
+}
+
+class AiAttachmentReviewDto implements Review {
+  @ApiProperty() digest: string;
+  @ApiProperty({ type: [AiAttachmentEntryDto] }) entries: AiAttachmentEntryDto[];
+  @ApiProperty({ type: [String] }) skippedFiles: string[];
+  @ApiProperty({ type: Boolean, enum: [true] }) originalPrivate: true;
+}
+
 export class AiImportPreflightResponseDto extends AiViewResponseDto {
+  @ApiProperty({ type: AiAttachmentReviewDto, required: false }) attachmentReview?: AiAttachmentReviewDto;
   phases?: AiImportPhaseDto[];
   sources?: AiImportSourcesDto;
   @ApiProperty({ enum: ["required", "optional", "off"], required: false }) searchPolicy?: string;
   expectedCases?: number;
-  estimatedGenerations?: AiGenerationRangeDto;
+  estimatedGenerations?: AiGenerationEstimateDto;
 }
 
 class AiRetryStepDto {
@@ -511,5 +572,5 @@ class AiRepeatedStepDto extends AiRetryStepDto {
 export class AiRetryPreviewResponseDto extends AiViewResponseDto {
   repeats?: AiRepeatedStepDto[];
   reuses?: AiRetryStepDto[];
-  newGenerations?: AiGenerationRangeDto;
+  newGenerations?: AiGenerationEstimateDto;
 }

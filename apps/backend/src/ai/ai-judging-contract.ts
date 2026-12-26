@@ -19,6 +19,9 @@ import {
 
 import { AiError } from "./ai.types";
 
+import { CodeLanguage } from "../code-language/code-language.type";
+import type { Checker } from "../problem-type/common/checker";
+
 /* eslint-disable @typescript-eslint/no-explicit-any -- Judging settings are read from stored JSON and checked here. */
 
 // The budget of the job's own programs: the generators, the validator and the brute-force oracle. The generator and
@@ -67,11 +70,15 @@ function problemHelper(
   extraSources: boolean
 ): AiRoleProfile {
   const limits = {
-    timeLimitMs: helper.timeLimit || problem.timeLimitMs,
-    memoryLimitMiB: helper.memoryLimit || problem.memoryLimitMiB
+    timeLimitMs: helper.timeLimit ?? problem.timeLimitMs,
+    memoryLimitMiB: helper.memoryLimit ?? problem.memoryLimitMiB
   };
   if (
     !isAiCompileOptions(helper.compileAndRunOptions) ||
+    !Number.isSafeInteger(limits.timeLimitMs) ||
+    !Number.isSafeInteger(limits.memoryLimitMiB) ||
+    limits.timeLimitMs < 1 ||
+    limits.memoryLimitMiB < 1 ||
     limits.timeLimitMs > AI_PROFILE_LIMITS.timeLimitMs ||
     limits.memoryLimitMiB > AI_PROFILE_LIMITS.memoryLimitMiB ||
     (helper.sharedMemorySize != null &&
@@ -134,13 +141,16 @@ export function resolveAiProfiles(input: AiProfileInput): AiExecutionProfiles {
 }
 
 /** The settings a published checker gets: the problem's own as they were, or the generated one's explicit limits. */
-export function publishedChecker(profiles: AiExecutionProfiles, previous: any, filename: string) {
+export function publishedChecker(profiles: AiExecutionProfiles, previous: Checker, filename: string): Checker {
   const profile = profiles.roles.checker;
-  if (profile.origin === "problem") return { ...previous, filename };
+  if (profile.origin === "problem") {
+    if (previous?.type !== "custom") throw new AiError("AI_PROTOCOL_HELPER_MISSING");
+    return structuredClone(previous);
+  }
   return {
     type: "custom",
     interface: "testlib",
-    language: "cpp",
+    language: CodeLanguage.Cpp,
     compileAndRunOptions: { ...profile.compileAndRunOptions },
     filename,
     timeLimit: profile.timeLimitMs,

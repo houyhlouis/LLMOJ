@@ -322,7 +322,8 @@ test(
     let paused = false;
     const coordinator = {
       policy: async () => ({ paused }),
-      assertEvidenceAccess: async () => {
+      canReadEvidence: async () => true,
+      assertJobAccess: async () => {
         if (!allowed) throw new AiError("PERMISSION_DENIED");
       }
     };
@@ -1061,7 +1062,7 @@ test("summary SQL visits 137 tied history rows and 111 attention rows by value a
   t.after(() => db.close());
   db.exec(`CREATE TABLE ai_job(id TEXT PRIMARY KEY, ownerId INTEGER, problemId INTEGER, action TEXT,
     status TEXT, step TEXT, error TEXT, stageStartedAt TEXT, stageEndedAt TEXT, updatedAt TEXT,
-    createdAt TEXT, revision INTEGER, projection TEXT)`);
+    createdAt TEXT, revision INTEGER, projection TEXT, state TEXT)`);
   const timestamp = "2026-05-03 01:02:03.123456";
   db.function("DATE_FORMAT", (at, format) => { assert.equal(format, "%Y-%m-%d %H:%i:%s.%f"); return at; });
   const insert = db.prepare("INSERT INTO ai_job(id, ownerId, action, status, step, createdAt, updatedAt, revision) " +
@@ -1080,6 +1081,26 @@ test("summary SQL visits 137 tied history rows and 111 attention rows by value a
     return runner;
   };
   const service = new AiJobViewService(ds, { policy: async () => ({ paused: false }) });
+  const pendingId = require("node:crypto").randomUUID(), attempt = require("node:crypto").randomUUID();
+  insert.run(pendingId, 3, "completed", timestamp, timestamp);
+  db.prepare("UPDATE ai_job SET state=? WHERE id=?").run(JSON.stringify({
+    generated:{count:20},testdataManifestId:attempt,stdCode:"private source"
+  }),pendingId);
+  let publication = {state:"pending",activated:0};
+  service.workflow = { publications:async jobs=>{
+    assert.equal(jobs[0].state.testdataManifestId,attempt);
+    assert.equal(jobs[0].state.stdCode,undefined);
+    return new Map([[pendingId,{publication,reference:null}]]);
+  }};
+  const history=ifVersion=>service.summaries({id:3},{section:"history",ifVersion});
+  const before=await history();
+  assert.deepEqual(before.jobs[0].publication,publication);
+  assert.equal((await history(before.version)).unchanged,true);
+  publication={state:"active",activated:20};
+  const approved=await history(before.version);
+  assert.equal(approved.unchanged,false);
+  assert.deepEqual(approved.jobs[0].publication,publication);
+  assert.notEqual(approved.version,before.version);
   function populate(owner, count, status) {
     const ids = Array.from({ length: count }, () => require("node:crypto").randomUUID()).sort().reverse();
     for (const id of ids) insert.run(id, owner, status, timestamp, timestamp);

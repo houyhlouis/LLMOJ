@@ -64,7 +64,7 @@ function openTimestampTick(stat: fs.BigIntStats) {
 const fileHashCache = new LRUCache<string, { identity: string; digest: Promise<string> }>({ max: 1024 * 1024 });
 
 async function downloadFile(url: string, fileUuid: string, expectedHash?: string) {
-  winston.info(`Downloading file ${fileUuid} from server`);
+  winston.info("Downloading a task file from the server");
   const tempDir = safelyJoinPath(config.dataStore, "temp");
   await fsNative.ensureDir(tempDir);
 
@@ -101,7 +101,7 @@ export async function ensureFiles(fileUuids: string[], expectedHashes?: Record<s
         if (!(await fileExists(uuid))) return uuid;
         const expected = expectedHashOf(uuid);
         if (!expected || (await getFileHash(uuid)) === expected) return null;
-        winston.warn(`Kept file ${uuid} doesn't match its recorded SHA-256, downloading it again`);
+        winston.warn("Cached file failed verification, downloading it again");
         return uuid;
       })
     )

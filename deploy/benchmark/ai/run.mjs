@@ -305,8 +305,6 @@ export async function runJob(stack, api, fixture, plan, provider, result) {
     }
   }
   if (!result.completed) return;
-  if (result.corpus && /^[a-f0-9]{64}$/.test(job.result.corpus?.digest))
-    result.corpus.digest = job.result.corpus.digest;
   if (plan.interrupt && (!result.interrupted || result.attempts < 2)) throw new Error("MISSED_INTERRUPT");
   if (result.activations !== 1) throw new Error("ACTIVATION_COUNT");
   if (plan.track === "T7" && !provider.log.some(row => row.injected === "broken"))

@@ -36,6 +36,8 @@ const {
 const sha256 = text => crypto.createHash("sha256").update(text).digest("hex");
 const wrong = '#include <cstdio>\nint main(){long long a,b;scanf("%lld%lld",&a,&b);printf("%lld\\n",a+b+1);}';
 const right = '#include <cstdio>\nint main(){long long a,b;scanf("%lld%lld",&a,&b);printf("%lld\\n",a+b);}';
+const active = {publication:{state:"active",activated:5},reference:sha256(right)};
+const pending = {publication:{state:"pending",activated:0},reference:null};
 const tutorial = (text, code) => `## ${text}\n\nAdd the two numbers.\n\n\`\`\`cpp\n${code}\n\`\`\`\n`;
 const binding = (discussionId, locale, code) => ({
   discussionId,
@@ -77,14 +79,12 @@ test("the owner's view, also of a job from before tutorials' code was kept", () 
     generated: { count: 5 },
     stdCode: right
   };
-  assert.deepEqual(tutorialViews(state), [
+  assert.deepEqual(tutorialViews(state,active), [
     {
       discussionId: 7,
       locale: "zh_CN",
       status: "rejected",
       samplesPassed: 2,
-      subject: "sample 2",
-      reason: "WA",
       observationId: "o1"
     },
     { discussionId: 8, locale: "en_US", status: "qualified" }
@@ -103,7 +103,7 @@ test("the owner's view, also of a job from before tutorials' code was kept", () 
     ]
   );
   assert.deepEqual(
-    tutorialViews(legacy).map(view => view.status),
+    tutorialViews(legacy,active).map(view => view.status),
     ["superseded", "qualified"]
   );
   assert.deepEqual(tutorialViews({}), []);
@@ -117,9 +117,11 @@ test("a correction needs a tutorial to correct, published test data, and a solut
     stdCode: right,
     stdFileIo: null
   };
-  assert.equal(tutorialCorrectionRefusal(state, null), null);
+  assert.equal(tutorialCorrectionRefusal(state, null, active), null);
+  assert.equal(tutorialCorrectionRefusal(state, null, pending), "NO_REFERENCE");
+  assert.equal(tutorialCorrectionRefusal({...state,stdCode:wrong}, null, active), "NO_REFERENCE");
   assert.equal(
-    tutorialCorrectionRefusal({ ...state, tutorialBindings: [binding(7, "zh_CN", right)] }, null),
+    tutorialCorrectionRefusal({ ...state, tutorialBindings: [binding(7, "zh_CN", right)] }, null, active),
     "NOTHING_TO_CORRECT"
   );
   // A rejected tutorial stays to correct, but there's no reference solution to correct it with yet
@@ -130,8 +132,8 @@ test("a correction needs a tutorial to correct, published test data, and a solut
   );
   const files = { inputFilename: "a.in", outputFilename: "a.out" };
   // A model-written reference solution reads stdin: it isn't a submission of a problem judged with files
-  assert.equal(tutorialCorrectionRefusal(state, files), "FILE_IO");
-  assert.equal(tutorialCorrectionRefusal({ ...state, stdFileIo: files }, files), null);
+  assert.equal(tutorialCorrectionRefusal(state, files, active), "FILE_IO");
+  assert.equal(tutorialCorrectionRefusal({ ...state, stdFileIo: files }, files, active), null);
 });
 
 test("a corrected tutorial shows exactly the reference solution, and no other program", () => {
@@ -187,7 +189,8 @@ function fixture({ state = {}, discussions = {}, rows = [], jobs = {}, permissio
         records.created.push({ title, content });
         return { id: records.created.length + 100 };
       },
-      updateDiscussionTitleAndContent: async (discussion, title, content) => {
+      updateDiscussionTitleAndContent: async (discussion, title, content, _classification, _user, authorize) => {
+        await authorize({findOne:async()=>discussion});
         records.updated.push({ id: discussion.id, title, content });
         discussion.content = content;
       },
@@ -196,10 +199,12 @@ function fixture({ state = {}, discussions = {}, rows = [], jobs = {}, permissio
     }
   );
   svc.assertSnapshot = async () => user;
+  svc.lockProblemCommit = async () => ({problem,user});
+  svc.publications = async jobs => new Map(jobs.map(job=>[job.id,active]));
   svc.checkpoint = async (_job, step) => records.checkpoints.push(step);
   svc.recordAiAudit = async (_user, action, _job, details) => records.audits.push({ action, details });
   svc.references = async () => "";
-  const job = { id: "tutorial-job", ownerId: 1, action: "all", progress: 50, state: { completed: [], ...state } };
+  const job = { id: "tutorial-job", ownerId: 1, problemId:8, action: "all", progress: 50, state: { completed: [], ...state } };
   const problem = { id: 8, type: "Traditional", isPublic: false };
   const snapshot = { samples: [{ inputData: "1 2\n", outputData: "3\n" }], statements: [], judgeInfo: {} };
   return { svc, job, user, problem, snapshot, records, stored };
@@ -255,9 +260,8 @@ test("the reference solution check records what each tutorial's code did, with t
     {
       result: "rejected",
       samples: 1,
-      kind: "wrong_answer",
-      subject: "sample 1",
-      reason: "Output mismatch: 1",
+      kind: "unclassified",
+      caseOrigin: "unknown",
       observationId: "kept-failure",
       at: undefined
     }
@@ -299,7 +303,7 @@ test("a correction puts the reference solution in the same discussions, and chan
   assert.equal(f.records.created.length, 0, "no new discussion");
   assert.equal(f.job.state.tutorialCorrection, undefined);
   assert.deepEqual(
-    tutorialViews(f.job.state).map(view => [view.status, !!view.corrected]),
+    tutorialViews(f.job.state,active).map(view => [view.status, !!view.corrected]),
     [
       ["qualified", true],
       ["qualified", true]
@@ -345,6 +349,36 @@ test("a correction that isn't exactly the reference solution, or that the owner 
   );
 });
 
+test("correction rechecks test data access before sending a reference or committing its publication",async()=>{
+  for (const phase of ["model","write"]) {
+    const f=fixture({state:corrected()});
+    let allowed=phase==="write",sent=0;
+    f.svc.privileges.permissionDecision=async (_user,p)=>p!=="ReadProblemData" || allowed;
+    f.svc.model=async()=>{
+      sent++;
+      allowed=false;
+      return {zh_CN:placeholder,en_US:placeholder};
+    };
+    await assert.rejects(f.svc.edit(f.job,f.user,f.problem,{},f.snapshot,"tutorial"),/PERMISSION_DENIED/);
+    assert.equal(sent,phase==="write"?1:0);
+    assert.equal(f.records.updated.length,0);
+  }
+});
+
+test("correction refuses intervening title and content edits before the first write",async()=>{
+  for (const key of ["title","content"]) {
+    const f=fixture({state:corrected()});
+    f.svc.model=async()=>{
+      f.stored.get(7)[key]="edited by another author";
+      return {zh_CN:placeholder,en_US:placeholder};
+    };
+    await assert.rejects(f.svc.edit(f.job,f.user,f.problem,{},f.snapshot,"tutorial"),/DISCUSSION_CHANGED_DURING_AI/);
+    assert.equal(f.records.updated.length,0);
+    assert.equal(f.records.audits.length,0);
+    assert.equal(f.stored.get(7)[key],"edited by another author");
+  }
+});
+
 test("the owner reopens only the tutorial step of a finished job", async () => {
   const f = fixture();
   const job = {
@@ -364,7 +398,7 @@ test("the owner reopens only the tutorial step of a finished job", async () => {
   f.svc.problemSnapshot = async () => f.snapshot;
   let requeued;
   f.svc.services.coordinator.requeue = async (_user, _job, state, statuses) => {
-    requeued = { state: state(), statuses };
+    requeued = { state: await state(_job, f.problem, {}, _user), statuses };
   };
   f.svc.services.coordinator.wake = () => {};
   assert.deepEqual(await f.svc.correctTutorial(f.user, "j"), {});
@@ -375,11 +409,33 @@ test("the owner reopens only the tutorial step of a finished job", async () => {
   job.status = "failed";
   await assert.rejects(f.svc.correctTutorial(f.user, "j"), /JOB_NOT_COMPLETED/);
   job.status = "completed";
+  f.svc.publications = async () => new Map([[job.id,pending]]);
+  requeued=null;
+  await assert.rejects(f.svc.correctTutorial(f.user,"j"),/TUTORIAL_CORRECTION_UNAVAILABLE: NO_REFERENCE/);
+  assert.equal(requeued,null);
+  f.svc.publications = async () => new Map([[job.id,active]]);
   // Nothing to correct: refused before anything is queued
   job.state = { ...job.state, tutorialBindings: [binding(7, "zh_CN", right)] };
   requeued = null;
   await assert.rejects(f.svc.correctTutorial(f.user, "j"), /TUTORIAL_CORRECTION_UNAVAILABLE: NOTHING_TO_CORRECT/);
   assert.equal(requeued, null);
+});
+
+test("a pending or replaced reference cannot drive a correction, including replacement during the model call", async () => {
+  for (const during of [false,true]) {
+    const f=fixture({state:corrected()});
+    let current=during?active:pending, calls=0;
+    f.svc.publications=async jobs=>new Map(jobs.map(job=>[job.id,current]));
+    f.svc.model=async()=>{
+      calls++;
+      current={publication:{state:"superseded",activated:0},reference:null};
+      return {zh_CN:placeholder,en_US:placeholder};
+    };
+    await assert.rejects(f.svc.edit(f.job,f.user,f.problem,{},f.snapshot,"tutorial"),
+      /TUTORIAL_CORRECTION_UNAVAILABLE: NO_REFERENCE/);
+    assert.equal(calls,Number(during));
+    assert.equal(f.records.updated.length,0);
+  }
 });
 
 test("readers see what the tutorial's code passed, only if they may read it", async () => {
@@ -398,10 +454,21 @@ test("readers see what the tutorial's code passed, only if they may read it", as
     { id: "j", bindings: JSON.stringify(state.tutorialBindings), zh: "7", en: "8" }
   ];
   const f = fixture({ rows, jobs: { j: { id: "j", state } } });
+  f.stored.get(8).content=tutorial("Tutorial",right);
   assert.deepEqual(await f.svc.services.facade.tutorialStatus(f.user, 7), { tutorial: { status: "rejected" } });
   assert.deepEqual(await f.svc.services.facade.tutorialStatus(f.user, 8), {
     tutorial: { status: "qualified", samplesPassed: 1 }
   });
+  f.svc.publications=async()=>new Map([["j",pending]]);
+  assert.deepEqual(await f.svc.services.facade.tutorialStatus(f.user,8),{
+    tutorial:{status:"passed-samples",samplesPassed:1}
+  });
+  f.svc.publications=async()=>new Map([["j",{publication:{state:"superseded",activated:0},reference:null}]]);
+  assert.deepEqual(await f.svc.services.facade.tutorialStatus(f.user,8),{
+    tutorial:{status:"superseded",samplesPassed:1}
+  });
+  f.stored.get(8).content=tutorial("edited",wrong);
+  assert.deepEqual(await f.svc.services.facade.tutorialStatus(f.user,8),{tutorial:{status:"unchecked"}});
   // A job from before tutorials' code was kept: from its tutorials' text
   const legacy = {
     discussionIds: { zh_CN: 7, en_US: 8 },
@@ -410,6 +477,7 @@ test("readers see what the tutorial's code passed, only if they may read it", as
     stdCode: right
   };
   const old = fixture({ rows: [{ id: "l", bindings: null, zh: 7, en: 8 }], jobs: { l: { id: "l", state: legacy } } });
+  old.stored.get(8).content=tutorial("Tutorial",right);
   assert.deepEqual(await old.svc.services.facade.tutorialStatus(f.user, 7), { tutorial: { status: "superseded" } });
   assert.deepEqual(await old.svc.services.facade.tutorialStatus(f.user, 8), { tutorial: { status: "qualified" } });
   // Not an AI job's tutorial, not a tutorial, or not readable

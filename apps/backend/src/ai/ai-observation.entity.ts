@@ -21,6 +21,8 @@ export interface StoredAiArtifact extends AiArtifactRef {
 /** An observation as kept: what the runner observed, and the run it belongs to. */
 export interface StoredAiObservation extends Omit<AiFailureObservation, "artifacts"> {
   artifacts: StoredAiArtifact[];
+  validationChecked?: true;
+  helperChecked?: true;
   // Where the run was: the local AI runner, a judge machine, or the backend itself (transport and time limits)
   origin: "local" | "judge" | "backend";
   operation: "generate" | "validate-reference";

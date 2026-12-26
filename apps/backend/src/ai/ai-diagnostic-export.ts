@@ -25,6 +25,7 @@ export function redactDiagnostic(value: string) {
 }
 
 const FIELDS = new Set([
+  "publication",
   ...KINDS,
   ...KINDS.flatMap(kind => [`${kind}Bytes`, `${kind}Failed`]),
   ...numericFields,
@@ -122,6 +123,16 @@ function project(value: unknown, status: SectionStatus, field: string, depth = 0
   }
   if (value instanceof Date) return value.toISOString();
   if (
+    value &&
+    typeof value === "object" &&
+    (("protected" in value && value.protected === true) ||
+      ("caseOrigin" in value &&
+        !["program_source", "public_example", "development"].includes(String(value.caseOrigin))))
+  ) {
+    status.omitted++;
+    return { protected: true };
+  }
+  if (
     ["input", "output", "reasoning", "uncached", "read", "write", "inputTokens", "outputTokens"].includes(field) &&
     value != null &&
     typeof value !== "number"
@@ -167,6 +178,17 @@ function project(value: unknown, status: SectionStatus, field: string, depth = 0
     return { items: value.slice(0, 1000).map(v => project(v, status, field, depth + 1)), omitted };
   }
   if (typeof value !== "object") return null;
+  if (field === "publication") {
+    const { state, activated } = value as Record<string, unknown>;
+    if (
+      typeof state === "string" &&
+      ["none", "pending", "active", "stale", "superseded", "discarded", "expired", "unknown"].includes(state) &&
+      (activated === null || (typeof activated === "number" && Number.isSafeInteger(activated) && activated >= 0))
+    )
+      return { state, activated };
+    status.omitted++;
+    return null;
+  }
   const result: Record<string, unknown> = Object.create(null);
   for (const [key, child] of Object.entries(value)) {
     if (!FIELDS.has(key)) {

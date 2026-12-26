@@ -78,6 +78,7 @@ export const AI_EVIDENCE_LIMITS = Object.freeze({
 
 /** An artifact kept with an observation: the bytes as the programs read or wrote them. */
 export interface AiArtifactRef {
+  caseOrigin?: AiCaseOrigin;
   // Its file among the run's evidence: "<observation index>.<role>"
   name: string;
   role: AiArtifactRole;
@@ -107,6 +108,7 @@ export interface AiExecutionMeasure {
 
 /** Where an output first differs from what it was compared with, as text (or bytes) compares them. */
 export interface AiOutputDifference {
+  caseOrigin?: AiCaseOrigin;
   unit: "token" | "line" | "byte";
   // The token or line number (from 1), or the byte offset (from 0)
   index: number;
@@ -117,7 +119,20 @@ export interface AiOutputDifference {
   expected: string;
 }
 
+/** Optional on the wire for older workers. A missing or contradictory origin cannot grant access. */
+export const AI_CASE_ORIGINS = [
+  "public_example",
+  "author_validation",
+  "program_source",
+  "development",
+  "protected_holdout",
+  "shadow",
+  "unknown"
+] as const;
+export type AiCaseOrigin = (typeof AI_CASE_ORIGINS)[number];
+
 export interface AiFailureObservation {
+  caseOrigin?: AiCaseOrigin;
   kind: AiFailureKind;
   // Whether it ended the run. A related observation (a small counterexample of a challenge that survived) didn't.
   fatal: boolean;
@@ -181,7 +196,7 @@ export const aiEvidenceFileName = (observation: number, role: AiArtifactRole) =>
 function incompleteTail(bytes: Uint8Array): number {
   for (let back = 1; back <= Math.min(3, bytes.length); back++) {
     const byte = bytes[bytes.length - back];
-    if ((byte & 0xc0) === 0x80) continue;
+    if (byte >= 0x80 && byte < 0xc0) continue;
     const length = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
     return length > back ? back : 0;
   }
@@ -225,13 +240,11 @@ export function textPreview(
     return { text: hex.join("\n"), binary: true, bytes: Math.min(bytes.length, hexLimit) };
   }
   return {
-    text: text
-      .replace(/\r/g, "\\r")
-      // eslint-disable-next-line no-control-regex
-      .replace(
-        /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g,
-        char => `\\x${char.charCodeAt(0).toString(16).padStart(2, "0")}`
-      ),
+    text: text.replace(/\r/g, "\\r").replace(
+      // eslint-disable-next-line no-control-regex -- Escape non-printable bytes in the preview.
+      /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g,
+      char => `\\x${char.charCodeAt(0).toString(16).padStart(2, "0")}`
+    ),
     binary: false,
     bytes: shown
   };
@@ -391,6 +404,7 @@ function parseArtifact(value: unknown, observation: number): AiArtifactRef {
   return {
     name: value.name,
     role,
+    ...optional(value, "caseOrigin", origin => oneOf(origin, AI_CASE_ORIGINS) ?? "unknown"),
     classification: required(oneOf(value.classification, AI_ARTIFACT_CLASSIFICATIONS)),
     size: value.size,
     sha256: value.sha256,
@@ -418,6 +432,7 @@ function parseExecution(value: unknown): AiExecutionMeasure {
 function parseDifference(value: unknown): AiOutputDifference {
   if (!isObject(value) || !isCount(value.index)) throw new Invalid();
   return {
+    ...optional(value, "caseOrigin", origin => oneOf(origin, AI_CASE_ORIGINS) ?? "unknown"),
     unit: required(oneOf(value.unit, ["token", "line", "byte"] as const)),
     index: value.index,
     ...optional(value, "actualLine", line => (isCount(line) ? line : null)),
@@ -436,6 +451,7 @@ function parseObservation(value: unknown, index: number): AiFailureObservation {
   )
     throw new Invalid();
   return {
+    ...optional(value, "caseOrigin", origin => oneOf(origin, AI_CASE_ORIGINS) ?? "unknown"),
     kind: required(oneOf(value.kind, AI_FAILURE_KINDS)),
     fatal: value.fatal,
     ...optional(value, "relation", relation => oneOf(relation, ["small_counterexample"] as const)),

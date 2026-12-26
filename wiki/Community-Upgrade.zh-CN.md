@@ -57,6 +57,10 @@ LLMOJ 在原版 LibreOJ 之外增加的功能，例如团队、题解、Fake 处
 
 **精确计分、计分修订、题目归档清理与操作回执（`deploy/submission-integrity-schema.mjs`）：** 五项增量变更，无破坏性 DDL，也不回填历史数据——`contest_score_revision`（`contestId`、`officialRevision`、`virtualRevision`）、`contest_score_change`（`id`、`contestId`、`isVirtual`，索引 `(contestId, isVirtual)`）、`problem.isArchived tinyint NOT NULL DEFAULT 0`、`problem_cleanup`（`kind`、`uuid`、`availableAt`，索引 `availableAt`）以及 `submission_operation`（`ownerId`、`operationId`、`resource`、`digest`、`acceptedAt`、`submissionId`，索引 `acceptedAt`）。数据库备份与恢复核对时请一并包含这四张新表及仍在引用的存储对象。
 
+**题面修订号、私有测试数据标记与生成文件记录（`deploy/problem-authoring-schema.mjs`）：** 三项增量变更——InnoDB 表 `problem_statement_revision`（`problemId int NOT NULL` 主键、`revision bigint NOT NULL`、`digest char(64) NOT NULL`、`updatedAt datetime(3) NOT NULL`，外键 `FK_problem_statement_revision_problem` 关联 `problem(id)` 且 `ON DELETE CASCADE`）、可空列 `problem.privateTestData tinyint NULL`，以及 InnoDB 表 `ai_generated_file`（`problemId int NOT NULL`、`sha256 char(64) NOT NULL`，主键 `(problemId, sha256)`，外键 `FK_ai_generated_file_problem` 关联 `problem(id)` 且 `ON DELETE CASCADE`）。`ai_generated_file` 为每道题记录 AI 任务生成的每个文件的 SHA-256，使这些测试文件即使在改名、重新上传或用作隐藏样例后仍保持私有。升级期间在所有写入进程停止后，脚本会从仍然保留的数据回填 `ai_generated_file`：保留的清单、已登记的清单文件、较早的数据版本和已保存的生成语料（在所有来源中都不再出现的文件无法重建）。`problem.privateTestData` 的回填先将当前 `problem_file` 或 `problem_data_version` 中含有托管文件名（`sample-managed-`、`ai-managed-` 或 `original-<UUID>.zip`，忽略大小写及 `__` 展平路径）的 `NULL` 或 `0` 行标记为私有，再依据已批准的 `ai_testdata_manifest` 与历史 `ai_job` 记录为其余 `NULL` 行分类（已有的私有标记不会被清除）。旧题目无需回填 `problem_statement_revision`。备份时请一并包含 `problem_statement_revision`、`problem.privateTestData`、`ai_generated_file`、`ai_job`、`ai_testdata_manifest`、`ai_observation`、审计日志及存储对象。
+
+应用表结构和切换代码前，请先停止所有旧版后端写入进程和工作进程：先构建 `@libreoj/judge-protocol`，再构建后端与评测机（并依据新后端重新生成前端客户端），最后同步启动匹配版本。现有评测机仍可按保守证据策略处理普通请求；使用独立用例退役功能前需先更新评测机。
+
 已有的编号、回复、账号、题目和提交的代码永远不会被修改。MariaDB 在已知修改前后重建索引时，升级器会先检查索引定义，并且从不删除任何内容。
 
 ### 评测机的修改
@@ -107,6 +111,6 @@ LLMOJ 在原版 LibreOJ 之外增加的功能，例如团队、题解、Fake 处
 - 10 GiB 团队空间或正在进行的上传（旧的上传代码无法处理）；请先完成或取消上传；
 - 大于 2 GiB 的文件（旧的文件大小列无法保存）；
 - 尚未排空的 `session_revocation` 会话撤销记录、未过期的 `ai_job_action` 任务操作预留、正在运行的比赛重测批次或已派发的重测项、待处理或尚未完成的待确认比赛重测候选、进行中的测试数据 ZIP 或题目包断点续传上传、未过期且尚未应用的归档或题目包检查计划，或者暂存/待确认的 AI 测试数据清单、待完成的评测设置缓存失效及进行中的候选影子分数对比（请先完成、取消或丢弃这些工作，并等待待处理的会话撤销与租约排空）；
-- 已归档题目（`problem.isArchived = 1`）、仍在等待的 `problem_cleanup` 清理记录、未满 30 天保留期的 `submission_operation` 回执（含提交、Hack 与单次自测），或使用 v2 计分修订格式（`v2:...`）的待处理/已发布候选重测，而目标后端不支持对应功能（`contestCandidateRejudge` 低于版本 2）。
+- 已归档题目（`problem.isArchived = 1`）、仍在等待的 `problem_cleanup` 清理记录、未满 30 天保留期的 `submission_operation` 回执（含提交、Hack、单次自测及带幂等键的 `problem-create` 建题请求）、带上传附件且附件尚未安装、状态为排队中/运行中/失败的 AI 导入任务（失败的任务同样阻止回滚，因为其所有者可以重试；上传令牌过期也不能解除此限制；请先在当前版本上让任务完成、重试完成或取消），或使用 v2 计分修订格式（`v2:...`）的待处理/已发布候选重测，而目标后端不支持对应功能（`contestCandidateRejudge` 低于版本 2）。不要让旧版后端写入进程与新版混跑，也不要让旧版附件工作进程处理这些导入任务（旧版写入进程可能误批准未完成对比的候选数据）。
 
 请修复新版本。旧的数据库备份不会被导入覆盖当前数据，阻止后端修改数据库的设置也会保留。

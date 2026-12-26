@@ -88,7 +88,7 @@ const good = '#include <random>\nint main(){std::random_device rd; const auto se
 // A typed compile failure of make.cpp (judge protocol 6 and later), kept with its whole diagnostics
 const compileFailure=(detail='no matching function for mt19937_64(random_device&)',execution={status:'RuntimeError',exitCode:1,termination:'exited'},role='make')=>{
   const error=new AiError('SANDBOX_GENERATION_FAILED',`${role} compilation failed: `+detail.slice(0,200));
-  error.failure={kind:'compile_error',fatal:true,role,phase:`compile-${role}`,execution,summary:error.message,artifacts:[
+  error.failure={caseOrigin:'program_source',kind:'compile_error',fatal:true,role,phase:`compile-${role}`,execution,summary:error.message,artifacts:[
     {role:'diagnostics',classification:'author-private',name:'0.diagnostics',size:detail.length,originalSize:detail.length,sha256:'d'.repeat(64),preview:detail.slice(0,100),binary:false,stored:true}]};
   error.diagnostics=detail;
   return error;

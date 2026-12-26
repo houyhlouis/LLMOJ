@@ -1674,10 +1674,23 @@ class Upgrade:
         ):
             fail('Rollback refused: active submission receipts (including Hack and Self Eval) require '
                  'a backend with shared operation receipts. Keep this version or wait for the last receipt to expire (30 days).')
+        if not supports('dist/problem/problem-statement-revision.entity.js') and requires(
+            'submission_operation', "resource='problem-create' AND acceptedAt > CURRENT_TIMESTAMP(3) - INTERVAL 30 DAY"
+        ):
+            fail('Rollback refused: active problem creation receipts require a backend that can recover those creates.')
         if not supports('dist/auth/session-revocation.entity.js') and requires('session_revocation'):
             fail('Rollback refused: wait for pending session revocations to finish')
         if not supports('dist/ai/ai-job-action.entity.js') and requires('ai_job_action', 'expiresAt > CURRENT_TIMESTAMP(3)'):
             fail('Rollback refused: finish pending AI job actions or wait for their reservations to expire')
+        # An old worker publishes every archive member. A failed import can be
+        # retried long after upload, but both workers skip an installed archive.
+        if not supports('dist/ai/ai-attachment-review.js') and requires(
+            'ai_job', "action='import' AND status IN ('queued','running','failed') "
+            "AND JSON_EXTRACT(`input`, '$.attachmentToken') NOT IN ('null', '\"\"') "
+            "AND COALESCE(JSON_EXTRACT(`state`, '$.attachmentInstalled'), 'false') <> 'true'"
+        ):
+            fail('Rollback refused: finish or cancel queued, running or failed AI imports with attachments '
+                 'on this release before rolling back. Retry failed imports here or cancel them.')
         if not features.get('aiTestdataManifest') and (
             requires('ai_testdata_manifest', "state IN ('staging','sealed','pending') OR invalidate=1") or
             requires('ai_candidate_score', 'active=1')

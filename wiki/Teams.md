@@ -44,7 +44,7 @@ Member managers can create, rename and archive groups and move members between t
 
 ## Problems, contests and discussions
 
-In a team's **Problems**, create a blank problem, or copy one you can edit. A copy includes the statement in every language, samples, judge settings, test data and attachments; the original isn't changed. Team problems are edited with the usual problem and file editors, and members submit on the usual problem page.
+In a team's **Problems**, create a blank problem, or copy one you can edit. A copy includes the statement in every language, samples, judge settings, test data, attachments, the private test-data mark (treated as private if unclassified or containing managed test-data names; copying only ever sets this mark, never removes it) and the record of AI-generated protected files; the original isn't changed. Copying also needs permission to modify the source problem and read its test data (an explicit `ReadProblemData` denial blocks it at commit). Team problems are edited with the usual problem and file editors, and members submit on the usual problem page.
 
 Team contests can use NOI / OI, IOI, ICPC or Strict IOI rules, and are internal, public or by invitation:
 - **Internal:** members only.

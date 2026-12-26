@@ -123,6 +123,22 @@ test('resuming a paid handle retains its model, generation, purpose and ordinal 
   await assert.rejects(run(), /JOB_LEASE_LOST/);
   const id = f.records[0].generationId;
   f.restart(); f.config.modelPolicies.reasoning.model = 'changed'; f.interrupt = false;
+  const { retainedOperations, describeAiRetry } = require('./ai-retry-preview.ts');
+  const interrupted = { ...f.job, action: "testdata", error: "RESPONSE_RECOVERY_INTERRUPTED", step: "testdata.std" };
+  const manager = { find: async (_entity, { where, select }) => {
+    assert.equal(where.jobId, interrupted.id);
+    assert.equal(where.ownerId, interrupted.ownerId);
+    assert(!select.responseId);
+    return Array.from(f.journal, ([requestHash, row]) => ({ ...row, requestHash }));
+  } };
+  const resumptions = await retainedOperations(interrupted, manager);
+  assert.deepEqual(resumptions, ["testdata.std"]);
+  const preview = describeAiRetry(interrupted, { ...interrupted.state, generationFailure: "failed" },
+    undefined, undefined, undefined, undefined, { resumptions });
+  const fresh = describeAiRetry({ ...interrupted, error: "RESPONSE_RECOVERY_EXPIRED" },
+    { ...interrupted.state, generationFailure: "failed" });
+  assert.equal(preview.newGenerations.maximum + 1, fresh.newGenerations.maximum);
+  assert(preview.repeats.some(row => row.step === "testdata.std" && row.reason === "resume_provider"));
   await assert.rejects(run('different statement'), /PROVIDER_ACKNOWLEDGEMENT_UNKNOWN/);
   await run();
   assert.deepEqual(f.records.map(r => [r.model, r.purpose, r.generationId, r.requestAttempt]), [

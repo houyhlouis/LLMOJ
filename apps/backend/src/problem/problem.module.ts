@@ -40,6 +40,7 @@ import { UserModule } from "../user/user.module";
 import { GroupModule } from "../group/group.module";
 import { PermissionModule } from "../permission/permission.module";
 import { FileModule } from "../file/file.module";
+import { ProofOfWorkModule } from "../proof-of-work/proof-of-work.module";
 import { RedisModule } from "../redis/redis.module";
 import { SubmissionModule } from "../submission/submission.module";
 import { ProblemTypeModule } from "../problem-type/problem-type.module";
@@ -68,6 +69,7 @@ import { SettingsModule } from "../settings/settings.module";
     forwardRef(() => AuditModule),
     forwardRef(() => DiscussionModule),
     forwardRef(() => JudgeModule),
+    ProofOfWorkModule,
     SettingsModule
   ],
   providers: [

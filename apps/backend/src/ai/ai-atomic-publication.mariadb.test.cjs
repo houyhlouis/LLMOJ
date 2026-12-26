@@ -24,6 +24,7 @@ const { ProblemService } = require("../problem/problem.service.ts");
 const { bareProblemServices, beforeJudgeSettingsTransaction } = require("../problem/problem-test-services.cjs");
 const { ProblemEntity } = require("../problem/problem.entity.ts");
 const { ProblemJudgeInfoEntity } = require("../problem/problem-judge-info.entity.ts");
+const { ProblemStatementRevisionEntity } = require("../problem/problem-statement-revision.entity.ts");
 const { ProblemSampleEntity } = require("../problem/problem-sample.entity.ts");
 const { ProblemTagMapEntity } = require("../problem/problem-tag-map.entity.ts");
 const { LocalizedContentEntity, LocalizedContentType } = require("../localized-content/localized-content.entity.ts");
@@ -45,7 +46,8 @@ test("AI final publication is atomic against cancel, lease loss and human edits 
     [ProblemEntity, "problem", { id: { ...integer, primary: true }, type: text, ownerId: integer, isPublic: { type: Boolean },
       difficulty: { ...integer, nullable: true }, originalProblem: text, locales: json }],
     [ProblemJudgeInfoEntity, "judge", { problemId: { ...integer, primary: true }, judgeInfo: json, submittable: { type: Boolean } }],
-    [ProblemSampleEntity, "sample", { problemId: { ...integer, primary: true }, data: json }],
+    [ProblemStatementRevisionEntity, "statement_revision", {problemId:{...integer,primary:true},revision:{type:"bigint"},digest:{type:String},updatedAt:{type:Date}}],
+      [ProblemSampleEntity, "sample", { problemId: { ...integer, primary: true }, data: json }],
     [ProblemTagMapEntity, "tags", { id: { ...integer, primary: true, generated: true }, problemId: integer, problemTagId: integer }],
     [LocalizedContentEntity, "content", { objectId: { ...integer, primary: true }, type: { ...text, primary: true },
       locale: { ...text, primary: true }, data: { type: "text" } }],
@@ -85,6 +87,7 @@ test("AI final publication is atomic against cancel, lease loss and human edits 
         problemId: problem.id, action: "testdata", status: "running", step: "testdata", runToken: crypto.randomUUID(), state: {}, input: { count: 5 }, progress: 0, error: null });
       const redis = { generationCache: { invalidate: async () => {} }, cacheDelete: async () => {} };
       const problems = bareProblemServices();
+        problems.auditService={logInTransaction:async()=>{}};
       Object.assign(problems, { connection: db, problemRepository: db.getRepository(ProblemEntity),
         problemJudgeInfoRepository: db.getRepository(ProblemJudgeInfoEntity), problemSampleRepository: db.getRepository(ProblemSampleEntity),
         problemTagMapRepository: db.getRepository(ProblemTagMapEntity), redisService: redis,
@@ -177,11 +180,24 @@ test("AI final publication is atomic against cancel, lease loss and human edits 
       assert.deepEqual(await f.read(), original());
       assert.equal((await db.getRepository(ProblemJudgeInfoEntity).findOneBy({ problemId: f.problem.id })).submittable, false);
     });
+    await t.test("an editorial change keeps the judging baseline but fences stale statement writers", async () => {
+      const f=await fixture();
+      const {publicationBase}=require("./ai-testdata-plan.ts");
+      const base=publicationBase(f.snapshot,[],f.problem);
+      await db.getRepository(ProblemEntity).update(f.problem.id,{difficulty:1600});
+      const current=await f.service.snapshot(f.problem);
+      assert.notEqual(current.statementRevision,f.snapshot.statementRevision);
+      assert.equal(publicationBase(current,[],f.problem),base);
+      let wrote=false;
+      await assert.rejects(f.service.commitProblem(f.job,f.snapshot,async()=>{wrote=true;}),/PROBLEM_CHANGED_DURING_AI/);
+      assert.equal(wrote,false);
+      assert.equal((await f.problems.findProblemById(f.problem.id)).difficulty,1600);
+    });
     await t.test("a human statement edit committed before locked validation invalidates the complete snapshot", async () => {
       const f = await fixture();
       beforeJudgeSettingsTransaction(f.problems, async () => {
         await f.problems.updateProblemStatement(f.problem, { localizedContents: [
-          { locale: "zh_CN", title: "Human title", contentSections: [] } ], samples: [] }, []);
+          { locale: "zh_CN", title: "Human title", contentSections: [] } ], samples: [] }, f.user);
       });
       await assert.rejects(f.publish(), /PROBLEM_CHANGED_DURING_AI/); assert.deepEqual(await f.read(), original());
       assert.equal((await f.problems.getProblemAllLocalizedContents(f.problem))[0].title, "Human title");
@@ -222,10 +238,11 @@ test("AI final publication is atomic against cancel, lease loss and human edits 
           { objectId: f.problem.id, type: LocalizedContentType.ProblemTitle, locale: "en_US", data: "Human translation" },
           { objectId: f.problem.id, type: LocalizedContentType.ProblemContent, locale: "en_US", data: "[]" }
         ]);
+        await manager.update(ProblemEntity,f.problem.id,{locales:["zh_CN","en_US"]});
       }).then(() => { inserted = true; });
       await pause(75); assert.equal(inserted, false);
       gate.released.resolve(); await publication; await insert;
-      assert.equal((await f.problems.getProblemAllLocalizedContents(f.problem)).find(x => x.locale === "en_US").title, "Human translation");
+      assert.equal((await f.problems.getProblemAllLocalizedContents(await f.problems.findProblemById(f.problem.id))).find(x => x.locale === "en_US").title, "Human translation");
     });
   } finally {
     if (initialized) {

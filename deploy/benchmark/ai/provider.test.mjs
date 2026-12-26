@@ -173,6 +173,26 @@ test("import, translation and search replies include only the selected public fi
   }
 });
 
+test("translation replies work with both the original full statement and requested fragments", () => {
+  const { canonicalizeAiEditorStatement } = require("./ai-editor-template.ts");
+  const { translationPlan, translationPrompt, translateFragments } = require("./ai-translation.ts");
+  for (const item of problems) {
+    for (const locale of ["zh_CN", "en_US"]) {
+      const opposite = locale === "zh_CN" ? "en_US" : "zh_CN";
+      const original = answerFor(item, "Translate the statement into " + locale).value;
+      const single = reply => canonicalizeAiEditorStatement({ localizedContents: [reply], samples: item.samples });
+      assert.equal(single(original).localizedContents[0].title, original.title);
+      const plan = translationPlan(single(item.translation[opposite]).localizedContents, item.samples.length, locale);
+      const reply = answerFor(item, translationPrompt(plan, "fixture")).value;
+      const { content, changed } = translateFragments(plan, reply);
+      assert.equal(changed, true);
+      assert.equal(content.locale, locale);
+      assert.equal(content.title, original.title);
+      assert(content.contentSections.some(section => section.text === original.description));
+    }
+  }
+});
+
 test("real import validates every extracted statement and metadata hint before draft creation", async () => {
   const saved = provider.generateText;
   try {

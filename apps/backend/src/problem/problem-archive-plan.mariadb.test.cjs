@@ -60,14 +60,14 @@ test("reviewed ZIP activates atomically in MariaDB and a lost reply is replayed"
   const other = await createUser("other");
   const { config, types } = judgeTypes();
   const raw = types.type("Traditional").getDefaultJudgeInfo();
-  const problem = await repo(ProblemEntity).save({ ownerId: actor.id, type: "Traditional", isPublic: false,
+  const problem = await repo(ProblemEntity).save({ ownerId: actor.id, privateTestData: false, type: "Traditional", isPublic: false,
     locales: ["en_US"], submissionCount: 0, acceptedSubmissionCount: 0 });
   const problemId = problem.id;
   await repo(ProblemJudgeInfoEntity).insert({ problemId, judgeInfo: raw, submittable: true });
 
   let mayEdit = true;
   const access = { userHasPermission: async () => mayEdit, authorizeProblemMutation: async () => {} };
-  const privileges = { userHasPrivilege: async () => false, permissionDecision: async () => mayEdit };
+  const privileges = { userHasPrivilege: async (_actor, permission) => permission === "ViewSite", permissionDecision: async () => mayEdit };
   const sessions = new Map(), objects = new Map(), locksInUse = new Map(), events = [];
   const locks = { async lock(key, task) {
     const previous = locksInUse.get(key) || Promise.resolve();
@@ -261,5 +261,26 @@ test("reviewed ZIP activates atomically in MariaDB and a lost reply is replayed"
     finally { config.config.resourceLimit.problemTestdataSize = 8 * 1024 ** 3; }
     assert.deepEqual(await visible(),before);
     assert.deepEqual(await fs.readdir(work),[]);
+  });
+
+  await t.test("moving managed files through ZIP, direct upload and rename protects the destination", async () => {
+    const classification = async () => (await repo(ProblemEntity).findOneByOrFail({id:problemId})).privateTestData;
+    assert.equal(await classification(),false);
+    const name = "sample-managed-" + randomUUID() + "-original.zip";
+    const session = await archive([["case/" + name,"archive"],["other/readme.txt","note"]]);
+    const { plan } = await inspect(session);
+    const applied = await plans.apply(actor,request(plan));
+    assert.ok(applied.importedFiles.some(file=>file.filename === "case__" + name));
+    assert.equal(await classification(),true);
+    await repo(ProblemEntity).update(problemId,{privateTestData:false});
+    const uploadId = randomUUID();
+    objects.set(uploadId, Buffer.from("a"));
+    assert.equal(await files.addProblemFile(problem,"TestData",{size:1,uuid:uploadId},name,false,actor),null);
+    assert.equal(await classification(),true);
+    await repo(ProblemEntity).update(problemId,{privateTestData:false});
+    assert.equal(await files.renameProblemFile(problem,"TestData","1.in","ai-managed-case-1.in",actor),true);
+    assert.equal(await classification(),true);
+    assert.equal(await files.renameProblemFile(problem,"TestData","ai-managed-case-1.in","1.in",actor),true);
+    assert.equal(await classification(),true);
   });
 });

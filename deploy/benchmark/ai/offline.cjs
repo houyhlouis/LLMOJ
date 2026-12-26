@@ -68,7 +68,7 @@ function simulatedResult(api, request) {
   };
 }
 
-async function workflow(api, options) {
+async function workflow(api, options, prepare) {
   const features = api.aiJobFeatures({
     LLMOJ_AI_CALIBRATION_SHORTLIST: options.shortlist ? "1" : "0",
     LLMOJ_AI_SHARED_QUALIFICATION: options.shared ? "1" : "0"
@@ -106,7 +106,8 @@ async function workflow(api, options) {
   };
   const discussions = [];
   const manager = {
-    findOneBy: async () => ({ judgeInfo: source.judgeInfo }),
+    findOneBy: async entity => entity.name === "ProblemEntity" ? problem :
+      entity.name === "ProblemStatementRevisionEntity" ? null : { judgeInfo: source.judgeInfo },
     update: empty
   };
   const config = {
@@ -169,14 +170,25 @@ async function workflow(api, options) {
     invalidateProblemTagCaches: empty,
     createProblem: async (_owner, _type, value, _tags, after) => {
       source.statements = value.localizedContents;
-      await after(problem, manager);
+      const committed = [];
+      await after(problem, manager, undefined, publish => committed.push(publish));
+      for (const publish of committed) publish();
       return problem;
     },
+    applyStatement: async (transaction, current, patch) => {
+      assert.equal(transaction, manager);
+      if (patch.localizedContents.some(entry => entry.title !== undefined)) source.statements = patch.localizedContents;
+      if (patch.difficulty !== undefined) current.difficulty = patch.difficulty;
+      if (patch.originalProblem !== undefined) current.originalProblem = patch.originalProblem;
+      return { revision: api.aiContractDigest(patch) };
+    },
+    invalidateStatement: empty,
     updateProblemStatement: async (_problem, value) => {
       source.statements = value.localizedContents;
     }
   };
   svc.db = {
+    transaction: async (_level, read) => read(manager),
     getRepository: () => ({
       find: async () => discussions,
       findOneBy: async ({ id }) => discussions.find(d => d.id === id)
@@ -234,19 +246,25 @@ async function workflow(api, options) {
     ["Design a test-data plan", plan],
     ["Independently analyze", quality]
   ];
+  const scenario = prepare && await prepare({
+    svc, job, source, config, owner, problem, plan, quality, responses, calls, stop, manager, code
+  });
   const original = api.provider.generateText;
   api.provider.generateText = async (_config, system, prompt) => {
     const identity = api.currentModelDispatch();
     await identity.bindIdentity({ stageId: identity.stageId, generationId: identity.generationId });
     const stage = job.state.workflow.stages.find(entry => entry.id === identity.stageId);
     calls.push({ role: stage.stage, systemBytes: bytes(system), promptBytes: bytes(prompt) });
+    const scripted = scenario?.reply?.(stage.stage, prompt, _config);
+    if (scripted !== undefined) return typeof scripted === "string" ? scripted : JSON.stringify(scripted);
     if (prompt.startsWith("Generate ONLY ")) return code;
     const response = responses.find(([prefix]) => prompt.startsWith(prefix));
     assert.ok(response, "Unexpected dispatch for " + stage.stage);
     return JSON.stringify(response[1]);
   };
   try {
-    if (options.metadata) await svc.execute(job);
+    if (scenario?.execute) await scenario.execute();
+    else if (options.metadata) await svc.execute(job);
     else await assert.rejects(svc.execute(job), error => error === stop);
   } finally {
     api.provider.generateText = original;
@@ -343,7 +361,8 @@ async function metadata(api, shortlist) {
   };
   svc.checkpoint = empty;
   svc.assertSnapshot = svc.assertJob = async () => ({ id: 1 });
-  svc.commitProblem = async (_job, _snapshot, write) => write({ update: empty });
+  svc.problems.applyStatement = async (_manager, _problem, patch) => ({ revision: api.aiContractDigest(patch) });
+  svc.commitProblem = async (_job, _snapshot, write) => write({ update: empty }, { type: source.type, id: 3 });
   const original = api.provider.generateText;
   api.provider.generateText = async (_config, system, prompt) => {
     const size = bytes(system) + bytes(prompt);
@@ -408,7 +427,7 @@ async function replay(tree) {
   };
 }
 
-module.exports = { replay };
+module.exports = { replay, workflow, load };
 if (require.main === module) {
   const { values } = parseArgs({ options: { tree: { type: "string", default: path.resolve(__dirname, "../../..") } } });
   // Set the same optional-source policy for every checkout tested in this process.

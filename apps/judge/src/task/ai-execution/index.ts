@@ -69,7 +69,7 @@ async function uploadEvidence(
     return failure;
   } catch (error) {
     if (error instanceof CanceledError) throw error;
-    const reason = `The evidence couldn't be uploaded (${String(error?.message || error).slice(0, 100)})`;
+    const reason = "The evidence couldn't be uploaded";
     winston.warn(`AI execution task ${task.taskId}: ${reason}`);
     return {
       ...failure,
@@ -239,7 +239,20 @@ async function executeTask(task: Task<AiExecutionExtraInfo, AiExecutionProgress>
     task.reportProgressRaw({ finished: true, telemetry: judgeTelemetry(), status: "Complete", result, files });
   } catch (error) {
     if (error instanceof CanceledError || rpc.isCanceled(task.taskId)) throw new CanceledError();
-    const message = String(error?.message || error).slice(0, 2000);
+    // Only static transport refusal messages can leave the evidence channel.
+    const message = [
+      "Unsupported AI runner operation",
+      "A sample file of the request wasn't sent",
+      "Invalid job UUID",
+      "Sample digest mismatch",
+      "The replay's kept files weren't sent",
+      "Invalid kept file",
+      "The kept file replay.input isn't what the server recorded",
+      "Unexpected generated file",
+      "The server refused to take the generated files"
+    ].includes(error?.message)
+      ? error.message
+      : "AI execution failed";
     winston.error(`AI execution task ${task.taskId} failed: ${message}`);
     const failure: AiRunFailure = error?.failure ? await uploadEvidence(task, error.failure, evidence) : null;
     task.reportProgressRaw({

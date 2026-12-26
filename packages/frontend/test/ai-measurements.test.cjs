@@ -70,8 +70,7 @@ function panel(props, options = {}) {
       "@/utils/callApiWithFileUpload": {},
       "@/utils/session": {},
       "./AiJobs": {
-        elapsedText: ms => `${Math.floor(ms / 60000)}m ${Math.floor(ms / 1000) % 60}s`,
-        stepText: step => step
+        elapsedText: ms => `${Math.floor(ms / 60000)}m ${Math.floor(ms / 1000) % 60}s`
       }
     }
   });
@@ -93,7 +92,7 @@ function panel(props, options = {}) {
 test("the summary names the longest path, its slowest operation, tokens by category and the cost", () => {
   const shown = panel().text();
   assert.match(shown, /Running time1m 30s, 1m 23s in measured operations and 7\.0 s elsewhere/);
-  assert.match(shown, /Slowest operationtestdata\.std · model · 802 ms/);
+  assert.match(shown, /Slowest operationTest data · Generate std\.cpp · model · 802 ms/);
   assert.match(shown, /3,290 input, 120 output; of the input 40 uncached, 3,000 cache reads, 250 cache writes/);
   assert.match(shown, /of the output 80 for reasoning/);
   assert.match(shown, /Cost0\.012345 USD \(price table of 2026-12-24\)/);
@@ -175,8 +174,8 @@ test("work that wasn't recorded is left out; failures, bytes and omitted records
   }).text();
   assert.match(shown, /Compile requests4 · 1\.5 s/);
   assert.match(shown, /Uploads2 · 2048 B · 1 failed/);
-  assert.match(shown, /qualify · judge · 900 ms · failed/);
-  assert.match(shown, /qualify · judge · 5 ms · build reused/);
+  assert.match(shown, /Verify programs and data · judge · 900 ms · failed/);
+  assert.match(shown, /Verify programs and data · judge · 5 ms · build reused/);
   assert.match(shown, /7 records are left out here/);
   assert.doesNotMatch(shown, /Checker launches|Sandbox starts|Peak memory/);
 });

@@ -73,9 +73,12 @@ export function recordQueueWait(job: AiJobEntity) {
   work.queueWaitMs = (work.queueWaitMs || 0) + Math.max(0, Date.now() - Date.parse(entry.startedAt));
 }
 
-export function recordFirstDraft(job: AiJobEntity) {
+/** `saved` is the copy of the job that has the time already, in the transaction that created the draft */
+export function recordFirstDraft(job: AiJobEntity, saved?: AiJobEntity) {
   if (job.input?.features?.dispatch === 1 && job.createdAt)
-    workOf(job).firstDraftMs ??= Math.max(0, Date.now() - new Date(job.createdAt).getTime());
+    workOf(job).firstDraftMs ??= saved
+      ? workOf(saved).firstDraftMs
+      : Math.max(0, Date.now() - new Date(job.createdAt).getTime());
 }
 
 export function recordActivation(job: AiJobEntity, start: number) {

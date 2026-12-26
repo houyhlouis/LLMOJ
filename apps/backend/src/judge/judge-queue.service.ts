@@ -845,8 +845,8 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
       unfinishedLeases: Number(job.unfinishedLeases),
       judgeRuntimeId: lease.judgeRuntimeId ?? null,
       judgeClientId: job.judgeClientId,
-      confirm: async manager => {
-        confirmed = await this.endLease(
+      confirm: async (manager, afterCommit = publish => publish()) => {
+        const finished = await this.endLease(
           manager,
           taskId,
           lease.fence,
@@ -855,7 +855,10 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
           JudgeJobAttemptOutcome.Finished,
           { resultHash }
         );
-        return confirmed;
+        afterCommit(() => {
+          confirmed = finished;
+        });
+        return finished;
       }
     };
     // Keep the original wire hash for duplicate acknowledgements. Only the

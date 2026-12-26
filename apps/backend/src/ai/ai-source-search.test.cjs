@@ -8,7 +8,7 @@ require.extensions[".ts"] = (module, filename) => module._compile(ts.transpileMo
   compilerOptions: { target: ts.ScriptTarget.ES2019, module: ts.ModuleKind.CommonJS, esModuleInterop: true,
     experimentalDecorators: true, emitDecoratorMetadata: true }
 }).outputText, filename);
-const { discoverProblemSource, initialSourceQueries, sourceSearchDocuments } = require("./ai-source-search.ts");
+const { discoverProblemSource, initialSourceQueries, sourceSearchDocuments, sourceReviewBudget } = require("./ai-source-search.ts");
 const { AiError } = require("./ai.types.ts");
 const clone = value => JSON.parse(JSON.stringify(value));
 // Real candidate URL, but paraphrased fixture content. The product contains no hardcoded candidate.
@@ -155,6 +155,7 @@ test("verified checkpoint resumes without repeating searches or models before me
   assert.equal((await resumed.run()).status, "verified");
   assert.equal(resumed.calls.search.length, 0);
   assert.equal(resumed.calls.model.length, 0);
+  assert.equal(sourceReviewBudget(snapshot, { initialTrace: saved }), 0);
 });
 test("candidate checkpoint resumes with a verification call instead of rediscovery", async () => {
   let saved;
@@ -163,6 +164,7 @@ test("candidate checkpoint resumes with a verification call instead of rediscove
   const resumed = fixture({}, { initialTrace: saved });
   assert.equal((await resumed.run()).status, "verified");
   assert.equal(resumed.calls.model.length, 1);
+  assert.equal(sourceReviewBudget(snapshot, { initialTrace: saved }), 3);
   assert.match(resumed.calls.model[0], /^Independently verify/);
   assert.equal(resumed.calls.search.length, 1);
 });
@@ -178,6 +180,7 @@ test("changed statement invalidates resolved search evidence", async () => {
   const initial = await fixture().run();
   const changed = clone(snapshot);
   changed.statements[0].contentSections[0].text += " Rules changed.";
+  assert.equal(sourceReviewBudget(changed, { initialTrace: initial.trace }), 4);
   const resumed = fixture({}, { initialTrace: initial.trace }, changed);
   assert.equal((await resumed.run()).status, "verified");
   assert(resumed.calls.search.length > 0);

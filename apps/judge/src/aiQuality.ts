@@ -246,7 +246,7 @@ export class AiQuality {
   readonly baselines: {
     id: string;
     sample: number;
-    corpus: "public_example" | "author_validation";
+    corpus: "public_example" | "author_validation" | "protected_holdout";
     verdict: QualityVerdict;
   }[] = [];
 
@@ -273,7 +273,7 @@ export class AiQuality {
     input: QualityData,
     expected: QualityData,
     number: number,
-    corpus: "public_example" | "author_validation" = "public_example",
+    corpus: "public_example" | "author_validation" | "protected_holdout" = "public_example",
     preflight = false
   ) {
     const verify = async (name: string, label: string, candidate: string) =>
@@ -320,7 +320,14 @@ export class AiQuality {
       const { subtask, seed } = testcase;
       const subject = `differential case ${caseIndex + 1}`;
       await within(
-        { phase: "quality-differential", subject, subtask, scenarioIndex: seed, classification: "author-private" },
+        {
+          phase: "quality-differential",
+          subject,
+          subtask,
+          scenarioIndex: seed,
+          caseOrigin: "protected_holdout",
+          classification: "hidden-test"
+        },
         () =>
           timed("differential", () =>
             this.differentialCase(caseIndex, subtask, seed, subject, checkedCheckerSubtasks, baselines)
@@ -337,6 +344,7 @@ export class AiQuality {
           new Error(`Challenge ${challenge.id} has no passing small case in subtasks ${missing.join(", ")}`),
           {
             kind: "invalid_challenge",
+            caseOrigin: "protected_holdout",
             phase: "quality-differential",
             role: `quality-challenge-${index}`,
             candidate: challenge.id
@@ -467,7 +475,8 @@ export class AiQuality {
             scenarioIndex: seed,
             verdict: verdictOf(error),
             expectedBasis: "candidate_oracle",
-            classification: "author-private",
+            caseOrigin: "protected_holdout",
+            classification: "hidden-test",
             data: {
               ...details.data,
               input: bounded(input),
@@ -674,6 +683,7 @@ export class AiQuality {
         ),
         {
           kind: "challenge_survived",
+          caseOrigin: "protected_holdout",
           phase: "quality-adversarial",
           ...(surviving.length === 1
             ? { role: `quality-challenge-${surviving[0]}`, candidate: this.request.challenges[surviving[0]].id }

@@ -32,6 +32,7 @@ import {
 import { hasTeamPermission, rethrowTeamConflict } from "./team-access";
 import { TeamRequestDto } from "./team-request.dto";
 
+import { copyProtectedFiles } from "../ai/ai-sample-provenance";
 import { UserEntity } from "../user/user.entity";
 import { UserService } from "../user/user.service";
 import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
@@ -44,11 +45,9 @@ import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-
 import { lockProblemRow } from "../problem/problem-row-lock";
 import { ProblemEntity, ProblemType } from "../problem/problem.entity";
 import { ProblemContentSectionType } from "../problem/problem-content.interface";
+import { privateDataForCopy } from "../problem/problem-test-data-privacy";
 import { ProblemFileEntity } from "../problem/problem-file.entity";
 import { ProblemJudgeInfoEntity } from "../problem/problem-judge-info.entity";
-import { ProblemSampleEntity } from "../problem/problem-sample.entity";
-import { ProblemTagMapEntity } from "../problem/problem-tag-map.entity";
-import { LocalizedContentEntity, LocalizedContentType } from "../localized-content/localized-content.entity";
 import { Locale } from "../common/locale.type";
 import { DiscussionService, DiscussionPermissionType } from "../discussion/discussion.service";
 import { DiscussionEntity } from "../discussion/discussion.entity";
@@ -666,6 +665,13 @@ export class TeamService {
       );
   }
 
+  private async problemCreator(manager: EntityManager, id: number) {
+    const actor = await manager.findOne(UserEntity, { where: { id }, lock: { mode: "pessimistic_read" } });
+    if (!actor || !(await this.privileges.permissionDecision(actor, UserPrivilegeType.CreateProblem, true, manager)))
+      throw new ForbiddenException();
+    return actor;
+  }
+
   async createProblem(user: UserEntity, data: TeamRequestDto) {
     const { team } = await this.access(user, data.teamId, "problems");
     if (team.archived) throw new ConflictException("Restore the team first");
@@ -687,21 +693,31 @@ export class TeamService {
           problemTagIds: []
         },
         [],
-        async (created, manager) => {
+        async (created, manager, statement) => {
           const current = await this.activeAccess(user, team.id, "problems", manager);
+          await this.audit.logInTransaction(
+            manager,
+            user.id,
+            "problem.create",
+            { teamId: team.id, type: created.type, statement },
+            { type: AuditLogObjectType.Problem, id: created.id }
+          );
           await this.registerResource(manager, current.team, "problem", created.id);
         },
         async manager => {
-          await this.activeAccess(user, team.id, "problems", manager);
-          if (!(await this.privileges.permissionDecision(user, UserPrivilegeType.CreateProblem, true, manager)))
-            throw new ForbiddenException();
+          const actor = await this.problemCreator(manager, user.id);
+          await this.activeAccess(actor, team.id, "problems", manager);
         }
       );
       return { problemId: problem.id };
     }
     const source = await this.problems.findProblemById(integer(data.sourceProblemId));
-    if (!source || !(await this.problemAccess.userHasPermission(user, source, ProblemPermissionType.Modify)))
-      throw new ForbiddenException("Copying judge data requires permission to modify the source problem");
+    if (
+      !source ||
+      !(await this.problemAccess.userHasPermission(user, source, ProblemPermissionType.Modify)) ||
+      !(await this.privileges.permissionDecision(user, UserPrivilegeType.ReadProblemData, true))
+    )
+      throw new ForbiddenException("Copying requires permission to modify the source problem and read its data");
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "llmoj-team-copy-"));
     const clonedFiles: { source: ProblemFileEntity; uuid: string; size: number; sha256: string }[] = [];
     let committed = false;
@@ -732,13 +748,12 @@ export class TeamService {
           // eslint-disable-next-line no-await-in-loop -- Preserve deterministic team row order across opposite-direction copies.
           await manager.findOne(TeamEntity, { where: { id }, lock: { mode: "pessimistic_write" } });
         }
-        const current = await this.activeAccess(user, team.id, "problems", manager);
-        if (!(await this.privileges.permissionDecision(user, UserPrivilegeType.CreateProblem, true, manager)))
-          throw new ForbiddenException();
+        const actor = await this.problemCreator(manager, user.id);
+        const current = await this.activeAccess(actor, team.id, "problems", manager);
         if (
-          !lockedSource ||
+          !(await this.privileges.permissionDecision(actor, UserPrivilegeType.ReadProblemData, true, manager)) ||
           !(await this.problemAccess.userHasPermission(
-            user,
+            actor,
             lockedSource,
             ProblemPermissionType.Modify,
             undefined,
@@ -762,6 +777,7 @@ export class TeamService {
           manager.create(ProblemEntity, {
             displayId: null,
             type: lockedSource.type,
+            privateTestData: privateDataForCopy(lockedSource.privateTestData, currentFiles),
             isPublic: false,
             publicTime: null,
             ownerId: user.id,
@@ -773,16 +789,10 @@ export class TeamService {
             acceptedSubmissionCount: 0
           })
         );
-        const [judge, sample, localized, tags] = await Promise.all([
-          manager.findOneBy(ProblemJudgeInfoEntity, { problemId: source.id }),
-          manager.findOneBy(ProblemSampleEntity, { problemId: source.id }),
-          manager.findBy(LocalizedContentEntity, {
-            objectId: source.id,
-            type: In([LocalizedContentType.ProblemTitle, LocalizedContentType.ProblemContent])
-          }),
-          manager.findBy(ProblemTagMapEntity, { problemId: source.id })
-        ]);
-        if (!judge || !sample) throw new ConflictException("Source problem is incomplete");
+        // Include previously removed data as well as files receiving fresh object identities.
+        await copyProtectedFiles(manager, lockedSource.id, problem.id);
+        const judge = await manager.findOneBy(ProblemJudgeInfoEntity, { problemId: source.id });
+        if (!judge) throw new ConflictException("Source problem is incomplete");
         await manager.save(
           ProblemJudgeInfoEntity,
           manager.create(ProblemJudgeInfoEntity, {
@@ -791,26 +801,14 @@ export class TeamService {
             submittable: judge.submittable
           })
         );
-        await manager.save(
-          ProblemSampleEntity,
-          manager.create(ProblemSampleEntity, { problemId: problem.id, data: sample.data })
+        const statement = await this.problems.copyStatement(manager, lockedSource, problem);
+        await this.audit.logInTransaction(
+          manager,
+          user.id,
+          "problem.create",
+          { teamId: team.id, sourceProblemId: lockedSource.id, type: problem.type, statement },
+          { type: AuditLogObjectType.Problem, id: problem.id }
         );
-        await manager.save(
-          LocalizedContentEntity,
-          localized.map(l =>
-            manager.create(LocalizedContentEntity, {
-              objectId: problem.id,
-              type: l.type,
-              locale: l.locale,
-              data: l.data
-            })
-          )
-        );
-        if (tags.length)
-          await manager.save(
-            ProblemTagMapEntity,
-            tags.map(t => manager.create(ProblemTagMapEntity, { problemId: problem.id, problemTagId: t.problemTagId }))
-          );
         for (const clone of clonedFiles) {
           // eslint-disable-next-line no-await-in-loop
           await manager.save(

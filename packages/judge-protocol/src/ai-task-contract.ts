@@ -24,6 +24,8 @@ export interface AiRunnerCapabilities {
   compileLink: boolean;
   qualification: boolean;
   sharedQualification?: 1;
+  holdoutExclusion?: 1;
+  protectedSamples?: 1;
   receipts: boolean;
 }
 /** No persistent duplex or cross-case communication-length reducer is implemented. */
@@ -35,6 +37,8 @@ export const AI_RUNNER_CAPABILITIES: AiRunnerCapabilities = {
   compileLink: true,
   qualification: true,
   sharedQualification: 1,
+  holdoutExclusion: 1,
+  protectedSamples: 1,
   receipts: true
 };
 export function taskCapabilityGaps(contract: AiTaskContract, available?: AiRunnerCapabilities): string[] {

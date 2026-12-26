@@ -1,6 +1,7 @@
 return {
   title: "题目文件",
   header_testdata: "测试数据",
+  test_data_hidden: "你没有查看此题测试数据的权限。",
   header_additional_files: "附加文件",
   filename: "文件名",
   size: "大小",

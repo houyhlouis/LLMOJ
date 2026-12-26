@@ -2,6 +2,7 @@ import { randomUUID } from "crypto";
 
 import { jobMetrics } from "./ai-job-metrics";
 import type { AiJobEntity } from "./ai.entity";
+import type { Publication } from "./ai-publication";
 import type { AiBlockingReason, AiStageAttempt as WorkflowStage } from "./ai-workflow-state";
 
 import { backendBinding } from "../health/release-provenance";
@@ -105,7 +106,28 @@ export function stageKind(step: string): AiStageKind {
   return "other";
 }
 export function attention(job: Pick<AiJobEntity, "status" | "error" | "projection">): AiAttention | null {
-  if (job.projection?.attention) return job.projection.attention;
+  if (job.projection?.attention) {
+    const { code, retryable } = job.projection.attention;
+    const known: AiAttentionCode[] = [
+      "needs_configuration",
+      "plan_repair",
+      "plan_feasibility",
+      "interface_mismatch",
+      "provenance_policy",
+      "baseline_challenge",
+      "alternative_timeout",
+      "source_unverified",
+      "scoring_review",
+      "provider_request_failed",
+      "provider_recovery",
+      "provider_accounting_unknown",
+      "qualification_failed",
+      "permission_changed",
+      "job_failed"
+    ];
+    if (known.includes(code))
+      return { code, retryable: retryable === true, message: "Review the job status and available evidence." };
+  }
   if (job.status !== "failed") return null;
   const code = (job.error || "").split(":")[0];
   const reasons: Record<string, [AiAttentionCode, string, boolean]> = {
@@ -220,7 +242,10 @@ export function workflowAttention(reason?: AiBlockingReason): AiAttention | null
     };
   return values[reason.kind];
 }
-export function projectJob<T extends Pick<AiJobEntity, "state" | "input" | "status">>(job: T): AiJobProjection {
+export function projectJob<T extends Pick<AiJobEntity, "state" | "input" | "status">>(
+  job: T,
+  publication?: Publication
+): AiJobProjection {
   const state = job.state || {};
   const result = state.generated;
   const projection: AiJobProjection = {
@@ -230,7 +255,8 @@ export function projectJob<T extends Pick<AiJobEntity, "state" | "input" | "stat
     planned: state.caseAllocation?.count ?? null,
     generated: result?.count ?? state.caseProgress?.generated ?? null,
     qualified: result?.count ?? state.caseProgress?.qualified ?? null,
-    activated: result?.count ?? null,
+    // A workflow checkpoint precedes installation. Only the live reader can attribute active cases.
+    activated: publication ? publication.activated : state.testdataManifestId || job.input?.candidatePreview ? 0 : null,
     rejectedPlans: state.planRejections || 0,
     provenance:
       state.workflow?.provenance?.status ||
@@ -244,7 +270,7 @@ export function projectJob<T extends Pick<AiJobEntity, "state" | "input" | "stat
   if (state.attention && typeof state.attention.code === "string" && typeof state.attention.message === "string")
     projection.attention = {
       code: state.attention.code.slice(0, 80),
-      message: state.attention.message.slice(0, 300),
+      message: "Review the job status and available evidence.",
       retryable: state.attention.retryable === true
     };
   else {

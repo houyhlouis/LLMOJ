@@ -153,6 +153,21 @@ test("the repairs say which program changed, for what, who chose it, and what ca
   ]);
 });
 
+test("a repair for a protected case says so, and has no change to open", () => {
+  const { from: _from, to: _to, ...status } = revision({ protected: true });
+  const h = componentHarness(page, {
+    deps,
+    props: { job: job({ revisions: [status, revision({ round: 2, diff: { added: 3, removed: 1 } })] }), busy: false }
+  });
+  const [guarded, open] = h.all(node => node.type === "li");
+  assert.match(text(guarded), /Compilation failed.* · about a protected validation case, so the change isn't shown/);
+  assert.doesNotMatch(text(open), /protected/);
+  assert.deepEqual(
+    h.all(node => node.type?.name === "RepairChange").map(node => node.props.revision.round),
+    [2]
+  );
+});
+
 test("a job without repairs shows nothing; a queued owner's repair says what happens next", () => {
   const none = componentHarness(page, {
     deps,

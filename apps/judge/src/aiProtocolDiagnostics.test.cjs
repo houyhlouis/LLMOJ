@@ -28,6 +28,7 @@ test("protocol failures keep named bounded stderr and both sequential phases wit
     transitions
   );
   const details = JSON.parse(buffer);
+  assert.equal(details.caseOrigin, "protected_holdout");
   assert.equal(details.roles.std.truncated, true);
   assert.equal(details.roles.std.text.length, 4096);
   assert.equal(details.roles.manager.text, "frame length mismatch");

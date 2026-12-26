@@ -76,7 +76,7 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 **`problem_cleanup` 或 `contest_score_change` 中有等待处理的记录**：
 - **`problem_cleanup`** 保存尚未确认的已退场评测任务取消（`kind='task'`）和未注册存储对象删除（`kind='file'`）。后台任务每分钟轮询一次（每批最多 250 条），认领时将 `availableAt` 顺延 60 秒以便中断后安全重试，确认完成后再删除该行。记录持续积压通常表示对象存储或评测队列暂时不可达或报错，请在后端日志中查找 `Problem cleanup deferred`。
 - **`contest_score_change`** 在每次成绩变更的事务内为正式或虚拟榜单追加一条独立记录。后台任务每 10 秒在 `READ COMMITTED` 事务中用 `FOR UPDATE SKIP LOCKED` 将最多 5,000 条已提交记录合并进 `contest_score_revision`（`officialRevision`、`virtualRevision`），再删除已合并的行。数据库恢复后积压会自行消化；请在后端日志中查找 `Contest score compaction deferred`。
-- **`submission_operation`** 保留 30 天内的操作回执（涵盖练习与比赛提交、Hack 创建与重试、单次自测），每分钟清理最多 5,000 条过期记录。Redis 键（`SubmissionOperation_<ownerId>_<uuid>_<resource>` 以及提交后的 `contest-score-revision` / `contest-virtual-score-revision` 通知键）仅用于协调和提示，以 SQL 为准。
+- **`submission_operation`** 保留 30 天内的操作回执（涵盖练习与比赛提交、Hack 创建与重试、单次自测及带幂等键的 `problem-create` 建题请求），每分钟清理最多 5,000 条过期记录。Redis 键（`SubmissionOperation_<ownerId>_<uuid>_<resource>` 以及提交后的 `contest-score-revision` / `contest-virtual-score-revision` 通知键）仅用于协调和提示，以 SQL 为准。
 
 ## AI
 
@@ -99,6 +99,8 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 3. 使用任务的常规 **重试**（在任务页或 **我的 AI 任务** 中点击 **从失败步骤重试**；备选重试方式列表为空并不会禁用它）。它会保留任务的源码和程序产物，清除已生成的测试数据和质量验证结果，并重新预检现有候选程序。更换运行器后可能会重新编译程序，后续步骤也可能再次调用模型服务。
 4. 观察新一次尝试：它应在已核明、已更新的运行器上通过 `testdata.candidate-preflight`。
 5. 分别记录两项结果：`testdata.candidate-preflight` 是否通过（确认该缺陷已在部署环境中修复），以及任务的最终结果。只有任务最终完成才代表该任务本身恢复；后续出现其他不同的失败是需要单独排查的新问题，并不意味着旧缺陷复现。请在任务页面点击 **导出诊断信息** 保留证据。
+
+**清查早期 AI 导入（`deploy/ai-import-audit.mjs`）**：要排查缺少 `attachmentSelection.digest` 审核记录的历史导入任务，请运行 `node deploy/ai-import-audit.mjs --config /path/to/backend.yaml`。脚本为只读检查（需要 `ai_job`、`problem` 和 `problem_file` 的 `SELECT` 权限），在以 `ROLLBACK` 结束的 `REPEATABLE READ` 只读事务中按每批 200 行扫描。它不读取文件内容、不输出文件名、不做自动修复，也无法证明历史上由谁上传或下载。输出为 JSON Lines：每个有风险标记或题目不可用的任务输出一行（包含 `jobId`、`problemId`、`reasons` 如 `ORIGINAL_ZIP`、`ARCHIVE`、`VALIDATION_DATA`、`HELPER_OR_HEADER`、`UNCLASSIFIED`、`PROBLEM_UNAVAILABLE`，以及 `visibility`、`provenance: "unconfirmed"`、`historicalAccess: "unknown"`），最后输出汇总 `{"counts":{"scanned":...,"flagged":...,"unknown":...}}`。退出码 `0` 表示无风险项，`1` 表示存在需人工复核的条目，`2`（`IMPORT_INVENTORY_UNAVAILABLE`）表示无法连接数据库或参数无效。
 
 ## 服务器
 

@@ -307,3 +307,55 @@ test("custom checker verdicts through Traditional and SubmitAnswer submissions",
     }
   }
 });
+
+test("a regenerated traditional task keeps its registered testlib checker and verdicts", async t => {
+  require("../../../backend/src/redis/register-typescript.cjs");
+  const { resolveAiProfiles, publishedChecker } = require("../../../backend/src/ai/ai-judging-contract.ts");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "checker-publication-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const spec = {
+    type: "custom", interface: "testlib", filename: "author.cpp", language: "cpp",
+    compileAndRunOptions: { compiler: "g++", std: "c++17", O: "2", m: "64" },
+    timeLimit: 1250, memoryLimit: 96
+  };
+  const profiles = resolveAiProfiles({
+    problemType: "Traditional", judgeInfo: { checker: spec }, checker: true, timeLimitMs: 1000, memoryLimitMiB: 128
+  });
+  const published = publishedChecker(profiles, spec, "generated.cpp");
+  assert.deepEqual(published, spec);
+  const source = path.join(root, spec.filename), executable = path.join(root, "checker");
+  fs.writeFileSync(source, '#include <testlib.h>\nint main(int argc,char** argv){registerTestlibCmd(argc,argv);'
+    + 'if(ouf.readInt()!=ans.readInt())quitf(_wa,"different");quitf(_ok,"same");}\n');
+  const build = spawnSync(spec.compileAndRunOptions.compiler, [
+    "-std=c++17", "-O2", "-m64", "-I" + path.resolve(__dirname, "../../vendor/testlib"), source, "-o", executable
+  ], { encoding: "utf8" });
+  assert.equal(build.status, 0, String(build.error || build.stderr));
+  const work = { inside: root, outside: root };
+  const [input, output, answer] = ["case.in", "actual", "answer"].map(name => utils.safelyJoinPath(work, name));
+  fs.writeFileSync(input.outside, "42\n");
+  fs.writeFileSync(answer.outside, "42\n");
+  async function run(checkerSpec) {
+    const { checker } = load(path.join(__dirname, "custom", checkerSpec.interface + ".ts"));
+    assert.equal(checker.validate(checkerSpec), null);
+    assert.equal(path.join(root, checkerSpec.filename), source);
+    return checker.runChecker(checkerSpec, input, output, answer, null, work, (_in, _out, stderr, args) => {
+      const errorFile = fs.openSync(stderr, "w");
+      let child;
+      try {
+        child = spawnSync(executable, args, { stdio: ["ignore", "ignore", errorFile] });
+      } finally {
+        fs.closeSync(errorFile);
+      }
+      assert.ifError(child.error);
+      return new SandboxProcess({ time: checkerSpec.timeLimit, memory: checkerSpec.memoryLimit * 1024 * 1024 }, child.pid, {
+        termination: "exited", code: child.status, cpu: "0", memory: "1024"
+      }).waitForStop();
+    });
+  }
+  for (const [text, score] of [["42\n", 100], ["41\n", 0]]) {
+    fs.writeFileSync(output.outside, text);
+    const original = await run(spec);
+    assert.equal(original.score, score, JSON.stringify(original));
+    assert.deepEqual(await run(published), original);
+  }
+});

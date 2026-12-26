@@ -15,6 +15,7 @@ import { ProblemService } from "./problem.service";
 import { deferTestDataDeletion } from "./deferred-file-deletion";
 import { DeleteProblemResponseDto, DeleteProblemResponseError as Failure } from "./dto/delete-problem-response.dto";
 
+import { transactionWithRetry } from "../database/transaction-retry";
 import { AuditLogObjectType, AuditService } from "../audit/audit.service";
 import { HackEntity, HackProblemEntity } from "../hack/hack.entity";
 import { LocalizedContentEntity, LocalizedContentType } from "../localized-content/localized-content.entity";
@@ -54,7 +55,8 @@ export class ProblemLifecycleService {
       return { error: Failure.PERMISSION_DENIED };
     const preview = action === "summary";
     return await this.locks.lockProblemById(id, preview ? "Read" : "Write", async () => {
-      const response = await this.db.transaction<DeleteProblemResponseDto>(
+      const response = await transactionWithRetry<DeleteProblemResponseDto>(
+        this.db,
         preview ? "REPEATABLE READ" : "READ COMMITTED",
         async manager => {
           const problem = await lockProblemRow(manager, id, preview ? "pessimistic_read" : "pessimistic_write");

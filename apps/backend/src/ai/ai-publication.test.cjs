@@ -31,12 +31,15 @@ const originalJudgeInfo = () => ({
   memoryLimit: 128,
   fileIo: null,
   extraSourceFiles: {},
-  checker: { type: "custom", filename: "old-checker.cpp" },
+  checker: { type: "custom", filename: "old-checker.cpp", language: "cpp", interface:"testlib",
+    compileAndRunOptions:{compiler:"g++",std:"c++17",O:"2",m:"64"},timeLimit:5000,memoryLimit:256 },
   subtasks: [{ points: 100, scoringType: "GroupMin", testcases: [{ inputFile: "old.in", outputFile: "old.out" }] }]
 });
 
 async function fixture(work, initial = originalJudgeInfo()) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hyhoj-ai-publication-"));
+  const oldSamples=process.env.HYHOJ_AI_SAMPLE_INPUTS_DIR;
+  process.env.HYHOJ_AI_SAMPLE_INPUTS_DIR=root;
   const oldDirectory = process.env.HYHOJ_AI_GENERATED_DIR;
   process.env.HYHOJ_AI_GENERATED_DIR = root;
   const id = crypto.randomUUID(),
@@ -121,6 +124,11 @@ async function fixture(work, initial = originalJudgeInfo()) {
     {}
   );
   service.problemFiles.getProblemFiles = async () => [...state.files.keys()].map(filename => ({ filename, uuid: `fixture-${filename}` }));
+  service.files.downloadFileToPath = async (uuid,target) => {
+    const source=state.files.get(uuid.slice("fixture-".length));
+    fs.writeFileSync(target,source);
+    return Buffer.byteLength(source);
+  };
   service.assertJob = async () => {
     if (state.cancelled) throw new AiError("JOB_CANCELLED");
     return user;
@@ -215,6 +223,8 @@ async function fixture(work, initial = originalJudgeInfo()) {
   try {
     await work({ state, job, service, run, retry, activePairs, assertActiveConsistent });
   } finally {
+    if(oldSamples===undefined)delete process.env.HYHOJ_AI_SAMPLE_INPUTS_DIR;
+    else process.env.HYHOJ_AI_SAMPLE_INPUTS_DIR=oldSamples;
     if (oldDirectory === undefined) delete process.env.HYHOJ_AI_GENERATED_DIR;
     else process.env.HYHOJ_AI_GENERATED_DIR = oldDirectory;
     fs.rmSync(root, { recursive: true, force: true });
@@ -694,8 +704,10 @@ test("regenerated data keeps the problem's scoring and its own checker's setting
     });
     // The checker is judged with the settings it was checked with: its own
     const [request] = requests;
-    assert.deepEqual({ ...state.active.checker, filename: "old-checker.cpp" }, initial.checker);
-    assert.match(state.active.checker.filename, /^ai-managed-.*-checker\.cpp$/);
+    assert.deepEqual(state.active.checker,initial.checker);
+    assert.equal(request.checkerCode,"original checker");
+    assert.equal(request.checker,undefined);
+    assert(!state.writes.some(({name})=>name.endsWith("checker.cpp")));
     assert.deepEqual(request.profiles.roles.checker, {
       language: "cpp",
       compileAndRunOptions: { compiler: "clang++", std: "c++20", O: "3", m: "64" },
@@ -741,6 +753,13 @@ test("subtasks that differ from the problem's stop for review before any program
     assert.equal(plain.scoringReview, undefined);
     assert.equal(plain.testdataSnapshotHash, undefined);
     // Approved: the job goes on with exactly the reviewed change
+    job.action = "testdata";
+    const preview = service.previewRetryState(job, "replace-scoring", undefined, {
+      type: "Traditional", samples: [], statements: [], submittable: true, judgeInfo: structuredClone(state.active)
+    });
+    assert(preview.reuses.some(item => item.step === "testdata.plan"));
+    assert.deepEqual(preview.newGenerations.ordinary, { min: 0, max: 0 });
+    service.roleModel = async role => assert.fail("Unexpected new generation " + role);
     job.state = service.retryState(job, "replace-scoring");
     assert.deepEqual(job.state.scoringApproval, {
       currentDigest: review.currentDigest,
@@ -763,7 +782,8 @@ test("subtasks that differ from the problem's stop for review before any program
       digest: review.proposedDigest,
       previousDigest: before.digest
     });
-    // The checker the job wrote is published with the limits it was checked with
+    // A scoring approval leaves the existing checker intact.
+    assert.deepEqual(state.active.checker,originalJudgeInfo().checker);
     const request = requests.at(-1);
     assert.deepEqual(
       [request.profiles.roles.checker.timeLimitMs, request.profiles.roles.checker.memoryLimitMiB],
@@ -827,8 +847,9 @@ test("published test data records where its run was made and the exact bytes of 
       finishedAt: reported.execution.finishedAt,
       reuse: reported.execution.reuse
     });
-    assert.deepEqual(generation.corpus.cases, reported.corpus);
-    assert.equal(generation.corpus.digest, aiContractDigest(reported.corpus));
+    const sealed = reported.corpus.map(row => ({ ...row, caseOrigin: "protected_holdout" }));
+    assert.deepEqual(generation.corpus.cases, sealed);
+    assert.equal(generation.corpus.digest, aiContractDigest(sealed));
     assert.deepEqual(job.state.generated.execution, generation.execution);
     // The fixture's runner writes the same input for every case: reported, not refused (review Part III, W05)
     assert.deepEqual(job.state.generated.corpus, {

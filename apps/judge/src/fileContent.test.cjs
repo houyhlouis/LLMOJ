@@ -31,6 +31,7 @@ function fileCache(max = 1024 * 1024) {
   const dataStore = fs.mkdtempSync(path.join(os.tmpdir(), "llmoj-judge-files-"));
   const stored = {};
   const downloads = [];
+  const logs = [];
   const hashes = [];
   const io = Object.create(fs);
   Object.defineProperty(io, "promises", { value: Object.create(fs.promises) });
@@ -58,16 +59,16 @@ function fileCache(max = 1024 * 1024) {
         if (hashContent) return sha256(stored[uuid]);
       }
     },
-    winston: { __esModule: true, default: { info: noop, verbose: noop, warn: noop, error: noop } }
+    winston: { __esModule: true, default: { info: v => logs.push(v), verbose: noop, warn: v => logs.push(v), error: noop } }
   });
-  return { file, dataStore, stored, downloads, hashes, io, kept: uuid => path.join(dataStore, uuid) };
+  return { file, dataStore, stored, downloads, hashes, io, logs, kept: uuid => path.join(dataStore, uuid) };
 }
 
 const A = "11111111-1111-4111-8111-111111111111";
 const B = "22222222-2222-4222-8222-222222222222";
 
 test("a file with its recorded content is downloaded and kept; one without is neither", async t => {
-  const { file, dataStore, stored, downloads, kept } = fileCache();
+  const { file, dataStore, stored, downloads, kept, logs } = fileCache();
   t.after(() => fs.rmSync(dataStore, { recursive: true, force: true }));
   stored[A] = "1 2\n";
   stored[B] = "changed after upload\n";
@@ -84,6 +85,7 @@ test("a file with its recorded content is downloaded and kept; one without is ne
   assert.equal(fs.existsSync(kept(B)), false, "not kept");
   assert.deepEqual(fs.readdirSync(path.join(dataStore, "temp")), [], "and not left behind");
   assert.deepEqual(downloads, [A, B]);
+  assert(logs.length && ![A, B, sha256(stored[A]), sha256(stored[B])].some(text => JSON.stringify(logs).includes(text)));
 });
 
 test("warm hits share hashes and repair a same-size replacement or in-place edit with restored mtime", async t => {

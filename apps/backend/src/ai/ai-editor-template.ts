@@ -1,3 +1,11 @@
+import {
+  headingKey,
+  standardSectionId,
+  standardSections,
+  statementTemplate,
+  StandardSectionId
+} from "@libreoj/judge-protocol";
+
 import { AiError } from "./ai.types";
 import { normalizeAiMarkdown } from "./ai-content";
 
@@ -35,24 +43,8 @@ export interface AiEditorFields {
   limitsAndHints: string;
 }
 
-type Field = "description" | "input" | "output" | "limitsAndHints";
-const fields: Field[] = ["description", "input", "output", "limitsAndHints"];
-const titles: Record<AiEditorLocale, Record<Field | "sample", string>> = {
-  zh_CN: {
-    description: "题目描述",
-    input: "输入格式",
-    output: "输出格式",
-    limitsAndHints: "数据范围与提示",
-    sample: "样例"
-  },
-  en_US: {
-    description: "Description",
-    input: "Input",
-    output: "Output",
-    limitsAndHints: "Limits And Hints",
-    sample: "Sample"
-  }
-};
+type Field = Exclude<StandardSectionId, "sample">;
+const fields = standardSections.map(section => section.id).filter((id): id is Field => id !== "sample");
 const record = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 const own = (value: object, name: string) => Object.prototype.hasOwnProperty.call(value, name);
@@ -60,14 +52,6 @@ function fail(): never {
   throw new AiError("INVALID_AI_STATEMENT");
 }
 
-function headingKey(title: string): string {
-  return title
-    .normalize("NFKC")
-    .trim()
-    .replace(/^(?:\d+|[一二三四五六七八九十]+)[.、．)）]\s*/, "")
-    .replace(/[\s*_#`~:：()[\]【】（）「」{}&/\\-]/g, "")
-    .toLowerCase();
-}
 function heading(text: string): string {
   return text.replace(/[\r\n]+/g, " ").replace(/[\\`*_{}[\]<>#]/g, "\\$&");
 }
@@ -111,22 +95,10 @@ function classify(title: string, content: string): { field: Field; keepHeading?:
     return { field: "limitsAndHints", keepHeading: true };
   }
   if (isMetadata(key)) return null;
-  if (
-    /^(?:description|problemdescription|problemstatement|statement|problem|task|题目描述|题目说明|题面|描述)$/.test(key)
-  )
-    return { field: "description" };
+  const id = standardSectionId(title);
+  if (id && id !== "sample") return { field: id };
   if (/^(?:background|problembackground|story|题目背景|背景)$/.test(key))
     return { field: "description", keepHeading: true };
-  if (/^(?:input|inputformat|inputspecification|inputdescription|输入|输入格式|输入说明|输入描述)$/.test(key))
-    return { field: "input" };
-  if (/^(?:output|outputformat|outputspecification|outputdescription|输出|输出格式|输出说明|输出描述)$/.test(key))
-    return { field: "output" };
-  if (
-    /^(?:limits?(?:andhints?)?|constraints?|hints?|notes?|explanation|datarange|数据范围(?:与提示|和提示)?|数据规模(?:与约定)?|限制(?:与提示)?|提示|说明|备注|范围与提示)$/.test(
-      key
-    )
-  )
-    return { field: "limitsAndHints" };
   // Subtask tables, explanations and any other meaningful notes stay within the last preset field.
   return { field: "limitsAndHints", keepHeading: true };
 }
@@ -230,26 +202,15 @@ export function canonicalizeAiEditorStatement(value: unknown): AiEditorStatement
       string
     >;
     if (fields.some(field => fieldText[field].length > 500000)) fail();
-    const textSection = (field: Field): AiEditorSection => ({
-      type: ProblemContentSectionType.Text,
-      sectionTitle: titles[locale][field],
-      text: fieldText[field]
-    });
     return {
       locale,
       title: content.title,
-      contentSections: [
-        textSection("description"),
-        textSection("input"),
-        textSection("output"),
-        ...samples.map((_sample, sampleId): AiEditorSection => ({
-          type: ProblemContentSectionType.Sample,
-          sectionTitle: samples.length > 1 ? `${titles[locale].sample} ${sampleId + 1}` : titles[locale].sample,
-          text: "",
-          sampleId
-        })),
-        textSection("limitsAndHints")
-      ]
+      contentSections: statementTemplate(locale, samples.length).map(
+        ({ id, sectionTitle, sampleId }): AiEditorSection =>
+          id === "sample"
+            ? { type: ProblemContentSectionType.Sample, sectionTitle, text: "", sampleId }
+            : { type: ProblemContentSectionType.Text, sectionTitle, text: fieldText[id] }
+      )
     };
   });
   return { localizedContents, samples };

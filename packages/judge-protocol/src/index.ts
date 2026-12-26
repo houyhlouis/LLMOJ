@@ -13,6 +13,7 @@ export * from "./ai-abi";
 export * from "./testcase-pairing";
 export * from "./point-allocation";
 export * from "./submission-samples";
+export * from "./statement-template";
 
 export enum JudgeTaskType {
   Submission = "Submission",

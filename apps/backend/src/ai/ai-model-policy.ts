@@ -8,6 +8,7 @@ import { purposeOfStep } from "./ai-session";
 import { mergeStageUsage, startJobStage, workflowState, type AiStageAttempt } from "./ai-workflow-state";
 import type { AiJobEntity } from "./ai.entity";
 import { AiError, type AiConfiguration, type LlmConfiguration } from "./ai.types";
+import { retainedFieldRepair } from "./ai-plan-schema";
 import { dispatch, type AiModelOutput } from "./ai-model-dispatch";
 
 export type AiModelPurpose = "reasoning" | "schema_repair" | "metadata" | "compiler_fix";
@@ -96,9 +97,7 @@ export async function workflowText(
     model: selected.model,
     stageId: randomUUID(),
     generationId: randomUUID(),
-    requiredGenerationId: dispatchedStage.includes("field-repair")
-      ? job.state.planRepair?.repairGenerationId
-      : undefined,
+    requiredGenerationId: dispatchedStage.includes("field-repair") ? retainedFieldRepair(job.state) : undefined,
     output,
     bindIdentity: async (saved: import("./ai-runtime").AiResponseCheckpoint) => {
       if (!saved.stageId) return; // Historical handles remain unlinked.

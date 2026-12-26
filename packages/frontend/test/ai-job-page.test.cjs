@@ -42,7 +42,8 @@ function jobPage(answer) {
         actionName: value => value,
         aiError: value => value,
         attentionText: value => value.code,
-        stageKindName: value => value
+        stageKindName: value => value,
+        stepText: value => value
       },
       "./useAiPoll": {
         useAiPoll(callback) {
@@ -50,7 +51,7 @@ function jobPage(answer) {
           return () => asked++;
         }
       },
-      "./AiJobs": { elapsedText: String, problemLabel: () => "", stepText: value => value },
+      "./AiJobs": { elapsedText: String, problemLabel: () => "" },
       "./AiScoringReview": { ...stub("AiScoringReview"), AiJudgingSummary: {}, AiRunSummary: {} },
       ...Object.fromEntries(
         [
@@ -65,7 +66,8 @@ function jobPage(answer) {
           "AiTutorialBinding",
           "AiCoverage",
           "AiEvidence",
-          "AiFailureDetails"
+          "AiFailureDetails",
+          "AiTranslationSuggestions"
         ].map(name => [`./${name}`, stub(name)])
       )
     }
@@ -151,6 +153,37 @@ test("access that returns at the same revision shows the job again", async () =>
   assert.ok(page.shown());
 });
 
+test("without access to the test data the job shows what remains, and the rest as soon as the access is there", async () => {
+  let mayRead = false;
+  const page = jobPage(async (method, { ifRevision }) =>
+    mayRead && ifRevision === 5
+      ? { unchanged: true, id: ID, revision: 5 }
+      : { ...detail(5, "failed"), ...(mayRead ? {} : { testDataWithheld: true }) }
+  );
+  const poll = async () => {
+    await page.poll();
+    await page.settle();
+  };
+  const named = name => page.all(node => node.type?.name === name).map(({ props }) => props);
+  const shown = () => ["AiCandidatePanel", "AiMeasurements", "AiWorkflow"].filter(name => named(name).length);
+  const message = () => JSON.stringify(named("Message").map(({ content }) => content));
+  const buttons = () => named("Button").flatMap(({ children }) => children);
+  for (let i = 0; i < 3; i++) await poll();
+  assert.deepEqual(shown(), []);
+  assert.match(message(), /may not read this problem's test data/);
+  assert.deepEqual(buttons(), ["Retry failed step"]);
+  // The access changes nothing about the job, so an unchanged one mustn't be the answer
+  assert.ok(page.requests.every(({ ifRevision }) => ifRevision === undefined));
+  mayRead = true;
+  await poll();
+  assert.deepEqual(shown(), ["AiCandidatePanel", "AiMeasurements", "AiWorkflow"]);
+  assert.doesNotMatch(message(), /test data/);
+  // And gone again when it is
+  mayRead = false;
+  await poll();
+  assert.deepEqual(shown(), []);
+});
+
 test("an administrator without access to the content sees the usage, and the job once access is given", async () => {
   const metrics = { roles: [], phases: {} };
   const answers = [
@@ -179,6 +212,40 @@ test("an administrator without access to the content sees the usage, and the job
   assert.doesNotMatch(text(), /don't have access/);
 });
 
+test("the counts keep generated test cases apart from those that judge submissions now", async () => {
+  const text = node =>
+    node == null || typeof node === "boolean"
+      ? ""
+      : typeof node !== "object"
+        ? String(node)
+        : Array.isArray(node)
+          ? node.map(text).join("")
+          : typeof node.type === "function"
+            ? text(node.type(node.props))
+            : text(node.props?.children);
+  const cases = { requested: 20, planned: 20, generated: 20, qualified: 20 };
+  for (const [activated, state, counts, result] of [
+    [0, "pending", /qualified 20 · active now 0/, /20 test cases · awaiting approval, not used for judging yet/],
+    [20, "active", /active now 20/, /20 test cases · used for judging now/],
+    [0, "superseded", /active now 0/, /20 test cases · replaced by other data since/],
+    [null, "unknown", /active now unknown/, /it's unknown whether it is used/],
+    [20, undefined, /active now 20/, /20 test cases$/]
+  ]) {
+    const page = jobPage(async () => ({
+      ...detail(8),
+      ...(state ? { publication: { state, activated } } : {}),
+      job: { id: ID, action: "testdata", result: { generatedCount: 20, requestedCount: 20 } },
+      counters: { cases: { ...cases, activated } }
+    }));
+    await page.settle();
+    await page.poll();
+    await page.settle();
+    const part = name => text(page.all(node => node.type?.name === name)[0]);
+    assert.match(part("Counters"), counts);
+    assert.match(part("Results"), result);
+  }
+});
+
 test("a candidate read that began before the owner's approval doesn't show it as waiting again", async () => {
   const candidate = state => ({
     state,
@@ -196,14 +263,14 @@ test("a candidate read that began before the owner's approval doesn't show it as
     user: true,
     component: "AiCandidatePanel",
     props: { jobId: ID },
-    globals: {
-      setInterval(callback) {
-        tick = callback;
-        return 1;
-      }
-    },
     deps: {
       "./AiJobMetrics": {},
+      "@/utils/hooks/usePoll": {
+        usePoll(run) {
+          tick = first => run(new AbortController().signal, first);
+          return () => void tick(false);
+        }
+      },
       "./api": {
         aiText: (zh, en) => en,
         aiCall: async method => {
@@ -213,16 +280,17 @@ test("a candidate read that began before the owner's approval doesn't show it as
       }
     }
   });
+  await tick(true);
   await h.settle();
   const text = () => JSON.stringify(h.all(node => node.type === "p"));
   assert.match(text(), /Waiting for your approval/);
-  // The panel's timer reads again just before the owner approves
-  tick();
+  // The panel reads again just before the owner approves
+  void tick(false);
   await h.settle();
   assert.equal(reads, 2);
   await h.click("Button", props => props.primary);
   late.resolve({ candidate: candidate("pending") });
   await h.settle();
-  assert.match(text(), /Approved and active/);
+  assert.match(text(), /Approved/);
   assert.equal(h.all(node => node.type?.name === "Button").length, 0);
 });

@@ -323,11 +323,55 @@ test("parallel and later references to an identical testcase share one execution
   }
 });
 
+test("the compiler and submission failure paths keep diagnostics in the authorized result and out of the log", async () => {
+  const marker = "private-" + require("node:crypto").randomUUID();
+  const messages = [];
+  const log = (...args) => messages.push(...args);
+  const winston = { verbose: log, error: log };
+  const { compile } = load("../../compile.ts", {
+    winston,
+    fs: { promises: { writeFile: async () => {} } },
+    "./config": { __esModule: true, default: { binaryCacheMaxSize: 1000 }, serverSideConfig: { limit: { compilerMessage: 256 } } },
+    "./taskQueue": { runTaskQueued: async (_, run) => run("compiler") },
+    "./languages": () => ({getMetaOptions: () => ({sourceFilename: "main.cpp"}), compile: () => ({messageFile:"message"})}),
+    "./utils": {
+      safelyJoinPath: (dir, name) => typeof dir === "string" ? dir + "/" + name : { outside: name, inside: name },
+      ensureDirectoryEmpty: async () => {}
+    },
+    "./file": {}, "./executionScheduler": {}, "./safeFile": {}, "./fsNative": { remove: async () => {} },
+    "./omittableString": { readFileOmitted: async () => marker },
+    "simple-sandbox": { SandboxStatus: { OK: "OK" } },
+    "./sandbox": { CpuAffinityStrategy: { Compiler: 1 }, runSandbox: async () => ({ status:"OK", code:1 }) }
+  });
+  const failed = await compile({language:"cpp", code:marker, compileAndRunOptions:{}});
+  assert.equal(failed.success, false);
+  assert.equal(failed.message, marker);
+  assert(messages.some(message => message.includes("Compilation failed")));
+  assert(!JSON.stringify(messages).includes(failed.compileTaskHash));
+
+  const file = { FileContentError: class extends Error {} };
+  file.ensureFiles = () => { throw new file.FileContentError(marker); };
+  const handler = { validateJudgeInfo() {} };
+  const {default: submit} = load("./index.ts", {
+    "./traditional": handler, "./interaction": handler, "./communication": handler, "./submit-answer": handler,
+    "./submissionFile": {}, "../../file": file, winston
+  });
+  let final;
+  await submit({ taskId: "verification", extraInfo: {problemType: "Traditional", testData: {input: marker}, judgeInfo: {}},
+    reportProgressRaw(progress) { if (progress.progressType === "Finished") final = progress; } });
+  assert.equal(final.status, "SystemError");
+  assert.equal(final.systemMessage, marker);
+  assert(messages.some(message => message.includes("verification")));
+  assert(!JSON.stringify(messages).includes(marker));
+});
+
 test("finished progress from all four hashers and the common runner replays on the backend", async () => {
   const { gradeSubmission } = require("../../../../backend/src/submission/submission-grade.ts");
+  const marker = "private-" + require("node:crypto").randomUUID();
+  const messages = [];
   const file = { ensureFiles() {}, getFileHash: id => id, FileContentError: class extends Error {} };
   const common = load("./common.ts", {
-    ".": protocol, "../../taskQueue": { runTaskQueued: (_request, run) => run() }, winston: {verbose() {}}
+    ".": protocol, "../../taskQueue": { runTaskQueued: (_request, run) => run() }, winston: { verbose: value => messages.push(value) }
   });
   const deps = { "..": protocol, "../common": common, "../../../file": file, "../../../compile": {},
     "../../../utils": { hashData: data => data }, "../interaction": {} };
@@ -347,8 +391,8 @@ test("finished progress from all four hashers and the common runner replays on t
         task, extraParameters: [{compileTaskHash:"program"}, {compileTaskHash:"checker"}],
         onTestcase: async (_task, _info, sampleId, _sample, _group, i) => {
           executed.push(sampleId != null ? "sample-" + sampleId : "case-" + i);
-          if (sampleId != null && !(failSample && sampleId === 1)) return accepted;
-          return i === 1 ? partial(29) : { status: error, score: 0 };
+          if (sampleId != null && !(failSample && sampleId === 1)) return { ...accepted, output: marker };
+          return i === 1 ? partial(29) : { status: error, score: 0, checkerMessage: marker };
         }
       })
     };
@@ -369,6 +413,9 @@ test("finished progress from all four hashers and the common runner replays on t
       if (progress.progressType === "Finished") finished = structuredClone(progress);
     }});
     assert.equal(finished.status,error,String(finished.systemMessage || problemType));
+    assert(JSON.stringify(finished).includes(marker));
+    assert(messages.some(message => message.startsWith("Finished")));
+    assert(!JSON.stringify(messages).includes(marker));
     const expected = failSample ? 0 : 15;
     assert.equal(finished.score,expected);
     if (failSample) {

@@ -10,9 +10,11 @@ import {
   AI_PROGRAM_ROLE,
   aiContractDigest,
   type AiTaskContract,
+  type AiCaseOrigin,
   type AiFailureObservation
 } from "@libreoj/judge-protocol";
 
+import { evidenceOrigin, protectedOrigin, safeKind, safePhase, safeRole } from "./ai-evidence-policy";
 import { AiError } from "./ai.types";
 import { jobProgram } from "./ai-replay";
 import type { AiProgramChange } from "./ai-session";
@@ -93,6 +95,8 @@ export interface AiRepairRevision {
   // The failure it repaired: its observation, and what it was
   observationId: string;
   signature: string;
+  caseOrigin?: AiCaseOrigin;
+  validationChecked?: true;
   failure: { kind: string; phase: string; subject?: string };
   // SHA-256 of the program before and after (the proposal, if it was rejected)
   from: string;
@@ -408,13 +412,14 @@ export function requestSources(request: any): Record<string, string> {
 export function generationRevision(request: any, state: Record<string, unknown>) {
   const sources = requestSources(request);
   return {
-    digest: aiContractDigest(sources),
+    digest: aiContractDigest({ sources, checker: request.checker, profiles: request.profiles, judging: state.judging }),
     sources,
     repairs: repairState(state).revisions.map(revision => ({
       round: revision.round,
       role: revision.role,
       by: revision.by,
-      failure: revision.failure.kind,
+      caseOrigin: revision.caseOrigin || "unknown",
+      failure: safeKind(revision.failure?.kind),
       from: revision.from,
       to: revision.to,
       ...(revision.rejected ? { rejected: revision.rejected } : {}),
@@ -465,68 +470,66 @@ export function programFile(role: string): string {
 }
 
 /**
- * Public evidence can supply a preview. In sample validation, sharing previews of author-private artifacts requires
- * the owner's explicit model_visible policy.
+ * Sharing follows the entire observation, including stderr and derived excerpts.
  */
 export function modelVisible(
-  observation: Pick<StoredAiObservation, "phase">,
+  observation: Omit<StoredAiObservation, "attemptId">,
   artifact: StoredAiArtifact,
   policy: "private" | "summaries" | "model_visible" = "private"
 ): boolean {
-  if (
-    artifact.classification === "public" ||
-    (policy === "model_visible" && artifact.classification === "author-private")
-  )
-    return true;
-  return !(artifact.classification === "author-private" && SAMPLE_PHASES.includes(observation.phase));
+  const origin = evidenceOrigin(observation);
+  return (
+    !protectedOrigin(origin) &&
+    observation.artifacts.includes(artifact) &&
+    (origin !== "author_validation" || policy === "model_visible")
+  );
 }
 
-/**
- * Builds the repair prompt's failure context from permitted artifact previews. When an artifact is hidden, diagnostics
- * and the free-text summary are withheld and the difference gives only its position. The summaries policy also
- * supplies input and expected-output sizes.
- */
 export function failureContext(
   observation: Omit<StoredAiObservation, "attemptId">,
   diagnostics: string | null,
   policy: "private" | "summaries" | "model_visible" = "private"
 ): Record<string, unknown> {
-  const visible = observation.artifacts.filter(artifact => modelVisible(observation, artifact, policy));
-  const hidden = visible.length < observation.artifacts.length;
-  const { execution, difference } = observation;
+  const origin = evidenceOrigin(observation);
+  const role = safeRole(observation.role);
+  const { execution } = observation;
+  const status = {
+    kind: safeKind(observation.kind),
+    phase: safePhase(observation),
+    ...(role ? { program: programFile(role) } : {}),
+    ...(execution && {
+      limits: { timeLimitMs: execution.timeLimitMs, memoryLimitBytes: execution.memoryLimitBytes }
+    })
+  };
+  if (protectedOrigin(origin))
+    return { ...status, protected: true, artifacts: [], withheld: "Independent evidence isn't shared." };
+  if (origin === "author_validation" && policy !== "model_visible")
+    return {
+      ...status,
+      artifacts: [],
+      withheld: "The input is one of the problem's own sample files, which isn't shared.",
+      ...(policy === "summaries" && {
+        structuralSummary: observation.artifacts
+          .filter(artifact => artifact.role === "input" || artifact.role === "expected")
+          .map(artifact => ({ role: artifact.role, bytes: artifact.originalSize }))
+      })
+    };
   return {
-    kind: observation.kind,
-    phase: observation.phase,
-    ...(observation.role ? { program: programFile(observation.role) } : {}),
-    ...(observation.subject ? { subject: observation.subject } : {}),
-    ...(observation.subtask != null ? { subtask: observation.subtask } : {}),
-    ...(observation.scenarioIndex != null ? { caseIndex: observation.scenarioIndex } : {}),
+    ...status,
+    caseOrigin: origin,
+    summary: observation.summary,
     ...(observation.verdict ? { verdict: observation.verdict } : {}),
     ...(observation.expectedBasis ? { comparedWith: observation.expectedBasis } : {}),
-    ...(execution ? { execution } : {}),
-    ...(difference
-      ? {
-          difference: hidden ? { unit: difference.unit, index: difference.index } : difference
-        }
-      : {}),
-    // A summary can quote the file (e.g. a validator's reason)
-    ...(hidden ? {} : { summary: observation.summary }),
-    ...(observation.search ? { search: observation.search } : {}),
-    ...(diagnostics && !hidden ? { diagnostics } : {}),
-    artifacts: visible.map(artifact => ({
+    ...(observation.difference && { difference: observation.difference }),
+    ...(diagnostics && {
+      diagnostics: diagnostics.slice(0, origin === "program_source" ? 8000 : AI_EVIDENCE_LIMITS.previewBytes)
+    }),
+    artifacts: observation.artifacts.map(artifact => ({
       role: artifact.role,
       size: artifact.originalSize,
       ...(artifact.preview
         ? { preview: artifact.preview, truncated: artifact.originalSize > AI_EVIDENCE_LIMITS.previewBytes }
         : {})
-    })),
-    ...(hidden && policy === "summaries"
-      ? {
-          structuralSummary: observation.artifacts
-            .filter(artifact => artifact.role === "input" || artifact.role === "expected")
-            .map(artifact => ({ role: artifact.role, bytes: artifact.originalSize }))
-        }
-      : {}),
-    ...(hidden ? { withheld: "The input is one of the problem's own sample files, which isn't shared." } : {})
+    }))
   };
 }

@@ -293,7 +293,7 @@ test("a disconnect after evidence upload requeues the execution and publishes th
       error => error === disconnect
     );
     assert.equal(undelivered.status, "Failed");
-    assert.equal(undelivered.message, "Output mismatch");
+    assert.equal(undelivered.message, "AI execution failed");
     const [observation] = undelivered.failure.observations;
     assert.deepEqual(
       observation.artifacts.map(({ name, sha256 }) => [name, sha256]),
@@ -492,7 +492,7 @@ test("failures, cancellation, restarts and obsolete leases", { skip }, async t =
   );
   await assert.rejects(running, error => {
     assert.equal(error.code, "SANDBOX_GENERATION_FAILED");
-    assert.match(error.message, /Reference solution failed sample 1/);
+    assert.equal(error.message, "SANDBOX_GENERATION_FAILED");
     assert.equal(error.candidateFailure, true);
     return true;
   });
@@ -740,6 +740,16 @@ test("a replay runs on a judge machine beside the job's runs, with links to the 
   const replaying = service.replay(job, replayRequest, transfers);
   const { taskId } = await until(() => queue.enqueued[0], "the replay");
   assert.equal((await row(taskId)).operation, "replay");
+  const sign=t.mock.method(service.fileService,"signDownloadLink");
+  let read=false;
+  service.coordinator={assertReplayAccess:async id=>{
+    assert.equal(id,job.id);
+    if(!read) throw new Error("PERMISSION_DENIED");
+  }};
+  await assert.rejects(service.getTaskToBeSentToJudgeByTaskId(taskId,4),/PERMISSION_DENIED/);
+  assert.equal(sign.mock.callCount(),0);
+  assert.equal((await row(taskId)).state,"Queued");
+  read=true;
   const task = await service.getTaskToBeSentToJudgeByTaskId(taskId, 4);
   assert.deepEqual(task.extraInfo.request.cases, []);
   assert.deepEqual(task.extraInfo.transfers, [
@@ -860,6 +870,7 @@ test("for a run on a judge machine, hidden samples are sent as the stored files 
   const downloads = [];
   Object.assign(service, {
     execution: { mode: () => "judges" },
+    db:{manager:{findBy:async()=>[]}},
     problems: {
       getProblemFiles: async () => [
         { filename: "sample.in", uuid: "input-uuid" },

@@ -102,6 +102,7 @@ export function reconcile(result) {
         const matched = physical.some(
           span =>
             (!row.operationKey || span.logicalId === row.operationKey) &&
+            (!row.leaseTask || span.leaseTask === row.leaseTask) &&
             (attempt.leaseId && span.leaseId
               ? span.leaseId === attempt.leaseId &&
                 (attempt.outcome !== "Finished" || !row.attemptId || span.attemptId === row.attemptId)

@@ -6,7 +6,6 @@ import { channel } from "node:diagnostics_channel";
 import { draftPolicy, draftSetup } from "./fixtures/draft.mjs";
 
 const uuid = v => typeof v === "string" && /^[a-f0-9-]{36}$/.test(v);
-const sha = v => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
 
 export function observeStorage(request, response, port, promotion, sizes = new Map()) {
   if (request.getHeader("host") !== "127.0.0.1:" + port || response.statusCode < 200 || response.statusCode >= 300)
@@ -46,7 +45,6 @@ export function subscriber(record, stop) {
     if (table === "ai_execution" && uuid(row.taskId)) {
       record({
         taskId: row.taskId,
-        operationKey: sha(row.operationKey) ? row.operationKey : null,
         operation: ["qualify", "generate", "validate-reference", "replay"].includes(row.operation)
           ? row.operation
           : null

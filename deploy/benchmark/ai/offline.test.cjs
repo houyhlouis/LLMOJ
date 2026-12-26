@@ -12,12 +12,12 @@ before(async () => {
 test("offline dispatch accounts for all prompt bytes, admissions, validation and qualification requests", () => {
   const expected = {
     existing: [10, 24485, 8, 2, 70],
-    import: [15, 69196, 8, 2, 96],
-    tutorial: [14, 67285, 8, 2, 96],
-    shortlist: [14, 50733, 8, 2, 96],
-    checker: [16, 72099, 9, 2, 102],
-    four: [18, 78251, 11, 4, 122],
-    metadata: [4, 32807, 0, 0, 21]
+    import: [15, 69221, 8, 2, 95],
+    tutorial: [14, 67310, 8, 2, 95],
+    shortlist: [14, 50758, 8, 2, 95],
+    checker: [16, 72124, 9, 2, 101],
+    four: [18, 78276, 11, 4, 121],
+    metadata: [4, 32832, 0, 0, 20]
   };
   for (const [name, row] of Object.entries(expected)) {
     const value = workflows[name];

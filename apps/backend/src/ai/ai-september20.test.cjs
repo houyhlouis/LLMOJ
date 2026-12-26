@@ -339,7 +339,7 @@ function importFixture(markdown, judgeInfo = { timeLimit: 1000, memoryLimit: 64,
         }
       };
       await authorizeCommit(manager);
-      await onCreated({ id: 99 }, manager);
+      await onCreated({ id: 99 }, manager, undefined, publish => publish());
       return { id: 99 };
     }
   };

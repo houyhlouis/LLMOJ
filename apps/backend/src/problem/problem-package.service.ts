@@ -10,6 +10,7 @@ import { DataSource, EntityManager, In } from "typeorm";
 import { ProblemAccessService, ProblemPermissionType } from "./problem-access.service";
 import { ProblemArchivePlanEntity } from "./problem-archive-plan.entity";
 import { PACKAGE_UPLOAD_SCOPE, ProblemArchiveUploadService } from "./problem-archive-upload.service";
+import { privateDataForCopy } from "./problem-test-data-privacy";
 import { registerSealedProblemFiles } from "./problem-file.service";
 import { ProblemFileEntity, ProblemFileType } from "./problem-file.entity";
 import { describeJudgeData } from "./problem-judge-data-report";
@@ -28,8 +29,10 @@ import { ProblemSampleEntity } from "./problem-sample.entity";
 import { ProblemEntity } from "./problem.entity";
 import { ProblemService } from "./problem.service";
 
+import { protectedFileHashes, rememberProtectedFiles } from "../ai/ai-sample-provenance";
 import { ArchiveError, ZIP_LIMITS } from "../archive/safe-zip";
 import { AuditLogObjectType, AuditService } from "../audit/audit.service";
+import { transactionWithRetry } from "../database/transaction-retry";
 import { ConfigService } from "../config/config.service";
 import { FileEntity } from "../file/file.entity";
 import { FileService, hashLocalFile, MinioSignFor } from "../file/file.service";
@@ -121,9 +124,10 @@ export class ProblemPackageService {
         return { type, filename, uuid, size: object.size, sha256: object.sha256 };
       })
       .sort(compareAssets);
-    const data: PackageData = {
+    const data: Omit<PackageData, "protectedFileHashes"> = {
       type: problem.type,
       submittable: settings.submittable,
+      privateTestData: privateDataForCopy(problem.privateTestData, mappings),
       statement: { localizedContents, samples: sample.data, difficulty: problem.difficulty },
       judgeInfo: settings.judgeInfo as PackageData["judgeInfo"],
       files: contents.map(({ type, filename, size, sha256 }) => ({ type, filename, size, sha256 }))
@@ -132,6 +136,15 @@ export class ProblemPackageService {
     if (omittedAttachments)
       omissions.push({ path: "attachments/*", reason: "DownloadProblemAttachments permission required." });
     return { data, uuids: contents.map(file => file.uuid), omissions };
+  }
+
+  private async withProvenance(
+    manager: EntityManager,
+    problemId: number,
+    { data, uuids }: Awaited<ReturnType<ProblemPackageService["snapshot"]>>
+  ): Promise<PackageData> {
+    const objects = data.files.map(({ sha256 }, i) => ({ sha256, uuid: uuids[i] }));
+    return { ...data, protectedFileHashes: [...(await protectedFileHashes(manager, problemId, objects))].sort() };
   }
 
   // The same global bound as D2, including package compression and expansion.
@@ -166,19 +179,20 @@ export class ProblemPackageService {
   }
 
   async export(user: UserEntity, problemId: number) {
-    await this.db.transaction("READ COMMITTED", manager => this.exporter(user, problemId, manager));
+    await transactionWithRetry(this.db, "READ COMMITTED", manager => this.exporter(user, problemId, manager));
     return await this.workspace(async dir => {
-      const { data, uuids, omissions } = await this.db.transaction("SERIALIZABLE", async manager => {
+      const snapshot = await transactionWithRetry(this.db, "SERIALIZABLE", async manager => {
         const { problem, attachments } = await this.exporter(user, problemId, manager);
         return await this.snapshot(manager, problem, attachments);
       });
-      const size = data.files.reduce((sum, file) => sum + file.size, 0);
+      const { data: assets, uuids, omissions } = snapshot;
+      const size = assets.files.reduce((sum, file) => sum + file.size, 0);
       if (size > ZIP_LIMITS.totalBytes) throw new ArchiveError("ZIP_TOTAL_SIZE_LIMIT");
-      if (data.files.some(file => file.size > ZIP_LIMITS.fileBytes)) throw new ArchiveError("ZIP_FILE_SIZE_LIMIT");
+      if (assets.files.some(file => file.size > ZIP_LIMITS.fileBytes)) throw new ArchiveError("ZIP_FILE_SIZE_LIMIT");
       const free = await fs.statfs(dir);
       if (free.bavail * free.bsize < 2 * size + 2 * 1024 ** 3) throw new ArchiveError("ZIP_INSUFFICIENT_STORAGE");
       await fs.mkdir(path.join(dir, "assets"), { mode: 0o700 });
-      for (const [i, file] of data.files.entries()) {
+      for (const [i, file] of assets.files.entries()) {
         const destination = path.join(dir, "assets", String(i));
         // eslint-disable-next-line no-await-in-loop -- At most one file and storage stream at a time.
         const bytes = await this.files.downloadFileToPath(uuids[i], destination, file.size);
@@ -187,6 +201,8 @@ export class ProblemPackageService {
         if (bytes !== file.size || (file.sha256 && file.sha256 !== hash)) throw new ArchiveError("ZIP_INTEGRITY_ERROR");
         file.sha256 = hash;
       }
+      // Include the verified hashes even on pre-hash installations.
+      const data = await this.withProvenance(this.db.manager, problemId, snapshot);
       validatePackageData(data, this.types, true);
       const zip = await writePackageZip(dir, data, omissions);
       // A server-owned, unregistered UUID is private and collected after FileService's existing one-hour grace.
@@ -194,7 +210,7 @@ export class ProblemPackageService {
       try {
         await this.files.uploadFile(uuid, zip);
         const filename = `problem-${problemId}.zip`;
-        const download = await this.db.transaction("SERIALIZABLE", async manager => {
+        const download = await transactionWithRetry(this.db, "SERIALIZABLE", async manager => {
           const { attachments } = await this.exporter(user, problemId, manager);
           if (!attachments && data.files.some(f => f.type === ProblemFileType.AdditionalFile))
             throw new ArchiveError("PERMISSION_DENIED");
@@ -238,7 +254,9 @@ export class ProblemPackageService {
     work: (contents: PackageContents, archive: { uuid: string; sha256: string; expiresAt: Date }) => Promise<T>
   ) {
     return await this.uploads.withSealedArchive(user, PACKAGE_UPLOAD_SCOPE, uploadSessionId, async archive => {
-      const { unlimited } = await this.db.transaction("READ COMMITTED", manager => this.importer(user, manager));
+      const { unlimited } = await transactionWithRetry(this.db, "READ COMMITTED", manager =>
+        this.importer(user, manager)
+      );
       const zip = path.join(dir, "archive.zip");
       if (
         (await this.files.downloadFileToPath(archive.uuid, zip, ZIP_LIMITS.archiveBytes)) !== archive.size ||
@@ -252,7 +270,7 @@ export class ProblemPackageService {
   }
 
   async inspect(user: UserEntity, uploadSessionId: string) {
-    await this.db.transaction("READ COMMITTED", manager => this.importer(user, manager));
+    await transactionWithRetry(this.db, "READ COMMITTED", manager => this.importer(user, manager));
     return await this.workspace(dir =>
       this.contents(dir, user, uploadSessionId, async ({ data, info }, archive) => {
         const id = randomUUID();
@@ -260,7 +278,7 @@ export class ProblemPackageService {
         const testData = data.files.filter(file => file.type === ProblemFileType.TestData);
         const digest = packageDigest(data);
         const baseRevision = "package-v1";
-        const report = await this.db.transaction("SERIALIZABLE", async manager => {
+        const report = await transactionWithRetry(this.db, "SERIALIZABLE", async manager => {
           const { unlimited } = await this.importer(user, manager);
           const described = describeJudgeData(
             data.type,
@@ -313,7 +331,7 @@ export class ProblemPackageService {
 
   async import(user: UserEntity, planId: string, digest: string) {
     const lookup = async () => {
-      const plan = await this.db.transaction("READ COMMITTED", async manager => {
+      const plan = await transactionWithRetry(this.db, "READ COMMITTED", async manager => {
         await this.importer(user, manager);
         return await this.plan(manager, user, planId);
       });
@@ -350,23 +368,26 @@ export class ProblemPackageService {
             data.type,
             { ...data.statement, problemTagIds: [] },
             [],
-            async (draft, manager) => {
+            async (draft, manager, saved) => {
               await manager.update(
                 ProblemJudgeInfoEntity,
                 { problemId: draft.id },
                 { judgeInfo: data.judgeInfo, submittable: data.submittable }
               );
+              if (data.privateTestData) await manager.update(ProblemEntity, draft.id, { privateTestData: true });
               await registerSealedProblemFiles(
                 manager,
                 draft.id,
                 data.files.map((file, i) => ({ ...file, uuid: uuids[i] }))
               );
+              await rememberProtectedFiles(manager, draft.id, data.protectedFileHashes);
               const actual = await this.snapshot(
                 manager,
                 await manager.findOneByOrFail(ProblemEntity, { id: draft.id }),
                 true
               );
-              if (packageDigest(actual.data) !== digest) throw new ArchiveError("PLAN_MISMATCH");
+              if (packageDigest(await this.withProvenance(manager, draft.id, actual)) !== digest)
+                throw new ArchiveError("PLAN_MISMATCH");
               await manager.update(
                 ProblemArchivePlanEntity,
                 { id: plan.id },
@@ -376,7 +397,7 @@ export class ProblemPackageService {
                 manager,
                 user.id,
                 "problem.import_package",
-                { planId, digest },
+                { planId, digest, revision: saved.revision },
                 { type: AuditLogObjectType.Problem, id: draft.id }
               );
               await assertLockLeasesCurrent();
@@ -385,7 +406,7 @@ export class ProblemPackageService {
               const { unlimited } = await this.importer(user, manager);
               const current = await this.plan(manager, user, planId, true);
               if (current.receipt || current.digest !== digest) throw new ArchiveError("PLAN_MISMATCH");
-              validatePackageData(data, this.types, unlimited);
+              validatePackageData({ ...data, statement: { ...data.statement } }, this.types, unlimited, true);
               this.quota(data, unlimited);
               await assertLockLeasesCurrent();
             }
@@ -407,7 +428,7 @@ export class ProblemPackageService {
   }
 
   async discard(user: UserEntity, planId: string) {
-    return await this.db.transaction("SERIALIZABLE", async manager => {
+    return await transactionWithRetry(this.db, "SERIALIZABLE", async manager => {
       await this.importer(user, manager);
       const plan = await this.plan(manager, user, planId, true);
       if (!plan.receipt) await manager.delete(ProblemArchivePlanEntity, plan.id);

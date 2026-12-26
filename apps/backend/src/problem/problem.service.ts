@@ -3,6 +3,17 @@ import { InjectDataSource, InjectRepository } from "@nestjs/typeorm";
 
 import { DataSource, Repository, EntityManager, Brackets, In } from "typeorm";
 
+import { lockProblemRow } from "./problem-row-lock";
+import {
+  advanceStatement,
+  mergeStatement,
+  statementData,
+  statementSnapshot,
+  Statement,
+  StatementEdit,
+  validateStatement
+} from "./problem-statement";
+import { ProblemStatementRevisionEntity } from "./problem-statement-revision.entity";
 import { judgeInfoRevision, changedJudgeInfoFields } from "./problem-judge-info-revision";
 import { normalizeProblemSource, problemSourceLabel } from "./problem-source";
 
@@ -26,6 +37,9 @@ import {
 
 import {
   ProblemStatementDto,
+  UpdateProblemStatementResponseDto,
+  UpdateProblemStatementResponseError,
+  ProblemStatementSnapshotDto,
   UpdateProblemStatementRequestDto,
   ProblemLocalizedContentDto,
   ProblemMetaDto,
@@ -43,13 +57,11 @@ import { RedisService } from "../redis/redis.service";
 import { SubmissionService } from "../submission/submission.service";
 import { AuditLogObjectType, AuditService } from "../audit/audit.service";
 import { ProblemTypeFactoryService } from "../problem-type/problem-type-factory.service";
+import { type AfterCommit, isTransactionConflict, transactionWithRetry } from "../database/transaction-retry";
 import { escapeLike } from "../database/database.utils";
 import { teamResourceVisibilitySql } from "../team/team-access";
 
-function assertProblemHasTitle(contents: { title?: string }[]): void {
-  if (!contents.some(content => typeof content.title === "string" && content.title.trim()))
-    throw new BadRequestException("A problem title is required in at least one language.");
-}
+export class MissingStatementTag extends Error {}
 
 /**
  * The problem catalog: finding and listing problems, creating them, their statements, samples and judge info, who
@@ -238,190 +250,253 @@ export class ProblemService {
     });
   }
 
+  async readStatement(manager: EntityManager, problem: ProblemEntity) {
+    const [localizedContents, samples, problemTagIds, row] = await Promise.all([
+      this.getProblemAllLocalizedContents(problem, manager),
+      this.getProblemSamples(problem, manager),
+      this.problemTags.getProblemTagIdsByProblem(problem, manager),
+      manager.findOneBy(ProblemStatementRevisionEntity, { problemId: problem.id })
+    ]);
+    const current = statementSnapshot(
+      {
+        localizedContents,
+        samples,
+        problemTagIds,
+        difficulty: problem.difficulty,
+        originalProblem: problem.originalProblem
+      },
+      row
+    );
+    return { current, row };
+  }
+
+  private async resolveStatementTags(manager: EntityManager, ids: number[]) {
+    const tags = ids.length ? await manager.findBy(ProblemTagEntity, { id: In(ids) }) : [];
+    if (tags.length !== ids.length) throw new MissingStatementTag();
+    return tags;
+  }
+
+  private async persistStatement(
+    manager: EntityManager,
+    problem: ProblemEntity,
+    data: Statement,
+    tags: ProblemTagEntity[],
+    previous?: ProblemStatementRevisionEntity,
+    before?: Statement
+  ) {
+    const locales = data.localizedContents.map(content => content.locale);
+    const sample = new ProblemSampleEntity();
+    sample.problemId = problem.id;
+    sample.data = data.samples;
+    if (!before || JSON.stringify(before.samples) !== JSON.stringify(data.samples)) await manager.save(sample);
+    /* eslint-disable no-await-in-loop -- Persist the ordered languages on a single transaction connection. */
+    for (const locale of problem.locales) {
+      if (locales.includes(locale)) continue;
+      await this.localizedContentService.delete(problem.id, LocalizedContentType.ProblemTitle, locale, manager);
+      await this.localizedContentService.delete(problem.id, LocalizedContentType.ProblemContent, locale, manager);
+    }
+    for (const { locale, title, contentSections } of data.localizedContents) {
+      const prior = before?.localizedContents.find(content => content.locale === locale);
+      if (prior?.title === title && JSON.stringify(prior.contentSections) === JSON.stringify(contentSections)) continue;
+      await this.localizedContentService.createOrUpdate(
+        problem.id,
+        LocalizedContentType.ProblemTitle,
+        locale,
+        title,
+        manager
+      );
+      await this.localizedContentService.createOrUpdate(
+        problem.id,
+        LocalizedContentType.ProblemContent,
+        locale,
+        JSON.stringify(contentSections),
+        manager
+      );
+    }
+    /* eslint-enable no-await-in-loop */
+    if (!before || JSON.stringify(before.problemTagIds) !== JSON.stringify(data.problemTagIds))
+      await this.problemTags.setProblemTags(problem, tags, manager);
+    return await advanceStatement(manager, problem.id, data, previous);
+  }
+
+  /** Copy a locked source to a newly inserted private problem in the same transaction. */
+  async copyStatement(manager: EntityManager, source: ProblemEntity, created: ProblemEntity) {
+    const { current } = await this.readStatement(manager, source);
+    const data = statementData(current);
+    const tags = await this.resolveStatementTags(manager, data.problemTagIds);
+    return await this.persistStatement(manager, created, data, tags);
+  }
+
   async createProblem(
     owner: UserEntity,
     type: ProblemType,
     statement: ProblemStatementDto,
     tags: ProblemTagEntity[],
-    onCreated?: (problem: ProblemEntity, manager: EntityManager) => Promise<void>,
+    onCreated?: (
+      problem: ProblemEntity,
+      manager: EntityManager,
+      saved: ProblemStatementSnapshotDto,
+      afterCommit: AfterCommit
+    ) => Promise<void>,
     authorizeCommit?: (manager: EntityManager) => Promise<void>
   ): Promise<ProblemEntity> {
-    assertProblemHasTitle(statement.localizedContents);
-    let problem: ProblemEntity;
-    await this.connection.transaction(
-      authorizeCommit ? "SERIALIZABLE" : "READ COMMITTED",
-      async transactionalEntityManager => {
-        // The caller's authorization runs before any row is created. Serializable
-        // locking reads also protect absent permission overrides until commit.
-        await authorizeCommit?.(transactionalEntityManager);
-        problem = new ProblemEntity();
-        problem.displayId = null;
-        problem.type = type;
-        problem.isPublic = false;
-        problem.ownerId = owner.id;
-        problem.locales = statement.localizedContents.map(localizedContent => localizedContent.locale);
-        problem.difficulty = statement.difficulty ?? null;
-        problem.originalProblem = normalizeProblemSource(statement.originalProblem);
-        problem.originalProblemTitle = "";
-        problem.submissionCount = 0;
-        problem.acceptedSubmissionCount = 0;
-        await transactionalEntityManager.save(problem);
+    const data = statementData({ ...statement, problemTagIds: statement.problemTagIds ?? tags.map(tag => tag.id) });
+    validateStatement(data);
+    return await transactionWithRetry(this.connection, "SERIALIZABLE", async (manager, afterCommit) => {
+      await authorizeCommit?.(manager);
+      const resolved = await this.resolveStatementTags(manager, data.problemTagIds);
+      const problem = new ProblemEntity();
+      problem.displayId = null;
+      problem.type = type;
+      problem.isPublic = false;
+      problem.privateTestData = false;
+      problem.ownerId = owner.id;
+      problem.locales = data.localizedContents.map(content => content.locale);
+      problem.difficulty = data.difficulty;
+      problem.originalProblem = data.originalProblem;
+      problem.originalProblemTitle = "";
+      problem.submissionCount = 0;
+      problem.acceptedSubmissionCount = 0;
+      await manager.save(problem);
 
-        const problemJudgeInfo = new ProblemJudgeInfoEntity();
-        problemJudgeInfo.problemId = problem.id;
-        problemJudgeInfo.judgeInfo = this.problemTypeFactoryService.type(type).getDefaultJudgeInfo();
-        await transactionalEntityManager.save(problemJudgeInfo);
+      const settings = new ProblemJudgeInfoEntity();
+      settings.problemId = problem.id;
+      settings.judgeInfo = this.problemTypeFactoryService.type(type).getDefaultJudgeInfo();
+      await manager.save(settings);
 
-        const problemSample = new ProblemSampleEntity();
-        problemSample.problemId = problem.id;
-        problemSample.data = statement.samples;
-        await transactionalEntityManager.save(problemSample);
+      const saved = await this.persistStatement(manager, problem, data, resolved);
+      await onCreated?.(problem, manager, saved, afterCommit);
+      return problem;
+    });
+  }
 
-        for (const localizedContent of statement.localizedContents) {
-          // eslint-disable-next-line no-await-in-loop
-          await this.localizedContentService.createOrUpdate(
-            problem.id,
-            LocalizedContentType.ProblemTitle,
-            localizedContent.locale,
-            localizedContent.title,
-            transactionalEntityManager
-          );
-          // eslint-disable-next-line no-await-in-loop
-          await this.localizedContentService.createOrUpdate(
-            problem.id,
-            LocalizedContentType.ProblemContent,
-            localizedContent.locale,
-            JSON.stringify(localizedContent.contentSections),
-            transactionalEntityManager
-          );
-        }
-        /* eslint-enable no-await-in-loop */
-
-        await this.problemTags.setProblemTags(problem, tags, transactionalEntityManager);
-        await onCreated?.(problem, transactionalEntityManager);
-      }
+  /** The caller holds the problem lock and has rechecked the actor and any job fence. */
+  async applyStatement(
+    manager: EntityManager,
+    problem: ProblemEntity,
+    edit: StatementEdit,
+    actorId: number,
+    sourceTitle?: string
+  ): Promise<UpdateProblemStatementResponseDto> {
+    const { current, row } = await this.readStatement(manager, problem);
+    const stale = edit.revision != null && edit.revision !== current.revision;
+    const conflict = { error: UpdateProblemStatementResponseError.STATEMENT_CHANGED, current };
+    let data: Statement;
+    try {
+      data = mergeStatement(current, edit);
+    } catch (error) {
+      if (stale && error instanceof BadRequestException) return conflict;
+      throw error;
+    }
+    if (statementSnapshot(data, row).revision === current.revision) return { revision: current.revision };
+    if (stale) return conflict;
+    const tags = await this.resolveStatementTags(manager, data.problemTagIds);
+    const changes: Partial<ProblemEntity> = {
+      locales: data.localizedContents.map(content => content.locale),
+      difficulty: data.difficulty,
+      originalProblem: data.originalProblem
+    };
+    if (data.originalProblem !== current.originalProblem) changes.originalProblemTitle = sourceTitle ?? "";
+    await manager.update(ProblemEntity, problem.id, changes);
+    const saved = await this.persistStatement(manager, problem, data, tags, row, current);
+    await this.auditService.logInTransaction(
+      manager,
+      actorId,
+      "problem.update_statement",
+      { oldStatement: current, newStatement: saved },
+      { type: AuditLogObjectType.Problem, id: problem.id }
     );
+    Object.assign(problem, changes);
+    return { revision: saved.revision };
+  }
 
-    return problem;
+  async invalidateStatement(problemId: number, locales: Locale[]) {
+    await Promise.all(
+      [...new Set(locales)].flatMap(locale => [
+        this.localizedContentService.invalidateCache(problemId, LocalizedContentType.ProblemTitle, locale),
+        this.localizedContentService.invalidateCache(problemId, LocalizedContentType.ProblemContent, locale)
+      ])
+    );
   }
 
   async updateProblemStatement(
     problem: ProblemEntity,
     request: UpdateProblemStatementRequestDto,
-    tags: ProblemTagEntity[],
-    authorizeCommit?: (manager: EntityManager, currentProblem: ProblemEntity) => Promise<void>
-  ): Promise<boolean> {
-    let previousLocales = problem.locales;
-    if (request.localizedContents.every(content => content.title != null))
-      assertProblemHasTitle(request.localizedContents);
-    await this.connection.transaction(
-      authorizeCommit ? "SERIALIZABLE" : "READ COMMITTED",
-      async transactionalEntityManager => {
-        // Read current metadata under the row lock: omitted fields and the source
-        // title must come from the database rather than the controller's old entity.
-        const currentProblem = await transactionalEntityManager.findOne(ProblemEntity, {
-          where: { id: problem.id },
+    actor: UserEntity
+  ): Promise<UpdateProblemStatementResponseDto> {
+    try {
+      const result = await transactionWithRetry(this.connection, "SERIALIZABLE", async manager => {
+        const locked = await lockProblemRow(manager, problem.id, "pessimistic_write");
+        if (!locked) return { response: { error: UpdateProblemStatementResponseError.NO_SUCH_PROBLEM } };
+        if (
+          !actor ||
+          !(await this.problemAccess.lockAndCheckPermission(
+            manager,
+            locked.id,
+            actor.id,
+            ProblemPermissionType.Modify,
+            "pessimistic_write"
+          ))
+        )
+          return { response: { error: UpdateProblemStatementResponseError.PERMISSION_DENIED } };
+        const previous = locked.locales;
+        const response = await this.applyStatement(manager, locked, request, actor.id);
+        return { response, locked, previous };
+      });
+      if ("revision" in result.response && result.response.revision) {
+        Object.assign(problem, result.locked);
+        await this.invalidateStatement(problem.id, [...result.previous, ...problem.locales]);
+      }
+      return result.response;
+    } catch (error) {
+      if (error instanceof MissingStatementTag)
+        return { error: UpdateProblemStatementResponseError.NO_SUCH_PROBLEM_TAG };
+      throw error;
+    }
+  }
+
+  async removeTagMembershipsAndDelete(tagId: number, actorId: number): Promise<boolean> {
+    // Lock problems before the tag, just like a save. Recollect if a new member
+    // arrived before we acquired the tag lock, so the cascade can never bypass a revision.
+    /* eslint-disable no-await-in-loop -- Ordered locks and a fresh transaction on membership changes. */
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const ids = (await this.connection.manager.findBy(ProblemTagMapEntity, { problemTagId: tagId }))
+        .map(x => x.problemId)
+        .sort((a, b) => a - b);
+      const done = await transactionWithRetry(this.connection, "SERIALIZABLE", async manager => {
+        const problems = new Map<number, ProblemEntity>();
+        for (const id of ids) {
+          const problem = await lockProblemRow(manager, id, "pessimistic_write");
+          if (problem) problems.set(id, problem);
+        }
+        const tag = await manager.findOne(ProblemTagEntity, {
+          where: { id: tagId },
           lock: { mode: "pessimistic_write" }
         });
-        if (!currentProblem) throw new BadRequestException("No such problem.");
-        previousLocales = currentProblem.locales;
-        if (authorizeCommit) {
-          await transactionalEntityManager.findOne(ProblemJudgeInfoEntity, {
-            where: { problemId: problem.id },
-            lock: { mode: "pessimistic_write" }
-          });
-          await authorizeCommit(transactionalEntityManager, currentProblem);
-        }
-        // Omitted optional fields retain their previous value; explicit empty arrays
-        // and strings clear content without requiring a complete statement.
-        const previousContents = request.localizedContents.some(
-          content => content.title == null || content.contentSections == null
-        )
-          ? await this.getProblemAllLocalizedContents(currentProblem, transactionalEntityManager)
-          : [];
-        request = {
-          ...request,
-          localizedContents: request.localizedContents.map(content => {
-            const previous = previousContents.find(item => item.locale === content.locale);
-            return {
-              ...content,
-              title: content.title ?? previous?.title ?? "",
-              contentSections: content.contentSections ?? previous?.contentSections ?? []
-            };
-          })
-        };
-        assertProblemHasTitle(request.localizedContents);
-        const problemSample = await transactionalEntityManager.findOneBy(ProblemSampleEntity, {
-          problemId: problem.id
-        });
-        if (request.samples != null) problemSample.data = request.samples;
-        await transactionalEntityManager.save(problemSample);
-
-        const newLocales = request.localizedContents.map(localizedContent => localizedContent.locale);
-
-        const deletingLocales = currentProblem.locales.filter(locale => !newLocales.includes(locale));
-        for (const deletingLocale of deletingLocales) {
-          // eslint-disable-next-line no-await-in-loop
-          await this.localizedContentService.delete(
-            problem.id,
-            LocalizedContentType.ProblemTitle,
-            deletingLocale,
-            transactionalEntityManager
-          );
-          // eslint-disable-next-line no-await-in-loop
-          await this.localizedContentService.delete(
-            problem.id,
-            LocalizedContentType.ProblemContent,
-            deletingLocale,
-            transactionalEntityManager
+        if (!tag) return true;
+        const members = await manager.findBy(ProblemTagMapEntity, { problemTagId: tagId });
+        if (members.some(member => !problems.has(member.problemId))) return "retry";
+        if (!(await this.problemAccess.lockAndCheckTagManagement(manager, actorId))) return false;
+        for (const { problemId } of members) {
+          const problem = problems.get(problemId);
+          const current = await this.problemTags.getProblemTagIdsByProblem(problem, manager);
+          await this.applyStatement(
+            manager,
+            problem,
+            {
+              localizedContents: problem.locales.map(locale => ({ locale })),
+              problemTagIds: current.filter(id => id !== tagId)
+            },
+            actorId
           );
         }
-
-        const changes: Partial<ProblemEntity> = { locales: newLocales };
-        if (request.difficulty !== undefined) changes.difficulty = request.difficulty;
-        if (request.originalProblem !== undefined) {
-          const source = normalizeProblemSource(request.originalProblem);
-          if (source !== normalizeProblemSource(currentProblem.originalProblem)) changes.originalProblemTitle = "";
-          changes.originalProblem = source;
-        }
-
-        for (const localizedContent of request.localizedContents) {
-          // eslint-disable-next-line no-await-in-loop
-          await this.localizedContentService.createOrUpdate(
-            problem.id,
-            LocalizedContentType.ProblemTitle,
-            localizedContent.locale,
-            localizedContent.title,
-            transactionalEntityManager
-          );
-          // eslint-disable-next-line no-await-in-loop
-          await this.localizedContentService.createOrUpdate(
-            problem.id,
-            LocalizedContentType.ProblemContent,
-            localizedContent.locale,
-            JSON.stringify(localizedContent.contentSections),
-            transactionalEntityManager
-          );
-        }
-
-        await this.problemTags.setProblemTags(currentProblem, tags, transactionalEntityManager);
-
-        await transactionalEntityManager.update(ProblemEntity, problem.id, changes);
-        Object.assign(problem, changes);
-      }
-    );
-
-    if (authorizeCommit) {
-      // A reader may repopulate old cached text while the transaction is open.
-      // Evict after commit, including locales removed by this statement update.
-      await Promise.all(
-        [...new Set([...previousLocales, ...problem.locales])].flatMap(locale => [
-          this.localizedContentService.invalidateCache(problem.id, LocalizedContentType.ProblemTitle, locale),
-          this.localizedContentService.invalidateCache(problem.id, LocalizedContentType.ProblemContent, locale)
-        ])
-      );
+        await this.problemTags.deleteProblemTag(manager, tag, actorId);
+        return true;
+      });
+      if (done !== "retry") return done;
     }
-    return true;
+    /* eslint-enable no-await-in-loop */
+    throw new ConflictException("Tag membership changed, please retry.");
   }
 
   async updateProblemJudgeInfo(
@@ -500,8 +575,7 @@ export class ProblemService {
         result = await this.connection.transaction("SERIALIZABLE", save);
         break;
       } catch (error) {
-        const cause = error?.driverError ?? error;
-        if (cause?.code !== "ER_CHECKREAD" && cause?.errno !== 1020) throw error;
+        if (!isTransactionConflict(error)) throw error;
         // A writer committed while the locking read waited. Restart only the read/authorization phase, before
         // the validator filters the caller's object or any settings are saved.
         if (inputsLocked || attempt >= 3)
@@ -581,10 +655,10 @@ export class ProblemService {
       get(LocalizedContentType.ProblemTitle),
       get(LocalizedContentType.ProblemContent)
     ]);
-    return Object.keys(titles).map((locale: Locale) => ({
+    return problem.locales.map(locale => ({
       locale,
-      title: titles[locale],
-      contentSections: JSON.parse(contents[locale])
+      title: titles[locale] ?? "",
+      contentSections: JSON.parse(contents[locale] ?? "[]")
     }));
   }
 
@@ -592,6 +666,7 @@ export class ProblemService {
     const problemSample = manager
       ? await manager.findOneBy(ProblemSampleEntity, { problemId: problem.id })
       : await this.problemSampleRepository.findOneBy({ problemId: problem.id });
+    if (!problemSample) throw new ConflictException("Source problem is incomplete");
     return problemSample.data;
   }
 
@@ -634,7 +709,7 @@ export class ProblemService {
     userPermissions: [user: UserEntity, permission: ProblemPermissionLevel][],
     groupPermissions: [group: GroupEntity, permission: ProblemPermissionLevel][]
   ): Promise<boolean> {
-    return await this.connection.transaction("READ COMMITTED", async manager => {
+    return await transactionWithRetry(this.connection, "READ COMMITTED", async manager => {
       if (
         !(await this.problemAccess.lockAndCheckPermission(
           manager,
@@ -681,10 +756,11 @@ export class ProblemService {
     );
   }
 
-  async setProblemDisplayId(problem: ProblemEntity, displayId: number): Promise<boolean> {
+  async setProblemDisplayId(problem: ProblemEntity, displayId: number, manager?: EntityManager): Promise<boolean> {
     if (!displayId) displayId = null;
     try {
-      await this.problemRepository.update(problem.id, { displayId });
+      const repository = manager ? manager.getRepository(ProblemEntity) : this.problemRepository;
+      await repository.update(problem.id, { displayId });
       problem.displayId = displayId;
       return true;
     } catch (e) {
@@ -694,11 +770,12 @@ export class ProblemService {
     }
   }
 
-  async setProblemPublic(problem: ProblemEntity, isPublic: boolean): Promise<void> {
+  async setProblemPublic(problem: ProblemEntity, isPublic: boolean, manager?: EntityManager): Promise<void> {
     const changes = { isPublic, ...(isPublic ? { publicTime: new Date() } : {}) };
-    await this.problemRepository.update(problem.id, changes);
+    const repository = manager ? manager.getRepository(ProblemEntity) : this.problemRepository;
+    await repository.update(problem.id, changes);
     Object.assign(problem, changes);
-    await this.submissionService.setSubmissionsPublic(problem.id, isPublic);
+    await this.submissionService.setSubmissionsPublic(problem.id, isPublic, manager);
   }
 
   /**
@@ -706,12 +783,13 @@ export class ProblemService {
    */
   async changeProblemType(problem: ProblemEntity, type: ProblemType, actingUser?: UserEntity): Promise<boolean> {
     if (await this.submissionService.problemHasAnySubmission(problem)) return false;
-    await this.connection.transaction("READ COMMITTED", async transactionalEntityManager => {
+    await transactionWithRetry(this.connection, "READ COMMITTED", async transactionalEntityManager => {
       await this.problemAccess.authorizeProblemMutation(
         transactionalEntityManager,
         problem,
         actingUser,
-        "pessimistic_write"
+        "pessimistic_write",
+        "type"
       );
       await this.setProblemTypeDefaults(transactionalEntityManager, problem.id, type);
     });

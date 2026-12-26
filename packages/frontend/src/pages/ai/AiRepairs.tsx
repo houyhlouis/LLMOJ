@@ -221,6 +221,8 @@ export default function AiRepairs({
                 {` · ${testText(revision)}`}
                 {revision.result && ` · ${resultText(revision.result)}`}
                 {revision.diff && <RepairChange jobId={job.id} revision={revision} />}
+                {revision.protected &&
+                  ` · ${aiText("涉及受保护的验证用例，因此不显示修改内容", "about a protected validation case, so the change isn't shown")}`}
               </li>
             ))}
           </ol>

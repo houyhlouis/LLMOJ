@@ -20,10 +20,11 @@ import {
   AiJobDetail,
   AiTimelineEntry,
   AiRetryFrom,
-  stageKindName
+  stageKindName,
+  stepText
 } from "./api";
 import { useAiPoll } from "./useAiPoll";
-import { elapsedText, problemLabel, stepText } from "./AiJobs";
+import { elapsedText, problemLabel } from "./AiJobs";
 import AiBlocking from "./AiBlocking";
 import AiWorkflow from "./AiWorkflow";
 import AiPlanIssues from "./AiPlanIssues";
@@ -33,6 +34,8 @@ import AiTutorialBinding from "./AiTutorialBinding";
 import AiCoverage from "./AiCoverage";
 import AiEvidence from "./AiEvidence";
 import AiFailureDetails from "./AiFailureDetails";
+import { AiPublication, publicationText } from "./AiPublication";
+import AiTranslationSuggestions from "./AiTranslationSuggestions";
 import style from "./Ai.module.less";
 
 const retryLabel = (option: AiRetryFrom) =>
@@ -55,6 +58,8 @@ const cancellationName = (status: string) =>
   })[status] || status;
 
 const count = (value: number | null) => (value == null ? "—" : value.toLocaleString());
+// How many cases judge submissions is worth a word when nobody knows, since a dash looks like none
+const activeCount = (value: number | null) => (value == null ? aiText("未知", "unknown") : value.toLocaleString());
 const dependency = (name: string) => name.replace(/[_-]/g, " ");
 
 function AllocationReview({ detail, onApprove, busy }: { detail: AiJobDetail; onApprove: () => void; busy: boolean }) {
@@ -114,8 +119,8 @@ function Counters({ detail }: { detail: AiJobDetail }) {
         <dt>{aiText("测试点", "Test cases")}</dt>
         <dd>
           {aiText(
-            `请求 ${count(cases.requested)} · 计划 ${count(cases.planned)} · 已生成 ${count(cases.generated)} · 已验证 ${count(cases.qualified)} · 已启用 ${count(cases.activated)}`,
-            `requested ${count(cases.requested)} · planned ${count(cases.planned)} · generated ${count(cases.generated)} · qualified ${count(cases.qualified)} · activated ${count(cases.activated)}`
+            `请求 ${count(cases.requested)} · 计划 ${count(cases.planned)} · 已生成 ${count(cases.generated)} · 已验证 ${count(cases.qualified)} · 当前生效 ${activeCount(cases.activated)}`,
+            `requested ${count(cases.requested)} · planned ${count(cases.planned)} · generated ${count(cases.generated)} · qualified ${count(cases.qualified)} · active now ${activeCount(cases.activated)}`
           )}
         </dd>
         <dt>{aiText("模型", "Model")}</dt>
@@ -474,8 +479,9 @@ export const JOB_WARNINGS = [
 ];
 
 /** What the job made: its reference solution, tutorials, case count and warnings. */
-function Results({ job, warnings }: { job: AiJob; warnings: string[] }) {
+function Results({ job, warnings, publication }: { job: AiJob; warnings: string[]; publication?: AiPublication }) {
   const { result } = job;
+  const published = publicationText(publication);
   const requested = result.requestedCount != null && result.requestedCount !== result.generatedCount;
   return (
     <section className={style.detailSection}>
@@ -487,6 +493,7 @@ function Results({ job, warnings }: { job: AiJob; warnings: string[] }) {
               requested ? ` (${result.requestedCount} requested)` : ""
             }`
           )}
+          {published && ` · ${published}`}
         </p>
       )}
       {result.referenceSource && (
@@ -574,6 +581,8 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
           settled.current = reply.revision;
           readAll.current = true;
         }
+        // The rest is there again as soon as the access is, which doesn't make a new revision
+        if ((reply as AiJobDetail).testDataWithheld) readAll.current = true;
         setDetail(reply as AiJobDetail);
       } catch (e) {
         if (signal.aborted) return;
@@ -630,6 +639,7 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
   const job = detail?.job,
     summary = detail?.summary;
   const isActive = summary && (summary.state === "queued" || summary.state === "running");
+  const withheld = detail?.testDataWithheld;
   const blocking = detail?.blockingReason?.data;
   // A stopped job may still have a provider answer running in the background
   const remoteWork =
@@ -702,6 +712,15 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
               {aiError(detail.errorCode)}
             </p>
           )}
+          {withheld && (
+            <Message
+              info
+              content={aiText(
+                "你没有读取此题测试数据的权限，因此这里不显示任务的数据、程序、检查结果和失败详情。",
+                "You may not read this problem's test data, so the job's data, programs, checks and failure details aren't shown here."
+              )}
+            />
+          )}
           {retryRequest && (
             <AiRetryPreview
               jobId={id}
@@ -714,7 +733,16 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
               }}
             />
           )}
-          <AiCandidatePanel jobId={id} refreshKey={summary.state} onDecided={refresh} />
+          {!withheld && (
+            <AiCandidatePanel
+              jobId={id}
+              refreshKey={[summary.state, detail.publication?.state, detail.publication?.activated].join()}
+              onDecided={refresh}
+            />
+          )}
+          {detail.translationReview && summary.problem && (
+            <AiTranslationSuggestions jobId={id} problem={summary.problem} review={detail.translationReview} />
+          )}
           <div className={style.jobPageActions}>
             {(isActive || remoteWork) && (
               <Button size="small" type="button" disabled={busy} onClick={() => act("cancel", {})}>
@@ -753,7 +781,7 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
                 )}
               </>
             )}
-            {appState.currentUser?.isAdmin && (
+            {appState.currentUser?.isAdmin && !withheld && (
               <Button size="small" type="button" basic disabled={busy} onClick={exportDiagnostic}>
                 {aiText("导出诊断信息", "Export diagnostics")}
               </Button>
@@ -798,32 +826,44 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
           {detail.planIssues.length > 0 && !blocking && (
             <AiPlanIssues issues={detail.planIssues} rejections={detail.counters.rejectedPlans} />
           )}
-          {job && <AiRepairs job={job} busy={busy} onRetry={(retryFrom, role) => askRetry({ retryFrom, role })} />}
+          {job && !withheld && (
+            <AiRepairs job={job} busy={busy} onRetry={(retryFrom, role) => askRetry({ retryFrom, role })} />
+          )}
           <Counters detail={detail} />
-          <AiMeasurements
-            job={summary}
-            measurements={detail.measurements}
-            metrics={detail.metrics}
-            onDetails={open => {
-              withSpans.current = open;
-              if (open) refresh();
-            }}
-          />
+          {!withheld && (
+            <AiMeasurements
+              job={summary}
+              measurements={detail.measurements}
+              metrics={detail.metrics}
+              onDetails={open => {
+                withSpans.current = open;
+                if (open) refresh();
+              }}
+            />
+          )}
           <Cancellation detail={detail} />
-          {job && <Results job={job} warnings={detail.warnings} />}
+          {job && <Results job={job} warnings={detail.warnings} publication={detail.publication} />}
           {job && (
             <section className={style.detailSection}>
-              <AiCoverage result={job.result} />
-              <AiJudgingSummary result={job.result} />
-              <AiRunSummary result={job.result} />
+              {!withheld && (
+                <>
+                  <AiCoverage result={job.result} />
+                  <AiJudgingSummary result={job.result} />
+                  <AiRunSummary result={job.result} />
+                </>
+              )}
               <AiTutorialBinding job={job} busy={busy} onCorrect={() => act("correctTutorial", {})} />
             </section>
           )}
-          <AiWorkflow technical={detail.technical} />
+          {!withheld && <AiWorkflow technical={detail.technical} />}
           <Timeline detail={detail} />
-          {job && <AiEvidence job={job} />}
-          {job && <AiFailureDetails job={job} />}
-          <Technical detail={detail} />
+          {!withheld && (
+            <>
+              {job && <AiEvidence job={job} />}
+              {job && <AiFailureDetails job={job} />}
+              <Technical detail={detail} />
+            </>
+          )}
           <p className={style.notes}>
             {aiText(`版本 ${detail.revision} · 更新于 `, `Revision ${detail.revision} · updated `)}
             {formatDateTime(summary.updatedAt)[1]}

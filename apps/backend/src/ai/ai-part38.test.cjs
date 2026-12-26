@@ -57,12 +57,40 @@ test('real compiler and linker enforce the pinned public ABI including unused ca
   assert.notEqual(compile('int main(){ int n=2; auto x=long double(n); }').status, 0, 'synthetic bad cast fails immediately');
 });
 
+test('task interfaces and rejected proposals cannot carry extra settings in nested fields', () => {
+  for (const inject of [
+    c => c.checker = "binary", c => c.interface.limit = 5,
+    c => c.roles[0].private = true, c => c.interface.functions[0].name = ["Encode"],
+    c => c.interface.headers[0].name = ["public_api.h"], c => c.scoring.points = 50
+  ]) {
+    const value = contract();
+    inject(value);
+    assert.throws(() => parseTaskContract(value), /INVALID_AI_TASK_CONTRACT/);
+  }
+  const { cleanSavedPlan } = require("./ai-test-plan.ts");
+  for (const inject of [
+    p => p.targets[0].reason = { file: "x" }, p => p.targets[0].subtasks = [{ scoring: "max" }],
+    p => p.correctAlgorithms[1] = [{ checker: "tokens" }], p => p.smallInputStrategy = { limits: {} }
+  ]) {
+    const candidate = plan();
+    inject(candidate);
+    assert.throws(() => preparePlanProposal(candidate), /INVALID_AI_QUALITY_PLAN/);
+    assert.throws(() => cleanSavedPlan({ planProposal: { candidate } }), /INVALID_AI_QUALITY_PLAN/);
+  }
+});
+
 test('schema field repair is hash-bound, preserves accepted fields and never deletes targets', () => {
   const value = plan(); value.targets[0].kind = 'wrong or slow';
   const validation = validateAiQualityPlan(value, [{ id: 1 }]);
   assert.deepEqual(validation.issues.map(i => i.path), ['targets[0].kind']);
   const proposal = aiPlanProposal(value, validation.issues, 1);
   const patch = { hash: proposal.hash, replacements: [{ path: 'targets[0].kind', value: 'wrong' }] };
+  assert.throws(()=>preparePlanProposal({...plan(),builtinChecker:{type:"binary"}}),/INVALID_AI_QUALITY_PLAN/);
+  const withOverride=plan(); withOverride.targets[0].timeLimit=42;
+  assert.throws(()=>preparePlanProposal(withOverride),/INVALID_AI_QUALITY_PLAN/);
+  assert.throws(()=>applyPlanFieldRepair(proposal,{...patch,checker:{type:"integers"}}),/FIELD_REPAIR/);
+  for(const extra of [{filename:"unapproved.cpp"},{value:{memoryLimit:1}}])
+    assert.throws(()=>applyPlanFieldRepair(proposal,{...patch,replacements:[{...patch.replacements[0],...extra}]}),/FIELD_REPAIR/);
   const repaired = applyPlanFieldRepair(proposal, patch);
   assert.deepEqual(repaired, plan());
   assert.equal(value.targets[0].kind, 'wrong or slow');
@@ -93,7 +121,12 @@ test('one field-repair budget survives a process-shaped state round trip', async
 test('unsupported contract stops the workflow before source, editorial, or code generation', async () => {
   const service = bareAiServices();
   delete service.services.workflow.ensureTaskContract;
-  const job = { id: 'job', action: 'all', input: {}, progress: 0, state: { completed: [], plan: { taskContract: contract(true) } } };
+  const job = { id: 'job', action: 'all', input: {}, progress: 0, state: { completed: [] } };
+  // Contract extraction is separate from the server-owned testing plan.
+  service.roleModel = async role => {
+    assert.equal(role, 'testdata.contract');
+    return contract(true);
+  };
   service.config = async () => ({ llm: {} });
   service.assertJob = async () => ({});
   service.recordAiAudit = async () => {};
@@ -106,14 +139,41 @@ test('unsupported contract stops the workflow before source, editorial, or code 
   assert.equal(job.state.workflow.blocking.kind, 'needs_configuration');
 });
 
+test('a saved contract alone can resume on a compatible judge and request its missing plan', async () => {
+  const service = bareAiServices();
+  delete service.services.workflow.ensureTaskContract;
+  const job = { id: 'partial', action: 'testdata', input: { count: 10 }, progress: 0,
+    state: { completed: [], plan: { taskContract: contract() } } };
+  service.config = async () => ({ llm: {} });
+  service.assertJob = async () => ({ id: 1 });
+  service.recordAiAudit = service.requirePrivilege = async () => {};
+  service.privileges = { permissionDecision: async () => true };
+  service.checkpoint = async (j, step) => { j.step = step; };
+  service.editable = async () => ({ type: 'Communication' });
+  service.snapshot = async () => ({ type: 'Communication', statements: [], samples: [], judgeInfo: {} });
+  service.execution = { availableCapabilities: async () => [AI_RUNNER_CAPABILITIES] };
+  const calls = [];
+  service.roleModel = async role => { calls.push(role); throw new Error('PLAN_REQUESTED'); };
+  const preview = service.previewRetryState(job, undefined, undefined, await service.snapshot());
+  assert.equal(preview.reuses.some(step => step.step === 'testdata.contract'), true);
+  assert.equal(preview.repeats.some(step => step.step === 'testdata.plan'), true);
+  assert.deepEqual(job.state.plan, { taskContract: contract() });
+  await assert.rejects(service.execute(job), /PLAN_REQUESTED/);
+  assert.deepEqual(calls, ['testdata.plan']);
+  assert.equal(job.state.workflow.contract.status, 'verified');
+  assert.equal(job.state.workflow.contract.value.mode, 'sequential_communication');
+  assert.equal(job.state.plan, undefined);
+});
+
 test('workflow options and explicit private-corpus policies remain distinct', () => {
   assert.equal(workflowActions('all', 'qualify_first')[0], 'testdata');
   assert.equal(workflowActions('all', 'default')[0], 'source');
   assert.equal(workflowActions('import', 'metadata_only').includes('testdata'), false);
-  const state = workflowState({}); state.corpus = [{ id: 'author-1', class: 'author_validation', modelAccess: 'private', inputBytes: 244000 }];
+  const state = workflowState({}); state.corpus = [{ id: 'author-1', class: 'author_validation', validationChecked:true, modelAccess: 'private', inputBytes: 244000 }];
   assert.equal(corpusContext(state).validationSummary, undefined);
   assert.equal(corpusContext(state, 'summaries').validationSummary[0].inputBytes, 244000);
-  const observation = { phase: 'validate-samples' }; const artifact = { classification: 'author-private' };
+  const artifact = { role: 'input', classification: 'author-private' };
+  const observation = { phase: 'validate-samples', caseOrigin: 'author_validation', validationChecked:true, artifacts: [artifact] };
   assert.equal(modelVisible(observation, artifact), false);
   assert.equal(modelVisible(observation, artifact, 'summaries'), false);
   assert.equal(modelVisible(observation, artifact, 'model_visible'), true);
@@ -186,13 +246,19 @@ test('candidate preflight labels an uploaded-sample failure as baseline and neve
     caseAllocation: { cases: Array.from({ length: 5 }, (_, i) => ({ subtask: 1, seed: i+1 })) },
     stdCode: 'std', makeCode: 'make', validatorCode: 'validator', qualityArtifacts: { version: 1, smallMakeCode: 'small', oracleCode: 'oracle', alternatives: [{ id: 'independent', code: 'alt' }], challenges: [{ ...target, code: 'candidate' }] } } };
   service.checkpoint = async () => {};
-  service.prepareSampleFiles = async () => ({ files: [{ inputFile: '1.in', outputFile: '1.out', inputUuid: 'in', outputUuid: 'out' }], directory: null });
+  service.prepareSampleFiles = async () => {
+    const lease={files:[{inputFile:"1.in",outputFile:"1.out",inputUuid:"in",outputUuid:"out"}],
+      snapshot:{id:"fixture",hashes:{"1.in":"input","1.out":"output"}}};
+    await require("./ai-sample-provenance.ts").classifySamples({findBy:async()=>[]},1,lease);
+    return lease;
+  };
   let calls = 0;
-  service.runSandbox = async (_job, request) => { calls++; assert.equal(request.operation, 'qualify'); return { validation: { samplesPassed: 1, sampleInputsPassed: 1 }, qualification: { fuzzPassed: 64, candidates: [target.id], baselines: [{ id: target.id, sample: 1, corpus: 'author_validation', verdict: 'WA' }] } }; };
-  const snapshot = { statements: [], samples: [], judgeInfo: {} };
+  service.runSandbox = async (_job, request) => { calls++; assert.equal(request.operation, 'qualify'); assert.deepEqual(request.checker,{type:'integers'}); assert.equal(request.checkerCode,undefined); return { validation: { samplesPassed: 1, sampleInputsPassed: 1 }, qualification: { fuzzPassed: 64, candidates: [target.id], baselines: [{ id: target.id, sample: 1, corpus: 'author_validation', verdict: 'WA' }] } }; };
+  const snapshot = { statements: [], samples: [], judgeInfo: {checker:{type:'integers'}} };
   await assert.rejects(service.qualifyCandidate(job, { type: 'Traditional' }, snapshot, 0), /AI_NOVEL_TARGET_REQUIRED/);
   assert.equal(job.state.workflow.candidates[0].role, 'baseline');
   assert.equal(job.state.workflow.blocking.kind, 'candidate_baseline');
+  assert.equal(require("./ai-evidence-view.ts").visibleWorkflow(job.state).blocking.corpus,"author_validation");
   await assert.rejects(service.qualifyCandidate(job, { type: 'Traditional' }, snapshot, 0), /AI_NOVEL_TARGET_REQUIRED/);
   assert.equal(calls, 2, 'retry only requalifies locally, never dispatching final data or a model repair');
 });

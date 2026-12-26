@@ -104,7 +104,13 @@ export class SubmissionService {
     });
   }
 
-  async findSubmissionById(submissionId: number): Promise<SubmissionEntity> {
+  async findSubmissionById(submissionId: number, withProblem = false): Promise<SubmissionEntity> {
+    if (withProblem)
+      return await this.submissionRepository
+        .createQueryBuilder("submission")
+        .innerJoinAndSelect("submission.problem", "problem")
+        .where("submission.id = :submissionId", { submissionId })
+        .getOne();
     return await this.submissionRepository.findOneBy({
       id: submissionId
     });
@@ -456,8 +462,9 @@ export class SubmissionService {
     });
   }
 
-  async setSubmissionsPublic(problemId: number, isPublic: boolean): Promise<void> {
-    await this.submissionRepository.update({ problemId, contestId: IsNull() }, { isPublic });
+  async setSubmissionsPublic(problemId: number, isPublic: boolean, manager?: EntityManager): Promise<void> {
+    const repository = manager ? manager.getRepository(SubmissionEntity) : this.submissionRepository;
+    await repository.update({ problemId, contestId: IsNull() }, { isPublic });
   }
 
   async markSubmissionHacked(

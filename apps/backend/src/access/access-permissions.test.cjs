@@ -324,8 +324,10 @@ const { DiscussionService, DiscussionPermissionType } = load("discussion/discuss
     subtasks: [{ score: 100, fullScore: 100, testcases: [{ testcaseHash: "hash" }] }]
   };
   const redacted = withoutTestData(rawProgress);
-  assert.equal(redacted.testcaseResult.hash.status, "Accepted");
-  assert.equal(redacted.testcaseResult.hash.time, 5);
+  const publicRef = redacted.subtasks[0].testcases[0].testcaseHash;
+  assert.notEqual(publicRef, "hash");
+  assert.equal(redacted.testcaseResult[publicRef].status, "Accepted");
+  assert.equal(redacted.testcaseResult[publicRef].time, 5);
   assert.equal(JSON.stringify(redacted).includes("secret"), false);
   assert.equal(JSON.stringify(redacted).includes("private"), false);
   assert.equal(

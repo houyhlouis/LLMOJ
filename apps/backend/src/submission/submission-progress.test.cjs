@@ -43,9 +43,17 @@ function fixture() {
     userHasTeamResourceAccess:async()=>state.team,
     userHasPermission:async (user, submission, type)=> {assert.equal(type,'View');if(state.fail)throw Error('storage unavailable');return state.view && state.code && (submission.isPublic || user?.id===submission.submitterId || state.problem);}
   };
-  const problems = {findProblemById:async ()=>({id:1}), userHasPermission:async ()=>state.problem};
+  const problems = {canReadTestData:async(_user, problem)=> {
+    assert.equal(problem.id, 1);
+    return state.data && !problem.privateTestData;
+  }, findProblemById:async ()=>({id:1}), userHasPermission:async ()=>state.problem};
   const g = new Gateway({config:{security:{sessionSecret:'test-fixture-only'}}}, {
-    findSubmissionById:async id=>records.get(id),
+    findSubmissionById:async (id, withProblem)=>{
+      const row=records.get(id);
+      if (!withProblem || !row) return row;
+      state.detailReads=(state.detailReads || 0)+1;
+      return {...row, problem:Promise.resolve({id:row.problemId,privateTestData:!!state.protected})};
+    },
     getSubmissionBasicMeta:async sub=>({status:sub.status}),
     getSubmissionDetail:async()=>({result:{progressType:'Finished',testcaseResult:{a:{status:'Accepted',input:'private input',output:'private answer'}}}})
   }, {gauge:()=>metrics,counter:()=>metrics}, {
@@ -96,6 +104,20 @@ test('fresh redacted subscriptions still receive verdict and safe progress',asyn
 test('logout/session revocation rejects existing and replayed subscriptions',async()=>{
   const {g,key,socket,state,messages}=fixture();const token=key();const active=socket(token);await g.handleConnection(active);state.session=false;await g.onSubmissionEvent(74,0,progress);
   assert.equal(active.connected,false);const replay=socket(token);await g.handleConnection(replay);assert.equal(replay.connected,false);assert.equal(messages.length,0);
+});
+test('one joined authorization read covers all viewers of a detailed delivery and none of a metadata delivery',async()=>{
+  const {g,key,socket,state,messages}=fixture();
+  await g.handleConnection(socket(key(), 'first'));
+  await g.handleConnection(socket(key(), 'second'));
+  await g.handleConnection(socket(key(T.Meta), 'list'));
+  assert.equal(state.detailReads,2);
+  await g.onSubmissionEvent(74,0,progress);
+  assert.equal(state.detailReads,3);
+  assert.equal(messages.length,3);
+  state.protected=true;
+  await g.onSubmissionEvent(74,0,{...progress, score:64});
+  assert.equal(state.detailReads,4);
+  assert.equal(messages.filter(x=>x.id!=='list').length,2);
 });
 test('permission changes after handshake are checked on already-finished results',async()=>{
   const {g,key,socket,state,records,messages}=fixture();records.get(74).status='Accepted';g.submissionService.getSubmissionDetail=async()=>{state.view=false;return {result:progress};};
@@ -158,4 +180,26 @@ test('reconnecting to a fake shows an effective finished zero without changing t
   const s=socket(key());await g.handleConnection(s);assert.equal(messages.length,1);
   assert.equal(messages[0].delta[0].progressDetail.status,'Fake');assert.equal(messages[0].delta[0].progressDetail.score,0);
   assert.equal(original.status,'Accepted');assert.equal(original.score,100);
+});
+
+test('private data never appears in a redacted reference, a patch, or a renewed detailed subscription',async()=>{
+  const {g,key,socket,state,messages}=fixture();
+  const marker='private-retained-case';
+  const protectedProgress={...progress,samples:[{testcaseHash:marker,details:marker}],
+    subtasks:[{testcases:[{testcaseHash:marker}],details:marker}],
+    compile:{success:true,message:marker},testcaseResult:{[marker]:{status:'Accepted',input:marker,checkerMessage:marker}}};
+  const view = withoutTestData(protectedProgress);
+  assert.equal(view.testcaseResult[view.samples[0].testcaseHash].status,'Accepted');
+  assert.equal(view.subtasks[0].testcases[0].testcaseHash,view.samples[0].testcaseHash);
+  assert(!JSON.stringify(view).includes(marker));
+  const token=key(), detailed=socket(token);
+  await g.handleConnection(detailed);
+  state.protected=true;
+  await g.onSubmissionEvent(74,0,protectedProgress);
+  assert.equal(detailed.connected,false);
+  assert.equal(messages.length,0);
+  const redacted=socket(key(T.DetailWithoutTestData));
+  await g.handleConnection(redacted);
+  await g.onSubmissionEvent(74,0,protectedProgress);
+  assert(messages.length && !JSON.stringify(messages).includes(marker));
 });

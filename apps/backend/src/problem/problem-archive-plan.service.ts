@@ -34,6 +34,7 @@ import {
 
 import { ArchiveError, extractSafeZip, ExtractedArchiveFile, ZIP_LIMITS } from "../archive/safe-zip";
 import { ConfigService } from "../config/config.service";
+import { isTransactionConflict, transactionWithRetry } from "../database/transaction-retry";
 import { FileService, hashLocalFile } from "../file/file.service";
 import { UserEntity } from "../user/user.entity";
 import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
@@ -155,7 +156,8 @@ export class ProblemArchivePlanService implements OnModuleInit, OnModuleDestroy 
     if (!problem) throw new ArchiveError("NO_SUCH_PROBLEM");
     const actor =
       user && (await manager.findOne(UserEntity, { where: { id: user.id }, lock: { mode: "pessimistic_read" } }));
-    if (!actor) throw new ArchiveError("PERMISSION_DENIED");
+    if (!actor || !(await this.privileges.userHasPrivilege(actor, UserPrivilegeType.ViewSite, manager)))
+      throw new ArchiveError("PERMISSION_DENIED");
     const unlimited = await this.privileges.userHasPrivilege(actor, UserPrivilegeType.ManageProblem, manager);
     if (
       !(await this.access.userHasPermission(actor, problem, ProblemPermissionType.Modify, unlimited, manager)) ||
@@ -197,7 +199,7 @@ export class ProblemArchivePlanService implements OnModuleInit, OnModuleDestroy 
   async validate(user: UserEntity, request: ValidateJudgeDataDto) {
     return await reviewResponse(
       async () =>
-        await this.db.transaction("SERIALIZABLE", async manager => {
+        await transactionWithRetry(this.db, "SERIALIZABLE", async manager => {
           const current = await this.snapshot(manager, user, request.problemId, false);
           return {
             report: describeJudgeData(
@@ -321,7 +323,7 @@ export class ProblemArchivePlanService implements OnModuleInit, OnModuleDestroy 
               request.problemId,
               request.uploadSessionId,
               async (archive, extracted) =>
-                await this.db.transaction("SERIALIZABLE", async manager => {
+                await transactionWithRetry(this.db, "SERIALIZABLE", async manager => {
                   const current = await this.snapshot(manager, user, request.problemId, true);
                   const { report } = this.proposal(current, extracted, !!request.replaceExisting);
                   const id = randomUUID();
@@ -358,7 +360,7 @@ export class ProblemArchivePlanService implements OnModuleInit, OnModuleDestroy 
   }
 
   private async lookup(user: UserEntity, request: ApplyTestDataZipDto, choiceDigest: string) {
-    return await this.db.transaction("SERIALIZABLE", async manager => {
+    return await transactionWithRetry(this.db, "SERIALIZABLE", async manager => {
       await this.authorize(manager, user, request.problemId, true);
       const plan = await this.findPlan(manager, user, request);
       if (plan.digest !== request.digest || (plan.receipt && plan.receipt.choiceDigest !== choiceDigest))
@@ -407,7 +409,8 @@ export class ProblemArchivePlanService implements OnModuleInit, OnModuleDestroy 
   ) {
     if (archive.uuid !== plan.archiveUuid || archive.sha256 !== plan.archiveSha256)
       throw new ArchiveError("PLAN_MISMATCH");
-    const before = await this.db.transaction(
+    const before = await transactionWithRetry(
+      this.db,
       "SERIALIZABLE",
       async manager => await this.snapshot(manager, user, request.problemId, true)
     );
@@ -426,7 +429,6 @@ export class ProblemArchivePlanService implements OnModuleInit, OnModuleDestroy 
     }
     const detectedTestcases = resolvePairing(archivePairs, chosen, options);
     let result: ArchivePlanReceipt["result"];
-    let unlimited: boolean;
     await this.problemFiles
       .addProblemFilesFromDisk(
         before.problem,
@@ -435,23 +437,23 @@ export class ProblemArchivePlanService implements OnModuleInit, OnModuleDestroy 
         {
           replaceExisting: plan.replaceExisting,
           authorize: async () => {
-            await this.db.transaction(
+            await transactionWithRetry(
+              this.db,
               "READ COMMITTED",
               async manager => await this.authorize(manager, user, request.problemId, true)
             );
           },
-          noLimit: async () => unlimited,
           authorizeCommit: async (manager, problem) => {
             const permission = await this.authorize(manager, user, problem.id, true);
-            unlimited = permission.unlimited;
             const currentPlan = await this.findPlan(manager, user, request, true);
             if (currentPlan.receipt) throw new ArchiveError("PLAN_MISMATCH");
             const settings = await manager.findOneByOrFail(ProblemJudgeInfoEntity, { problemId: problem.id });
             const files = await this.problemFiles.getProblemFiles(problem, ProblemFileType.TestData, manager);
             const currentRevision = judgeInfoRevision(problem.type, settings, files);
             if (currentRevision !== plan.baseRevision) throw new ReviewError("PLAN_CONFLICT", { currentRevision });
+            return { noLimit: permission.unlimited };
           },
-          onRegistered: async (manager, importedFiles) => {
+          onRegistered: async (manager, importedFiles, afterCommit) => {
             // Record the response in the transaction that registers files and queues old data for retention.
             const files = await this.problemFiles.getProblemFiles(before.problem, ProblemFileType.TestData, manager);
             // The MariaDB filename collation can equate two distinct Unicode names. Verify the actual
@@ -466,7 +468,7 @@ export class ProblemArchivePlanService implements OnModuleInit, OnModuleDestroy 
             });
             const digest = judgeDataDigest(before.problem.type, before.settings.judgeInfo, installed);
             if (digest !== report.digest) throw new ArchiveError("ZIP_FILENAME_CONFLICT");
-            result = {
+            const registered = {
               importedFiles,
               detectedTestcases,
               nameMap: extracted.files.map(({ archivePath, filename }) => ({ archivePath, filename })),
@@ -475,8 +477,11 @@ export class ProblemArchivePlanService implements OnModuleInit, OnModuleDestroy 
               digest
             };
             await manager.update(ProblemArchivePlanEntity, plan.id, {
-              receipt: { choiceDigest, result },
+              receipt: { choiceDigest, result: registered },
               expiresAt: new Date(Date.now() + 24 * HOUR)
+            });
+            afterCommit(() => {
+              result = registered;
             });
           }
         }
@@ -484,9 +489,10 @@ export class ProblemArchivePlanService implements OnModuleInit, OnModuleDestroy 
       .catch(async error => {
         const cause = error?.driverError ?? error;
         if (cause?.code === "ER_DUP_ENTRY") throw new ArchiveError("ZIP_FILENAME_CONFLICT");
-        if (cause?.code === "ER_CHECKREAD" || cause?.code === "ER_LOCK_DEADLOCK") {
+        if (isTransactionConflict(error)) {
           // A competing writer may have won while our file transaction waited for a locking read.
-          const current = await this.db.transaction(
+          const current = await transactionWithRetry(
+            this.db,
             "SERIALIZABLE",
             async manager => await this.snapshot(manager, user, request.problemId, true)
           );
@@ -508,7 +514,7 @@ export class ProblemArchivePlanService implements OnModuleInit, OnModuleDestroy 
   async discard(user: UserEntity, request: TestDataZipPlanDto) {
     return await reviewResponse(
       async () =>
-        await this.db.transaction("SERIALIZABLE", async manager => {
+        await transactionWithRetry(this.db, "SERIALIZABLE", async manager => {
           await this.authorize(manager, user, request.problemId, true);
           const plan = await this.findPlan(manager, user, request, true);
           if (!plan.receipt) await manager.delete(ProblemArchivePlanEntity, plan.id);

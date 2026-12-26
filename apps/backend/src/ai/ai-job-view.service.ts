@@ -12,9 +12,14 @@ import { jobMeasurements } from "./observability/measurements";
 import { diagnosticMetrics } from "./ai-job-metrics";
 import { mergeStageUsage, type AiStageAttempt } from "./ai-workflow-state";
 import { AiJobEntity } from "./ai.entity";
-import { serializeAiJobs } from "./ai-job-serialization";
+import { tutorialBindingsOf } from "./ai-tutorial-binding";
+import { serializeAiJobs, withholdJobData } from "./ai-job-serialization";
+import { unverifiedPublication } from "./ai-publication";
 import { AiEvidenceService } from "./ai-evidence.service";
 import { AiError } from "./ai.types";
+import { evidenceOrigin, protectedOrigin, protectedStatus, safeRepairResult, safeRole } from "./ai-evidence-policy";
+import { developmentProposal } from "./ai-plan-schema";
+import { jobErrorCode } from "./ai-error-code";
 import { AiJobCoordinator } from "./ai-job-coordinator.service";
 import { AiWorkflowService } from "./ai-workflow.service";
 import { AiUsageService } from "./ai-usage.service";
@@ -144,6 +149,8 @@ export class AiJobViewService {
         "job.projection"
       ])
       .addSelect("DATE_FORMAT(job.createdAt, '%Y-%m-%d %H:%i:%s.%f')", "cursorCreatedAt")
+      .addSelect("JSON_EXTRACT(job.state, '$.testdataManifestId')", "manifestId")
+      .addSelect("JSON_EXTRACT(job.state, '$.generated.count')", "generatedCount")
       .orderBy("job.createdAt", "DESC")
       .addOrderBy("job.id", "DESC")
       .take(limit + 1)
@@ -151,10 +158,23 @@ export class AiJobViewService {
     const hasMore = jobs.length > limit;
     const page = jobs.slice(0, limit);
     const problems = await this.problemRows(page, user);
+    const attempts = page.map(({ id, problemId, status }, index) => {
+      const { manifestId, generatedCount } = raw[index];
+      const testdataManifestId =
+        typeof manifestId === "string" && manifestId.startsWith('"') ? JSON.parse(manifestId) : manifestId;
+      return { id, problemId, status, state: { testdataManifestId, generated: generatedCount != null } };
+    });
+    const publications = attempts.some(job => job.state.testdataManifestId)
+      ? await this.workflow.publications(attempts)
+      : null;
+    const publication = attempts.map(
+      job => (publications?.get(job.id) ?? unverifiedPublication(job.state)).publication
+    );
     const { paused } = await this.coordinator.policy();
     const version = digest({
       ...scope,
       page: page.map(job => [job.id, job.revision]),
+      publication,
       cursor: query.cursor || null,
       limit: query.limit || 50,
       paused,
@@ -170,6 +190,7 @@ export class AiJobViewService {
       total: Number(marker.count),
       jobs: page.map((job, index) => ({
         ...jobSummary(job, problems.get(job.problemId) || null),
+        publication: publication[index],
         // The driver returns Date at millisecond precision; retain the last three database digits.
         createdAt: `${job.createdAt.toISOString().slice(0, -1)}${raw[index].cursorCreatedAt.slice(-3)}Z`
       })),
@@ -187,7 +208,7 @@ export class AiJobViewService {
     if (!user) throw new AiError("PERMISSION_DENIED");
     const job = await this.db.getRepository(AiJobEntity).findOneBy({ id, ownerId: user.id });
     if (!job) throw new AiError("NO_SUCH_JOB");
-    await this.coordinator.assertEvidenceAccess(user, job);
+    await this.coordinator.assertJobAccess(user, job);
     return job;
   }
 
@@ -235,12 +256,16 @@ export class AiJobViewService {
     await this.administrator(user);
     const job = await this.authorizedJob(user, id);
     const detail = await this.detail(user, { id, includeSpans: true }, true);
+    if (!("summary" in detail) || detail.testDataWithheld) throw new AiError("PERMISSION_DENIED");
     const requests = await this.db
       .getRepository(AiUsageEntity)
       .find({ where: { ownerId: user.id, jobId: id }, order: { createdAt: "DESC" }, take: 1001 });
     const state = job.state || {};
+    const proposal = developmentProposal(state);
+    const deployment = await this.deployment(user);
+    await this.coordinator.assertEvidenceAccess(user, job);
     return boundedDiagnosticExport({
-      deployment: await this.deployment(user),
+      deployment,
       job: diagnosticJobIdentity(job, id),
       detail: {
         id: detail.id,
@@ -253,13 +278,13 @@ export class AiJobViewService {
         runs: detail.runs,
         ioProfile: detail.ioProfile,
         providerCancellation: detail.providerCancellation,
-        failures: detail.failures?.map(({ id: failureId, attemptId, role, kind }) => ({
+        failures: detail.failures?.map(({ id: failureId, role, kind }) => ({
           id: failureId,
-          attemptId,
           role,
           kind
         })),
         counters: detail.counters,
+        publication: detail.publication,
         blockingReason: detail.blockingReason ? { code: detail.blockingReason.code } : null,
         metrics: diagnosticMetrics(detail.metrics),
         measurements: detail.measurements,
@@ -289,23 +314,21 @@ export class AiJobViewService {
       })),
       requestHistory: { truncated: requests.length > 1000, limit: 1000, retentionMayHaveRemovedRows: true },
       planProposal: {
-        hash: state.planProposal?.hash || null,
-        issueCount: Array.isArray(state.planProposal?.issues) ? state.planProposal.issues.length : 0,
+        hash: proposal?.hash ?? null,
+        issueCount: proposal?.issues?.length ?? 0,
         candidate: includeRejectedProposal
-          ? state.planProposal?.candidate === undefined
+          ? proposal?.candidate === undefined
             ? { missing: true }
-            : diagnosticPlanCandidate(state.planProposal.candidate)
+            : diagnosticPlanCandidate(proposal.candidate)
           : { unexported: "explicit_opt_in_required" }
       },
       repairs: (state.repair?.revisions || []).map(r => ({
         round: r.round,
-        role: r.role,
-        from: r.from,
-        to: r.to,
+        role: safeRole(r.role),
         parentRevision: r.round - 1,
         accepted: !r.rejected,
         qualification: r.test || null,
-        result: r.result || null
+        result: safeRepairResult(r.result) || null
       })),
       ioProfile: state.ioProfile
     });
@@ -313,12 +336,42 @@ export class AiJobViewService {
 
   async approveAllocation(user: UserEntity, id: string, reviewDigest: string) {
     const job = await this.authorizedJob(user, id);
+    await this.coordinator.assertEvidenceAccess(user, job);
     if (job.error !== "AI_ALLOCATION_REVIEW_REQUIRED" || job.state.allocationReview?.digest !== reviewDigest)
       throw new AiError("ALLOCATION_REVIEW_CHANGED");
-    await this.coordinator.requeue(user, job, () => ({ ...job.state, allocationApproval: reviewDigest }));
+    await this.coordinator.requeue(user, job, async (current, _problem, manager, owner) => {
+      await this.coordinator.assertEvidenceRead(owner, manager);
+      return { ...current.state, allocationApproval: reviewDigest };
+    });
     await this.coordinator.recordAiAudit(user, "allocation.approve", job, { digest: reviewDigest });
     this.coordinator.wake();
     return { queued: true, id };
+  }
+
+  private async observationSummary(jobId: string, mayRead: boolean) {
+    const repository = this.db.getRepository(AiObservationEntity);
+    const observations = mayRead
+      ? await repository.find({ where: { jobId }, order: { createdAt: "DESC" }, take: 65 })
+      : [];
+    // Count all retained failures without fetching withheld or truncated observation payloads.
+    const counts =
+      mayRead && observations.length <= 64
+        ? observations.map(({ kind }) => ({ kind, count: 1 }))
+        : await repository
+            .createQueryBuilder("failure")
+            .select("failure.kind", "kind")
+            .addSelect("COUNT(*)", "count")
+            .where("failure.jobId = :jobId", { jobId })
+            .groupBy("failure.kind")
+            .getRawMany<{ kind: AiObservationEntity["kind"]; count: string | number }>();
+    let invalidCandidates = 0;
+    let failedQualifications = 0;
+    for (const { kind, count } of counts) {
+      if (kind === "invalid_challenge") invalidCandidates += Number(count);
+      else if (!["infrastructure_error", "canceled", "unclassified"].includes(kind))
+        failedQualifications += Number(count);
+    }
+    return { observations, invalidCandidates, failedQualifications };
   }
 
   async detail(user: UserEntity, query: AiJobDetailDto, exportProvenance = false) {
@@ -341,33 +394,40 @@ export class AiJobViewService {
         metrics: diagnosticMetrics(summary.projection?.metrics)
       };
     }
-    // Authorization is checked even for an unchanged response.
-    if (query.ifRevision === job.revision) return { unchanged: true, id: job.id, revision: job.revision };
-    const [totals, generations, observations, problems, generationCounts, requestFailures, stageTotals] =
-      await Promise.all([
+    // A revocation does not change the job revision. Replace any cached private panels.
+    const mayRead = await this.coordinator.canReadEvidence(user);
+    if (
+      mayRead &&
+      !job.state?.testdataManifestId &&
+      !tutorialBindingsOf(job.state).length &&
+      query.ifRevision === job.revision
+    )
+      return { unchanged: true, id: job.id, revision: job.revision };
+    const [totals, generations, failures, problems, generationCounts, requestFailures, stageTotals] = await Promise.all(
+      [
         this.usage.jobTotals(user.id, [job.id]),
         this.usage.generations(user.id, job.id),
-        this.db
-          .getRepository(AiObservationEntity)
-          .find({ where: { jobId: job.id }, order: { createdAt: "DESC" }, take: 65 }),
+        this.observationSummary(job.id, mayRead),
         this.problemRows([job], user),
         this.usage.generationCounts(user.id, job.id),
         this.usage.recentFailures(user.id, job.id),
         this.usage.stageTotals(user.id, job.id)
-      ]);
+      ]
+    );
     const [legacyJob] = await serializeAiJobs(
       user,
       [job],
-      { workflow: this.workflow, usage: this.usage, evidence: this.evidence },
+      { workflow: this.workflow, usage: this.usage, evidence: mayRead ? this.evidence : undefined },
       totals
     );
-    await this.coordinator.assertEvidenceAccess(user, job);
     const state = job.state || {};
+    const proposal = developmentProposal(state);
     for (const stage of (state.workflow?.stages || []) as AiStageAttempt[])
       mergeStageUsage(stage, stageTotals.get(stage.id));
-    const projection = { ...projectJob(job), ...job.projection };
+    const { publication } = legacyJob.result;
+    const workflowProjection = projectJob(job, publication);
+    const projection = { ...workflowProjection, ...job.projection, activated: publication.activated };
     // Small progress projections may predate the last full workflow checkpoint.
-    const workflowProjection = projectJob(job);
     if (workflowProjection.attention) projection.attention = workflowProjection.attention;
     if (state.workflow?.provenance) projection.provenance = workflowProjection.provenance;
     syncWorkflowTimeline(job);
@@ -379,16 +439,19 @@ export class AiJobViewService {
           entry[key] = Math.max(entry[key] || 0, retained[key]);
     }
     const usage = totals.get(job.id);
+    const { observations, invalidCandidates, failedQualifications } = failures;
     const latest = observations.find(o => o.fatal && o.runToken === job.runToken);
     let blockingReason: ReturnType<typeof attention> & { kind?: string; data?: unknown } = attention({
       ...job,
       projection
     });
-    if (state.workflow?.blocking)
+    const flow = legacyJob.result.workflow;
+    const blocking = flow?.blocking;
+    if (blocking)
       blockingReason = {
-        ...workflowAttention(state.workflow.blocking),
-        kind: state.workflow.blocking.kind,
-        data: state.workflow.blocking
+        ...workflowAttention(blocking),
+        kind: blocking.kind,
+        data: blocking
       };
     if (
       !projection.attention &&
@@ -414,10 +477,12 @@ export class AiJobViewService {
     ];
     const diagnostics = searches.filter(search => search.diagnostic);
     const entries = job.timeline?.entries || [];
-    const measurements = await jobMeasurements(this.db, user.id, job.id, {
-      includeSpans: query.includeSpans === true,
-      attempts: job.attempt
-    });
+    const measurements = mayRead
+      ? await jobMeasurements(this.db, user.id, job.id, {
+          includeSpans: query.includeSpans === true,
+          attempts: job.attempt
+        })
+      : null;
     if (workflowProjection.metrics && measurements) {
       workflowProjection.metrics.priceTableVersion = measurements.accounting.priceTableVersion;
       if (measurements.counters.remoteQueue) {
@@ -437,63 +502,82 @@ export class AiJobViewService {
       exportProvenance && entries.some(entry => isDigest(entry.deployment?.backendBinding))
         ? await readBackendBindings(this.db)
         : [];
+    await this.coordinator.assertJobAccess(user, job);
+    const withheld = !mayRead || !(await this.coordinator.canReadEvidence(user));
+    if (exportProvenance && withheld) throw new AiError("PERMISSION_DENIED");
     return {
       unchanged: false,
       id: job.id,
       revision: job.revision || 1,
-      job: legacyJob,
-      blockingReason,
-      metrics: workflowProjection.metrics ?? null,
-      measurements,
-      errorCode: job.error?.match(/^([A-Z][A-Z0-9_]{0,79})(?::|$)/)?.[1] ?? (job.error ? "UNCLASSIFIED_ERROR" : null),
-      requestFailures,
-      warnings: state.warnings || [],
-      summary: jobSummary({ ...job, projection }, problems.get(job.problemId) || null),
-      technical: {
-        ...(state.technical || {}),
-        execution: state.generated?.execution || null,
-        allocationMode: state.caseAllocation?.mode || null,
-        allocationReviewDigest: state.generated?.scoring?.allocationReviewDigest || null,
-        taskContract: state.workflow?.contract?.value || state.taskContract || null,
-        contractAdmission: state.workflow?.contract || null,
-        workflowOption: state.workflow?.option || job.input?.workflow || null,
-        corpusMembership: state.workflow?.corpus || null,
-        candidates: state.workflow?.candidates || null,
-        compiled: state.workflow?.compiled || null,
-        regressions: state.workflow?.regressions || null,
-        receipts: state.workflow?.receipts || state.generated?.execution?.receipts || null,
-        planRepair: state.planRepair || null,
-        provenance: state.workflow?.provenance || { status: projection.provenance },
-        searchDiagnostics: diagnostics.slice(-100).map(({ attempts, diagnostic: d }) => ({
-          attempts: attempts || 0,
-          provider: d.provider,
-          category: d.category,
-          httpStatus: d.httpStatus,
-          code: d.code,
-          message: d.message,
-          requestId: d.requestId,
-          requestShape: d.requestShape,
-          queryHash: d.queryHash,
-          retryable: d.retryable
-        })),
-        searchDiagnosticsOmitted: Math.max(0, diagnostics.length - 100),
-        protocol: state.protocolPlan || null,
-        publicAbi:
-          state.workflow?.contract?.value?.interface ||
-          state.technical?.publicAbi ||
-          state.plan?.publicInterface ||
-          null,
-        executionMode:
-          state.technical?.executionMode || state.generated?.execution?.origin || state.executionMode || null,
-        sourceRevision: state.technical?.sourceRevision || state.generated?.revision || state.sourceRevision || null,
-        profiles: state.technical?.profiles || state.executionProfiles || latest?.observation.profile || null,
-        corpus: state.technical?.corpus || state.corpusMembership || state.generated?.corpus || null,
-        limits: state.plan
-          ? { timeLimitMs: state.plan.timeLimitMs ?? null, memoryLimitMiB: state.plan.memoryLimitMiB ?? null }
-          : null
-      },
+      ...(withheld && { testDataWithheld: true }),
+      job: withheld ? withholdJobData(legacyJob) : legacyJob,
+      publication,
+      translationReview: !exportProvenance && job.ownerId === user.id ? job.state?.translationReview : undefined,
+      blockingReason: withheld ? attention({ ...job, projection }) : blockingReason,
+      metrics: withheld ? null : (workflowProjection.metrics ?? null),
+      measurements: withheld ? null : measurements,
+      errorCode: jobErrorCode(job.error),
+      requestFailures: withheld ? [] : requestFailures,
+      warnings: withheld ? [] : state.warnings || [],
+      summary: { ...jobSummary({ ...job, projection }, problems.get(job.problemId) || null), publication },
+      technical: withheld
+        ? { compiled: flow?.compiled || null, provenance: { status: projection.provenance }, searchDiagnostics: [] }
+        : {
+            problemType: state.technical?.problemType,
+            protocolMode: state.technical?.protocolMode,
+            execution: legacyJob.result.execution || null,
+            allocationMode: state.caseAllocation?.mode || null,
+            allocationReviewDigest: state.generated?.scoring?.allocationReviewDigest || null,
+            taskContract: state.workflow?.contract?.value || state.taskContract || null,
+            contractAdmission: flow?.contract || null,
+            workflowOption: state.workflow?.option || job.input?.workflow || null,
+            corpusMembership: flow?.corpus || null,
+            candidates: flow?.candidates || null,
+            compiled: flow?.compiled || null,
+            regressions: flow?.regressions || null,
+            receipts: flow?.receipts || legacyJob.result.execution?.receipts || null,
+            planRepair: legacyJob.result.planRepair || null,
+            provenance: state.workflow?.provenance || { status: projection.provenance },
+            searchDiagnostics: diagnostics.slice(-100).map(({ attempts, diagnostic: d }) => ({
+              attempts: attempts || 0,
+              provider: d.provider,
+              category: d.category,
+              httpStatus: d.httpStatus,
+              code: d.code,
+              message: d.message,
+              requestId: d.requestId,
+              requestShape: d.requestShape,
+              queryHash: d.queryHash,
+              retryable: d.retryable
+            })),
+            searchDiagnosticsOmitted: Math.max(0, diagnostics.length - 100),
+            protocol: state.protocolPlan || null,
+            publicAbi:
+              state.workflow?.contract?.value?.interface ||
+              state.technical?.publicAbi ||
+              state.plan?.publicInterface ||
+              null,
+            executionMode:
+              state.technical?.executionMode || state.generated?.execution?.origin || state.executionMode || null,
+            sourceRevision: legacyJob.result.revision || null,
+            profiles: state.technical?.profiles || state.executionProfiles || null,
+            corpus: legacyJob.result.corpus || null,
+            limits: state.plan
+              ? { timeLimitMs: state.plan.timeLimitMs ?? null, memoryLimitMiB: state.plan.memoryLimitMiB ?? null }
+              : null
+          },
       timeline: {
-        entries: entries.map(entry => {
+        entries: entries.map(item => {
+          if (withheld) {
+            const { id, stage, step, startedAt, endedAt, attempt, outcome, durationMs } = item;
+            return { id, stage, step, startedAt, endedAt, attempt, outcome, durationMs };
+          }
+          const entry = { ...item };
+          delete entry.renderedDigest;
+          if (/repair|compiler-fix/.test(entry.step)) {
+            delete entry.promptBytes;
+            delete entry.outputBytes;
+          }
           const build = entry.deployment;
           if (!build) return entry;
           const backendBuild = isDigest(build.backendBuild) ? build.backendBuild : null;
@@ -514,7 +598,7 @@ export class AiJobViewService {
         legacyHistoryUnavailable: job.timeline?.legacyHistoryUnavailable ?? !job.timeline
       },
       runs: {
-        entries: (state.runs || []).slice(-20).map(run => ({
+        entries: (withheld ? [] : state.runs || []).slice(-20).map(run => ({
           at: run.at,
           operation: run.operation,
           seconds: run.seconds,
@@ -527,8 +611,8 @@ export class AiJobViewService {
         complete: false
       },
       retry: {
-        options: this.workflow.retryOptions(job),
-        roles: this.workflow.repairRoles(job),
+        options: withheld ? [] : this.workflow.retryOptions(job),
+        roles: withheld ? [] : this.workflow.repairRoles(job),
         reuses: [
           "accepted statement and completed metadata",
           "unchanged source/build/input caches under exact hashes",
@@ -555,10 +639,8 @@ export class AiJobViewService {
         responsePolls: usage?.polls ?? 0,
         failedProviderRequests: usage?.failed ?? 0,
         rejectedPlans: projection.rejectedPlans,
-        invalidCandidates: rows.filter(o => o.kind === "invalid_challenge").length,
-        failedQualifications: rows.filter(
-          o => !["invalid_challenge", "infrastructure_error", "canceled", "unclassified"].includes(o.kind)
-        ).length
+        invalidCandidates,
+        failedQualifications
       },
       usage: {
         reported: usage
@@ -583,10 +665,10 @@ export class AiJobViewService {
         ]
       },
       provenance: projection.provenance,
-      ioProfile: state.ioProfile || null,
+      ioProfile: withheld ? null : state.ioProfile || null,
       providerCancellation: {
         localCancelled: job.status === "cancelled",
-        generations: generations.slice(0, 1000).map(g => ({
+        generations: (withheld ? [] : generations).slice(0, 1000).map(g => ({
           id: g.generationId || null,
           stageId: g.stageId || null,
           purpose: g.purpose || null,
@@ -600,26 +682,30 @@ export class AiJobViewService {
         })),
         truncated: generations.length > 1000
       },
-      planIssues: state.planProposal?.issues || [],
-      planRepair: state.planRepair || null,
-      allocationReview: state.allocationReview || null,
-      scoringReview: state.scoringReview || null,
-      failures: rows.map(row => ({
-        id: row.id,
-        attemptId: row.observation.attemptId,
-        kind: row.kind,
-        role: row.observation.role,
-        phase: row.observation.phase,
-        subject: row.observation.subject,
-        execution: row.observation.execution,
-        evidence: row.evidence,
-        artifacts: row.observation.artifacts.map(a => ({
-          role: a.role,
-          size: a.size,
-          sha256: a.sha256,
-          stored: a.stored
-        }))
-      })),
+      planIssues: withheld ? [] : proposal?.issues || [],
+      planRepair: withheld ? null : legacyJob.result.planRepair || null,
+      allocationReview: withheld ? null : state.allocationReview || null,
+      scoringReview: withheld ? null : state.scoringReview || null,
+      failures: rows.map(row =>
+        withheld || protectedOrigin(evidenceOrigin(row.observation))
+          ? protectedStatus(row)
+          : {
+              id: row.id,
+              attemptId: row.observation.attemptId,
+              kind: row.kind,
+              role: row.observation.role,
+              phase: row.observation.phase,
+              subject: row.observation.subject,
+              execution: row.observation.execution,
+              evidence: row.evidence,
+              artifacts: row.observation.artifacts.map(a => ({
+                role: a.role,
+                size: a.size,
+                sha256: a.sha256,
+                stored: a.stored
+              }))
+            }
+      ),
       retention: {
         observationsTruncated: observations.length > 64,
         runsRetained: state.runs?.length || 0,

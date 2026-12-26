@@ -182,6 +182,7 @@ async function draftHarness(tree) {
         roleModel: async () => structuredClone(fixture.extraction),
         coordinator: {
           assertImportAuthorization: async () => owner,
+          recordAiAudit: async () => {},
           saveInTransaction: async () => {},
           checkpoint: async () => {}
         },

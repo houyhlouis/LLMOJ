@@ -6,6 +6,7 @@ export const PLAN_LIMITS = Object.freeze({
   targets: [1, 4],
   // Issues kept and reported for one proposal
   issues: 40,
+  fieldRepairs: 1,
   // A rejected proposal's text kept with the job, privately (its owner's job), when it's at most this large
   candidateBytes: 64 * 1024
 });

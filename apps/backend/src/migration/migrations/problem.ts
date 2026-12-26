@@ -11,6 +11,7 @@ import yaml from "js-yaml";
 import { v5 as uuid } from "uuid";
 import unzipper from "unzipper";
 
+import { rememberProtectedFiles } from "../../ai/ai-sample-provenance";
 import { Locale } from "../../common/locale.type";
 import { isValidFilename } from "../../common/validators";
 import { ProblemEntity, ProblemType } from "../../problem/problem.entity";
@@ -30,6 +31,7 @@ import { SubmissionTestcaseResult } from "../../submission/submission-progress.i
 import { ProblemJudgeInfoTraditional } from "../../problem-type/types/traditional/problem-judge-info.interface";
 import { ProblemJudgeInfoInteraction } from "../../problem-type/types/interaction/problem-judge-info.interface";
 import { ProblemJudgeInfoSubmitAnswer } from "../../problem-type/types/submit-answer/problem-judge-info.interface";
+import { managedTestDataName } from "../../problem/problem-test-data-privacy";
 import { ProblemFileEntity, ProblemFileType } from "../../problem/problem-file.entity";
 import { ConfigService } from "../../config/config.service";
 import { FileEntity } from "../../file/file.entity";
@@ -506,6 +508,8 @@ export const migrationProblem: MigrationInterface = {
       "id",
       async oldProblem => {
         const problem = new ProblemEntity();
+        const previous = await entityManager.findOneBy(ProblemEntity, { id: oldProblem.id });
+        problem.privateTestData = previous ? previous.privateTestData !== false : false;
         problem.id = oldProblem.id;
         problem.displayId = oldProblem.id;
         problem.type = parseProblemType(oldProblem.type);
@@ -546,10 +550,14 @@ export const migrationProblem: MigrationInterface = {
             fileEntity.size = size;
             fileEntity.uploadTime = new Date();
             fileEntity.uuid = fileUuid;
-            await transactionalEntityManager.save(fileEntity);
-
             if (!(await fileService.fileExistsInMinio(fileEntity.uuid)))
-              await fileService.uploadFile(fileEntity.uuid, streamOrFile);
+              fileEntity.sha256 = await fileService.uploadFile(fileEntity.uuid, streamOrFile);
+            await transactionalEntityManager.save(fileEntity);
+          }
+          if (type === ProblemFileType.TestData) {
+            // The old database has no provenance. On a resumed import use the actual stored bytes.
+            const sha256 = fileEntity.sha256 || (await fileService.hashStoredObject(fileEntity.uuid, size)).sha256;
+            await rememberProtectedFiles(transactionalEntityManager, problem.id, [sha256]);
           }
 
           const problemFile = new ProblemFileEntity();
@@ -557,6 +565,8 @@ export const migrationProblem: MigrationInterface = {
           problemFile.filename = filename;
           problemFile.type = type;
           problemFile.uuid = fileEntity.uuid;
+          if (type === ProblemFileType.TestData && managedTestDataName(filename))
+            await transactionalEntityManager.update(ProblemEntity, problem.id, { privateTestData: true });
           await transactionalEntityManager.save(problemFile);
 
           return problemFile;

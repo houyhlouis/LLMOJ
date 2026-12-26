@@ -29,6 +29,12 @@ export function checkSnapshot(binding: AiSampleSnapshot, names: string[]) {
     names.length % 2 ||
     names.length > 2000 ||
     names.length !== Object.keys(binding.hashes).length ||
+    (binding.protectedInputs !== undefined &&
+      (!Array.isArray(binding.protectedInputs) ||
+        binding.protectedInputs.length > names.length / 2 ||
+        binding.protectedInputs.some(
+          name => typeof name !== "string" || !name.endsWith(".in") || !names.includes(name)
+        ))) ||
     names.some((name, i) => {
       const digest = binding.hashes[name];
       return name !== sampleName(i) || typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest);

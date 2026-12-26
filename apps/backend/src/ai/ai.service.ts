@@ -18,6 +18,8 @@ import {
 } from "./ai-provider";
 import { SaveAiConfigurationDto, StartAiJobDto } from "./ai.dto";
 import { normalizeLlmConfiguration } from "./ai-validation";
+import { checkedSelection, withAttachment } from "./ai-attachment-review";
+import { compileAiTask } from "./ai-task-definition";
 import { aiImportPreflight } from "./ai-import-preflight";
 import { resolveAiImportType } from "./ai-import-type";
 
@@ -28,8 +30,9 @@ import { AiJobCoordinator } from "./ai-job-coordinator.service";
 import { AiWorkflowService } from "./ai-workflow.service";
 import { AiEvidenceService } from "./ai-evidence.service";
 import { AiReplayService } from "./ai-replay.service";
+import { repairVisible } from "./ai-evidence-view";
 import { AiRepairState } from "./ai-repair";
-import { serializeAiJob, serializeAiJobs } from "./ai-job-serialization";
+import { serializeAiJob, serializeAiJobs, withholdJobData } from "./ai-job-serialization";
 
 import { UserEntity } from "../user/user.entity";
 import { UserPrivilegeType } from "../user/user-privilege.service";
@@ -355,19 +358,49 @@ export class AiService {
       order: { createdAt: "DESC" },
       take: 50
     });
+    const panels = await serializeAiJobs(user, jobs, {
+      workflow: this.workflow,
+      usage: this.usage,
+      evidence: this.evidence
+    });
+    const { paused } = await this.coordinator.policy();
+    // The history itself remains the owner's. Check current access once per distinct
+    // problem and permission set before returning any of its detailed panels.
+    const access = new Map<string, Promise<boolean>>();
+    const eligible = await Promise.all(
+      jobs.map(job => {
+        const generation = compileAiTask(job.action, job.input).requiresGenerationRight;
+        const key = `${job.problemId}/${generation}/${!job.problemId && job.action === "import"}`;
+        if (!access.has(key))
+          access.set(
+            key,
+            this.coordinator.assertJobAccess(user, job).then(
+              () => true,
+              error => {
+                if (error instanceof AiError && ["PERMISSION_DENIED", "NO_SUCH_PROBLEM"].includes(error.code))
+                  return false;
+                throw error;
+              }
+            )
+          );
+        return access.get(key);
+      })
+    );
+    const canRead = jobs.length && (await this.coordinator.canReadEvidence(user));
     return {
-      jobs: await serializeAiJobs(user, jobs, { workflow: this.workflow, usage: this.usage, evidence: this.evidence }),
-      paused: (await this.coordinator.policy()).paused
+      jobs: panels.map((panel, index) => (eligible[index] && canRead ? panel : withholdJobData(panel))),
+      paused
     };
   }
 
   private async validateStart(user: UserEntity, input: StartAiJobDto) {
     await this.coordinator.requirePrivilege(user, UserPrivilegeType.UseAi);
-    if (["testdata", "all", "import"].includes(input.action))
+    if (compileAiTask(input.action, input).requiresGenerationRight)
       await this.coordinator.requirePrivilege(user, UserPrivilegeType.GenerateTestdata);
+    if (input.attachmentSelection !== undefined && (!input.attachmentToken || input.action !== "import"))
+      throw new AiError("INVALID_ATTACHMENT_SELECTION");
     if (input.action === "import") {
       if (input.problemId != null) throw new AiError("INVALID_IMPORT_TARGET");
-      if (input.attachmentToken) await this.configuration.validateAttachmentToken(user, input.attachmentToken);
       await this.coordinator.requirePrivilege(user, UserPrivilegeType.ImportProblem);
       if (!(await this.problemAccess.userHasCreateProblemPermission(user))) throw new AiError("PERMISSION_DENIED");
       if (!input.markdown?.trim() && !input.image) throw new AiError("IMPORT_CONTENT_REQUIRED");
@@ -382,23 +415,38 @@ export class AiService {
       await this.coordinator.editable(user, input.problemId);
     }
     const config = await this.configuration.config(user.id);
-    if (!config.llm.apiKey || !config.llm.model) throw new AiError("LLM_NOT_CONFIGURED");
+    compileAiTask(input.action, input, config).checkConfiguration();
     return config;
   }
 
   async importPreflight(user: UserEntity, input: StartAiJobDto) {
     if (input.action !== "import") throw new AiError("INVALID_IMPORT_TARGET");
-    return aiImportPreflight(input, await this.validateStart(user, input));
+    const preview = aiImportPreflight(input, await this.validateStart(user, input));
+    if (!input.attachmentToken) return preview;
+    return { ...preview, attachmentReview: await this.reviewAttachment(user, input) };
+  }
+
+  private async reviewAttachment(user: UserEntity, input: StartAiJobDto) {
+    const attachment = this.configuration.validateAttachmentToken(user, input.attachmentToken);
+    const type = resolveAiImportType(input.markdown || "", undefined, input.problemType);
+    return await withAttachment(this.files, attachment, type, async ({ review }) => review);
   }
 
   async start(user: UserEntity, input: StartAiJobDto) {
     // Old browser tabs must not re-enable the removed automatic-on-save workflow.
     if (input.automatic) return { skipped: true };
     await this.validateStart(user, input);
+    if (input.action === "import" && input.attachmentToken)
+      input = {
+        ...input,
+        attachmentSelection: checkedSelection(await this.reviewAttachment(user, input), input.attachmentSelection)
+      };
     const job = await this.coordinator.enqueue(user, input);
     await this.coordinator.recordAiAudit(user, "job.queue", job);
     this.coordinator.wake();
-    return { job: serializeAiJob(job, this.workflow) };
+    // An idempotent start may have found an already running job with completed data panels.
+    const panel = serializeAiJob(job, this.workflow);
+    return { job: job.problemId && !(await this.coordinator.canReadEvidence(user)) ? withholdJobData(panel) : panel };
   }
 
   async cancel(user: UserEntity, id: string) {
@@ -424,6 +472,7 @@ export class AiService {
   async failures(user: UserEntity, jobId: string) {
     const job = await this.evidenceJob(user, jobId);
     const failures = await this.evidence.list(job);
+    await this.coordinator.assertEvidenceAccess(user, job);
     if (!this.replays) return { failures };
     const problem = job.problemId ? await this.coordinator.editable(user, job.problemId) : null;
     return { failures: this.replays.annotate(job, problem?.type || null, failures) };
@@ -441,8 +490,19 @@ export class AiService {
   async repairChange(user: UserEntity, value: { jobId: string; round: number }) {
     const job = await this.evidenceJob(user, value.jobId);
     const revision = ((job.state.repair as AiRepairState)?.revisions || []).find(item => item.round === value.round);
+    if (revision && !repairVisible(revision, job.state)) throw new AiError("EVIDENCE_UNAVAILABLE");
     if (!revision?.diff) throw new AiError("NO_SUCH_REPAIR");
-    return { round: revision.round, role: revision.role, from: revision.from, to: revision.to, ...revision.diff };
+    const { text, added, removed, truncated } = revision.diff;
+    return {
+      round: revision.round,
+      role: revision.role,
+      from: revision.from,
+      to: revision.to,
+      text,
+      added,
+      removed,
+      truncated
+    };
   }
 
   /** A part of an artifact of a failed run, from `offset`. */
@@ -451,7 +511,9 @@ export class AiService {
     value: { jobId: string; id: string; role: "input" | "actual" | "expected" | "diagnostics"; offset?: number }
   ) {
     const job = await this.evidenceJob(user, value.jobId);
-    return await this.evidence.readArtifact(job, value.id, value.role, value.offset ?? 0);
+    const result = await this.evidence.readArtifact(job, value.id, value.role, value.offset ?? 0);
+    await this.coordinator.assertEvidenceAccess(user, job);
+    return result;
   }
 
   /** A short-lived link to download an artifact of a failed run. */
@@ -460,7 +522,9 @@ export class AiService {
     value: { jobId: string; id: string; role: "input" | "actual" | "expected" | "diagnostics" }
   ) {
     const job = await this.evidenceJob(user, value.jobId);
-    const url = await this.evidence.downloadLink(job, value.id, value.role);
+    const url = await this.evidence.downloadLink(job, value.id, value.role, () =>
+      this.coordinator.assertEvidenceAccess(user, job)
+    );
     await this.coordinator.recordAiAudit(user, "evidence.download", job, { observationId: value.id, role: value.role });
     return { url };
   }
@@ -475,10 +539,15 @@ export class AiService {
     const job = await this.jobs.findOneBy({ id, ownerId: user.id });
     if (!job) throw new AiError("NO_SUCH_JOB");
     if (job.status !== "completed" || !job.problemId) throw new AiError("JOB_NOT_COMPLETED");
-    const problem = await this.coordinator.editable(user, job.problemId);
-    const snapshot = await this.workflow.problemSnapshot(problem);
-    const state = this.workflow.tutorialCorrectionState(job, problem, snapshot);
-    await this.coordinator.requeue(user, job, () => state, ["completed"]);
+    await this.coordinator.requeue(
+      user,
+      job,
+      async (current, problem, manager, owner) => {
+        await this.coordinator.assertEvidenceRead(owner, manager);
+        return await this.workflow.tutorialCorrectionState(current, problem, manager);
+      },
+      ["completed"]
+    );
     await this.coordinator.recordAiAudit(user, "job.correct-tutorial", job);
     this.coordinator.wake();
     return {};
@@ -495,28 +564,27 @@ export class AiService {
     if (!job) throw new AiError("NO_SUCH_JOB");
     if (job.status !== "failed") throw new AiError("JOB_NOT_FAILED");
     if (job.problemId) await this.coordinator.editable(user, job.problemId);
-    if (["testdata", "all", "import"].includes(job.action))
+    if (compileAiTask(job.action, job.input).requiresGenerationRight)
       await this.coordinator.requirePrivilege(user, UserPrivilegeType.GenerateTestdata);
     return job;
   }
 
   async retryPreview(user: UserEntity, id: string, retryFrom?: AiRetryFrom, role?: string) {
     const job = await this.retryableJob(user, id);
-    return await this.coordinator.previewRequeue(user, job, async (current, problem, manager) =>
-      this.workflow.previewRetryState(
-        current,
-        retryFrom,
-        role,
-        problem ? await this.workflow.problemSnapshot(problem, manager) : undefined
-      )
-    );
+    return await this.coordinator.previewRequeue(user, job, async (current, problem, manager, owner) => {
+      if (retryFrom || current.state.tutorialCorrection) await this.coordinator.assertEvidenceRead(owner, manager);
+      return (await this.workflow.planRetry(current, problem, manager, retryFrom, role)).preview;
+    });
   }
 
   async retry(user: UserEntity, id: string, retryFrom?: AiRetryFrom, role?: string) {
     const job = await this.retryableJob(user, id);
     // An approved scoring change is recorded with what was approved
     const review = retryFrom === "replace-scoring" ? job.state.scoringReview : undefined;
-    await this.coordinator.requeue(user, job, () => this.workflow.retryState(job, retryFrom, role));
+    await this.coordinator.requeue(user, job, async (current, problem, manager, owner) => {
+      if (retryFrom || current.state.tutorialCorrection) await this.coordinator.assertEvidenceRead(owner, manager);
+      return (await this.workflow.planRetry(current, problem, manager, retryFrom, role)).state;
+    });
     await this.coordinator.recordAiAudit(user, "job.retry", job, {
       retryFrom: retryFrom || "default",
       ...(retryFrom === "repair" ? { role } : {}),

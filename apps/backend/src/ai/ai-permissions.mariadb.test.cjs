@@ -43,6 +43,7 @@ const { TeamResourceEntity } = backendRequire("../team/team.entity.ts");
 const { bareProblemServices, beforeJudgeSettingsTransaction } = backendRequire("../problem/problem-test-services.cjs");
 const { ProblemEntity } = backendRequire("../problem/problem.entity.ts");
 const { ProblemJudgeInfoEntity } = backendRequire("../problem/problem-judge-info.entity.ts");
+const { ProblemStatementRevisionEntity } = backendRequire("../problem/problem-statement-revision.entity.ts");
 const { ProblemSampleEntity } = backendRequire("../problem/problem-sample.entity.ts");
 const { ProblemTagMapEntity } = backendRequire("../problem/problem-tag-map.entity.ts");
 const { LocalizedContentEntity, LocalizedContentType } = backendRequire(
@@ -146,6 +147,7 @@ test(
         "judge",
         { problemId: { ...integer, primary: true }, judgeInfo: json, submittable: { type: Boolean, default: false } }
       ],
+      [ProblemStatementRevisionEntity, "statement_revision", {problemId:{...integer,primary:true},revision:{type:"bigint"},digest:{type:String},updatedAt:{type:Date}}],
       [ProblemSampleEntity, "sample", { problemId: { ...integer, primary: true }, data: json }],
       [
         ProblemTagMapEntity,

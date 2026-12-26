@@ -235,3 +235,47 @@ testWithChecker(
     assert.equal(children().length, before.children);
   }
 );
+
+testWithChecker("regeneration preserves the ordinary judge's comparison and verdicts", async () => {
+  require("../../../backend/src/redis/register-typescript.cjs");
+  const { resolveTestPlan, runnerChecker } = require("../../../backend/src/ai/ai-test-plan.ts");
+  const integer = { type: "integers" };
+  const floats = { type: "floats", precision: 6 };
+  const binary = { type: "binary" };
+  const outcomes = [
+    [integer, "1 -2\n", "\t1\n-2  ", 100],
+    [integer, "1\n", "+01\n"],
+    [integer, "1\n", "1.0\n", 0],
+    [integer, "1\n", "1 2\n", 0],
+    [floats, "1\n", "1.0000009\n", 100],
+    [floats, "1\n", "1.00001\n", 0],
+    [floats, "1\n", "NaN\n", 0],
+    [binary, "a\0b\n", "a\0b\n", 100],
+    [binary, "a\0b\n", "a\0b", 0],
+    [binary, "a\0b", "a\0c", 0]
+  ];
+  for (const type of ["tokens", "lines"]) {
+    for (const caseSensitive of [true, false]) {
+      const spec = { type, caseSensitive };
+      outcomes.push([spec, "YES NO\n", "yes no\n", caseSensitive ? 0 : 100]);
+      outcomes.push([spec, "YES NO\n", "YES\nNO\n", type === "tokens" ? 100 : 0]);
+      outcomes.push([spec, "YES NO\n", "YES NO \t\r\n\n", 100]);
+    }
+  }
+  for (const [checker, expected, actual, score] of outcomes) {
+    const snapshot = { statements: [], judgeInfo: { checker, timeLimit: 1000, memoryLimit: 128 } };
+    const job = { input: {}, state: {} };
+    job.state.plan = resolveTestPlan(job, snapshot, {
+      subtasks: [{ id: 1, points: 100, constraints: "all", coverage: ["bounds"] }],
+      needsSpj: true,
+      outputComparison: checker.type === "tokens" ? "lines" : "tokens",
+      caseSensitive: !checker.caseSensitive
+    }, { problemType: "Traditional", resumed: false, fileIo: null });
+    const resolved = runnerChecker(job, snapshot);
+    assert.deepEqual(resolved, checker);
+    const run = spec => builtin.runBuiltinChecker(write("generated.out", actual), write("answer", expected), spec);
+    const before = await run(checker);
+    if (score != null) assert.equal(before.score, score, JSON.stringify({ checker, expected, actual, before }));
+    assert.deepEqual(await run(resolved), before);
+  }
+});

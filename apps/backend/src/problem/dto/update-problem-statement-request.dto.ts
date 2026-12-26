@@ -11,6 +11,7 @@ import {
   IsArray,
   ArrayMaxSize,
   IsInt,
+  ArrayUnique,
   ArrayNotEmpty
 } from "class-validator";
 
@@ -28,13 +29,13 @@ export class UpdateProblemRequestUpdatingLocalizedContentDto {
   @IsEnum(Locale)
   readonly locale: Locale;
 
-  @ApiProperty()
+  @ApiProperty({ required: false })
   @IsString()
   @Length(0, 120)
   @IsOptional()
-  readonly title: string;
+  readonly title?: string;
 
-  @ApiProperty({ type: ProblemContentSectionDto, isArray: true })
+  @ApiProperty({ required: false, type: ProblemContentSectionDto, isArray: true })
   @ValidateNested({ each: true })
   @Type(() => ProblemContentSectionDto)
   @IsArray()
@@ -47,10 +48,23 @@ export class UpdateProblemRequestUpdatingLocalizedContentDto {
     { message: "at most 20 text sections and 100 sample sections are allowed" }
   )
   @IsOptional()
-  readonly contentSections: ProblemContentSectionDto[];
+  readonly contentSections?: ProblemContentSectionDto[];
 }
 
 export class UpdateProblemStatementRequestDto {
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsString()
+  @Length(1, 128)
+  readonly revision?: string;
+
+  @ApiProperty({ required: false, enum: Locale, isArray: true })
+  @IsOptional()
+  @IsArray()
+  @IsEnum(Locale, { each: true })
+  @ArrayUnique()
+  readonly removedLocales?: Locale[];
+
   @ApiProperty({ required: false, nullable: true, minimum: 0, maximum: 4000 })
   @IsOptional()
   @IsInt()
@@ -87,12 +101,12 @@ export class UpdateProblemStatementRequestDto {
   @ArrayNotEmpty()
   readonly localizedContents: UpdateProblemRequestUpdatingLocalizedContentDto[];
 
-  @ApiProperty({ type: ProblemSampleDataMemberDto, isArray: true })
+  @ApiProperty({ required: false, type: ProblemSampleDataMemberDto, isArray: true })
   @ValidateNested({ each: true })
   @Type(() => ProblemSampleDataMemberDto)
   @IsArray()
   @IsOptional()
-  readonly samples: ProblemSampleDataMemberDto[];
+  readonly samples?: ProblemSampleDataMemberDto[];
 
   @ApiProperty({ type: [Number] })
   @IsInt({ each: true })

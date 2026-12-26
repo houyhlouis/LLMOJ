@@ -382,19 +382,16 @@ export class SubmissionController {
       )
     ]);
 
-    const canReadTestData = await this.userPrivilegeService.permissionDecision(
-      currentUser,
-      UserPrivilegeType.ReadProblemData,
-      true
-    );
+    const canReadTestData = await this.problemAccess.canReadTestData(currentUser, problem, true);
     const displayedProgress = submissionDisplayProgress(submission, progress || submissionDetail.result);
-    const [dataVersion, earlierResults, judgeRuntime] = permissionRejudge
-      ? await Promise.all([
-          this.submissionService.getSubmissionDataVersion(submission, problem),
-          this.submissionService.getEarlierResults(submission, snapshot?.history),
-          this.submissionService.getSubmissionJudgeRuntime(submission)
-        ])
-      : [null, null, null];
+    const [dataVersion, earlierResults, judgeRuntime] =
+      permissionRejudge && canReadTestData
+        ? await Promise.all([
+            this.submissionService.getSubmissionDataVersion(submission, problem),
+            this.submissionService.getEarlierResults(submission, snapshot?.history),
+            this.submissionService.getSubmissionJudgeRuntime(submission)
+          ])
+        : [null, null, null];
     return {
       meta: {
         id: submission.id,

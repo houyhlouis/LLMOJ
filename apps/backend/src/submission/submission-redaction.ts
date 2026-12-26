@@ -4,12 +4,31 @@ import { SubmissionProgress } from "./submission-progress.interface";
 export function withoutTestData(progress: SubmissionProgress): SubmissionProgress {
   if (!progress) return progress;
   const safe: Record<string, unknown> = {};
-  for (const key of ["progressType", "status", "score", "totalOccupiedTime", "compile", "samples", "subtasks"])
+  for (const key of ["progressType", "status", "score", "totalOccupiedTime"])
     if (key in progress) safe[key] = progress[key];
+  // Keep references usable without advertising the judge's content-addressed cache keys.
+  const ids = new Map<string, string>();
+  const id = (value: string) => {
+    if (!ids.has(value)) ids.set(value, `case-${ids.size + 1}`);
+    return ids.get(value);
+  };
+  const reference = (item: { waiting?: boolean; running?: boolean; testcaseHash?: string }) => ({
+    waiting: item.waiting,
+    running: item.running,
+    ...(item.testcaseHash && { testcaseHash: id(item.testcaseHash) })
+  });
+  if (progress.compile) safe.compile = { success: progress.compile.success, message: "" };
+  if (progress.samples) safe.samples = progress.samples.map(reference);
+  if (progress.subtasks)
+    safe.subtasks = progress.subtasks.map(group => ({
+      score: group.score,
+      fullScore: group.fullScore,
+      testcases: group.testcases?.map(reference)
+    }));
   if (progress.testcaseResult)
     safe.testcaseResult = Object.fromEntries(
       Object.entries(progress.testcaseResult).map(([hash, testcase]) => [
-        hash,
+        id(hash),
         {
           status: testcase.status,
           score: testcase.score,

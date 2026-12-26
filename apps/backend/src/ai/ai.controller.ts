@@ -56,7 +56,10 @@ export class AiController {
       return await work();
     } catch (error) {
       if (!(error instanceof AiError)) throw error;
-      return { error: error.code, message: error.message };
+      return {
+        error: error.code,
+        message: error.failure || error.code.startsWith("SANDBOX_") ? error.code : error.message
+      };
     }
   }
 
@@ -136,7 +139,7 @@ export class AiController {
     return this.call(() => this.manifests.candidate(user, body.jobId));
   }
   @Post("approveCandidate") approveCandidate(@CurrentUser() user: UserEntity, @Body() body: AiCandidateApprovalDto) {
-    return this.call(() => this.manifests.candidate(user, body.jobId, "approve", body.digest));
+    return this.call(() => this.manifests.candidate(user, body.jobId, "approve", body.digest, body.waiver));
   }
   @Post("discardCandidate") discardCandidate(@CurrentUser() user: UserEntity, @Body() body: AiFailuresDto) {
     return this.call(() => this.manifests.candidate(user, body.jobId, "discard"));

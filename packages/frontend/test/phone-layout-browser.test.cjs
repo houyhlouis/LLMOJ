@@ -8,7 +8,8 @@ const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 const { skip, launchChrome } = require("./helpers/chrome.cjs");
-const { AT, LONG_NAME, LOST, SAMPLE, JOB_ID, startPhoneSite } = require("./helpers/phone-site.cjs");
+const { AT, LONG_NAME, LOST, SAMPLE, JOB_ID, jobDetail, startPhoneSite } = require("./helpers/phone-site.cjs");
+const { byText, fits, misfits, openTab, press, received, tap } = require("./helpers/site-tab.cjs");
 
 // [width, height]: phones upright and turned, then both sides of every width the layout changes at
 const SCREENS = [
@@ -37,6 +38,8 @@ const PAGES = [
   ["/s", /Submit Time|提交时间/],
   ["/p/1001", /Input|输入/],
   ["/p/1001/files", /Upload ZIP|上传 ZIP/],
+  ["/p/new", /New Problem|新建题目/],
+  ["/p/1001/edit", /Edit Problem|编辑题目/],
   ["/contests", /A contest with a title/],
   ["/contest/3", /Good luck/],
   ["/contest/3/ranklist", /Export CSV|导出 CSV/],
@@ -57,108 +60,6 @@ const GUEST_PAGES = [
   ["/register", /Already have an account|已有账户/],
   ["/s", /Submit Time|提交时间/]
 ];
-
-// In the page: how wide it is, what can't be reached, and what scrolls sideways by itself
-const measure = () => {
-  const width = document.documentElement.clientWidth;
-  const name = element =>
-    `${element.tagName.toLowerCase()}${typeof element.className === "string" ? `.${element.className.trim().replace(/\s+/g, ".")}` : ""} "${(element.innerText || element.value || "").trim().slice(0, 40)}"`;
-  const visible = element =>
-    element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
-    element.getClientRects().length > 0 &&
-    element.getBoundingClientRect().width > 1;
-  // The nearest box that cuts off or scrolls what is too wide for it
-  const box = element => {
-    for (let parent = element.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
-      if (getComputedStyle(parent).overflowX !== "visible") return parent;
-      if (getComputedStyle(parent).position === "fixed") return null;
-    }
-    return null;
-  };
-  const scrolls = element => ["auto", "scroll"].includes(getComputedStyle(element).overflowX);
-  // Off the screen on purpose: the closed drawer, the skip link, what only screen readers see, the editor's helpers
-  const aside =
-    ".ui.sidebar, [class*='skipLink'], .visually-hidden, .monaco-editor, .monaco-aria-container, input[type=file]";
-  const unreachable = [
-    ...document.querySelectorAll("a, button, input, select, textarea, [role=button], [tabindex='0']")
-  ]
-    .filter(element => visible(element) && !element.closest(aside))
-    .filter(element => {
-      const { left, right } = element.getBoundingClientRect();
-      const around = box(element);
-      if (around && scrolls(around)) return false;
-      const limits = around ? around.getBoundingClientRect() : { left: 0, right: width };
-      // A link shortened with "…" can still be followed
-      const shortened = around && getComputedStyle(around).textOverflow === "ellipsis" && left < limits.right - 16;
-      return left < Math.max(limits.left, 0) - 2 || (!shortened && right > Math.min(limits.right, width) + 2);
-    })
-    .map(name);
-  const sideways = [...document.querySelectorAll("body *")]
-    .filter(element => visible(element) && scrolls(element) && element.scrollWidth > element.clientWidth + 1)
-    .filter(element => !element.closest(".monaco-editor"))
-    // Two-dimensional content, or a text box
-    .filter(
-      element =>
-        !element.matches("pre, textarea, table, mjx-container") && !element.querySelector("pre, table, mjx-container")
-    )
-    .map(name);
-  return { width, inner: innerWidth, document: document.documentElement.scrollWidth, unreachable, sideways };
-};
-
-async function openTab(browser, site, locale) {
-  const tab = await browser.newTab();
-  await tab.send("Runtime.enable");
-  await tab.send("Emulation.setTouchEmulationEnabled", { enabled: true });
-  await tab.send("Page.addScriptToEvaluateOnNewDocument", {
-    source: `if (location.protocol === "http:" && !localStorage.appState)
-      localStorage.appState = ${JSON.stringify(JSON.stringify({ token: "cookie:test", localLocale: locale }))};
-      window.pageErrors = [];
-      addEventListener("error", event => pageErrors.push(String(event.message)));
-      addEventListener("unhandledrejection", event => pageErrors.push(String(event.reason?.stack || event.reason)));`
-  });
-  tab.resize = (width, height, mobile = true) =>
-    tab.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: mobile ? 2 : 1, mobile });
-  tab.visit = async (page, shown) => {
-    await tab.open(site.origin + page);
-    await tab.until(`${shown}.test(document.getElementById("root").innerText)`, true);
-    // A statement takes the place of its grey lines when it's ready, and what is beside it moves
-    await tab.until(`!!document.querySelector(".ui.placeholder:not(.segment)")`, false);
-    // Its folded parts are part of the page too
-    await tab.evaluate(`document.querySelectorAll("details").forEach(element => (element.open = true))`);
-  };
-  // The size the page settles at, once what depends on the screen's width has been laid out again
-  tab.settled = async () => {
-    let before;
-    for (let i = 0; i < 20; i++) {
-      await new Promise(resolve => setTimeout(resolve, 60));
-      const measured = await tab.evaluate(`(${measure})()`);
-      if (before && JSON.stringify(measured) === JSON.stringify(before)) return measured;
-      before = measured;
-    }
-    return before;
-  };
-  return tab;
-}
-
-// What is wrong with a page's layout
-const misfits = ({ width, inner, document, unreachable, sideways }, where) => [
-  ...(document === width ? [] : [`${where}: ${document} wide`]),
-  // A phone shows a page that's too wide smaller: what it lays out is then wider than the screen
-  ...(inner - width <= 20 ? [] : [`${where}: laid out ${inner} wide`]),
-  ...unreachable.map(element => `${where}: out of reach: ${element}`),
-  ...sideways.map(element => `${where}: scrolls sideways: ${element}`)
-];
-const fits = (measured, where) => assert.deepEqual(misfits(measured, where), []);
-
-/** Waits for a request that `matches`, and returns it. */
-async function received(site, matches) {
-  for (let i = 0; i < 300; i++) {
-    const request = site.requests.find(matches);
-    if (request) return request;
-    await new Promise(resolve => setTimeout(resolve, 100));
-  }
-  throw new Error(`Not among the requests: ${JSON.stringify(site.requests)}`);
-}
 
 async function fixture(t, answers) {
   const [site, browser] = await Promise.all([startPhoneSite(t, answers), launchChrome(t)]);
@@ -209,38 +110,6 @@ test("pages reflow at 200% zoom of a 1280 pixel wide window", options, async t =
   }
   assert.deepEqual(problems, []);
 });
-
-// Taps the middle of the element `find` evaluates to, as a finger does; it must be what is touched there
-const tap = async (tab, find) => {
-  const spot = await tab.evaluate(`(async () => {
-    const element = ${find};
-    // Until it stands still: a phone also scrolls to a text box that just got the focus
-    let before, spot;
-    for (let i = 0; i < 30 && (!before || before.top !== spot.top || before.left !== spot.left); i++) {
-      before = spot;
-      element.scrollIntoView({ block: "center" });
-      await new Promise(resolve => setTimeout(resolve, 100));
-      spot = element.getBoundingClientRect();
-    }
-    const { left, top, width, height } = spot;
-    const x = left + width / 2, y = top + height / 2;
-    const hit = document.elementFromPoint(x, y);
-    return { x, y, width, height, hit: !!hit && (element.contains(hit) || hit.contains(element)), over: hit?.outerHTML.slice(0, 120) };
-  })()`);
-  assert.ok(spot.hit, `${find} is covered by ${spot.over}`);
-  // Both at once: on a busy machine the pause between two steps would make it a long press
-  await Promise.all([
-    tab.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: spot.x, y: spot.y }] }),
-    tab.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] })
-  ]);
-  return spot;
-};
-const press = async (tab, key, keyCode, modifiers = 0) => {
-  for (const type of ["keyDown", "keyUp"])
-    await tab.send("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: keyCode, modifiers });
-};
-const byText = (selector, text) =>
-  `[...document.querySelectorAll(${JSON.stringify(selector)})].find(element => element.innerText.trim() === ${JSON.stringify(text)} && element.checkVisibility())`;
 
 test("the menu opens by touch beside the longest name, and closes with Escape", options, async t => {
   const { site, browser } = await fixture(t);
@@ -626,6 +495,193 @@ test("the two files of an AI import are chosen, kept through a wrong choice, and
     await tap(tab, `document.querySelector("button[aria-label='Remove: ${name}']")`);
   await tab.until(`/No statement yet/.test(${list}.innerText)`, true);
 });
+
+const LONG_PATH = "materials/attachments-of-the-problem-with-an-unusually-long-folder-name/an-unusually-long-file-name";
+for (const [locale, words] of [
+  ["en_US", { shown: /This job will use/, none: /All files will stay private/, one: /To be made public \(1\)/ }],
+  ["zh_CN", { shown: /此任务将使用/, none: /所有文件都将保持私有/, one: /将公开 1 个文件/ }]
+])
+  test(`the files of an AI import are reviewed on a phone before it starts (${locale})`, options, async t => {
+    const entry = (id, kind, name, extra) => ({
+      ...{ id, kind, archivePath: `${LONG_PATH}/${name}`, filename: name, size: 123456, selectable: false },
+      ...extra
+    });
+    const { site, browser } = await fixture(t, {
+      "ai/importPreflight": () => ({
+        phases: [
+          { action: "testdata", purpose: "testdata.std", model: "a-provider/a-model-with-a-long-name", optional: true }
+        ],
+        sources: { kind: "text", attachment: true },
+        searchPolicy: "optional",
+        expectedCases: 20,
+        estimatedGenerations: {
+          ...{ min: 13, max: 18, maximum: 18, ordinary: { min: 13, max: 14 }, contingent: { min: 0, max: 4 } },
+          contingencies: [{ step: "testdata.checker", max: 1 }]
+        },
+        attachmentReview: {
+          digest: "review-1",
+          originalPrivate: true,
+          entries: [
+            entry("a", "public_attachment", "guide.pdf", { selectable: true }),
+            entry("b", "public_header", "grader.h", { selectable: true }),
+            entry("c", "private_helper", "checker.cpp"),
+            ...Array.from({ length: 60 }, (_, i) =>
+              entry(`d${i}`, "validation_pair", `${i >> 1}.${i % 2 ? "ans" : "in"}`, {
+                ...{ pairId: String(i >> 1), role: i % 2 ? "output" : "input" }
+              })
+            ),
+            entry("e", "unknown", "solution.txt")
+          ],
+          skippedFiles: ["__MACOSX/._guide.pdf"]
+        }
+      }),
+      "ai/start": () => ({ job: {} })
+    });
+    site.state.locale = locale;
+    const tab = await openTab(browser, site, locale);
+    await tab.resize(320, 568);
+    await tab.visit("/ai/import", words.shown);
+    await tap(tab, `document.getElementById("ai-import-markdown")`);
+    await tab.send("Input.insertText", { text: "Add two numbers." });
+    await tap(tab, `document.querySelector("#root form .ui.primary.button")`);
+    const dialog = `document.querySelector(".ui.modal")`;
+    await tab.until(`!!${dialog}`, true);
+    await tab.evaluate(`${dialog}.querySelectorAll("details").forEach(element => (element.open = true))`);
+    for (const size of [
+      [320, 568],
+      [390, 844],
+      [844, 390]
+    ]) {
+      await tab.resize(...size);
+      fits(await tab.settled(), `the review at ${size.join("x")}`);
+    }
+    await tab.resize(320, 568);
+    assert.match(await tab.evaluate(`${dialog}.innerText`), words.none);
+    assert.equal(await tab.evaluate(`${dialog}.querySelectorAll("input[type=checkbox]").length`), 2);
+    await tap(tab, `${dialog}.querySelector('label[for="ai-attachment-a"]')`);
+    await tab.until(`${words.one}.test(${dialog}.innerText)`, true);
+    await tap(tab, `${dialog}.querySelector(".actions .primary.button")`);
+    const { body } = await received(site, ({ name }) => name === "ai/start");
+    assert.deepEqual(body.attachmentSelection, { digest: "review-1", publicFileIds: ["a"] });
+    await tab.until(`!!${dialog}`, false);
+    assert.deepEqual(await tab.evaluate("pageErrors"), []);
+  });
+
+test("the files page still offers the attachments to someone who may not see the test data", options, async t => {
+  const meta = { id: 1, displayId: 1001, type: "Traditional", isPublic: true, ownerId: 8, locales: ["en_US"] };
+  const { site, browser } = await fixture(t, {
+    "problem/getProblem": (state, { testData }) =>
+      testData
+        ? { error: "PERMISSION_DENIED" }
+        : { meta, additionalFiles: [{ filename: "guide.pdf", size: 1234 }], permissionOfCurrentUser: ["View"] }
+  });
+  const tab = await openTab(browser, site, "en_US");
+  await tab.resize(320, 568);
+  await tab.visit("/p/1001/files", /guide\.pdf/);
+  assert.match(
+    await tab.evaluate(`document.getElementById("root").innerText`),
+    /Test Data[^]*You don't have permission to view this problem's test data[^]*Additional Files/
+  );
+  assert.equal(await tab.evaluate(`/Upload/.test(document.getElementById("root").innerText)`), false);
+  fits(await tab.settled(), "without the test data");
+  assert.deepEqual(await tab.evaluate("pageErrors"), []);
+});
+
+test("incomplete comparisons are waived on a phone, with a reason", options, async t => {
+  const candidate = {
+    ...{ state: "pending", digest: "candidate-1", createdAt: AT, expiresAt: AT, cost: null },
+    publication: { state: "pending", activated: 0 },
+    cases: { added: 20, removed: 5, kept: 0 },
+    referenceAgreement: { agreed: 20, total: 20 },
+    rejectedPrograms: [{ name: "a-wrong-program-with-an-unusually-long-name", verdict: "WrongAnswer" }],
+    scoreChanges: {
+      ...{ inspected: 2, changed: 1 },
+      rows: [
+        {
+          submissionId: 12,
+          before: { status: "Accepted", score: 100 },
+          after: { status: "PartiallyCorrect", score: 60 }
+        }
+      ]
+    },
+    comparisons: {
+      ...{ status: "incomplete", requested: 3, authorized: 3, completed: 2, failed: 1, skipped: 0, revoked: 0 },
+      ...{ running: 0, digest: "outcomes-1", canWaive: true }
+    }
+  };
+  const { site, browser } = await fixture(t, {
+    "ai/candidate": () => ({ candidate }),
+    "ai/approveCandidate": () => ({ candidate: { ...candidate, state: "approved" } })
+  });
+  const tab = await openTab(browser, site, "en_US");
+  await tab.resize(320, 568);
+  await tab.visit(`/ai/jobs/${JOB_ID}`, /Some of the required comparisons couldn't be completed/);
+  assert.equal(await tab.evaluate(`${byText("button", "Approve and activate")}.disabled`), true);
+  await tap(tab, byText("button", "Waive the incomplete comparisons…"));
+  const dialog = `document.querySelector(".ui.modal")`;
+  await tab.until(`!!${dialog}`, true);
+  for (const size of [
+    [320, 568],
+    [844, 390]
+  ]) {
+    await tab.resize(...size);
+    fits(await tab.settled(), `the waiver at ${size.join("x")}`);
+  }
+  await tab.resize(320, 568);
+  await tap(tab, `document.getElementById("ai-waiver-reason")`);
+  await tab.send("Input.insertText", { text: "The worker failed. Checked by hand." });
+  await tab.until(`${byText("button", "Waive and activate")}.disabled`, false);
+  await tap(tab, byText("button", "Waive and activate"));
+  const { body } = await received(site, ({ name }) => name === "ai/approveCandidate");
+  assert.deepEqual(body, {
+    jobId: JOB_ID,
+    digest: "candidate-1",
+    waiver: { digest: "outcomes-1", reason: "The worker failed. Checked by hand." }
+  });
+  await tab.until(`!!${dialog}`, false);
+  assert.deepEqual(await tab.evaluate("pageErrors"), []);
+});
+
+for (const [locale, note, open] of [
+  ["en_US", /You may not read this problem's test data/, /Review/],
+  ["zh_CN", /你没有读取此题测试数据的权限/, /查看/]
+])
+  test(`a translation can be reviewed by an editor who may not read the test data (${locale})`, options, async t => {
+    const full = jobDetail(false);
+    const publication = { state: "none", activated: 0 };
+    // What the server leaves of a job for such an editor
+    const withheld = {
+      ...full,
+      testDataWithheld: true,
+      summary: { ...full.summary, action: "translate" },
+      job: {
+        ...{ id: JOB_ID, action: "translate", status: "completed", step: "completed", testDataWithheld: true },
+        ...{ retryOptions: [], repairRoles: [] },
+        result: { discussionIds: undefined, tutorials: [], publication, warnings: [] }
+      },
+      ...{ publication, metrics: null, measurements: null, planRepair: null, scoringReview: null, failures: [] },
+      technical: { compiled: null, provenance: { status: "not_attempted" }, searchDiagnostics: [] },
+      timeline: {
+        entries: [{ id: "s1", stage: "translate", step: "translate", startedAt: AT, endedAt: AT, attempt: 1 }],
+        omitted: 0,
+        legacyHistoryUnavailable: false
+      },
+      translationReview: {
+        ...{ revision: "r1", locale: "zh_CN", state: "complete" },
+        changes: [{ field: "title", current: "Sum", proposed: "两数之和" }]
+      }
+    };
+    const { site, browser } = await fixture(t, { "ai/jobDetail": () => withheld });
+    site.state.locale = locale;
+    const tab = await openTab(browser, site, locale);
+    await tab.resize(320, 568);
+    await tab.visit(`/ai/jobs/${JOB_ID}`, note);
+    fits(await tab.settled(), "the job");
+    assert.match(await tab.evaluate(`document.querySelector('a[href*="suggestions="]').innerText`), open);
+    assert.doesNotMatch(await tab.evaluate(`document.getElementById("root").innerText`), /undefined|null|NaN/);
+    assert.deepEqual(await tab.evaluate("pageErrors"), []);
+    assert.ok(!site.requests.some(({ name }) => name === "ai/candidate"), "nothing asks for the data");
+  });
 
 test(
   "code is typed as plain text and Submit is reached, upright, turned, and with the keyboard up",

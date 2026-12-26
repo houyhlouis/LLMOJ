@@ -9,11 +9,12 @@ export const PROGRAM_SYSTEM =
 
 /** The complete public source. Persistence snapshots have additional fields that must never enter prompts. */
 export function promptSource(snapshot: AiProblemSnapshot) {
-  const { fileIo } = snapshot.judgeInfo;
+  // Editorial and historical inputs can be partial. Omit absent limits rather than inventing judge settings.
+  const { fileIo, timeLimit, memoryLimit } = snapshot.judgeInfo || {};
   return {
     version: 1 as const,
     type: snapshot.type,
-    statements: snapshot.statements.map(({ locale, title, contentSections }) => ({
+    statements: (snapshot.statements || []).map(({ locale, title, contentSections }) => ({
       locale,
       title,
       contentSections: (contentSections || []).map(({ type, sectionTitle, text, sampleId }) => ({
@@ -23,10 +24,10 @@ export function promptSource(snapshot: AiProblemSnapshot) {
         sampleId
       }))
     })),
-    samples: snapshot.samples.map(({ inputData, outputData }) => ({ inputData, outputData })),
+    samples: (snapshot.samples || []).map(({ inputData, outputData }) => ({ inputData, outputData })),
     limits: {
-      timeLimit: snapshot.judgeInfo.timeLimit,
-      memoryLimit: snapshot.judgeInfo.memoryLimit,
+      timeLimit,
+      memoryLimit,
       fileIo: fileIo && { inputFilename: fileIo.inputFilename, outputFilename: fileIo.outputFilename }
     }
   };
@@ -37,10 +38,11 @@ export type AiPromptSource = ReturnType<typeof promptSource>;
 export function metadataInput(
   action: "translate" | "tags" | "difficulty" | "tutorial",
   source: AiPromptSource,
-  contract?: import("@libreoj/judge-protocol").AiTaskContract
+  contract?: import("@libreoj/judge-protocol").AiTaskContract,
+  translationTarget?: string
 ) {
   if (action === "translate") {
-    const target = source.statements.some(entry => entry.locale === "zh_CN") ? "en_US" : "zh_CN";
+    const target = translationTarget ?? (source.statements.some(entry => entry.locale === "zh_CN") ? "en_US" : "zh_CN");
     return { ...source, target, statements: source.statements.filter(entry => entry.locale !== target) };
   }
   if (action === "tags") return { version: source.version, type: source.type, statements: source.statements };

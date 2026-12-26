@@ -8,6 +8,11 @@ String.prototype.format ||= function (...args) { return require("node:util").for
 const { DataSource, EntitySchema } = require("typeorm"), acl = require("./team-access.ts");
 const { TeamService } = require("./team.service.ts"), { TeamEntity, TeamMemberEntity, TeamResourceEntity, TeamAssignmentEntity, TeamFileEntity } = require("./team.entity.ts");
 const { ProblemEntity } = require("../problem/problem.entity.ts"), { ProblemPermissionType } = require("../problem/problem-access.service.ts");
+const { ProblemStatementRevisionEntity } = require("../problem/problem-statement-revision.entity.ts");
+const { ProblemSampleEntity } = require("../problem/problem-sample.entity.ts");
+const { LocalizedContentEntity, LocalizedContentType } = require("../localized-content/localized-content.entity.ts");
+const { AuditLogEntity } = require("../audit/audit-log.entity.ts");
+const { AuditService } = require("../audit/audit.service.ts");
 const { bareProblemServices } = require("../problem/problem-test-services.cjs");
 const { ProblemController } = require("../problem/problem.controller.ts"), { ProblemJudgeInfoEntity } = require("../problem/problem-judge-info.entity.ts"), { ProblemFileEntity, ProblemFileType } = require("../problem/problem-file.entity.ts");
 const { DiscussionEntity } = require("../discussion/discussion.entity.ts"), { DiscussionService, DiscussionPermissionType } = require("../discussion/discussion.service.ts");
@@ -31,6 +36,10 @@ test("team direct links, list counts, archival, disqualified work and removal re
     [TeamMemberEntity, "member", { id: { ...n, primary: true }, teamId: n, userId: n, status: str, permissions: json, groupId: { ...n, nullable: true } }],
     [TeamResourceEntity, "resource", { id: { ...n, primary: true }, teamId: n, resourceId: n, kind: str, visibility: str, invitedUserIds: json, archived: flag }],
     [ProblemEntity, "problem", { id: { ...n, primary: true }, ownerId: n, isPublic: flag, isArchived: { ...flag, default: false }, displayId: { ...n, nullable: true }, difficulty: n, locales: json, type: str }],
+    [ProblemStatementRevisionEntity,"revision",{problemId:{...n,primary:true},revision:{type:"bigint"},digest:str,updatedAt:{type:Date}}],
+    [ProblemSampleEntity,"sample",{problemId:{...n,primary:true},data:json}],
+    [LocalizedContentEntity,"content",{objectId:{...n,primary:true},type:{...str,primary:true},locale:{...str,primary:true},data:{type:"text"}}],
+    [AuditLogEntity,"audit_log",{id:{...n,primary:true,generated:true},userId:n,ip:str,time:{type:Date},action:str,firstObjectType:str,firstObjectId:n,details:json}],
     [ProblemJudgeInfoEntity, "judge_info", { problemId: { ...n, primary: true }, judgeInfo: json, submittable: flag }],
     [ProblemFileEntity, "problem_file", { problemId: { ...n, primary: true }, type: { ...str, primary: true }, filename: { ...str, primary: true }, uuid: str }],
     [DiscussionEntity, "discussion", { id: { ...n, primary: true }, publisherId: n, problemId: { ...n, nullable: true }, isPublic: flag, type: str, title: str, sortTime: { type: Date }, publishTime: { type: Date }, editTime: { type: Date, nullable: true }, replyCount: n }],
@@ -211,9 +220,14 @@ test("team direct links, list counts, archival, disqualified work and removal re
       await db.getRepository(TeamResourceEntity).save(resource(5, "problem", 3));
       await db.getRepository(ProblemJudgeInfoEntity).save({ problemId: 3, judgeInfo: { timeLimit: 1 }, submittable: true });
       await db.getRepository(ProblemFileEntity).save({ problemId: 3, type: ProblemFileType.TestData, filename: "original.in", uuid: "preserved-evidence" });
-      Object.assign(problems, { problemJudgeInfoRepository: db.getRepository(ProblemJudgeInfoEntity), problemFileRepository: db.getRepository(ProblemFileEntity),
-        findProblemTagsByExistingIds: async () => [], getProblemAllLocalizedContents: async () => [{ locale: "zh_CN", title: "original", contentSections: [] }],
-        getProblemTagIdsByProblem: async () => [], getProblemSamples: async () => [],
+      await db.getRepository(LocalizedContentEntity).save([
+        {objectId:3,type:LocalizedContentType.ProblemTitle,locale:"zh_CN",data:"original"},
+        {objectId:3,type:LocalizedContentType.ProblemContent,locale:"zh_CN",data:"[]"}
+      ]);
+      await db.getRepository(ProblemSampleEntity).save({problemId:3,data:[]});
+      await db.getRepository(ProblemStatementRevisionEntity).save({problemId:3,revision:"7",digest:"0".repeat(64),updatedAt:new Date()});
+      Object.assign(problems, { auditService:new AuditService(db.getRepository(AuditLogEntity)),problemJudgeInfoRepository: db.getRepository(ProblemJudgeInfoEntity), problemFileRepository: db.getRepository(ProblemFileEntity),
+        findProblemTagsByExistingIds: async () => [], getProblemTagIdsByProblem: async () => [],
         problemTypeFactoryService: { type: () => ({ validateAndFilterJudgeInfo: () => {}, getDefaultJudgeInfo: () => ({}) }) },
         redisService: { generationCache: { invalidate: async () => {} } }, submissionService: submissions,
         lockService: { lockReadWrite: async (_key, _kind, callback) => callback(), lock: async (_key, callback) => callback() },
@@ -237,7 +251,15 @@ test("team direct links, list counts, archival, disqualified work and removal re
             const request = method === "updateProblemStatement"
               ? { problemId: 3, problemTagIds: [], samples: [], localizedContents: [{ locale: "zh_CN", title: "changed", contentSections: [] }] }
               : { problemId: 3, judgeInfo: { timeLimit: 999 }, submittable: false };
-            await assert.rejects(controller[endpoint](editor, request), error => error.getStatus?.() === 403);
+            const image = async () => ({
+              statement:await problems.readStatement(db.manager,await db.getRepository(ProblemEntity).findOneByOrFail({id:3})),
+              audit:await db.getRepository(AuditLogEntity).find({order:{id:"ASC"}})
+            });
+            const before=await image();
+            if(endpoint==="updateStatement")
+              assert.deepEqual(await controller.updateStatement(editor,request),{error:"PERMISSION_DENIED"});
+            else await assert.rejects(controller.updateProblemJudgeInfo(editor, request), error => error.getStatus?.() === 403);
+            assert.deepEqual(await image(),before,"statement, revision row and audit stay unchanged");
             assert(revoked, "access changed between HTTP precheck and transaction authorization");
             const stored = await db.getRepository(ProblemJudgeInfoEntity).findOneBy({ problemId: 3 });
             assert.deepEqual(stored.judgeInfo, { timeLimit: 1 });
@@ -257,6 +279,20 @@ test("team direct links, list counts, archival, disqualified work and removal re
         assert.equal((await problems.findProblemById(3)).type, "Traditional");
       }
       await restore();
+      for (const right of ["EditProblemData", "ViewSite"]) {
+        denied.add(right);
+        try {
+          const stale = await problems.findProblemById(3);
+          for (const mutate of [
+            () => controller.updateProblemJudgeInfo(editor, {problemId:3,judgeInfo:{timeLimit:9},submittable:false}),
+            () => problems.addProblemFile(stale, ProblemFileType.TestData, {uuid:"unregistered",size:10}, "new.in", true, editor),
+            () => problems.removeProblemFiles(stale, ProblemFileType.TestData, ["original.in"], editor),
+            () => problems.renameProblemFile(stale, ProblemFileType.TestData, "original.in", "renamed.in", editor)
+          ]) await assert.rejects(mutate(), error => error.getStatus?.() === 403, right);
+          assert.equal((await db.getRepository(ProblemFileEntity).findOneByOrFail({ problemId: 3, filename: "original.in" })).uuid, "preserved-evidence");
+          assert.equal((await db.getRepository(ProblemJudgeInfoEntity).findOneByOrFail({ problemId: 3 })).judgeInfo.timeLimit, 1);
+        } finally { denied.delete(right); }
+      }
       const saved = await controller.updateProblemJudgeInfo(editor, { problemId: 3, judgeInfo: { timeLimit: 2 }, submittable: true });
       assert.equal(typeof saved.judgeInfoRevision, "string");
       assert.deepEqual((await db.getRepository(ProblemJudgeInfoEntity).findOneBy({ problemId: 3 })).judgeInfo, { timeLimit: 2 });

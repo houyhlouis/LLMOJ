@@ -251,6 +251,16 @@ export function measurements(
   const generations = spans.filter(s => s.kind === "generation");
   if (generations.length) counters.logicalGenerations = new Set(generations.map(s => s.logicalId)).size;
   const details = options.includeSpans === true;
+  // A logical operation may be keyed by the full program or prompt. Preserve grouping
+  // using the first span's independent identity after validating the original links.
+  const aliases = new Map<string, string>();
+  if (details)
+    for (const span of links)
+      if (span.logicalId.length === 64 && !aliases.has(span.logicalId)) aliases.set(span.logicalId, span.id);
+  const visible = <T extends { logicalId: string }>(span: T) => ({
+    ...span,
+    logicalId: aliases.get(span.logicalId) ?? span.logicalId
+  });
   return {
     version: 1,
     complete,
@@ -260,7 +270,11 @@ export function measurements(
     ...path,
     interrupted,
     ...(details
-      ? { criticalPath: criticalPath.slice(0, 256), operations: operations.slice(-128), spans: spans.slice(-256) }
+      ? {
+          criticalPath: criticalPath.slice(0, 256).map(visible),
+          operations: operations.slice(-128).map(visible),
+          spans: spans.slice(-256).map(visible)
+        }
       : {}),
     pathOmitted: Math.max(0, criticalPath.length - (details ? 256 : 0)),
     counters,

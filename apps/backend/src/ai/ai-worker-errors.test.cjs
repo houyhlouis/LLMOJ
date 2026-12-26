@@ -69,3 +69,12 @@ test("a job's internal error is logged with the job's ID; expected AI errors and
     } else assert.equal(logged.length, 0);
   }
 });
+
+test("arbitrary worker codes, error types and nested details stay out of logs", () => {
+  logged.length = 0;
+  const {service} = fixture();
+  const marker = "private-" + require("node:crypto").randomUUID();
+  service.workerFailed("worker", {constructor:{name:marker},driverError:{code:marker},message:marker});
+  assert.equal(logged.length, 1);
+  assert(!logged[0].includes(marker));
+});

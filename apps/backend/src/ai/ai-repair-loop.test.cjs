@@ -236,6 +236,7 @@ const diagnostics = {
   stored: true
 };
 const altCompile = {
+  caseOrigin: "program_source",
   kind: "compile_error",
   role: "quality-alt-0",
   phase: "compile-quality-alt-0",
@@ -268,6 +269,7 @@ test("an alternative that doesn't compile is repaired alone; every other program
       round: 1,
       role: "quality-alt-0",
       by: "automatic",
+      caseOrigin: "program_source",
       failure: { kind: "compile_error", phase: "compile-quality-alt-0" },
       from: sha256(program("alt")),
       to: sha256(program("alt fixed")),
@@ -508,7 +510,10 @@ test("a standard and an oracle that disagree stop for the owner, who chooses whi
   });
   assert.equal(prompts.length, 1);
   assert.match(prompts[0], /Repair ONLY std\.cpp/);
-  assert.match(prompts[0], /"preview":"1 2\\n"/, "the input the job's own small generator made");
+  assert.match(prompts[0], /"protected":true/);
+  assert(!prompts[0].includes('"preview"'));
+  assert.equal(f.job.state.repair.revisions[0].diff, undefined);
+  assert.equal(f.job.state.repair.revisions[0].caseOrigin, "protected_holdout");
   assert.equal(f.job.state.stdCode, program("std fixed"));
   assert.deepEqual(f.job.state.referenceSource, { kind: "model", sha256: sha256(program("std fixed")), validated: false, repaired: true });
   const { repair } = f.job.state;
@@ -645,4 +650,23 @@ test("a plain retry runs the same programs again; regenerating writes them all a
   // Without a review there's nothing to choose from
   assert.throws(() => f.svc.retryState({ ...failed, state: jobState() }, "regenerate"), /INVALID_RETRY_MODE/);
   assert.throws(() => f.svc.retryState({ ...failed, state: jobState() }, "repair", "std"), /INVALID_RETRY_MODE/);
+});
+
+test("the scripted benchmark repairs the generator once without any independent validator evidence", async () => {
+  const {answerFor} = await import("../../../../deploy/benchmark/ai/provider.mjs");
+  const {problem} = await import("../../../../deploy/benchmark/ai/fixtures/index.mjs");
+  const marker = "independent-" + require("node:crypto").randomUUID();
+  const failure = {caseOrigin:"protected_holdout",kind:"validator_rejection",role:"validator",
+    phase:"generate",subtask:1,scenarioIndex:3,subject:marker,summary:marker,
+    artifacts:[{...diagnostics,preview:marker,classification:"hidden-test"}]};
+  const f = fixture({runs:[failure]});
+  const prompts = await withModel(prompt => answerFor(problem("ledger"),prompt).value,
+    async()=>assert.equal((await f.run()).ok,true));
+  assert.equal(prompts.length,1);
+  assert.equal(f.job.state.repair.automatic,1);
+  assert.equal(f.log.runs.length,2);
+  assert.deepEqual(changedPrograms(...f.log.runs),["make"]);
+  assert(prompts[0].includes("validator_rejection") && prompts[0].includes("validator.cpp"));
+  assert(!JSON.stringify([prompts,f.log.audits]).includes(marker));
+  assert(!f.job.state.repair.revisions[0].diff);
 });

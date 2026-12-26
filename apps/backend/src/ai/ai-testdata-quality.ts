@@ -274,6 +274,7 @@ export function normalizeAiQualityPlan(value: unknown, subtasks: { id: number }[
  * repair it instead of asking for a new analysis. `rejected` counts the job's rejected proposals.
  */
 export interface AiPlanProposal {
+  caseOrigin?: "development";
   hash: string;
   issues: AiPlanIssue[];
   candidate?: unknown;
@@ -284,6 +285,7 @@ export interface AiPlanProposal {
 export function aiPlanProposal(candidate: unknown, issues: AiPlanIssue[], rejected: number): AiPlanProposal {
   const text = JSON.stringify(candidate ?? null);
   return {
+    caseOrigin: "development",
     hash: createHash("sha256").update(text).digest("hex").slice(0, 32),
     issues: issues.slice(0, PLAN_LIMITS.issues),
     ...(Buffer.byteLength(text) <= PLAN_LIMITS.candidateBytes ? { candidate } : {}),

@@ -52,6 +52,8 @@ export class AiJobEntity {
   @JsonColumn() input: {
     candidatePreview?: boolean;
     candidateSubmissionIds?: number[];
+    translationTarget?: import("../common/locale.type").Locale;
+    translationMode?: "fill_missing" | "review";
     features?: ReturnType<typeof import("./ai-job-options").aiJobFeatures>;
     count: number;
     workflow?: import("./ai-workflow-state").AiWorkflowOption;
@@ -60,12 +62,13 @@ export class AiJobEntity {
     markdown?: string;
     image?: string;
     attachmentToken?: string;
+    attachmentSelection?: import("./ai-attachment-review").AttachmentSelection;
     problemType?: "Traditional" | "Interaction" | "Communication";
     communicationMode?: "run-twice" | "grader";
   };
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Persisted AI checkpoints contain versioned model and runner payloads; keep backward compatibility.
-  @JsonColumn() state: Record<string, any>;
+  @JsonColumn() state: Record<string, any> & { translationReview?: import("./ai-translation").TranslationReview };
 
   @Column({ type: "text", nullable: true }) error: string;
 

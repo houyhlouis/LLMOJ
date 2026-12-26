@@ -15,9 +15,46 @@ export interface ManifestFile {
 export type ManifestState = "staging" | "sealed" | "pending" | "approved" | "discarded" | "stale" | "expired";
 
 export interface ManifestEvidence {
+  caseOrigin?: "protected_holdout";
   cases: { added: number; removed: number; kept: number };
   referenceAgreement: { agreed: number; total: number };
   rejectedPrograms: { name: string; verdict: string }[];
+}
+
+export interface ComparisonRequest {
+  caseOrigin?: "shadow";
+  submissionId: number;
+  taskId: string | null;
+  submissionDigest?: string;
+}
+
+export type ComparisonOutcome = "completed" | "failed" | "skipped" | "revoked" | "running";
+
+export interface ComparisonWaiver {
+  actorId: number;
+  manifestId: string;
+  time: string;
+  reason: string;
+  digest: string;
+  outcomes: ComparisonOutcome[];
+}
+
+/** Internal proof. Never return it with the candidate's public evidence. */
+interface StoredManifestEvidence extends ManifestEvidence {
+  baseVersion?: 2;
+  regenerationRequired?: true;
+  comparisons?: { version: 1; requests: ComparisonRequest[] };
+  waiver?: ComparisonWaiver;
+  translation?: { jobId: string; problemId: number; manifestId: string; before: string; after: string };
+  installation?: {
+    manifestId: string;
+    jobId: string;
+    problemId: number;
+    digest: string;
+    dataVersion: string;
+    count: number;
+    reference: string | null;
+  };
 }
 
 @Entity("ai_testdata_manifest")
@@ -35,7 +72,7 @@ export class AiTestdataManifestEntity {
   @Column({ type: "char", length: 64 }) base: string;
   @Column({ type: "char", length: 64 }) digest: string;
   @JsonColumn() judgeInfo: Partial<ProblemJudgeInfoTraditional>;
-  @JsonColumn() evidence: ManifestEvidence;
+  @JsonColumn() evidence: StoredManifestEvidence;
   @Column({ type: "datetime", precision: 3 }) createdAt: Date;
   @Column({ type: "datetime", precision: 3 }) expiresAt: Date;
 }
@@ -47,7 +84,8 @@ export class AiCandidateScoreEntity {
   @Column({ type: "char", length: 36 }) manifestId: string;
   @Column({ type: "integer" }) submissionId: number;
   @JsonColumn() before: { status: string; score: number };
-  @JsonColumn({ nullable: true }) after: { status: string; score: number } | null;
+  @JsonColumn({ nullable: true }) after:
+    { outcome?: "completed"; status: string; score: number } | { outcome: "failed" | "revoked" } | null;
   @Column({ type: "boolean" }) active: boolean;
 }
 

@@ -154,7 +154,7 @@ test("the cases published are exactly the files the run reported", () => {
       output: files.get(`${index}.out`)
     };
   });
-  assert.deepEqual(verifiedCorpus(cases, 2, files), cases);
+  assert.deepEqual(verifiedCorpus(cases, 2, files), cases.map(row => ({ ...row, caseOrigin: "protected_holdout" })));
   assert.match(corpusDigest(cases), /^[0-9a-f]{64}$/);
   assert.notEqual(corpusDigest(cases), corpusDigest([cases[1], cases[0]]));
   const tampered = new Map(files);

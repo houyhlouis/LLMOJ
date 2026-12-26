@@ -23,6 +23,7 @@ import { SubmissionResultHistoryEntity } from "../submission/submission-result-h
 import { ContestRejudgeCandidateEntity } from "../contest/contest-rejudge-candidate.entity";
 import { ContestRejudgeItemEntity } from "../contest/contest-rejudge.entity";
 import { ContestEntity } from "../contest/contest.entity";
+import { transactionWithRetry } from "../database/transaction-retry";
 import { sqlTextId } from "../database/database.utils";
 import { HackEntity } from "../hack/hack.entity";
 import { SelfEvalEntity, SelfEvalSetEntity } from "../self-eval/self-eval.entity";
@@ -588,8 +589,8 @@ export class TestDataRetentionService implements OnModuleInit, OnModuleDestroy {
    *
    * @return `false` if the problem or any of its files have already been deleted.
    */
-  async keep(version: ProblemDataVersionEntity, user: UserEntity): Promise<boolean> {
-    return await this.connection.transaction("READ COMMITTED", async manager => {
+  async keep(version: ProblemDataVersionEntity, user: UserEntity, transaction?: EntityManager): Promise<boolean> {
+    const save = async (manager: EntityManager) => {
       // The delete dependency check holds the exclusive problem lock through the cascade.
       if (!(await lockProblemRow(manager, version.problemId))) return false;
       const uuids = [...new Set(version.testData.map(file => file.uuid))];
@@ -610,11 +611,14 @@ export class TestDataRetentionService implements OnModuleInit, OnModuleDestroy {
         .orIgnore()
         .execute();
       return true;
-    });
+    };
+    return transaction ? await save(transaction) : await transactionWithRetry(this.connection, "READ COMMITTED", save);
   }
 
   /** Lets the retention policy decide about a data version's test data again. */
-  async release(version: ProblemDataVersionEntity): Promise<void> {
-    await this.connection.getRepository(ProblemDataVersionKeepEntity).delete({ problemDataVersionId: version.id });
+  async release(version: ProblemDataVersionEntity, transaction?: EntityManager): Promise<void> {
+    await (transaction ?? this.connection)
+      .getRepository(ProblemDataVersionKeepEntity)
+      .delete({ problemDataVersionId: version.id });
   }
 }

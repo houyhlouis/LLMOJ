@@ -178,6 +178,11 @@ test("recovery and transient poll failures retain attempts but credit a response
   const transport = spans.filter(s => ["post", "poll"].includes(s.kind));
   assert.equal(new Set(transport.map(s => s.logicalId)).size, 1);
   assert.equal(new Set(transport.map(s => s.attemptId)).size, 5);
+  const privateKey="d".repeat(64);
+  for(const span of transport) span.logicalId=privateKey;
+  const visible=measurements(jobId,[event(spans)],rows,{includeSpans:true});
+  assert(!JSON.stringify(visible).includes(privateKey));
+  assert.equal(new Set(visible.spans.filter(s=>["post","poll"].includes(s.kind)).map(s=>s.logicalId)).size,1);
 });
 
 test("longest linked path excludes overlapping service and nested transport", () => {
@@ -715,7 +720,7 @@ test("job detail validates opt-in, retains counts on summaries and exports only 
       if (user.id !== job.ownerId) throw new AiError("NO_SUCH_JOB");
       return structuredClone(job);
     },
-    coordinator: { assertEvidenceAccess: async () => {} },
+    coordinator: { assertJobAccess: async () => {}, canReadEvidence: async () => true, assertEvidenceAccess: async () => {} },
     workflow: { retryOptions: () => [], repairRoles: () => [] },
     problemRows: async () => new Map(),
     usage: {
@@ -749,6 +754,19 @@ test("job detail validates opt-in, retains counts on summaries and exports only 
     assert.equal(detail[key].length, cap);
     assert.equal(detail[omitted], expected - cap);
     assert.equal(output[key].items.length, cap);
+  }
+  // Approval and out-of-band edits leave the job revision unchanged. A persisted projection can predate either.
+  job.state = { testdataManifestId: randomUUID(), generated: { count: 20 }, caseAllocation: { count: 20 } };
+  job.projection = { activated: 99 };
+  for (const [state, activated] of [["pending",0],["active",20],["superseded",0],["unknown",null]]) {
+    const publication = {state,activated};
+    service.workflow.publications = async () => new Map([[id,{publication,reference:"private-digest"}]]);
+    const view = await service.detail(user,{id,ifRevision:10});
+    assert.equal(view.unchanged,false);
+    assert.deepEqual(view.counters.cases,{requested:20,planned:20,generated:20,qualified:20,activated});
+    for (const surface of [view,view.job.result,view.summary,(await service.exportDiagnostic(user,id)).detail])
+      assert.deepEqual(surface.publication,publication);
+    assert(!JSON.stringify(view).includes("private-digest"));
   }
 });
 
@@ -870,24 +888,31 @@ for (const fault of ["stalled", "failing"])
       type.name === "AiExecutionEntity"
         ? { findOneBy: async () => ({ jobId: job.id, createdAt: new Date() }) }
         : getRepository();
+    const problem = { id: job.problemId };
+    const snapshot = { id: problem.id, samples: [] };
     const row = {
       id: randomUUID(),
       state: "pending",
+      jobId: job.id,
+      problemId: job.problemId,
+      evidence: { baseVersion: 2 },
       createdAt: new Date(),
       expiresAt: new Date(Date.now() + 20000),
-      base: "same",
+      base: require("./ai-testdata-plan.ts").publicationBase(snapshot, [], problem),
       digest: "proof"
     };
+    job.state.testdataManifestId = row.id;
     db.manager = { findOne: async type => (type === AiJobEntity ? job : row), existsBy: async () => true };
     let installed = false,
       invalidated = false;
     const manifest = Object.assign(Object.create(AiTestdataManifestService.prototype), {
       db,
       locked: work => work({ ...db.manager, existsBy: async () => false }),
-      current: async () => ({ base: "same" }),
+      current: async () => ({ problem, rows: [], snapshot }),
       owner: async () => ({ id: 7 }),
       coordinator,
-      scores: { visible: async () => [] },
+      privileges: { userHasPrivilege: async () => false },
+      scores: { review: async () => ({ comparisons: { status: "none" }, scoreChanges: { inspected: 0, changed: 0, rows: [] } }) },
       install: async () => {
         installed = true;
         row.state = "approved";
@@ -1363,6 +1388,18 @@ test("jobDetail declares a closed metrics-only administrator variant in its actu
   const response = document.paths["/ai/jobDetail"].post.responses["201"];
   assert.equal(response.content["application/json"].schema.$ref, "#/components/schemas/AiJobDetailResponseDto");
   const detail = schemas.AiJobDetailResponseDto;
+  assert.equal(detail.properties.publication.$ref, "#/components/schemas/AiPublicationDto");
+  assert(schemas.AiPublicationDto.properties.state.enum.includes("superseded"));
+  assert.equal(schemas.AiPublicationDto.properties.activated.nullable, true);
+  assert.equal(detail.properties.translationReview.$ref, "#/components/schemas/AiTranslationReviewDto");
+  assert.equal(detail.properties.testDataWithheld.type,"boolean");
+  assert(!detail.required?.includes("testDataWithheld"));
+  assert.equal(schemas.AiTranslationReviewDto.properties.changes.items.$ref, "#/components/schemas/AiTranslationChangeDto");
+  assert.equal(schemas.AiImportPreflightResponseDto.properties.attachmentReview.$ref, "#/components/schemas/AiAttachmentReviewDto");
+  assert.equal(schemas.AiAttachmentReviewDto.properties.entries.items.$ref, "#/components/schemas/AiAttachmentEntryDto");
+  assert.deepEqual(schemas.AiAttachmentEntryDto.properties.kind.enum, [
+    "public_attachment", "public_header", "private_helper", "validation_pair", "unknown"
+  ]);
   assert.ok(detail.oneOf.some(v => v.$ref === "#/components/schemas/AiJobAdministratorDetailDto"));
   const admin = schemas.AiJobAdministratorDetailDto;
   assert.equal(admin.additionalProperties, false);

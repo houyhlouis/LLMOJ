@@ -362,16 +362,11 @@ function acceptedConfirmation(value: Record<string, unknown>, documents: SourceS
   return aspects.has("core") && aspects.size >= 2;
 }
 
-/** No external side effects besides injected providers; caller alone authorizes and writes problem metadata. */
-export async function discoverProblemSource(
-  snapshot: SourceSearchSnapshot,
-  dependencies: SourceSearchDependencies,
-  options: SourceSearchOptions = {}
-): Promise<SourceSearchResult> {
-  const boundedCount = (value: unknown, fallback: number, min: number, max: number) =>
-    typeof value === "number" && Number.isFinite(value) ? Math.max(min, Math.min(max, Math.trunc(value))) : fallback;
-  const maxSearches = boundedCount(options.maxSearches, 8, 1, 8);
-  const maxModels = boundedCount(options.maxModelCalls, 4, 2, 4);
+export const SOURCE_MODEL_LIMIT = 4;
+const boundedCount = (value: unknown, fallback: number, min: number, max: number) =>
+  typeof value === "number" && Number.isFinite(value) ? Math.max(min, Math.min(max, Math.trunc(value))) : fallback;
+
+function searchContext(snapshot: SourceSearchSnapshot, options: SourceSearchOptions) {
   const statementHints = (snapshot.statements || []).flatMap(content =>
     importSourceCandidates(
       (content.contentSections || [])
@@ -394,8 +389,19 @@ export async function discoverProblemSource(
     )
     .digest("hex");
   const initial = options.initialTrace;
-  const array = <T extends object>(value: T[], max: number): T[] =>
-    Array.isArray(value) ? value.slice(0, max).filter(item => item && typeof item === "object") : [];
+  const retained =
+    initial?.version === 1 &&
+    initial.fingerprint === fingerprint &&
+    Array.isArray(initial.searches) &&
+    initial.searches.length <= 8;
+  return { fingerprint, sourceHints, initial: retained ? initial : undefined };
+}
+
+const array = <T extends object>(value: T[], max: number): T[] =>
+  Array.isArray(value) ? value.slice(0, max).filter(item => item && typeof item === "object") : [];
+
+function savedSearch(snapshot: SourceSearchSnapshot, options: SourceSearchOptions) {
+  const { fingerprint, sourceHints, initial } = searchContext(snapshot, options);
   const trace: SourceSearchTrace = {
     version: 1,
     fingerprint,
@@ -416,12 +422,7 @@ export async function discoverProblemSource(
     evaluations: []
   };
   // Only same-statement, server-owned evidence may survive a worker restart. Validate persisted field shapes.
-  if (
-    initial?.version === 1 &&
-    initial.fingerprint === fingerprint &&
-    Array.isArray(initial.searches) &&
-    initial.searches.length <= 8
-  ) {
+  if (initial) {
     if (initial.reviewVersion === 2) {
       trace.reviewVersion = 2;
       trace.reviewBytes = boundedCount(initial.reviewBytes, DEFAULT_REVIEW_BYTES, 8192, 262144);
@@ -449,7 +450,7 @@ export async function discoverProblemSource(
           : []
     }));
     trace.searchCount = trace.searches.length;
-    trace.modelCount = boundedCount(initial.modelCount, 0, 0, 4);
+    trace.modelCount = boundedCount(initial.modelCount, 0, 0, SOURCE_MODEL_LIMIT);
     if (
       initial.pendingModel &&
       ["evaluating", "verifying"].includes(initial.pendingModel.phase) &&
@@ -486,6 +487,45 @@ export async function discoverProblemSource(
         reason: "grounded_semantic_match"
       };
   }
+  const documents = () => {
+    const unique = new Map<string, SourceSearchDocument>();
+    for (const search of trace.searches)
+      for (const document of search.documents) {
+        const old = unique.get(document.url);
+        if (
+          !old ||
+          (old.citation && !document.citation) ||
+          (old.citation === document.citation && old.content.length < document.content.length)
+        )
+          unique.set(document.url, document);
+      }
+    return [...unique.values()].slice(0, 64); // Eight searches with at most eight documents each; never drop late targeted evidence.
+  };
+  const sameUrl = (one: string, two: string) => !!findVerifiedSourceUrl(one, JSON.stringify([{ url: two }]));
+  const verified =
+    !!trace.resolved &&
+    trace.evaluations.some(item => item.status === "verified" && sameUrl(item.url, trace.resolved!.url)) &&
+    !!evidenceFor(trace.resolved.url, documents()).length;
+  return { sourceHints, trace, documents, sameUrl, verified };
+}
+
+export function sourceReviewBudget(snapshot: SourceSearchSnapshot | undefined, options: SourceSearchOptions) {
+  if (!snapshot || !options.initialTrace) return SOURCE_MODEL_LIMIT;
+  const { trace, verified } = savedSearch(snapshot, options);
+  if (verified) return 0;
+  // A pending review reserved its slot, but may need a fresh request on a semantic retry.
+  return SOURCE_MODEL_LIMIT - trace.modelCount + Number(!!trace.pendingModel && trace.modelCount > 0);
+}
+
+/** No external side effects besides injected providers; caller alone authorizes and writes problem metadata. */
+export async function discoverProblemSource(
+  snapshot: SourceSearchSnapshot,
+  dependencies: SourceSearchDependencies,
+  options: SourceSearchOptions = {}
+): Promise<SourceSearchResult> {
+  const maxSearches = boundedCount(options.maxSearches, 8, 1, 8);
+  const maxModels = boundedCount(options.maxModelCalls, SOURCE_MODEL_LIMIT, 2, SOURCE_MODEL_LIMIT);
+  const { trace, sourceHints, documents, sameUrl, verified: completed } = savedSearch(snapshot, options);
   const context = JSON.stringify(problemContext(snapshot));
   const limit = (trace.reviewBytes || DEFAULT_REVIEW_BYTES) - (options.systemBytes || 0);
   const fallback = initialSourceQueries(snapshot);
@@ -502,20 +542,6 @@ export async function discoverProblemSource(
       modelCount: trace.modelCount,
       trace: JSON.parse(JSON.stringify(trace))
     });
-  };
-  const documents = () => {
-    const unique = new Map<string, SourceSearchDocument>();
-    for (const search of trace.searches)
-      for (const document of search.documents) {
-        const old = unique.get(document.url);
-        if (
-          !old ||
-          (old.citation && !document.citation) ||
-          (old.citation === document.citation && old.content.length < document.content.length)
-        )
-          unique.set(document.url, document);
-      }
-    return [...unique.values()].slice(0, 64); // Eight searches with at most eight documents each; never drop late targeted evidence.
   };
   // The discovery projection is disposable. Verification reads each distinct original
   // excerpt for this canonical page, including conflicting results from other queries.
@@ -600,7 +626,6 @@ export async function discoverProblemSource(
     }
     trace.pendingQueries = trace.pendingQueries.slice(0, 12);
   };
-  const sameUrl = (one: string, two: string) => !!findVerifiedSourceUrl(one, JSON.stringify([{ url: two }]));
   const attempted = (url: string) =>
     trace.reviewVersion
       ? trace.rejected.some(item => sameUrl(item.url, url) && item.digest === candidateEvidenceDigest(url, trace))
@@ -614,11 +639,7 @@ export async function discoverProblemSource(
     }
     attemptedUrls.add(url);
   };
-  if (
-    trace.resolved &&
-    trace.evaluations.some(item => item.status === "verified" && sameUrl(item.url, trace.resolved!.url)) &&
-    evidenceFor(trace.resolved.url, documents()).length
-  ) {
+  if (completed) {
     await progress("completed");
     return { status: "verified", ...trace.resolved, trace };
   }

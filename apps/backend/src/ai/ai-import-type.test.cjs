@@ -33,7 +33,7 @@ test('unsupported admission still rejects before configuration or any provider/j
 function fixture(result){
  const svc=bareAiServices(),created=[];
  svc.requirePrivilege=svc.checkpoint=async()=>{};svc.assertJob=async()=>({id:4});svc.installAttachment=async()=>{};svc.resolveImportedFileIo=async()=>null;svc.model=async()=>structuredClone(result);
- svc.problems={userHasCreateProblemPermission:async()=>true,createProblem:async(user,type,statement,_tags,commit)=>{created.push({type,statement});await commit({id:9},{findOneBy:async()=>({judgeInfo:{timeLimit:1000,memoryLimit:256}}),update:async()=>({affected:1})});return{id:9,type};}};
+ svc.problems={userHasCreateProblemPermission:async()=>true,createProblem:async(user,type,statement,_tags,commit)=>{created.push({type,statement});await commit({id:9},{findOneBy:async()=>({judgeInfo:{timeLimit:1000,memoryLimit:256}}),update:async()=>({affected:1})},undefined,publish=>publish());return{id:9,type};}};
  return {svc,created};
 }
 const extracted=(problemType)=>({problemType,localizedContents:[{locale:'en_US',title:'Protocol fixture',description:'Preserve the original public protocol.',input:'Input rules.',output:'Output rules.',limitsAndHints:'Constraints.'}],samples:[{inputData:'hidden state\n',outputData:''}]});

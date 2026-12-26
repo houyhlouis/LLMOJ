@@ -47,6 +47,8 @@ export interface AiReceiptCounts {
 export interface AiSampleSnapshot {
   id: string;
   hashes: Record<string, string>;
+  /** Canonical input names whose entire pair stays independent evidence. */
+  protectedInputs?: string[];
 }
 
 export function parseAiReceiptCounts(value: unknown): AiReceiptCounts | null {
@@ -133,8 +135,25 @@ export function parseAiExecutionRecord(value: unknown): AiExecutionRecord | null
   };
 }
 
+/** Private, optional extension. Never accept an old worker's completion for an exclusion request. */
+export interface AiHoldoutExclusion {
+  version: 1;
+  retired: string[];
+}
+export function validHoldoutExclusion(value: unknown): value is AiHoldoutExclusion {
+  return (
+    isObject(value) &&
+    value.version === 1 &&
+    Array.isArray(value.retired) &&
+    value.retired.length > 0 &&
+    value.retired.length <= 1024 &&
+    value.retired.every(digest => typeof digest === "string" && SHA256.test(digest))
+  );
+}
+
 /** A case a run made: its files, and whether it's the generator's case or an adversarial one that replaced it. */
 export interface AiCorpusCase {
+  caseOrigin?: "protected_holdout";
   // From 1: the files <index>.in and <index>.out
   index: number;
   subtask: number;
@@ -167,6 +186,8 @@ export function parseAiCorpus(value: unknown, count: number): AiCorpusCase[] | n
       index: item.index,
       subtask: item.subtask,
       scenarioIndex: item.scenarioIndex,
+      // Only generated and adversarial final cases are accepted here, including from older workers.
+      caseOrigin: "protected_holdout",
       origin: item.origin as AiCorpusCase["origin"],
       input: { sha256: item.input.sha256, size: item.input.size },
       output: { sha256: item.output.sha256, size: item.output.size }

@@ -118,11 +118,11 @@ class CompileResultCache {
   private readonly lruCache = new LruCache<string, CompileResultSuccess>({
     maxSize: config.binaryCacheMaxSize,
     sizeCalculation: result => result.binaryDirectorySize,
-    dispose: (result, compileTaskHash) => {
-      winston.verbose(`dispose() from compile result cache: ${compileTaskHash}`);
+    dispose: result => {
+      winston.verbose("Evicting a cached compilation");
       setImmediate(() => {
         // It's safe NOT to await it..
-        result.dereference().catch(e => winston.error(`Failed to remove compile result on evicting cache: ${e.stack}`));
+        result.dereference().catch(() => winston.error("Failed to remove a cached compilation"));
       });
     }
   });
@@ -187,7 +187,7 @@ export async function compile(compileTask: CompileTask): Promise<CompileResult> 
 
   const cachedResult = compileResultCache.get(compileTaskHash);
   if (cachedResult) {
-    winston.verbose(`Use cached compile reslt for ${compileTaskHash}`);
+    winston.verbose("Using a cached compilation");
     return cachedResult;
   }
 
@@ -210,7 +210,7 @@ export async function compile(compileTask: CompileTask): Promise<CompileResult> 
             taskWorkingDirectory,
             testlibHeader
           );
-          winston.verbose(`Compile result: ${JSON.stringify(compileResult)}`);
+          winston.verbose(compileResult.success ? "Compilation succeeded" : "Compilation failed");
 
           for (const resultConsumer of resultConsumers)
             resultConsumer(compileResult instanceof CompileResultSuccess ? compileResult.reference() : compileResult);

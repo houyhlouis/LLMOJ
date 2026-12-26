@@ -1,6 +1,7 @@
 /**
  * Code being written for a contest problem, kept in this browser so that a reload, a closed tab or a wrong click
  * doesn't lose it. There is one draft per account, contest, problem and language, and nothing is sent to the server.
+ * Problem statements being edited are kept here too, under contest 0 (pages/problem/edit/statementDrafts.ts).
  *
  * A browser keeps the drafts of one account at a time, which matters on shared computers: signing out deletes them,
  * signing in as someone else deletes the earlier account's, and a draft is deleted when it hasn't changed for

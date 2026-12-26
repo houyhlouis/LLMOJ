@@ -22,11 +22,14 @@ import type { ProblemJudgeInfoInteraction } from "../problem-type/types/interact
 
 import { UserEntity } from "../user/user.entity";
 import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
+import { statementSnapshot, StatementEdit } from "../problem/problem-statement";
+import { ProblemStatementRevisionEntity } from "../problem/problem-statement-revision.entity";
 import { ProblemService } from "../problem/problem.service";
 import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-access.service";
 import { ProblemFileService } from "../problem/problem-file.service";
 import { ProblemTagService } from "../problem/problem-tag.service";
 import { ProblemEntity } from "../problem/problem.entity";
+import { isTransactionConflict } from "../database/transaction-retry";
 import { FileService } from "../file/file.service";
 import { ProblemFileType } from "../problem/problem-file.entity";
 import { ProblemJudgeInfoTraditional } from "../problem-type/types/traditional/problem-judge-info.interface";
@@ -55,7 +58,30 @@ export class AiArtifactPublisher {
   ) {}
 
   async snapshot(problem: ProblemEntity, manager?: EntityManager) {
+    if (manager) return await this.readSnapshot(problem, manager);
+    return await this.db.transaction("REPEATABLE READ", async transaction => {
+      const current = await transaction.findOneBy(ProblemEntity, { id: problem.id });
+      if (!current) throw new AiError("PROBLEM_CHANGED_DURING_AI");
+      return await this.readSnapshot(current, transaction);
+    });
+  }
+
+  private async readSnapshot(problem: ProblemEntity, manager: EntityManager) {
     const [judgeInfo, submittable] = await this.problems.getProblemJudgeInfo(problem, manager);
+    const statements = await this.problems.getProblemAllLocalizedContents(problem, manager);
+    const samples = await this.problems.getProblemSamples(problem, manager);
+    const tagIds = (await this.problemTags.getProblemTagIdsByProblem(problem, manager)).sort((a, b) => a - b);
+    const row = await manager.findOneBy(ProblemStatementRevisionEntity, { problemId: problem.id });
+    const { revision: statementRevision } = statementSnapshot(
+      {
+        localizedContents: statements,
+        samples,
+        problemTagIds: tagIds,
+        difficulty: problem.difficulty,
+        originalProblem: problem.originalProblem
+      },
+      row
+    );
     return {
       id: problem.id,
       type: problem.type,
@@ -64,15 +90,16 @@ export class AiArtifactPublisher {
       difficulty: problem.difficulty,
       originalProblem: problem.originalProblem,
       originalProblemTitle: problem.originalProblemTitle,
-      statements: await this.problems.getProblemAllLocalizedContents(problem, manager),
-      samples: await this.problems.getProblemSamples(problem, manager),
+      statements,
+      samples,
+      statementRevision,
       judgeInfo: judgeInfo as Partial<ProblemJudgeInfoTraditional> & {
         interactor?: ProblemJudgeInfoInteraction["interactor"];
         manager?: ProblemJudgeInfoCommunication["manager"];
         grader?: ProblemJudgeInfoCommunication["grader"];
       },
       submittable,
-      tagIds: await this.problemTags.getProblemTagIdsByProblem(problem, manager)
+      tagIds
     };
   }
 
@@ -146,6 +173,30 @@ export class AiArtifactPublisher {
     return { problem, user };
   }
 
+  async applyStatement(
+    job: AiJobEntity,
+    snapshot: AiProblemSnapshot,
+    manager: EntityManager,
+    problem: ProblemEntity,
+    patch: Partial<StatementEdit>,
+    sourceTitle?: string
+  ) {
+    const result = await this.problems.applyStatement(
+      manager,
+      problem,
+      {
+        localizedContents: snapshot.statements.map(({ locale }) => ({ locale })),
+        problemTagIds: snapshot.tagIds,
+        ...patch,
+        revision: snapshot.statementRevision
+      },
+      job.ownerId,
+      sourceTitle
+    );
+    if (!result.revision) throw new AiError("PROBLEM_CHANGED_DURING_AI");
+    return result.revision;
+  }
+
   async commitProblem<T>(
     job: AiJobEntity,
     snapshot: AiProblemSnapshot,
@@ -164,8 +215,7 @@ export class AiArtifactPublisher {
       } catch (error) {
         const cause = error?.driverError || error;
         const retryable =
-          cause?.code === "ER_LOCK_DEADLOCK" ||
-          cause?.errno === 1213 ||
+          isTransactionConflict(error) ||
           cause?.code === "ER_LOCK_WAIT_TIMEOUT" ||
           cause?.errno === 1205 ||
           cause?.sqlState === "40001";

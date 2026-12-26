@@ -7,6 +7,7 @@
 import type {
   AiArtifactClassification,
   AiArtifactRole,
+  AiCaseOrigin,
   AiExecutionMeasure,
   AiExpectedBasis,
   AiFailureKind,
@@ -29,7 +30,8 @@ export interface FailureDetails {
   execution?: AiExecutionMeasure;
   search?: { attempts: number; budget: number; stoppedBy: "budget" | "capacity" };
   relation?: "small_counterexample";
-  // Of the input and the outputs (diagnostics are always the author's)
+  // All derivatives, including compiler/checker diagnostics, inherit the case boundary.
+  caseOrigin?: AiCaseOrigin;
   classification?: AiArtifactClassification;
   data?: Partial<Record<AiArtifactRole, EvidenceData>>;
   // Observations that didn't end the run but explain it, e.g. small counterexamples of challenges that survived
@@ -42,6 +44,10 @@ const DETAILS = "aiFailureDetails";
 function merge(base: FailureDetails, over: FailureDetails): FailureDetails {
   const merged: Record<string, unknown> = { ...base };
   for (const [key, value] of Object.entries(over)) if (value !== undefined) merged[key] = value;
+  if (base.caseOrigin && over.caseOrigin && base.caseOrigin !== over.caseOrigin)
+    merged.caseOrigin = [base.caseOrigin, over.caseOrigin].includes("protected_holdout")
+      ? "protected_holdout"
+      : "unknown";
   if (base.data || over.data) merged.data = { ...base.data, ...over.data };
   return merged as FailureDetails;
 }

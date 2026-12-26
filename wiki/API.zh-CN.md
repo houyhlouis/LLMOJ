@@ -41,8 +41,8 @@
 ## 回答与错误
 
 - **成功：** HTTP 200 或 201，回答为 JSON。
-- **预期内的失败**放在回答中，HTTP 状态仍为 200 或 201：`{"error": "NO_SUCH_PROBLEM"}`、`{"error": "PERMISSION_DENIED"}`、`{"error": "PROBLEM_IN_USE", "summary": ...}`、`{"error": "PROBLEM_ARCHIVED"}`、`{"error": "OPERATION_CONFLICT"}`、`{"error": "OPERATION_OWNER_CHANGED"}`、`{"error": "RECEIPT_NOT_FOUND"}`、`{"error": "JUDGE_INFO_CONFLICT", "currentRevision": 4}`（`problem/updateProblemJudgeInfo` 的 `expectedRevision` 已过期时）、`{"error": "AMBIGUOUS_ZIP_PAIR"}` / `{"error": "AMBIGUOUS_TESTCASE_FILES"}` / `{"error": "EXPLICIT_TESTCASES_REQUIRED"}`、`{"error": "PLAN_CONFLICT"}` / `{"error": "PLAN_MISMATCH"}` / `{"error": "PLAN_EXPIRED"}`、`{"error": "AI_JOB_BUSY"}` / `{"error": "AI_REPLAY_BUSY"}`、`{"error": "CANDIDATE_FINISHED", "candidate": ...}` 等。生成的客户端列出了每个接口的错误码。
-- **HTTP 错误：** 400 表示请求格式不对或当前状态拒绝该请求（例如 Hack 发起/重测或复制 STD 时目标绑定数据已缺失返回 `HACK_TARGET_DATA_UNAVAILABLE`、已有虚拟参赛记录后在 `contest/save` 中修改整秒 `startTime` 或 `endTime` 返回 `VIRTUAL_RUNS_EXIST`、`ai/jobsSummary` 收到无效游标返回 `INVALID_JOB_CURSOR`，或 `contest/applyRejudge` 未传 `confirm: true`）；403 表示站点权限、功能开关（`CLARIFICATIONS_DISABLED`、`CLARIFICATIONS_CLOSED`、`AI_MANIFEST_DISABLED`）或工作量证明拒绝了请求；404；409 表示请求与在途工作或并发修改冲突（例如 `REJUDGE_IN_PROGRESS`、`REJUDGE_OPERATION_MISMATCH`、`CANDIDATE_MODE_DISABLED`、`CANDIDATE_INCOMPLETE`、`CANDIDATE_STALE` 或 `CANDIDATE_DIGEST_MISMATCH`）；429 表示该地址请求过多（`security.rateLimit`：默认 10 秒 200 个，或 `contest/ask` 触发单用户 30 秒提问冷却返回 `RATE_LIMITED`）；500 表示意外服务器故障；503 表示底层存储暂时不可用：
+- **预期内的失败**放在回答中，HTTP 状态仍为 200 或 201：`{"error": "NO_SUCH_PROBLEM"}`、`{"error": "PERMISSION_DENIED"}`、`{"error": "STATEMENT_CHANGED", "current": ...}`、`{"error": "PROBLEM_IN_USE", "summary": ...}`、`{"error": "PROBLEM_ARCHIVED"}`、`{"error": "OPERATION_CONFLICT"}`、`{"error": "OPERATION_OWNER_CHANGED"}`、`{"error": "RECEIPT_NOT_FOUND"}`、`{"error": "JUDGE_INFO_CONFLICT", "currentRevision": 4}`（`problem/updateProblemJudgeInfo` 的 `expectedRevision` 已过期时）、`{"error": "AMBIGUOUS_ZIP_PAIR"}` / `{"error": "AMBIGUOUS_TESTCASE_FILES"}` / `{"error": "EXPLICIT_TESTCASES_REQUIRED"}`、`{"error": "PLAN_CONFLICT"}` / `{"error": "PLAN_MISMATCH"}` / `{"error": "PLAN_EXPIRED"}`、`{"error": "ATTACHMENT_REVIEW_CHANGED"}` / `{"error": "INVALID_ATTACHMENT_SELECTION"}`、`{"error": "AI_JOB_BUSY"}` / `{"error": "AI_REPLAY_BUSY"}`、`{"error": "AI_PROTOCOL_HELPER_MISSING"}` / `{"error": "AI_PROTOCOL_HELPER_UNSUPPORTED"}`、`{"error": "INVALID_AI_TRANSLATION"}` / `{"error": "INVALID_AI_STATEMENT"}` / `{"error": "DISCUSSION_CHANGED_DURING_AI"}`、`{"error": "CANDIDATE_REGENERATION_REQUIRED"}`、`{"error": "CANDIDATE_FINISHED", "candidate": ...}` 等。生成的客户端列出了每个接口的错误码。
+- **HTTP 错误：** 400 表示请求格式不对或当前状态拒绝该请求（例如 Hack 发起/重测或复制 STD 时目标绑定数据已缺失返回 `HACK_TARGET_DATA_UNAVAILABLE`、已有虚拟参赛记录后在 `contest/save` 中修改整秒 `startTime` 或 `endTime` 返回 `VIRTUAL_RUNS_EXIST`、`ai/jobsSummary` 收到无效游标返回 `INVALID_JOB_CURSOR`、`INVALID_COMPARISON_WAIVER`，或 `contest/applyRejudge` 未传 `confirm: true`）；403 表示站点权限、功能开关（`CLARIFICATIONS_DISABLED`、`CLARIFICATIONS_CLOSED`、`AI_MANIFEST_DISABLED`）或工作量证明拒绝了请求；404；409 表示请求与在途工作或并发修改冲突（例如 `REJUDGE_IN_PROGRESS`、`REJUDGE_OPERATION_MISMATCH`、`CANDIDATE_MODE_DISABLED`、`CANDIDATE_INCOMPLETE`、`CANDIDATE_COMPARISONS_CHANGED`、`CANDIDATE_STALE` 或 `CANDIDATE_DIGEST_MISMATCH`）；429 表示该地址请求过多（`security.rateLimit`：默认 10 秒 200 个，或 `contest/ask` 触发单用户 30 秒提问冷却返回 `RATE_LIMITED`）；500 表示意外服务器故障；503 表示底层存储暂时不可用：
   - `{"error": "INTERNAL_ERROR", "requestId": "..."}`（HTTP 500）表示意外故障。
   - `{"error": "LOCK_LEASE_LOST", "requestId": "..."}`（HTTP 500）表示操作失去了保护它的 Redis 锁（Redis 无法连接、变慢、重启或淘汰了锁，或后端进程暂停超过了锁的租期）。失锁之后该操作本来要写入的内容都不会写入，但在失锁前已完成的步骤可能已经保存，因此重试前请先重新加载该资源。
   - `{"error": "SESSION_STORE_UNAVAILABLE"}`（HTTP 503）表示校验有效签名的会话凭据时 Redis 或 `session_revocation` 暂时不可达；请保留凭据并稍后重试。
@@ -58,7 +58,7 @@
 
 只读预检与候选审核接口可在真正落库或消耗模型额度前查看影响：`problem/validateJudgeData`（对未保存的评测设置草稿试跑数据报告）、`ai/importPreflight` 与 `ai/retryPreview`（不创建任务也不占用预留，预估阶段模型路由与逻辑生成次数）、`ai/candidate` 配合 `ai/approveCandidate` 与 `ai/discardCandidate`（AI 测试数据等待所有者确认时），以及 `contest/startRejudge`（`mode: "official"` 或 `"candidate"`）配合 `contest/rejudgeCandidate`、`contest/applyRejudge`、`contest/discardRejudge` 与 `contest/revertRejudge`。
 
-`POST /api/ai/jobDetail` 接受可选的 JSON 布尔字段 `includeSpans`（传入字符串、整数、对象或 `null` 会触发 HTTP 400 参数校验错误）。发生变更的所有者详情响应新增可空的 `measurements`；省略 `includeSpans` 或传 `false` 时不返回 `criticalPath`、`operations` 和 `spans`，但仍给出 `pathOmitted`、`operationsOmitted` 和 `spansOmitted`，传入 `true` 时返回有界列表（最多 256 条关键路径、128 条评测操作和 256 条计时记录）。通过鉴权的 `ifRevision` 命中时，即使 `includeSpans` 为 `true` 仍只返回 `{unchanged: true, id, revision}`；管理员读取他人任务时返回固定的四字段结构 `{unchanged: false, id, revision, metrics}`（`metrics` 为可空的 `AiJobMetricsDto`，即使传入 `includeSpans: true` 也不含 `summary`、`job`、`measurements` 或其他所有者字段）。`measurements` 将 `sequenceGaps` 与 `omitted` 分开计数，记录 `judgeReport` 与按租约计量的 `leaseFence`/`remoteQueue` 等待（从每次租约自身的 `availableAt` 至派发；缺失或无租约标记时总计为 `null` 且 `complete: false`；未到达的报告会让受影响的物理工作统计为 `null` 且追踪不完整，而迟到的有效报告会恢复完整性并补入其工作统计，不会覆盖胜出结果），按实际绑定的检查点 `UPDATE` 参数累加 `stateBytes`。累计用量出现回落时保留各分项高水位并标记覆盖不完整与 `cost: null`；缺少可计费检索或生成记录时标记 `truncated: true`，使 token 总计、`searchCredits` 与 `cost` 均为未知（`null`）。发生租约中断时，旧版 `metrics.phases.compilations` 与 `seedRuns` 暂扣部分计数（`null`），完整的物理遥测可在所有者详情中恢复编译总数。`POST /api/ai/usage` 的近期记录可能包含可空的纯数字 `accounting` 快照（后台响应轮询为累计值，汇总请以 `jobDetail` 为准）。`POST /api/ai/exportDiagnostic`（`exportVersion: 2`）与 `POST /api/site-management/diagnosticBundle`（`bundleVersion: 2`）均包含 `sections` 保留期与省略统计。
+`POST /api/ai/jobDetail` 接受可选的 JSON 布尔字段 `includeSpans`（传入字符串、整数、对象或 `null` 会触发 HTTP 400 参数校验错误）。当任务所有者被显式拒绝 `ReadProblemData` 时，`ai/jobDetail` 返回 `testDataWithheld: true`，仅保留状态、时间、计数、题解、翻译建议和基本操作，省略数据、程序、检查结果、失败详情、候选面板、用量详情（`metrics: null`、`measurements: null`）与诊断导出（此时 `ifRevision` 不会短路返回，确保撤销权限后立即替换缓存视图）。发生变更的所有者详情响应新增可空的 `measurements`；省略 `includeSpans` 或传 `false` 时不返回 `criticalPath`、`operations` 和 `spans`，但仍给出 `pathOmitted`、`operationsOmitted` 和 `spansOmitted`，传入 `true` 时返回有界列表（最多 256 条关键路径、128 条评测操作和 256 条计时记录）。通过鉴权的 `ifRevision` 命中时，即使 `includeSpans` 为 `true` 仍只返回 `{unchanged: true, id, revision}`；管理员读取他人任务时返回固定的四字段结构 `{unchanged: false, id, revision, metrics}`（`metrics` 为可空的 `AiJobMetricsDto`，即使传入 `includeSpans: true` 也不含 `summary`、`job`、`measurements` 或其他所有者字段）。`measurements` 将 `sequenceGaps` 与 `omitted` 分开计数，记录 `judgeReport` 与按租约计量的 `leaseFence`/`remoteQueue` 等待（从每次租约自身的 `availableAt` 至派发；缺失或无租约标记时总计为 `null` 且 `complete: false`；未到达的报告会让受影响的物理工作统计为 `null` 且追踪不完整，而迟到的有效报告会恢复完整性并补入其工作统计，不会覆盖胜出结果），按实际绑定的检查点 `UPDATE` 参数累加 `stateBytes`。累计用量出现回落时保留各分项高水位并标记覆盖不完整与 `cost: null`；缺少可计费检索或生成记录时标记 `truncated: true`，使 token 总计、`searchCredits` 与 `cost` 均为未知（`null`）。发生租约中断时，旧版 `metrics.phases.compilations` 与 `seedRuns` 暂扣部分计数（`null`），完整的物理遥测可在所有者详情中恢复编译总数。`POST /api/ai/usage` 的近期记录可能包含可空的纯数字 `accounting` 快照（后台响应轮询为累计值，汇总请以 `jobDetail` 为准）。`POST /api/ai/exportDiagnostic`（`exportVersion: 2`）与 `POST /api/site-management/diagnosticBundle`（`bundleVersion: 2`）均包含 `sections` 保留期与省略统计。
 
 ## 上传文件
 
@@ -70,7 +70,7 @@
 
 第 3 步中，后端把上传的对象复制到任何表单都不能写入的新对象中，检查大小并记录 SHA-256，然后才随这次修改登记文件。`FILE_NOT_UPLOADED` 表示找不到上传的文件（已过期或未发送），大小不符会被拒绝。
 
-大型 ZIP 归档——题目测试数据 ZIP（传入 `problemId`）和可迁移的[题目包](Problem-Authoring.zh-CN.md#7-导出与导入题目包)（传入 `purpose: "package"` 且不传 `problemId`；导出接口 `problem/exportPackage` 签发 10 分钟有效的签名下载链接）——使用 `POST /api/problem/archiveUpload/{prepare,part,status,complete,cancel}` 断点续传会话（`prepare` 需 `add_problem_file` 工作量证明，支持 22 字节至 8 GiB；不超过 32 MiB 用单张签名表单，超过 32 MiB 从分片 `1` 起按 32 MiB 分片上传；表单签名 10 分钟有效且可续签，会话空闲 24 小时或创建满 7 天过期，封存后 48 小时内可认领）。调用 `complete` 封存后，先检查归档（`problem/inspectTestDataZip` 或 `problem/inspectPackage`，生成 1 小时有效的计划与校验 `digest`），再提交应用（`problem/applyTestDataZip` 或 `problem/importPackage`，保留 24 小时幂等回执）或先丢弃计划（`problem/discardTestDataZip` 或 `problem/discardPackage`）再取消未使用的封存上传。
+大型 ZIP 归档——题目测试数据 ZIP（传入 `problemId`）和可迁移的[题目包](Problem-Authoring.zh-CN.md#7-导出与导入题目包)（格式版本 `2`，含 `protectedFileHashes`；版本 `1` 导入时全部测试数据按受保护处理；传入 `purpose: "package"` 且不传 `problemId`；导出接口 `problem/exportPackage` 签发 10 分钟有效的签名下载链接）——使用 `POST /api/problem/archiveUpload/{prepare,part,status,complete,cancel}` 断点续传会话（`prepare` 需 `add_problem_file` 工作量证明，支持 22 字节至 8 GiB；不超过 32 MiB 用单张签名表单，超过 32 MiB 从分片 `1` 起按 32 MiB 分片上传；表单签名 10 分钟有效且可续签，会话空闲 24 小时或创建满 7 天过期，封存后 48 小时内可认领）。调用 `complete` 封存后，先检查归档（`problem/inspectTestDataZip` 或 `problem/inspectPackage`，生成 1 小时有效的计划与校验 `digest`），再提交应用（`problem/applyTestDataZip` 或 `problem/importPackage`，保留 24 小时幂等回执）或先丢弃计划（`problem/discardTestDataZip` 或 `problem/discardPackage`）再取消未使用的封存上传。
 
 ## 实时跟踪评测
 
@@ -110,10 +110,11 @@ curl -s https://oj.example.com/api/problem/queryProblemSet \
 
 ## 操作回执与账号核对
 
-提交、Hack 创建与重试以及单次自测接受可选的客户端 UUID `operationId` 和可选的数字 `expectedOwnerId`（与 `operationId` 相互独立）。在以下六个路由上，若提供了 `expectedOwnerId`，服务端会在 `ViewSite`、其他全局特权和 DTO 校验之前将其与当前登录会话比对；不一致或未登录时返回 HTTP 200 且仅包含 `{"error": "OPERATION_OWNER_CHANGED"}`。重试时切勿将 `expectedOwnerId` 替换为新账号的 ID。
+提交、创建题目、Hack 创建与重试以及单次自测接受可选的客户端 UUID `operationId` 和可选的数字 `expectedOwnerId`（与 `operationId` 相互独立）。在以下七个路由上，若提供了 `expectedOwnerId`，服务端会在 `ViewSite`、其他全局特权和 DTO 校验之前将其与当前登录会话比对；不一致或未登录时返回 HTTP 200 且仅包含 `{"error": "OPERATION_OWNER_CHANGED"}`。重试时切勿将 `expectedOwnerId` 替换为新账号的 ID。
 
 | POST 路由 | 请求字段 | 携带 key 时的成功响应 |
 | --- | --- | --- |
+| `problem/createProblem` | 顶层 `operationId`、`expectedOwnerId` | `{id, operationId, acceptedAt, replayed}` |
 | `submission/submit` | 顶层 `operationId`、`expectedOwnerId` | `{submissionId, operationId, acceptedAt, replayed}` |
 | `contest/submit` | `data.operationId`、`data.expectedOwnerId`（`problemId` 为**题位 ID**） | `{submissionId, operationId, acceptedAt, replayed}` |
 | `submission/getSubmissionReceipt` | 顶层 `operationId`、`expectedOwnerId`、`problemId`、可选 `contestId` | `{submissionId, operationId, acceptedAt, replayed}` |
@@ -147,6 +148,56 @@ curl -s https://oj.example.com/api/problem/queryProblemSet \
 // POST /api/hack/rejudge
 {"id":17,"operationId":"2d57e475-10cc-4e8b-a35d-ff76bd43b673","expectedOwnerId":21}
 
+// POST /api/problem/createProblem
+{"type":"Traditional","statement":{"localizedContents":[{"locale":"en_US","title":"Sum","contentSections":[]}],"samples":[],"problemTagIds":[]},"operationId":"b52e297b-e577-4422-a4fc-58536df040b6","expectedOwnerId":21}
+// -> {"id":42,"operationId":"b52e297b-e577-4422-a4fc-58536df040b6","acceptedAt":"2026-12-26T01:00:00.000Z","replayed":false}
+
 // POST /api/selfEval/create
 {"contestId":3,"problemId":42,"submissionId":984,"operationId":"2d57e475-10cc-4e8b-a35d-ff76bd43b673","expectedOwnerId":21}
 ```
+
+## 题面、AI 导入、预估与发布
+
+- **题面读取与保存。** 调用 `problem/getProblem` 并传 `localizedContentsOfAllLocales: true` 时，响应会在同一快照中返回不透明的 `statementRevision`，以及有序的 `localizedContentsOfAllLocales`、`samples`、`tagsOfLocale`、`meta.difficulty` 和 `meta.originalProblem`。`problem/updateStatement` 接受 `revision` 与 `removedLocales`。只有 `removedLocales` 才能删除语言；即使不传 `revision`，未提及的已保存语言也会按原有顺序保留在提交语言之后。不传 `revision` 的旧请求仍可使用，不能删除语言，也无法检测所发字段的并发覆盖。如果过期的修改会改变数据，服务端不写入任何内容并返回 `{"error": "STATEMENT_CHANGED", "current": ...}`（附完整当前快照）；字节完全相同的重试直接返回当前修订号，不产生新写入或审计记录。无权查看测试数据时，请求 `judgeInfo: true` 的 `problem/getProblem` 仍返回公开限制、`runSamples`、`fileIo`（`Traditional`）、已公开的 grader 别名（`Communication`）以及各测试点的 `userOutputFilename`（仅 `SubmitAnswer`，回退至 `outputFile`），但省略私有文件路径、生成配方和 `judgeInfoRevision`。
+
+```json
+// POST /api/problem/updateStatement（移除英文，保留中文）
+{"problemId":42,"revision":"r7","removedLocales":["en_US"],"localizedContents":[{"locale":"zh_CN","title":"求和","contentSections":[]}],"samples":[],"problemTagIds":[],"difficulty":null,"originalProblem":""}
+// -> {"revision":"r8"}
+// 或冲突时：{"error":"STATEMENT_CHANGED","current":{"revision":"r9","localizedContents":[...],"samples":[...],"problemTagIds":[3],"difficulty":800,"originalProblem":""}}
+```
+
+- **翻译模式。** `ai/start` 在 `action: "translate"` 时接受可选的 `translationTarget`（`"zh_CN"` 或 `"en_US"`）与 `translationMode`（默认 `"fill_missing"`，或 `"review"`）。`"review"` 模式不写入修改，并可能在 `ai/jobDetail` 中返回绑定至已保存 `revision` 与从 0 开始栏目下标的 `translationReview`。
+
+```json
+// ai/jobDetail 中的 translationReview 示例
+{"translationReview":{"revision":"r9","locale":"zh_CN","state":"partial","changes":[{"field":"text","sectionIndex":0,"current":"求和","proposed":"求两个整数的和。"}]}}
+```
+
+- **导入预检与附件选择。** 通过 `ai/prepareAttachment` 上传 ZIP 后，在调用 `ai/start` 前先调用 `ai/importPreflight` 获取 `attachmentReview`（`digest`、`entries`、`skippedFiles`、`originalPrivate: true`）。确认启动时在 `ai/start` 中携带相同字段及 `attachmentSelection: {digest, publicFileIds}`（传 `[]` 或省略均保持全部文件私有）。遇到 `ATTACHMENT_REVIEW_CHANGED` 或 `INVALID_ATTACHMENT_SELECTION` 时，清空勾选并重新调用 `ai/importPreflight`。
+
+```json
+// POST /api/ai/start（确认导入并公开文件 ID "a"）
+{"action":"import","markdown":"Add two integers.","attachmentToken":"<uploaded token>","attachmentSelection":{"digest":"<review digest>","publicFileIds":["a"]}}
+```
+
+- **生成次数预估。** `ai/importPreflight.estimatedGenerations` 与 `ai/retryPreview.newGenerations` 给出单次尝试的逻辑模型生成次数：`ordinary`（`{min, max}`）、`contingent`（`{min, max}`）、`maximum`（整次尝试上限，不要将 `contingencies` 逐项相加）及 `contingencies`（`[{step, max}]`）。兼容旧字段 `min` 和 `max` 分别等于 `ordinary.min` 与 `maximum`。
+
+```json
+{"min":0,"max":1,"ordinary":{"min":0,"max":0},"contingent":{"min":0,"max":1},"maximum":1,"contingencies":[{"step":"testdata.std","max":1}]}
+```
+
+- **发布状态与测试点计数。** `ai/jobs`、`ai/jobsSummary` 和 `ai/jobDetail` 包含 `publication`（`state`：`"none" | "pending" | "active" | "stale" | "superseded" | "discarded" | "expired" | "unknown"`，`activated`：整数或 `null`）；`ai/jobDetail` 还包含 `counters.cases`（`requested`、`planned`、`generated`、`qualified`、`activated`）。只有 `"active"` 的 `activated` 非零；`"unknown"` 为 `null`。
+
+```json
+{"publication":{"state":"pending","activated":0},"counters":{"cases":{"requested":20,"planned":20,"generated":20,"qualified":20,"activated":0}}}
+```
+
+- **候选对比与豁免。** `ai/candidate` 包含 `comparisons`（`status`：`"none" | "running" | "complete" | "incomplete" | "waived"`，`requested`、`authorized`、`completed`、`failed`、`skipped`、`revoked`、`running`、`digest`、`canWaive`）。常规批准向 `ai/approveCandidate` 发送 `{jobId, digest}`。当 `status` 为 `"incomplete"`、`running` 为 `0` 且 `canWaive` 为 `true` 时，拥有 `ManageProblem` 的所有者可附加 `waiver: {digest, reason}`（去除首尾空白后 1–500 个 Unicode 码点）。遇到 `CANDIDATE_COMPARISONS_CHANGED` 或 `CANDIDATE_DIGEST_MISMATCH` 时，清除豁免并刷新 `ai/candidate`。
+
+```json
+// POST /api/ai/approveCandidate（带豁免）
+{"jobId":"<job UUID>","digest":"<candidate digest>","waiver":{"digest":"<comparison digest>","reason":"The comparison worker failed. I verified the affected grading rule independently."}}
+```
+
+- **受保护证据。** `ai/failures` 中受保护的条目返回 `protected: true`、`evidence: "unavailable"`、空附件数组和固定摘要，不含正文、差异、名称、预览或重放；`ai/failureArtifact`、`ai/downloadFailureArtifact`、`ai/repairChange`、`ai/replayFailure` 和 `ai/exportDiagnostic` 均不返回受保护内容。

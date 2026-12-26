@@ -75,6 +75,7 @@ async function transferFixture({ pairs = 5, bytes = 32, remote = true, minio, po
     [Settings, [{ problemId: 1, judgeInfo: initial, submittable: false }]],
     [File, []],
     [Owned, []],
+    [require("./ai-generated-file.entity.ts").AiGeneratedFileEntity, []],
     [Link, []],
     [Manifest, []],
     [Score, []],
@@ -100,6 +101,11 @@ async function transferFixture({ pairs = 5, bytes = 32, remote = true, minio, po
     },
     async existsBy(table, where) {
       return (await this.findBy(table, where)).length > 0;
+    },
+    async upsert(table,rows,keys) {
+      assert.deepEqual(keys,["problemId","sha256"]);
+      const target=tables.get(table);
+      for(const item of rows) if(!target.some(row=>matches(row,item))) target.push(structuredClone(item));
     },
     async insert(table, rows) {
       tables.get(table).push(...[].concat(rows).map(row => structuredClone(row)));
@@ -189,6 +195,7 @@ async function transferFixture({ pairs = 5, bytes = 32, remote = true, minio, po
     }
   };
   const snapshot = () => ({
+    id: problem.id,
     type: problem.type,
     judgeInfo: tables.get(Settings)[0].judgeInfo,
     statements: [],
@@ -202,7 +209,6 @@ async function transferFixture({ pairs = 5, bytes = 32, remote = true, minio, po
       { snapshot, authorizeTestdataCommit: async () => {} },
       coordinator,
       { userHasPrivilege: async () => false },
-      {},
       types,
       { generationCache: { invalidate: async () => {} } },
       config,

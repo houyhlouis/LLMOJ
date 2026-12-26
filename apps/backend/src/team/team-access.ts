@@ -4,6 +4,7 @@ import { DataSource, EntityManager, In } from "typeorm";
 
 import { TeamEntity, TeamMemberEntity, TeamPermission, TeamResourceEntity, TeamResourceKind } from "./team.entity";
 
+import { isTransactionConflict } from "../database/transaction-retry";
 import { AccessTransaction, accessLock } from "../access/access-transaction";
 import { UserPrivilegeEntity, UserPrivilegeType } from "../user/user-privilege.entity";
 import { UserPermissionRuleEntity } from "../access/user-permission-rule.entity";
@@ -151,10 +152,7 @@ async function evaluateTeamResourceAccess(
 export function rethrowTeamConflict(error: unknown): never {
   const value = error as { code?: string; errno?: number; driverError?: { code?: string; errno?: number } };
   const driver = value?.driverError ?? value;
-  if (
-    ["ER_LOCK_DEADLOCK", "ER_LOCK_WAIT_TIMEOUT", "ER_CHECKREAD"].includes(driver?.code) ||
-    [1020, 1205, 1213].includes(driver?.errno)
-  )
+  if (isTransactionConflict(error) || driver?.code === "ER_LOCK_WAIT_TIMEOUT" || driver?.errno === 1205)
     throw new ConflictException("Team permissions or resources changed concurrently; reload and retry");
   throw error;
 }

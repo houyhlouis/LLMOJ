@@ -180,18 +180,18 @@ export class SubmissionProgressGateway implements OnGatewayConnection, OnGateway
       !(await this.userPrivilegeService.userHasPrivilege(user, UserPrivilegeType.ViewSubmission))
     )
       return denied;
-    // Disconnect a formerly detailed stream instead of diffing to a redacted object:
-    // jsondiffpatch deletion deltas themselves contain the previous private values.
-    if (
-      subscription.type === SubmissionProgressSubscriptionType.Detail &&
-      !(await this.userPrivilegeService.permissionDecision(user, UserPrivilegeType.ReadProblemData, true))
-    )
-      return denied;
-
     let managesProblems: Promise<boolean>;
     return async submission => {
       if (!submission) return false;
       if (!(await this.submissionAccessService.userHasTeamResourceAccess(user, submission))) return false;
+      // Disconnect a formerly detailed stream. A deletion delta would repeat the previous private data.
+      const problem =
+        subscription.type === SubmissionProgressSubscriptionType.Detail ? await submission.problem : undefined;
+      if (
+        subscription.type === SubmissionProgressSubscriptionType.Detail &&
+        !(await this.problemAccess.canReadTestData(user, problem))
+      )
+        return false;
 
       if (subscription.type === SubmissionProgressSubscriptionType.Meta && !submission.contestId) {
         // List progress exposes metadata; keep its visibility rules independent of code access.
@@ -207,7 +207,12 @@ export class SubmissionProgressGateway implements OnGatewayConnection, OnGateway
           ))
         );
       }
-      return await this.submissionAccessService.userHasPermission(user, submission, SubmissionPermissionType.View);
+      return await this.submissionAccessService.userHasPermission(
+        user,
+        submission,
+        SubmissionPermissionType.View,
+        problem
+      );
     };
   }
 
@@ -268,7 +273,11 @@ export class SubmissionProgressGateway implements OnGatewayConnection, OnGateway
   private async sendMessage(to: Socket | string, submissionId: number, message: SubmissionProgressMessage) {
     const clientIds = typeof to === "string" ? [...(this.rooms.get(to) || [])] : [to.id];
     if (!clientIds.length) return;
-    const submission = await this.submissionService.findSubmissionById(submissionId);
+    // One current authorization image per delivery, shared by every socket in the room.
+    const detailed = clientIds.some(
+      id => this.clientSubscriptions.get(id)?.type === SubmissionProgressSubscriptionType.Detail
+    );
+    const submission = await this.submissionService.findSubmissionById(submissionId, detailed);
     await Promise.all(
       clientIds.map(async clientId => {
         const subscription = this.clientSubscriptions.get(clientId);
@@ -322,7 +331,9 @@ export class SubmissionProgressGateway implements OnGatewayConnection, OnGateway
 
     try {
       const submissions = await Promise.all(
-        subscription.submissionIds.map(id => this.submissionService.findSubmissionById(id))
+        subscription.submissionIds.map(id =>
+          this.submissionService.findSubmissionById(id, subscription.type === SubmissionProgressSubscriptionType.Detail)
+        )
       );
       const authorized = await this.authorize(subscription);
       const permissions = await Promise.all(submissions.map(authorized));

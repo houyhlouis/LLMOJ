@@ -128,7 +128,7 @@ function declaredFilename(value: string): string | null {
 }
 
 /** Detect evidence in the statement alone; callers can distinguish explicit stdio from no evidence. */
-export function detectAiFileIo(statements: AiStatementText[]): AiFileIoEvidence {
+function declarations(statements: AiStatementText[]): AiFileIoEvidence {
   const sections = (statements || [])
     .flatMap(content => content.contentSections || [])
     .filter(section => section.type === "Text" && !contextOnly.test(section.sectionTitle || ""));
@@ -273,15 +273,14 @@ export function detectAiFileIo(statements: AiStatementText[]): AiFileIoEvidence 
   return { kind: "named", fileIo: checkedFileIo({ inputFilename, outputFilename }) };
 }
 
-/** Judge Settings are authoritative, including an explicitly selected standard-I/O null value. */
-export function resolveAiFileIo(
-  judgeInfo: { fileIo?: FileIo },
-  statements: AiStatementText[],
-  proposal?: unknown
-): FileIo | null {
-  if (judgeInfo && Object.prototype.hasOwnProperty.call(judgeInfo, "fileIo"))
-    return judgeInfo.fileIo == null ? null : checkedFileIo(judgeInfo.fileIo);
-  const detected = detectAiFileIo(statements);
+/** Standard streams are the default, including older Traditional settings without fileIo. */
+export function resolveAiFileIo(judgeInfo: { fileIo?: FileIo }): FileIo | null {
+  return judgeInfo?.fileIo == null ? null : checkedFileIo(judgeInfo.fileIo);
+}
+
+/** Only new imports can derive settings from the source text. */
+export function detectAiFileIo(statements: AiStatementText[], proposal?: unknown): AiFileIoEvidence {
+  const detected = declarations(statements);
   if (proposal != null) {
     const proposed = checkedFileIo(proposal);
     if (
@@ -292,5 +291,13 @@ export function resolveAiFileIo(
     )
       throw new AiError("UNVERIFIED_AI_FILE_IO");
   }
-  return detected.fileIo;
+  return detected;
+}
+
+/** A model reference always uses streams. A retained named-file tutorial must match the current judge. */
+export function checkReferenceIo(reference: unknown, effective: FileIo | null) {
+  if (reference == null) return;
+  const saved = checkedFileIo(reference);
+  if (saved.inputFilename !== effective?.inputFilename || saved.outputFilename !== effective?.outputFilename)
+    throw new AiError("INVALID_AI_FILE_IO");
 }

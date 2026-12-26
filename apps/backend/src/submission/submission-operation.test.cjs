@@ -159,13 +159,15 @@ function counts(state) {
   return ["submissions", "details", "receipts", "jobs", "counts"].map(name => state[name].length);
 }
 
-test("an account switch or missing session stops all six routes before permissions, receipts and admission", async () => {
+test("an account switch or missing session stops all seven routes before permissions, receipts and admission", async () => {
   const { HackService } = require("../hack/hack.service.ts");
   const { HackController } = require("../hack/hack.controller.ts");
   const { SelfEvalService } = require("../self-eval/self-eval.service.ts");
   const { SelfEvalController } = require("../self-eval/self-eval.controller.ts");
   const unavailable = new Proxy({}, { get() { assert.fail("request reached a dependency"); } });
   const operations = new SubmissionOperationService(...Array(7).fill(unavailable));
+  const { ProblemController } = require("../problem/problem.controller.ts");
+  const problem = Object.assign(Object.create(ProblemController.prototype), { problemAccess: unavailable });
   const practice = Object.assign(Object.create(SubmissionController.prototype), { operations });
   const contest = Object.assign(Object.create(ContestController.prototype), { operations });
   const hack = new HackController(Object.create(HackService.prototype));
@@ -177,7 +179,7 @@ test("an account switch or missing session stops all six routes before permissio
     for (const [route, controller, method] of [
       ["submission", practice, "submit"], ["contest", contest, "submit"],
       ["submission", practice, "getSubmissionReceipt"], ["hack", hack, "create"],
-      ["hack", hack, "rejudge"], ["selfEval", evaluation, "create"]
+      ["hack", hack, "rejudge"], ["selfEval", evaluation, "create"], ["problem", problem, "createProblem"]
     ]) {
       const payload = route === "contest" ? { id: 9, problemId: 44, data: body } : body;
       const req = { route: { path: "/API/" + route + "/" + method + "/" }, body: payload, session: user && { user } };

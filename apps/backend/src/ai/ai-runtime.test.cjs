@@ -575,6 +575,7 @@ test("explicit semantic retry retires old provider lookup keys while preserving 
     };
     service.requirePrivilege = async () => {};
     service.jobs = { findOneBy: async () => job };
+    service.config = async () => ({ llm: { model: "fixture", apiKey: require("node:crypto").randomUUID() }, search: {} });
     service.work = async () => {};
     const actions = { delete: async () => {}, findOneBy: async () => null, insert: async () => {} };
     service.db = {

@@ -111,7 +111,7 @@ test("English instructions retain Chinese and English outputs, original-language
   assert.match(importPrompt, /Preserve original language and all real problem rules/);
   const tutorial = promptRecords().flatMap(record => record.texts).find(text => text.startsWith("Write an original, rigorous bilingual tutorial"));
   assert(tutorial.includes('"zh_CN"') && tutorial.includes('"en_US"'));
-  const editor = fs.readFileSync(path.join(__dirname, "ai-editor-template.ts"), "utf8");
-  assert(editor.includes('description: "题目描述"'));
-  assert(editor.includes('limitsAndHints: "数据范围与提示"'));
+  const {standardSections}=require("@libreoj/judge-protocol");
+  assert.equal(standardSections.find(section=>section.id==="description").heading.zh_CN,"题目描述");
+  assert.equal(standardSections.find(section=>section.id==="limitsAndHints").heading.zh_CN,"数据范围与提示");
 });

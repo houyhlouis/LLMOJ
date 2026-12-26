@@ -346,7 +346,18 @@ const api = {
   "user/getUserList": () => ({ userMetas: [user, user], count: 2 }),
   "contest/list": () => ({ contests: [contest], total: 1, canCreate: true }),
   "contest/problem": () => contestProblem,
-  "problem/getProblem": () => problem,
+  "problem/getProblem": (_, { localizedContentsOfAllLocales }) =>
+    localizedContentsOfAllLocales
+      ? {
+          ...problem,
+          statementRevision: "1",
+          localizedContentsOfAllLocales: ["en_US", "zh_CN"].map(locale => ({
+            ...problem.localizedContentsOfLocale,
+            locale
+          }))
+        }
+      : problem,
+  "problem/getAllProblemTags": () => ({ tags: [{ id: 1, name: "Dynamic programming on trees", color: "blue" }] }),
   "submission/querySubmission": () => ({
     submissions: [submission(12), submission(11, { status: "PartiallyCorrect", score: 40 }), submission(10)],
     hasSmallerId: true,
@@ -558,6 +569,9 @@ function builtFrontend() {
 
 /** An answer that never reaches the page: the connection breaks instead */
 const LOST = Symbol("lost");
+const STATUS = Symbol("status");
+/** An answer with this HTTP status and nothing else */
+const refused = status => ({ [STATUS]: status });
 
 /** Serves the built frontend with the API above (and the test's own answers). */
 async function startPhoneSite(t, answers = {}) {
@@ -574,15 +588,15 @@ async function startPhoneSite(t, answers = {}) {
     if (pathname.startsWith("/api/")) {
       let text = "";
       request.on("data", chunk => (text += chunk));
-      request.on("end", () => {
+      request.on("end", async () => {
         const name = pathname.slice("/api/".length);
         const body = text ? JSON.parse(text) : undefined;
         requests.push({ name, body });
         const answer = answers[name] || api[name];
         if (!answer) unanswered.add(name);
-        const reply = answer ? answer(state, body) : {};
+        const reply = answer ? await answer(state, body) : {};
         if (reply === LOST) request.socket.destroy();
-        else send(answer ? 200 : 404, "application/json", JSON.stringify(reply));
+        else send(answer ? (reply?.[STATUS] ?? 200) : 404, "application/json", JSON.stringify(reply));
       });
       return;
     }
@@ -603,4 +617,4 @@ async function startPhoneSite(t, answers = {}) {
   return { origin: `http://127.0.0.1:${server.address().port}`, requests, unanswered, state };
 }
 
-module.exports = { AT, LONG_NAME, LOST, SAMPLE, JOB_ID: UUID(1), startPhoneSite };
+module.exports = { AT, LONG_NAME, LOST, SAMPLE, JOB_ID: UUID(1), jobDetail, refused, startPhoneSite };

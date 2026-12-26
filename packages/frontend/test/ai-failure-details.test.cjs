@@ -111,6 +111,22 @@ test("an observation says what failed, how, and what it was compared with", () =
   assert.deepEqual(h.all(node => node.type?.name === "ArtifactView").map(node => node.props.artifact.role), ["input", "actual", "expected"]);
 });
 
+test("a protected validation case tells its status and nothing about its content", () => {
+  // Whatever an answer holds beside the mark, none of it is shown
+  const h = componentHarness(page, {
+    component: "ObservationView",
+    props: { job: job(), observation: observation({ protected: true, replay: { available: true } }), onReplayed() {} },
+    deps: aiApi({}, [])
+  });
+  const shown = h
+    .all(node => node.type === "p" || node.type?.name === "Button")
+    .map(text)
+    .join(" ");
+  assert.match(shown, /^Outputs differ · .* This validation case is protected/);
+  assert.doesNotMatch(shown, /differential case|WA|token|subtask|Replay/);
+  assert.equal(h.all(node => ["ArtifactView", "ReplayPanel", "Button"].includes(node.type?.name)).length, 0);
+});
+
 test("a challenge that survived says whether its search could run, and its small counterexample isn't a rejection", () => {
   const survived = observation({
     kind: "challenge_survived",

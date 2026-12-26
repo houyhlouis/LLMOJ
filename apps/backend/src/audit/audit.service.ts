@@ -29,6 +29,15 @@ export interface AuditLogObject {
  */
 type AuditLogObjectTypeQueryHandler<T> = (objectId: number, locale: Locale, currentUser: UserEntity) => Promise<T>;
 
+/** People can read their own audit history after their access to a problem ends. Older repair
+ * and correction entries included source fingerprints. Keep their identity and action only. */
+function visibleDetails({ action, details }: AuditLogEntity) {
+  if (action !== "ai.job.repair" && action !== "ai.tutorial.correct") return details;
+  if (!details || typeof details !== "object") return null;
+  const fields = ["origin", "jobId", "action", "role", "by", "round", "observationId", "discussionId", "locale"];
+  return Object.fromEntries(Object.entries(details).filter(([key]) => fields.includes(key)));
+}
+
 @Injectable()
 export class AuditService {
   /**
@@ -194,7 +203,7 @@ export class AuditService {
             result.secondObjectType in this.objectTypeQueryHandlers
               ? await this.objectTypeQueryHandlers[result.secondObjectType](result.secondObjectId, locale, currentUser)
               : null,
-          details: result.details
+          details: visibleDetails(result)
         }))
       ),
       count

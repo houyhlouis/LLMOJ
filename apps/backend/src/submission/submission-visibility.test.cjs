@@ -102,7 +102,7 @@ test("raw submission and progress access honors the virtual window, including ca
   const user = { id: 7 };
   const sub = { contestId: contest.id, submitterId: user.id, submitTime: run.startTime };
   const service = Object.assign(Object.create(SubmissionAccessService.prototype), {
-    userPrivilegeService: { userHasPrivilege: async (_user, permission) => permission === "ViewContest" },
+    userPrivilegeService: { userHasPrivilege: async (_user, permission) => ["ViewContest","ViewSubmission"].includes(permission) },
     connection: { getRepository: entity => {
       if (entity === ContestEntity) return { findOneBy: async () => contest };
       if (entity === TeamResourceEntity) return { findOne: async () => null };
@@ -121,4 +121,17 @@ test("raw submission and progress access honors the virtual window, including ca
   run.endTime = new Date(now);
   assert.equal(await can(SubmissionPermissionType.View), true);
   assert.equal(await can(SubmissionPermissionType.Cancel), false);
+  const tx=service.connection;
+  let allowed=false;
+  service.userPrivilegeService.userHasPrivilege=async (_user,permission,manager)=>{
+    assert.equal(manager,tx);
+    return permission==="ViewSubmission"?allowed:["ViewContest","EditContest"].includes(permission);
+  };
+  for(const adminIds of [[],[user.id]]) {
+    contest.adminIds=adminIds;
+    for(const granted of [true,false]) {
+      allowed=granted;
+      assert.equal(await service.userHasPermission(user,sub,SubmissionPermissionType.View,undefined,undefined,tx),granted);
+    }
+  }
 });

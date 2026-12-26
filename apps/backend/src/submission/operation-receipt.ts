@@ -19,7 +19,8 @@ const RETENTION = 30 * 86400000;
 export type OperationRequest = { expectedOwnerId?: number; operationId?: string };
 export type Operation = Omit<SubmissionOperationEntity, "acceptedAt" | "recordId">;
 export type Receipt = { id: number; operationId: string; acceptedAt: Date; replayed: boolean };
-export type OperationScope = ["practice" | "hack" | "hack-retry", number] | ["contest" | "self-eval", number, number];
+export type OperationScope =
+  ["problem-create"] | ["practice" | "hack" | "hack-retry", number] | ["contest" | "self-eval", number, number];
 
 interface Recovery<T> {
   scope: OperationScope;

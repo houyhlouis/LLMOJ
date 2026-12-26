@@ -292,7 +292,7 @@ export default async function onHack(task: Task<HackExtraInfo, HackProgress>) {
       status = HackStatus.Canceled;
       message = "Hack task canceled";
     }
-    if (error instanceof FileContentError) winston.error(`Hack task ${task.taskId}: ${error.message}`);
+    if (error instanceof FileContentError) winston.error(`Hack task ${task.taskId} failed file verification`);
     finish(status, message);
   } finally {
     for (const result of compiled) {

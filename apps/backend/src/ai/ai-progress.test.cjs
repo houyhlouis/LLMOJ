@@ -103,7 +103,7 @@ for (const terminal of [
       await assert.rejects(
         run,
         error =>
-          error.code === "SANDBOX_GENERATION_FAILED" && error.candidateFailure && /sample mismatch/.test(error.message)
+          error.code === "SANDBOX_GENERATION_FAILED" && error.candidateFailure && error.message === "SANDBOX_GENERATION_FAILED"
       );
       assert.equal(socket.destroyed, true);
     }

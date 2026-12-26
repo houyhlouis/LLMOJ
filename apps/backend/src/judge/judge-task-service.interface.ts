@@ -5,6 +5,7 @@ import type { JudgeTaskType, JudgeUploadTarget } from "@libreoj/judge-protocol";
 import { JudgeTaskProgress } from "./judge-task-progress.interface";
 import { JudgeTaskExtraInfo, JudgeTask } from "./judge-queue.service";
 
+import type { AfterCommit } from "../database/transaction-retry";
 import type { GradeEvidence } from "../submission/submission-grade";
 
 /** An immutable judging input is missing. Retrying preparation cannot supply a substitute. */
@@ -20,8 +21,9 @@ export interface JudgeTaskCompletion {
   /** Server-side lease identity and number of prior interruptions of this task. */
   fence?: number;
   unfinishedLeases?: number;
-  /** Marks the job finished; `false` if the reporting connection no longer holds the job (store nothing). */
-  confirm(manager: EntityManager): Promise<boolean>;
+  /** Mark the lease finished. A false return means the owner lost it and must store nothing.
+   * Retryable transactions defer the in-memory confirmation until commit. */
+  confirm(manager: EntityManager, afterCommit?: AfterCommit): Promise<boolean>;
 
   /** The runtime the result was judged with, if the judge client announced one. */
   judgeRuntimeId?: number;

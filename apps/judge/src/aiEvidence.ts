@@ -134,6 +134,7 @@ export async function keepFailure(error: unknown, phase: string, options: Eviden
   };
   const observations: AiFailureObservation[] = [];
   for (const [index, item] of items.entries()) {
+    const caseOrigin = item.caseOrigin || "unknown";
     const artifacts: AiArtifactRef[] = [];
     const kept: Partial<Record<AiArtifactRole, Buffer>> = {};
     let evidenceError: string;
@@ -158,7 +159,8 @@ export async function keepFailure(error: unknown, phase: string, options: Eviden
         artifacts.push({
           name,
           role,
-          classification: role === "diagnostics" ? "author-private" : item.classification || "author-private",
+          caseOrigin,
+          classification: caseOrigin === "protected_holdout" ? "hidden-test" : item.classification || "author-private",
           size: bytes.length,
           sha256: sha256(bytes),
           originalSize,
@@ -166,8 +168,8 @@ export async function keepFailure(error: unknown, phase: string, options: Eviden
           binary: preview.binary
         });
         if (bytes.length < originalSize) evidenceError = "Only the start of an artifact was kept: the evidence limit";
-      } catch (e) {
-        evidenceError = `An artifact couldn't be kept (${String(e?.code || e?.message || e).slice(0, 100)})`;
+      } catch {
+        evidenceError = "An artifact couldn't be kept";
       }
     }
     const difference =
@@ -179,6 +181,7 @@ export async function keepFailure(error: unknown, phase: string, options: Eviden
       item.execution ||
       (index === 0 && item.kind === "solver_disagreement" && item.role ? options.measures?.get(item.role) : undefined);
     observations.push({
+      caseOrigin,
       kind: item.kind || "infrastructure_error",
       fatal: index === 0,
       ...(item.relation ? { relation: item.relation } : {}),
@@ -191,7 +194,7 @@ export async function keepFailure(error: unknown, phase: string, options: Eviden
       ...(item.verdict ? { verdict: item.verdict } : {}),
       ...(item.expectedBasis ? { expectedBasis: item.expectedBasis } : {}),
       ...(execution ? { execution } : {}),
-      ...(difference ? { difference } : {}),
+      ...(difference ? { difference: { ...difference, caseOrigin } } : {}),
       ...(item.search ? { search: item.search } : {}),
       summary: index === 0 ? message : summaryOf(item),
       artifacts,

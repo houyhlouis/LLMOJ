@@ -4,8 +4,10 @@ import { AiError } from "./ai.types";
 
 export const TASK_CONTRACT_PROMPT = `Extract the exact PUBLIC task contract, not a proposed implementation. Return JSON {"version":1,"mode":"batch|interactive_stdio|sequential_communication|persistent_duplex","lifetime":"single_process|single_session|two_fresh_processes|two_live_isolated_roles","interface":{"headers":[{"name":"api.h","identity":"exact published header/version identity"}],"functions":[{"name":"Encode","signature":"exact C++ declaration","owner":"contestant|grader","role":"role name"}]},"roles":[{"name":"role name","permittedInformation":["exact information legally available to this role"]}],"framing":"exact public framing, typed values, limits and EOF rules","scoring":{"scope":"case|subtask","reduction":"binary|sum|min|max","metric":"exact scoring metric"}}. Select ONE enum value, never the pipe-separated alternatives. Include every callback with its true owner. A callback into the first role after the second role starts, or state retained by both roles across scenarios, requires persistent_duplex. Do not convert it into sequential runs. Sequential communication means the sender terminates before a fresh decoder starts. Preserve subtask-wide maxima of message lengths. Empty interface arrays are allowed for stdio tasks. Do not infer support from the problem type or the available runner.`;
 
-const boundedText = (x: unknown, max = 4096): x is string =>
-  typeof x === "string" && !!x.trim() && x.trim().length <= max;
+const boundedText = (x: unknown, max = 4096): x is string => typeof x === "string" && x.length <= max && !!x.trim();
+
+const fieldsOnly = (value: unknown, allowed: string[]) =>
+  !!value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(k => allowed.includes(k));
 
 export function parseTaskContract(value: unknown): AiTaskContract {
   const c = value as AiTaskContract;
@@ -16,7 +18,10 @@ export function parseTaskContract(value: unknown): AiTaskContract {
     persistent_duplex: "two_live_isolated_roles"
   };
   if (
-    !c ||
+    !fieldsOnly(c, ["version", "mode", "lifetime", "interface", "roles", "framing", "scoring"]) ||
+    !fieldsOnly(c.scoring, ["scope", "reduction", "metric"]) ||
+    !fieldsOnly(c.interface, ["headers", "functions"]) ||
+    typeof c.mode !== "string" ||
     c.version !== 1 ||
     !Object.prototype.hasOwnProperty.call(lifetimes, c.mode) ||
     lifetimes[c.mode] !== c.lifetime ||
@@ -26,6 +31,7 @@ export function parseTaskContract(value: unknown): AiTaskContract {
     c.roles.length > 8 ||
     c.roles.some(
       r =>
+        !fieldsOnly(r, ["name", "permittedInformation"]) ||
         !boundedText(r?.name, 80) ||
         !Array.isArray(r.permittedInformation) ||
         !r.permittedInformation.length ||
@@ -39,14 +45,21 @@ export function parseTaskContract(value: unknown): AiTaskContract {
     !Array.isArray(c.interface?.headers) ||
     c.interface.headers.length > 16 ||
     c.interface.headers.some(
-      h => !/^[\w-][\w.-]*\.(h|hpp)$/.test(h?.name || "") || h.name.includes("..") || !boundedText(h.identity)
+      h =>
+        !fieldsOnly(h, ["name", "identity"]) ||
+        !boundedText(h.name, 256) ||
+        !/^[\w-][\w.-]*\.(h|hpp)$/.test(h?.name || "") ||
+        h.name.includes("..") ||
+        !boundedText(h.identity)
     ) ||
     new Set(c.interface.headers.map(h => h.name)).size !== c.interface.headers.length ||
     !Array.isArray(c.interface?.functions) ||
     c.interface.functions.length > 64 ||
     c.interface.functions.some(
       f =>
-        !/^[A-Za-z_]\w*$/.test(f?.name || "") ||
+        !fieldsOnly(f, ["name", "signature", "owner", "role"]) ||
+        !boundedText(f.name, 256) ||
+        !/^[A-Za-z_]\w*$/.test(f.name) ||
         !boundedText(f.signature) ||
         (!f.signature.includes(`${f.name}(`) && !f.signature.includes(`${f.name} (`)) ||
         !["contestant", "grader"].includes(f.owner) ||

@@ -149,6 +149,11 @@ async function launchChrome(t) {
     const tab = {
       /** Any other DevTools command for the tab */
       send: (method, params) => send(method, params, sessionId),
+      /** Calls `listener` with the parameters of every such DevTools event of the tab */
+      on: (method, listener) =>
+        void listeners.add(message => {
+          if (message.sessionId === sessionId && message.method === method) listener(message.params);
+        }),
       async open(url) {
         let loaderId;
         const seen = new Set();

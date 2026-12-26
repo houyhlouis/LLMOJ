@@ -35,7 +35,7 @@ export function parseAiImportHints(text: string) {
       const base = io[1];
       if (!/^[A-Za-z0-9_.-]+$/.test(base) || base === "." || base === "..") throw new AiError("INVALID_AI_FILE_IO");
       value.fileIo = { inputFilename: `${base}.in`, outputFilename: `${base}.out` };
-      resolveAiFileIo({ fileIo: value.fileIo }, []);
+      resolveAiFileIo({ fileIo: value.fileIo });
     }
   }
   return value;

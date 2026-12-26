@@ -70,7 +70,7 @@ test("a failure keeps its exact bytes, a preview, where outputs differ and the p
     subject: "sample 1",
     data: { input: { path: sample }, actual: Buffer.from("6\r\n"), expected: Buffer.from("7\n") }
   });
-  await within({ phase: "validate-samples", role: "std", classification: "public", expectedBasis: "official_sample" }, async () => {
+  await within({ phase: "validate-samples", role: "std", caseOrigin: "public_example", classification: "public", expectedBasis: "official_sample" }, async () => {
     throw error;
   }).catch(() => {});
   const failure = await keepFailure(error, "compile-std", o);
@@ -83,7 +83,7 @@ test("a failure keeps its exact bytes, a preview, where outputs differ and the p
   assert.equal(observation.role, "std");
   assert.equal(observation.expectedBasis, "official_sample");
   assert.deepEqual(observation.execution, { status: "OK", exitCode: 0, timeMs: 3.5, memoryBytes: 1048576 });
-  assert.deepEqual(observation.difference, { unit: "token", index: 1, actualLine: 1, expectedLine: 1, actual: "6", expected: "7" });
+  assert.deepEqual(observation.difference, { caseOrigin: "public_example", unit: "token", index: 1, actualLine: 1, expectedLine: 1, actual: "6", expected: "7" });
   assert.deepEqual(
     observation.artifacts.map(({ name, role, classification, size, sha256: hash }) => [name, role, classification, size, hash]),
     [

@@ -19,11 +19,11 @@ function fixture(t, generation, options = {}) {
   fs.mkdirSync(store);
   const stored = { "aaaaaaaa-0000-4000-8000-000000000001": "5 6\n", "aaaaaaaa-0000-4000-8000-000000000002": "11\n" };
   for (const [uuid, data] of Object.entries(stored)) fs.writeFileSync(path.join(store, uuid), data);
-  const calls = { ensured: [], uploads: [], requested: [], progress: [], layouts: [], downloads: [] };
+  const calls = { logs: [], ensured: [], uploads: [], requested: [], progress: [], layouts: [], downloads: [] };
   let canceled = false;
   const listeners = new Set();
   const onAiExecution = load({
-    winston: { __esModule: true, default: { error: () => {}, warn: () => {} } },
+    winston: { __esModule: true, default: { error: text => calls.logs.push(text), warn: text => calls.logs.push(text) } },
     "../../config": { __esModule: true, default: { dataStore: path.join(root, "data") } },
     "../../rpc": {
       __esModule: true,
@@ -177,7 +177,7 @@ test("failures are reported as the local runner reports them", async t => {
     const { run, calls } = fixture(t, failing(candidate));
     await run({ ...extraInfo, request: { ...extraInfo.request, operation } });
     assert.deepEqual(calls.progress, [
-      { finished: true, status: "Failed", message: "Reference solution failed sample 1", candidateFailure }
+      { finished: true, status: "Failed", message: "AI execution failed", candidateFailure }
     ]);
   }
   for (const [info, message] of [
@@ -283,8 +283,8 @@ test("evidence the server won't take is reported as not kept, and the failure st
   assert.deepEqual(calls.uploads, []);
   const [observation] = calls.progress[0].failure.observations;
   assert.deepEqual(observation.artifacts, []);
-  assert.match(observation.evidenceError, /The evidence couldn't be uploaded \(The server refused to take the evidence\)/);
-  assert.equal(calls.progress[0].message, "Output mismatch");
+  assert.match(observation.evidenceError, /^The evidence couldn't be uploaded$/);
+  assert.equal(calls.progress[0].message, "AI execution failed");
 });
 
 test("a canceled run uploads no evidence", async t => {
@@ -373,4 +373,13 @@ test("a remote sample snapshot cannot override the queue's registered file hash"
   assert.match(calls.progress.at(-1).message, /Sample digest mismatch/);
   assert.deepEqual(calls.ensured, []);
   assert.deepEqual(calls.layouts, []);
+});
+
+test("a worker's failure text does not reach the terminal message or logs", async t => {
+  const marker = "private-" + require("node:crypto").randomUUID();
+  const {run,calls} = fixture(t,async () => { throw Object.assign(new Error(marker), {cause:new Error(marker)}); });
+  await run(extraInfo);
+  assert(calls.logs.length);
+  assert.equal(calls.progress.at(-1).status, "Failed");
+  assert(!JSON.stringify([calls.progress,calls.logs]).includes(marker));
 });

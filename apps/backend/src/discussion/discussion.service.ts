@@ -27,6 +27,7 @@ import { PermissionObjectType, PermissionService } from "../permission/permissio
 import { GroupEntity } from "../group/group.entity";
 import { ProblemEntity } from "../problem/problem.entity";
 import { LockService } from "../redis/lock.service";
+import { transactionWithRetry } from "../database/transaction-retry";
 import { escapeLike } from "../database/database.utils";
 import { ProblemService } from "../problem/problem.service";
 import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-access.service";
@@ -462,7 +463,7 @@ export class DiscussionService {
   ): Promise<DiscussionEntity> {
     if (type === DiscussionType.Solution && !problem) throw new Error("SOLUTION_REQUIRES_PROBLEM");
     const isolation = authorizeCommit ? "SERIALIZABLE" : "READ COMMITTED";
-    return await this.connection.transaction(isolation, async transactionalEntityManager => {
+    return await transactionWithRetry(this.connection, isolation, async transactionalEntityManager => {
       await authorizeCommit?.(transactionalEntityManager);
       const now = new Date();
 
@@ -497,9 +498,11 @@ export class DiscussionService {
     newTitle: string,
     newContent: string,
     classification?: { type: DiscussionType; problemId: number },
-    actingUser?: UserEntity
+    actingUser?: UserEntity,
+    authorizeCommit?: (manager: EntityManager) => Promise<void>
   ): Promise<void> {
-    return await this.connection.transaction("READ COMMITTED", async transactionalEntityManager => {
+    const changes = await transactionWithRetry(this.connection, "READ COMMITTED", async transactionalEntityManager => {
+      await authorizeCommit?.(transactionalEntityManager);
       await this.authorizeTeamDiscussionWrite(
         transactionalEntityManager,
         actingUser,
@@ -507,19 +510,14 @@ export class DiscussionService {
         "discussion",
         discussion.publisherId
       );
-      discussion.title = newTitle;
-      discussion.editTime = new Date();
-      if (classification) {
-        if (classification.type === DiscussionType.Solution && !classification.problemId)
-          throw new Error("SOLUTION_REQUIRES_PROBLEM");
-        discussion.type = classification.type;
-        discussion.problemId = classification.problemId;
-      }
-      await transactionalEntityManager.update(DiscussionEntity, discussion.id, {
-        title: discussion.title,
-        editTime: discussion.editTime,
+      if (classification?.type === DiscussionType.Solution && !classification.problemId)
+        throw new Error("SOLUTION_REQUIRES_PROBLEM");
+      const patch = {
+        title: newTitle,
+        editTime: new Date(),
         ...(classification ? { type: classification.type, problemId: classification.problemId } : {})
-      });
+      };
+      await transactionalEntityManager.update(DiscussionEntity, discussion.id, patch);
 
       const discussionContent = await transactionalEntityManager.findOneBy(DiscussionContentEntity, {
         discussionId: discussion.id
@@ -527,8 +525,10 @@ export class DiscussionService {
       discussionContent.content = newContent;
       await transactionalEntityManager.save(discussionContent);
 
-      await this.updateSortTime(discussion.id, transactionalEntityManager, discussion.editTime);
+      await this.updateSortTime(discussion.id, transactionalEntityManager, patch.editTime);
+      return patch;
     });
+    Object.assign(discussion, changes);
   }
 
   async getDiscussionContent(discussion: DiscussionEntity): Promise<string> {

@@ -2,6 +2,7 @@ import { callApiWithFileUpload, FileUploadApiProgress } from "@/utils/callApiWit
 import axios from "axios";
 import { appState } from "@/appState";
 import { noteSessionEnded, responseRequestId, sessionHeaders } from "@/utils/session";
+import type { AiPublication } from "./AiPublication";
 export const aiText = (zh: string, en: string) => (appState.locale === "zh_CN" ? zh : en);
 const errors: Record<string, [string, string]> = {
   // Review Part V (R1–R5)
@@ -57,6 +58,66 @@ const errors: Record<string, [string, string]> = {
   ATTACHMENT_SIZE_MISMATCH: [
     "附加文件上传大小不匹配，请重新上传。",
     "The uploaded attachment size does not match. Upload it again."
+  ],
+  ATTACHMENT_REVIEW_CHANGED: [
+    "压缩包的内容已变更。请重新检查并选择可公开的文件。",
+    "The archive has changed. Review its files and select the public ones again."
+  ],
+  INVALID_ATTACHMENT_SELECTION: [
+    "所选文件不能公开。请重新检查并选择。",
+    "The selected files can't be made public. Review and select them again."
+  ],
+  INVALID_ZIP: [
+    "压缩包无法读取，或包含不安全的文件名。请重新制作 ZIP 后上传。",
+    "The archive can't be read, or has unsafe file names. Make the ZIP again and upload it."
+  ],
+  DUPLICATE_ZIP_PATH: [
+    "压缩包中有重复的文件路径。请重新制作 ZIP 后上传。",
+    "The archive has the same path twice. Make the ZIP again and upload it."
+  ],
+  ZIP_FILENAME_CONFLICT: [
+    "压缩包中有文件会重名，或文件名过长。请重命名后重新上传。",
+    "Two files of the archive would get the same name, or a name is too long. Rename them and upload it again."
+  ],
+  ZIP_FILE_COUNT_LIMIT: ["压缩包为空，或文件数量过多。", "The archive is empty or has too many files."],
+  ZIP_FILE_SIZE_LIMIT: ["压缩包中有文件过大。", "A file in the archive is too large."],
+  ZIP_TOTAL_SIZE_LIMIT: ["压缩包解压后过大。", "The unpacked archive is too large."],
+  ZIP_INSUFFICIENT_STORAGE: [
+    "服务器的可用空间不足，无法检查压缩包。请联系站点管理员。",
+    "The server has too little free space to check the archive. Ask the site administrator."
+  ],
+  TOO_MANY_FILES: ["题目的文件数量已达上限。", "The problem has reached its limit of files."],
+  TOTAL_SIZE_TOO_LARGE: ["题目的文件总大小已达上限。", "The problem has reached its limit for the size of its files."],
+  FILE_ALREADY_EXISTS: ["题目中已有同名文件。", "The problem already has a file with this name."],
+  AI_MANIFEST_DISABLED: [
+    "站点已停用测试数据的审核与启用功能。请联系站点管理员。",
+    "Reviewing and activating generated test data is turned off on this site. Ask the site administrator."
+  ],
+  NO_CANDIDATE: ["没有等待处理的测试数据。", "There is no generated test data to decide on."],
+  CANDIDATE_EXPIRED: [
+    "这组数据等待确认超时，已删除。请重新生成。",
+    "This data wasn't approved in time and was deleted. Generate it again."
+  ],
+  CANDIDATE_REGENERATION_REQUIRED: [
+    "这组数据是用另一种检查器、文件或限制生成的，不能用于当前的评测设置。请重新生成。",
+    "This data was made with another checker, other files or other limits than the problem has now. Generate it again."
+  ],
+  DISCUSSION_CHANGED_DURING_AI: [
+    "题解在改写期间被修改过，因此保留了现有内容。如仍需要，请再试一次。",
+    "The tutorial was edited while it was being rewritten, so it was left as it is. Try again if you still want it."
+  ],
+  CANDIDATE_INCOMPLETE: [
+    "必需的提交对比尚未全部完成，暂时不能启用这组数据。",
+    "Required comparisons of submissions aren't complete, so this data can't be activated yet."
+  ],
+  CANDIDATE_COMPARISONS_CHANGED: [
+    "对比结果已变更，请重新查看。",
+    "The comparison results have changed. Review them again."
+  ],
+  CANDIDATE_DIGEST_MISMATCH: ["这组数据已变更，请重新查看。", "This data set has changed. Review it again."],
+  INVALID_COMPARISON_WAIVER: [
+    "豁免无效。请填写具体原因，并确认仍有未完成的对比。",
+    "The waiver isn't valid. Give a specific reason, and check that comparisons are still incomplete."
   ],
   HIDDEN_SAMPLE_FILE_MISSING: [
     "附加大样例的输入或输出文件缺失，请检查压缩包。",
@@ -637,6 +698,8 @@ export interface AiArtifact {
 /** A failed AI run, as kept with its evidence (ai/failures). */
 export interface AiObservation {
   id: string;
+  /** About a validation case that must stay unknown to whoever writes the programs: only its status is told */
+  protected?: true;
   createdAt: string;
   expiresAt: string;
   evidence: "stored" | "partial" | "none" | "unavailable" | "expired";
@@ -732,8 +795,10 @@ export interface AiRepairRevision {
   by: "automatic" | "owner";
   observationId: string;
   failure: { kind: string; phase: string; subject?: string };
-  from: string;
-  to: string;
+  /** Made for a protected validation case: what was changed isn't told */
+  protected?: true;
+  from?: string;
+  to?: string;
   at: string;
   rejected?: "IDENTICAL" | "INVALID";
   test?: "passed" | "failed" | "unstable" | "untested";
@@ -1229,6 +1294,8 @@ export interface AiJobSummary {
   createdAt: string;
   updatedAt: string;
   revision: number;
+  /** Absent on older servers */
+  publication?: AiPublication;
 }
 export type AiJobSection = "active" | "attention" | "history";
 export type AiJobSummaryResponse =
@@ -1310,7 +1377,27 @@ export interface AiProviderGeneration {
   createdAt: string;
   identityStatus: "linked" | "legacy_unlinked";
 }
+/** Another wording for text that the statement has in this language. It changes nothing until someone takes it over. */
+export interface AiTranslationReview {
+  /** The statement that the changes were written for. Sections are counted as they are there. */
+  revision: string;
+  locale: "zh_CN" | "en_US";
+  state: "absent" | "untouched" | "partial" | "complete";
+  changes: {
+    field: "title" | "sectionTitle" | "text";
+    sectionIndex?: number;
+    current: string;
+    proposed: string;
+  }[];
+}
+
 export interface AiJobDetail {
+  /** The person may not read the problem's test data: what could show some of it is left out, or empty */
+  testDataWithheld?: boolean;
+  /** Absent on older servers */
+  publication?: AiPublication;
+  /** Of a translation, for those who may edit the statement */
+  translationReview?: AiTranslationReview;
   /** What the job used (models, requests, phases); null for jobs from before usage was recorded */
   metrics?: import("./AiJobMetrics").AiJobMetricsData | null;
   /** Timing, milestones and accounting; null for jobs without these records or on older servers */
@@ -1439,6 +1526,22 @@ export interface AiJobDetail {
   retention: { observationsTruncated: boolean; runsRetained: number; artifacts: string };
   // The job as the older endpoints serialize it, for the evidence, repair and failure panels
   job?: AiJob;
+}
+
+// Steps that the names of their parts don't explain
+const steps: Record<string, [string, string]> = {
+  "import.extract": ["读取题面", "Read the statement"],
+  "import.file-io": ["再次核对图片中的输入输出文件名", "Check the input and output file names in the picture again"],
+  "source.review": ["核对检索到的题目", "Check the problems that the search found"],
+  "tutorial.correct": ["在题解中改用标程的代码", "Put the reference solution's code into the tutorials"],
+  "testdata.repair": ["修复未通过检查的程序", "Repair a program that failed a check"],
+  "testdata.generate-data": ["生成测试数据", "Generate the test data"],
+  "testdata.publish": ["发布测试数据", "Publish the test data"]
+};
+export function stepText(step: string) {
+  if (steps[step]) return aiText(...steps[step]);
+  if (step.startsWith("compile.")) return actionName(step.replace(".", "-"));
+  return step.split(".").map(actionName).join(" · ");
 }
 
 export const stageKindName = (kind: string) =>

@@ -608,6 +608,7 @@ test("durable contest rejudge batches on MariaDB", {
       judging.submissionAccessService,judging,service),null,service);
     const rawRoute=Object.assign(Object.create(SubmissionController.prototype),{
       submissionService:gradeService,
+      problemAccess:{canReadTestData:async actor=>actor.isAdmin},
       problemService:{...problems,getProblemMeta:async()=>({id:p.id}),getProblemLocalizedTitle:async()=>"fixture"},
       userService:{findUserById:id=>m.findOneBy(User,{id}),getUserMeta:u=>({id:u.id})},
       userPrivilegeService:{userHasPrivilege:async()=>true,permissionDecision:async()=>true},

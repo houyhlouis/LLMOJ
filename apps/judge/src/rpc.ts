@@ -283,7 +283,7 @@ export class RPC {
         await taskHandler(task);
       } catch (e) {
         if (!(e instanceof CanceledError)) {
-          winston.error(`Unexpected error caught from taskHandler: ${e}`);
+          winston.error(`Unexpected error while handling task ${taskInfo}`);
         }
       }
 

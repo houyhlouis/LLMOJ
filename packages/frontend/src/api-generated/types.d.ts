@@ -79,6 +79,26 @@ declare namespace ApiTypes {
     basis: string;
     provenance: ApiTypes.BuildProvenanceDto;
   }
+  export interface AiAttachmentEntryDto {
+    id: string;
+    archivePath: string;
+    filename: string;
+    size: number;
+    kind: "public_attachment" | "public_header" | "private_helper" | "validation_pair" | "unknown";
+    selectable: boolean;
+    pairId?: string;
+    role?: "input" | "output";
+  }
+  export interface AiAttachmentReviewDto {
+    digest: string;
+    entries: ApiTypes.AiAttachmentEntryDto[];
+    skippedFiles: string[];
+    originalPrivate: "true";
+  }
+  export interface AiAttachmentSelectionDto {
+    digest: string;
+    publicFileIds: string[];
+  }
   export interface AiAttentionDto {
     data?: {
       [name: string]: any;
@@ -98,6 +118,7 @@ declare namespace ApiTypes {
   export interface AiCandidateApprovalDto {
     jobId: string;
     digest: string; // ^[a-f0-9]{64}$
+    waiver?: ApiTypes.AiComparisonWaiverDto;
   }
   export interface AiCaseCountersDto {
     planned: number | null;
@@ -105,6 +126,10 @@ declare namespace ApiTypes {
     qualified: number | null;
     activated: number | null;
     requested: number;
+  }
+  export interface AiComparisonWaiverDto {
+    digest: string;
+    reason: string;
   }
   export interface AiDeploymentIdentityResponseDto {
     backend?: ApiTypes.AiBackendIdentityDto;
@@ -191,6 +216,18 @@ declare namespace ApiTypes {
     createdAt: string;
     identityStatus: string;
   }
+  export interface AiGenerationContingencyDto {
+    step: string;
+    max: number;
+  }
+  export interface AiGenerationEstimateDto {
+    ordinary: ApiTypes.AiGenerationRangeDto;
+    contingent: ApiTypes.AiGenerationRangeDto;
+    maximum: number;
+    contingencies: ApiTypes.AiGenerationContingencyDto[];
+    min: number;
+    max: number;
+  }
   export interface AiGenerationRangeDto {
     min: number;
     max: number;
@@ -202,11 +239,12 @@ declare namespace ApiTypes {
     optional: boolean;
   }
   export interface AiImportPreflightResponseDto {
+    attachmentReview?: ApiTypes.AiAttachmentReviewDto;
     searchPolicy?: "required" | "optional" | "off";
     phases?: ApiTypes.AiImportPhaseDto[];
     sources?: ApiTypes.AiImportSourcesDto;
     expectedCases?: number;
-    estimatedGenerations?: ApiTypes.AiGenerationRangeDto;
+    estimatedGenerations?: ApiTypes.AiGenerationEstimateDto;
     error?: string;
     message?: string;
     unchanged?: boolean;
@@ -301,6 +339,7 @@ declare namespace ApiTypes {
     step: string;
   }
   export interface AiJobSummaryDto {
+    publication?: ApiTypes.AiPublicationDto;
     problem: {
       displayId: number | null;
       title: string | null;
@@ -570,6 +609,10 @@ declare namespace ApiTypes {
     operation: string;
     createdAt: string;
   }
+  export interface AiPublicationDto {
+    state: "none" | "pending" | "active" | "stale" | "superseded" | "discarded" | "expired" | "unknown";
+    activated: number | null;
+  }
   export interface AiPurposePolicyDto {
     model: string;
     reasoning?: string;
@@ -606,7 +649,7 @@ declare namespace ApiTypes {
   export interface AiRetryPreviewResponseDto {
     repeats?: ApiTypes.AiRepeatedStepDto[];
     reuses?: ApiTypes.AiRetryStepDto[];
-    newGenerations?: ApiTypes.AiGenerationRangeDto;
+    newGenerations?: ApiTypes.AiGenerationEstimateDto;
     error?: string;
     message?: string;
     unchanged?: boolean;
@@ -766,6 +809,18 @@ declare namespace ApiTypes {
     entries: ApiTypes.AiStageAttemptDto[];
     omitted: number;
     legacyHistoryUnavailable: boolean;
+  }
+  export interface AiTranslationChangeDto {
+    field: "title" | "sectionTitle" | "text";
+    sectionIndex?: number;
+    current: string;
+    proposed: string;
+  }
+  export interface AiTranslationReviewDto {
+    revision: string;
+    locale: "zh_CN" | "en_US";
+    state: "absent" | "untouched" | "partial" | "complete";
+    changes: ApiTypes.AiTranslationChangeDto[];
   }
   export interface AiTutorialStatusDto {
     discussionId: number;
@@ -997,12 +1052,17 @@ declare namespace ApiTypes {
     groupId?: number;
   }
   export interface CreateProblemRequestDto {
+    operationId?: string; // uuid
+    expectedOwnerId?: number;
     type: "Traditional" | "Interaction" | "SubmitAnswer" | "Communication";
     statement: ApiTypes.ProblemStatementDto;
   }
   export interface CreateProblemResponseDto {
-    error?: "PERMISSION_DENIED" | "NO_SUCH_PROBLEM_TAG" | "FAILED";
+    error?: "PERMISSION_DENIED" | "NO_SUCH_PROBLEM_TAG" | "OPERATION_CONFLICT" | "OPERATION_OWNER_CHANGED" | "FAILED";
     id?: number;
+    operationId?: string;
+    acceptedAt?: string; // date-time
+    replayed?: boolean;
   }
   export interface CreateProblemTagRequestDto {
     localizedNames: ApiTypes.ProblemTagLocalizedNameDto[];
@@ -1522,6 +1582,7 @@ declare namespace ApiTypes {
     lastSubmissionAndLastAcceptedSubmission?: boolean;
   }
   export interface GetProblemResponseDto {
+    statementRevision?: string;
     error?: "PERMISSION_DENIED" | "NO_SUCH_PROBLEM";
     meta?: ApiTypes.ProblemMetaDto;
     owner?: ApiTypes.UserMetaDto;
@@ -2485,6 +2546,14 @@ declare namespace ApiTypes {
     samples: ApiTypes.ProblemSampleDataMemberDto[];
     problemTagIds: number[];
   }
+  export interface ProblemStatementSnapshotDto {
+    revision: string;
+    localizedContents: ApiTypes.ProblemLocalizedContentDto[];
+    samples: ApiTypes.ProblemSampleDataMemberDto[];
+    problemTagIds: number[];
+    difficulty: number | null;
+    originalProblem: string;
+  }
   export interface ProblemTagLocalizedNameDto {
     name: string;
     locale: "en_US" | "zh_CN";
@@ -3148,6 +3217,8 @@ declare namespace ApiTypes {
     usesOverride: boolean;
   }
   export interface StartAiJobDto {
+    translationTarget?: "en_US" | "zh_CN";
+    translationMode?: "fill_missing" | "review";
     candidatePreview?: boolean;
     candidateSubmissionIds?: number[];
     workflow?: "default" | "qualify_first" | "metadata_only";
@@ -3155,6 +3226,7 @@ declare namespace ApiTypes {
     problemId?: number;
     action: "metadata" | "tags" | "source" | "difficulty" | "translate" | "tutorial" | "testdata" | "all" | "import";
     attachmentToken?: string;
+    attachmentSelection?: ApiTypes.AiAttachmentSelectionDto;
     count?: number;
     allocationMode?: "coverage" | "score_ratio";
     markdown?: string;
@@ -3683,19 +3755,23 @@ declare namespace ApiTypes {
   }
   export interface UpdateProblemRequestUpdatingLocalizedContentDto {
     locale: "en_US" | "zh_CN";
-    title: string;
-    contentSections: ApiTypes.ProblemContentSectionDto[];
+    title?: string;
+    contentSections?: ApiTypes.ProblemContentSectionDto[];
   }
   export interface UpdateProblemStatementRequestDto {
+    revision?: string;
+    removedLocales?: ("en_US" | "zh_CN")[];
     difficulty?: number | null;
     originalProblem?: string;
     problemId: number;
     localizedContents: ApiTypes.UpdateProblemRequestUpdatingLocalizedContentDto[];
-    samples: ApiTypes.ProblemSampleDataMemberDto[];
+    samples?: ApiTypes.ProblemSampleDataMemberDto[];
     problemTagIds: number[];
   }
   export interface UpdateProblemStatementResponseDto {
-    error?: "PERMISSION_DENIED" | "NO_SUCH_PROBLEM" | "NO_SUCH_PROBLEM_TAG" | "FAILED";
+    revision?: string;
+    current?: ApiTypes.ProblemStatementSnapshotDto;
+    error?: "STATEMENT_CHANGED" | "PERMISSION_DENIED" | "NO_SUCH_PROBLEM" | "NO_SUCH_PROBLEM_TAG" | "FAILED";
   }
   export interface UpdateProblemTagRequestDto {
     id: number;

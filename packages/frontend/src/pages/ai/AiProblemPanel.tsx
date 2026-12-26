@@ -3,12 +3,29 @@ import { Button, Dropdown, Form, Header, Message } from "semantic-ui-react";
 import { observer } from "mobx-react";
 import { appState } from "@/appState";
 import { Link } from "@/utils/hooks";
-import { aiCall, aiText, actionName } from "./api";
+import { aiCall, AiJobSummary, aiText, actionName } from "./api";
 import AiJobs from "./AiJobs";
 import AiStartOptions, { defaultStartOptions, startOptionFields } from "./AiStartOptions";
 import style from "./Ai.module.less";
 import { keyboardMenu } from "@/utils/keyboard";
 export { startAiAfterSave } from "./api";
+
+/** The single steps. A translation fills in what is missing, or suggests changes to what is there. */
+const steps: { action: string; fields?: Record<string, string>; text: () => string }[] = [
+  { action: "source", text: () => actionName("source") },
+  { action: "translate", text: () => aiText("翻译：补全缺失的内容", "Translate: fill in what is missing") },
+  {
+    action: "translate",
+    fields: { translationMode: "review", translationTarget: "zh_CN" },
+    text: () => aiText("翻译：对中文题面提出修改建议", "Translate: suggest changes to the Chinese statement")
+  },
+  {
+    action: "translate",
+    fields: { translationMode: "review", translationTarget: "en_US" },
+    text: () => aiText("翻译：对英文题面提出修改建议", "Translate: suggest changes to the English statement")
+  },
+  ...["tags", "difficulty", "tutorial", "testdata"].map(action => ({ action, text: () => actionName(action) }))
+];
 
 export const AiProblemPanel = observer(function AiProblemPanel({
   problemId,
@@ -17,7 +34,7 @@ export const AiProblemPanel = observer(function AiProblemPanel({
 }: {
   problemId: number;
   problemType: string;
-  onCompleted?: () => void;
+  onCompleted?: (job: AiJobSummary) => void;
 }) {
   const [count, setCount] = useState(20),
     [error, setError] = useState(""),
@@ -25,7 +42,7 @@ export const AiProblemPanel = observer(function AiProblemPanel({
     [refreshKey, setRefreshKey] = useState(0),
     [startOptions, setStartOptions] = useState(defaultStartOptions);
   if (!appState.currentUserHasPrivilege("UseAi" as any)) return null;
-  const generate = async (action: string) => {
+  const generate = async (action: string, fields: Record<string, string> = {}) => {
     setPending(true);
     setError("");
     try {
@@ -33,6 +50,7 @@ export const AiProblemPanel = observer(function AiProblemPanel({
         problemId,
         action,
         count,
+        ...fields,
         // The order of work applies to "Run all"; what the model may see of uploaded samples to test data
         ...startOptionFields({
           workflow: action === "all" ? startOptions.workflow : "default",
@@ -107,14 +125,14 @@ export const AiProblemPanel = observer(function AiProblemPanel({
           aria-label={aiText("单步执行 AI 功能", "Run an AI step")}
         >
           <Dropdown.Menu>
-            {["source", "translate", "tags", "difficulty", "tutorial", "testdata"]
-              .filter(action => action !== "testdata" || canGenerate)
-              .map(action => (
+            {steps
+              .filter(({ action }) => action !== "testdata" || canGenerate)
+              .map(({ action, fields, text }, i) => (
                 <Dropdown.Item
-                  key={action}
-                  text={actionName(action)}
+                  key={i}
+                  text={text()}
                   disabled={action === "testdata" && invalidCount}
-                  onClick={() => generate(action)}
+                  onClick={() => generate(action, fields)}
                 />
               ))}
           </Dropdown.Menu>

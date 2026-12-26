@@ -16,22 +16,22 @@ const ownerText = (view: AiTutorialView) => {
       "no-code": aiText("题解中没有可运行的 C++ 程序", "it shows no C++ program the job could run"),
       unchecked: aiText("题解中的代码尚未检查", "its code hasn't been checked"),
       "passed-samples": aiText(
-        `题解中的代码通过了全部 ${view.samplesPassed || 0} 组官方样例；尚未发布测试数据`,
+        `题解中的代码通过了全部 ${view.samplesPassed || 0} 组官方样例；尚未用当前生效的测试数据验证`,
         `its code passed the ${view.samplesPassed || 0} official ${
           view.samplesPassed === 1 ? "sample" : "samples"
-        }; no test data is published yet`
+        }; it isn't verified with the test data in use`
       ),
       rejected: aiText(
         `题解中的代码未通过官方样例${detail}，测试数据没有使用它（见失败详情）`,
         `its code failed an official sample check${detail}, so the test data doesn't use it (see Failure details)`
       ),
       qualified: aiText(
-        "题解中的代码就是生成并检验已发布测试数据的标程",
-        "its code is the reference solution the published test data was made and checked with"
+        "题解中的代码就是生成并检验当前测试数据的标程",
+        "its code is the reference solution that the test data in use was made and checked with"
       ),
       superseded: aiText(
-        "已发布的测试数据使用了另一份标程，题解中的代码没有作为标程检验",
-        "the published test data was made with another reference solution; its code wasn't checked as the reference"
+        "当前的测试数据使用了另一份标程，题解中的代码没有作为标程检验",
+        "the test data in use was made with another reference solution; its code wasn't checked as the reference"
       )
     }[view.status] || view.status
   );

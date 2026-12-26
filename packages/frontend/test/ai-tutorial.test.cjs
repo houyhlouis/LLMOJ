@@ -66,7 +66,7 @@ test("the owner sees what each tutorial's code passed, and can have it replaced 
   const lines = h.all(node => node.type === "p").map(text);
   assert.deepEqual(lines, [
     "题解-AI · its code failed an official sample check (sample 1: Output mismatch), so the test data doesn't use it (see Failure details)",
-    "Tutorial-AI · the published test data was made with another reference solution; its code wasn't checked as the reference"
+    "Tutorial-AI · the test data in use was made with another reference solution; its code wasn't checked as the reference"
   ]);
   const button = h.find("Button");
   assert.equal(text(button), "Use the reference solution's code in the tutorials");
@@ -76,8 +76,8 @@ test("the owner sees what each tutorial's code passed, and can have it replaced 
 
 test("each status reads as what the code passed; a corrected tutorial says so; no button when there's nothing to do", () => {
   for (const [view, shown] of [
-    [{ status: "qualified" }, /its code is the reference solution the published test data was made and checked with/],
-    [{ status: "passed-samples", samplesPassed: 2 }, /passed the 2 official samples; no test data is published yet/],
+    [{ status: "qualified" }, /its code is the reference solution that the test data in use was made and checked with/],
+    [{ status: "passed-samples", samplesPassed: 2 }, /passed the 2 official samples; it isn't verified with the test data in use/],
     [{ status: "unchecked" }, /its code hasn't been checked/],
     [{ status: "no-code" }, /shows no C\+\+ program the job could run/],
     [{ status: "qualified", corrected: "2026-11-05T10:00:00.000Z" }, /code replaced by the reference solution on/]

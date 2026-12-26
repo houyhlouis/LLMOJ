@@ -62,7 +62,11 @@ export function remoteOperations(events, attempts) {
             .update("judge-lease/" + row.taskId + "/" + row.fence)
             .digest("hex")
         }));
-      tasks.push({ ...event, attempts: task, state: task.at(-1)?.outcome ?? null });
+      const { taskId, operation } = event;
+      const leaseTask = createHash("sha256")
+        .update("judge-task/" + taskId)
+        .digest("hex");
+      tasks.push({ taskId, operation, leaseTask, attempts: task, state: task.at(-1)?.outcome ?? null });
     }
     if (event.completed && tasks.length && !tasks.at(-1).completed) Object.assign(tasks.at(-1), event);
   }

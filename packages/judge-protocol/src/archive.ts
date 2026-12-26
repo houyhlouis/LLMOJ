@@ -106,6 +106,12 @@ export async function inspectZipDirectory(filename: string, limits: ZipDirectory
   }
 }
 
+/** Refuses encrypted entries and compression methods other than stored and deflated. */
+export function checkZipEntryFormat(entry: Pick<ZipDirectoryEntry, "flags" | "compressionMethod">) {
+  // eslint-disable-next-line no-bitwise -- ZIP flags: encrypted, strong encryption
+  if (entry.flags & 0x41 || ![0, 8].includes(entry.compressionMethod)) fail("UNSUPPORTED_ZIP");
+}
+
 /**
  * An entry's name: UTF-8, or GB18030 (Chinese Windows) when it isn't valid UTF-8 and the archive doesn't say it's
  * UTF-8; in Unicode normalization form C.
@@ -142,12 +148,6 @@ export function safeZipEntryPath(entry: ZipDirectoryEntry): string {
   if (mode && mode !== 0x8000 && mode !== 0x4000) fail("UNSAFE_ZIP_ENTRY");
   checkZipEntryFormat(entry);
   return value;
-}
-
-/** Refuses encrypted entries and compression methods other than stored and deflated. */
-export function checkZipEntryFormat(entry: Pick<ZipDirectoryEntry, "flags" | "compressionMethod">) {
-  // eslint-disable-next-line no-bitwise -- ZIP flags: encrypted, strong encryption
-  if (entry.flags & 0x41 || ![0, 8].includes(entry.compressionMethod)) fail("UNSUPPORTED_ZIP");
 }
 
 const CRC_TABLE = Array.from({ length: 256 }, (_, value) => {

@@ -177,6 +177,7 @@ export function replayRevision(
 
 /** A replay as kept with its failure. */
 export interface AiReplayRecord {
+  caseOrigin?: StoredAiObservation["caseOrigin"];
   id: string;
   status: "running" | "failed" | AiReplayOutcome;
   startedAt: string;

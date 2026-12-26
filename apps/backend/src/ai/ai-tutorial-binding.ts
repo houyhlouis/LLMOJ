@@ -6,8 +6,11 @@
  */
 import { createHash } from "crypto";
 
+import { AI_FAILURE_KINDS } from "@libreoj/judge-protocol";
+
 import { normalizeAiMarkdown } from "./ai-content";
 import { tutorialCppCandidates } from "./ai-reference";
+import type { PublicationEvidence } from "./ai-publication";
 
 export type AiTutorialLocale = "zh_CN" | "en_US";
 
@@ -62,19 +65,20 @@ export function tutorialCodeSha(content: unknown, grader: boolean): string | nul
 export function tutorialCodeStatus(
   binding: Pick<AiTutorialBinding, "sha256">,
   checks: Record<string, AiTutorialCheck>,
-  published: string | null
+  published: string | null,
+  superseded = false
 ): AiTutorialCodeStatus {
   if (!binding.sha256) return "no-code";
   const check = checks?.[binding.sha256];
   if (check?.result === "rejected") return "rejected";
+  if (superseded) return "superseded";
   if (published) return published === binding.sha256 ? "qualified" : "superseded";
   return check?.result === "passed" ? "passed-samples" : "unchecked";
 }
 
 /** The reference solution the job's published test data was made with, if it published any. */
-export function publishedReference(state: Record<string, unknown>): string | null {
-  if (!state.generated || typeof state.stdCode !== "string") return null;
-  return sha256Of(state.stdCode);
+export function publishedReference(evidence?: PublicationEvidence): string | null {
+  return evidence?.publication.state === "active" ? evidence.reference : null;
 }
 
 export interface AiTutorialView {
@@ -109,23 +113,33 @@ export function tutorialBindingsOf(state: Record<string, unknown>): AiTutorialBi
 }
 
 /** The job's tutorials and their status, as its owner sees them. */
-export function tutorialViews(state: Record<string, unknown>): AiTutorialView[] {
+export function tutorialViews(
+  state: Record<string, unknown>,
+  evidence?: PublicationEvidence,
+  current?: Map<number, string | null>
+): AiTutorialView[] {
   const bindings = tutorialBindingsOf(state);
   const checks = (state.tutorialChecks as Record<string, AiTutorialCheck>) || {};
-  const published = publishedReference(state);
+  const published = publishedReference(evidence);
   return bindings.map(binding => {
+    const code = current?.get(binding.discussionId);
+    if (current && code !== binding.sha256)
+      return {
+        discussionId: binding.discussionId,
+        locale: binding.locale,
+        status: code === null ? "no-code" : "unchecked"
+      };
     const check = binding.sha256 ? checks[binding.sha256] : undefined;
     return {
       discussionId: binding.discussionId,
       locale: binding.locale,
-      status: tutorialCodeStatus(binding, checks, published),
+      status: tutorialCodeStatus(binding, checks, published, evidence?.publication.state === "superseded"),
       ...(check ? { samplesPassed: check.samples } : {}),
       ...(check?.result === "rejected"
-        ? Object.fromEntries(
-            (["kind", "subject", "reason", "observationId"] as const)
-              .filter(key => check[key])
-              .map(key => [key, check[key]])
-          )
+        ? {
+            ...(AI_FAILURE_KINDS.some(kind => kind === check.kind) && { kind: check.kind }),
+            ...(check.observationId && { observationId: check.observationId })
+          }
         : {}),
       ...(binding.corrected ? { corrected: binding.corrected.at } : {})
     };
@@ -139,10 +153,13 @@ export function tutorialViews(state: Record<string, unknown>): AiTutorialView[] 
  */
 export function tutorialCorrectionRefusal(
   state: Record<string, unknown>,
-  fileIo: { inputFilename: string; outputFilename: string } | null
+  fileIo: { inputFilename: string; outputFilename: string } | null,
+  evidence?: PublicationEvidence
 ): "NOTHING_TO_CORRECT" | "NO_REFERENCE" | "FILE_IO" | null {
-  if (!tutorialViews(state).some(view => ["rejected", "superseded"].includes(view.status))) return "NOTHING_TO_CORRECT";
-  if (!publishedReference(state)) return "NO_REFERENCE";
+  if (!tutorialViews(state, evidence).some(view => ["rejected", "superseded"].includes(view.status)))
+    return "NOTHING_TO_CORRECT";
+  const published = publishedReference(evidence);
+  if (!published || typeof state.stdCode !== "string" || sha256Of(state.stdCode) !== published) return "NO_REFERENCE";
   // A model-written reference solution reads stdin; it isn't a submission of a problem judged with named files
   const stdFileIo = state.stdFileIo as { inputFilename: string; outputFilename: string } | null;
   if (

@@ -139,13 +139,7 @@ export async function onSelfEvalPrepare(task: Task<ExtraInfo, SelfEvalProgress>)
     }
     task.reportProgressRaw({ status: "Ready", finished: true, cases });
   } catch (error) {
-    winston.error(
-      `Self-evaluation preparation ${task.taskId} failed at ${stage}: ${
-        error instanceof ConfigurationError || error instanceof FileContentError
-          ? error.message
-          : "Unexpected judge error"
-      }`
-    );
+    winston.error(`Self-evaluation preparation ${task.taskId} failed at ${stage}`);
     task.reportProgressRaw({
       status: error instanceof CanceledError ? "Canceled" : "ConfigurationError",
       finished: true,
@@ -285,7 +279,7 @@ export async function onSelfEval(task: Task<ExtraInfo, SelfEvalProgress>) {
     let status = SubmissionStatus.SystemError;
     if (error instanceof ConfigurationError) status = SubmissionStatus.ConfigurationError;
     if (error instanceof CanceledError) status = SubmissionStatus.Canceled;
-    if (error instanceof FileContentError) winston.error(`Self-evaluation ${task.taskId}: ${error.message}`);
+    if (error instanceof FileContentError) winston.error(`Self-evaluation ${task.taskId} failed file verification`);
     task.reportProgressRaw({
       status,
       finished: true,

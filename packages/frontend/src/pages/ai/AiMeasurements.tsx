@@ -6,9 +6,9 @@ import { announce } from "@/utils/announce";
 import formatDateTime from "@/utils/formatDateTime";
 import formatFileSize from "@/utils/formatFileSize";
 
-import { AiJobSummary, aiText } from "./api";
+import { AiJobSummary, aiText, stepText } from "./api";
 import { AiJobMetrics, AiJobMetricsData } from "./AiJobMetrics";
-import { elapsedText, stepText } from "./AiJobs";
+import { elapsedText } from "./AiJobs";
 import style from "./Ai.module.less";
 
 export type AiMeasurementsData = ApiTypes.AiMeasurementsDto;

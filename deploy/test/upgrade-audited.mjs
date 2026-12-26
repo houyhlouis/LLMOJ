@@ -13,6 +13,7 @@ import { JOB_SESSION_STATE_SQL } from '../job-session-state-schema.mjs';
 import { CONTEST_REJUDGE_SQL } from '../contest-rejudge-schema.mjs';
 import { PROBLEM_ARCHIVE_PLAN_SQL } from '../problem-archive-plan-schema.mjs';
 import { AI_MEASUREMENTS_SQL } from '../ai-measurements-schema.mjs';
+import { PROBLEM_AUTHORING_SQL } from '../problem-authoring-schema.mjs';
 import { PROBLEM_ARCHIVE_UPLOAD_SQL } from '../problem-archive-upload-schema.mjs';
 import { SUBMISSION_INTEGRITY_SQL } from '../submission-integrity-schema.mjs';
 import { REVIEW_PUBLICATION_SQL } from '../review-publication-schema.mjs';
@@ -22,7 +23,7 @@ const backend = createRequire(path.join(root, 'apps/backend/package.json'));
 const original = 'efd20690c1b68b8207629aca13a087bb8b9b067f';
 const tree = 'cb8d5281d72d8cbb27813f8eb1d23e42c124e440';
 const adjacent = [...JOB_SESSION_STATE_SQL, ...CONTEST_REJUDGE_SQL, ...PROBLEM_ARCHIVE_PLAN_SQL, ...PROBLEM_ARCHIVE_UPLOAD_SQL];
-const required = [...adjacent, ...REVIEW_PUBLICATION_SQL, ...AI_MEASUREMENTS_SQL, ...SUBMISSION_INTEGRITY_SQL];
+const required = [...adjacent, ...REVIEW_PUBLICATION_SQL, ...AI_MEASUREMENTS_SQL, ...SUBMISSION_INTEGRITY_SQL, ...PROBLEM_AUTHORING_SQL];
 const tables = required.flatMap(sql => /^CREATE TABLE /.test(sql) ? [sql.split('\x60')[1]] : []);
 const sha = text => createHash('sha256').update(text).digest('hex');
 
@@ -89,7 +90,8 @@ async function seed(ds) {
   await ds.query("INSERT INTO problem (id,type,isPublic,ownerId,locales,submissionCount,acceptedSubmissionCount) VALUES (1,'Traditional',0,1,'[\"en_US\"]',1,1)");
   await ds.query("INSERT INTO contest (id,title,subtitle,description,rule,startTime,endTime,ownerId,adminIds,languages,createdAt) VALUES (1,'Fixture','','','ioi','2026-01-01','2026-01-02',1,'[]','[]','2025-12-31')");
   for (const version of [1, 2]) {
-    const files = JSON.stringify([{ filename: '1.in', uuid: randomUUID(), sha256: sha(String(version)) }]);
+    const uuid = version === 1 ? 'a1f10000-0000-8000-8000-000000000001' : randomUUID();
+    const files = JSON.stringify([{ filename: '1.in', uuid, sha256: sha(String(version)) }]);
     await ds.query("INSERT INTO problem_data_version (id,problemId,version,digest,problemType,judgeInfo,testData,createdAt) VALUES (?,1,?,?,'Traditional','{}',?,NOW())",
       [version, version, sha(files), files]);
   }
@@ -156,6 +158,21 @@ async function guardCases(ds, work, mysql) {
     await ds.query('DELETE FROM ' + table);
   }
   assert.equal(check(), 'drained');
+  // A failed job can still be retried by an older worker. A finished
+  // attachment checkpoint, cancellation or an absent upload is safe.
+  await ds.query("INSERT INTO ai_job (id,ownerId,action,status,input,state,createdAt,updatedAt) " +
+    "VALUES (UUID(),1,'import','queued',?, '{}',NOW(),NOW())", [JSON.stringify({attachmentToken:'fixture'})]);
+  for (const status of ['queued', 'running', 'failed']) {
+    await ds.query('UPDATE ai_job SET status=?', [status]);
+    assert.match(check(), /finish or cancel .*imports with attachments/);
+  }
+  await ds.query('UPDATE ai_job SET state=?', [JSON.stringify({attachmentInstalled:true})]);
+  assert.equal(check(), 'drained');
+  await ds.query("UPDATE ai_job SET state='{}', status='cancelled'");
+  assert.equal(check(), 'drained');
+  await ds.query("UPDATE ai_job SET input='{}', status='queued'");
+  assert.equal(check(), 'drained');
+  await ds.query('DELETE FROM ai_job');
   // All operations use the same receipt table. Only live keys need a compatible reader.
   await ds.query("INSERT INTO submission_operation VALUES (1,UUID(),'hack:1',REPEAT('a',64),NOW(),1)");
   assert.match(check(), /Hack and Self Eval/);
@@ -166,7 +183,7 @@ async function guardCases(ds, work, mysql) {
   assert.match(check(), /archived problems/);
   await ds.query('UPDATE problem SET isArchived=0 WHERE id=1');
   assert.equal(check(), 'drained');
-  return cases.length + 2;
+  return cases.length + 5;
 }
 
 export async function rehearseAuditedUpgrade({ clone, caseRun, mysql }) {
@@ -187,6 +204,35 @@ export async function rehearseAuditedUpgrade({ clone, caseRun, mysql }) {
         assert.deepEqual([...applied.queries].sort(), expected);
         assert.deepEqual((await applySchema(ds)).queries, []);
         assert.deepEqual((await auditSchema(ds)).queries, []);
+        assert.deepEqual(await ds.query('SELECT * FROM problem_statement_revision'), []);
+        assert.equal(Number((await ds.query('SELECT privateTestData FROM problem WHERE id=1'))[0].privateTestData), 0);
+        // A copy can retain managed files without any local job or manifest.
+        for (const [initialValue, filename] of [[null, 'sample-managed-id-original.zip'], [0, 'set__AI-managed-case.in']]) {
+          await ds.query('UPDATE problem SET privateTestData=? WHERE id=1', [initialValue]);
+          await ds.query("INSERT INTO problem_file (problemId,type,filename,uuid) VALUES (1,'TestData',?,UUID())", [filename]);
+          assert.deepEqual((await applySchema(ds)).queries, []);
+          assert.equal(Number((await ds.query('SELECT privateTestData FROM problem WHERE id=1'))[0].privateTestData), 1);
+          await ds.query('DELETE FROM problem_file WHERE problemId=1 AND filename=?', [filename]);
+          assert.deepEqual((await applySchema(ds)).queries, []);
+          assert.equal(Number((await ds.query('SELECT privateTestData FROM problem WHERE id=1'))[0].privateTestData), 1);
+        }
+        await ds.query("INSERT INTO ai_testdata_manifest VALUES (UUID(),UUID(),1,'approved',1,0,0,REPEAT('a',64),REPEAT('b',64),'{}','{}',NOW(),NOW()+INTERVAL 1 DAY)");
+        await ds.query("INSERT INTO ai_manifest_file SELECT UUID(),id,'TestData','renamed',1,REPEAT('d',64) FROM ai_testdata_manifest WHERE problemId=1 AND state='approved'");
+        await ds.query("INSERT INTO ai_job (id,ownerId,problemId,action,status,input,state) VALUES (UUID(),1,1,'testdata','completed','{}',?)",
+          [JSON.stringify({technical:{finalCorpus:[{input:{sha256:'e'.repeat(64)},output:{sha256:'f'.repeat(64)}}]}})]);
+        await ds.query('UPDATE problem SET privateTestData=NULL WHERE id=1');
+        assert.deepEqual((await applySchema(ds)).queries, []);
+        assert.equal(Number((await ds.query('SELECT privateTestData FROM problem WHERE id=1'))[0].privateTestData), 1);
+        const protectedFiles = () => ds.query("SELECT sha256 FROM ai_generated_file WHERE problemId=1 ORDER BY sha256");
+        const expectedFiles = [sha('1'), ...['d','e','f'].map(c=>c.repeat(64))].sort().map(sha256=>({sha256}));
+        assert.deepEqual(await protectedFiles(), expectedFiles);
+        await ds.query("DELETE FROM ai_manifest_file WHERE filename='renamed'");
+        await ds.query("DELETE FROM ai_job WHERE problemId=1 AND status='completed'");
+        await ds.query("DELETE FROM ai_testdata_manifest WHERE problemId=1 AND state='approved'");
+        await ds.query("INSERT INTO problem_statement_revision VALUES (1,1,REPEAT('a',64),NOW(3))");
+        assert.deepEqual((await applySchema(ds)).queries, []);
+        assert.equal((await ds.query('SELECT * FROM problem_statement_revision')).length, 1);
+        assert.deepEqual(await protectedFiles(),expectedFiles);
         assert.deepEqual(await fingerprints(ds), before);
         const refused = initial.length ? 0 : await guardCases(ds, work, mysql);
         assert.deepEqual(await fingerprints(ds), before);

@@ -149,8 +149,8 @@ export class JobBuilds {
       if (this.verified)
         await writeKept(this.directory, `v2-${key}`, binary, 0o400, `build:v2:${this.jobId.toLowerCase()}:${key}`);
       else await writeKept(this.directory, key, binary, 0o500);
-    } catch (error) {
-      winston.warn(`Couldn't keep an AI build: ${String(error?.message || error)}`);
+    } catch {
+      winston.warn("Couldn't keep an AI build");
     }
   }
 }
@@ -221,8 +221,8 @@ export class GeneratorInputs {
       await writeKept(this.directory, name, input, 0o400, this.binding && `${this.binding}:${name}`);
       this.kept += bytes;
       await touch(path.dirname(this.directory));
-    } catch (error) {
-      winston.warn(`Couldn't keep a generated AI input: ${String(error?.message || error)}`);
+    } catch {
+      winston.warn("Couldn't keep a generated AI input");
     }
   }
 

@@ -132,6 +132,7 @@ function combined(services, explicitParts = new Set()) {
   const workflow = services.workflow;
   workflow.manifests = {
     baseline: async () => "fixture",
+    async recordTranslation() {},
     async stage(job, problem, snapshot, _base, info, sources) {
       if (job.state.protocolExtraSourceFiles) await services.publisher.publishProtocolHeaders(job,problem,snapshot);
       for (const source of sources) {

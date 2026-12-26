@@ -29,6 +29,7 @@ export class AccessGuard implements CanActivate {
     // missing session, a different account or one without permission to view the site.
     if (
       [
+        "problem/createproblem",
         "submission/submit",
         "submission/getsubmissionreceipt",
         "contest/submit",

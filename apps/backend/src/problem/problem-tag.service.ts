@@ -12,6 +12,7 @@ import { LocalizedProblemTagDto } from "./dto";
 import { LocalizedContentService } from "../localized-content/localized-content.service";
 import { LocalizedContentEntity, LocalizedContentType } from "../localized-content/localized-content.entity";
 import { Locale } from "../common/locale.type";
+import { transactionWithRetry } from "../database/transaction-retry";
 import { AuditLogObjectType, AuditService } from "../audit/audit.service";
 
 /** Problem tags: the tags themselves with their names in each language, and which tags each problem has. */
@@ -73,7 +74,7 @@ export class ProblemTagService {
 
       return problemTag;
     };
-    return manager ? await create(manager) : await this.connection.transaction("READ COMMITTED", create);
+    return manager ? await create(manager) : await transactionWithRetry(this.connection, "READ COMMITTED", create);
   }
 
   async updateProblemTag(
@@ -83,9 +84,12 @@ export class ProblemTagService {
     manager?: EntityManager
   ): Promise<void> {
     const update = async (transactionalEntityManager: EntityManager) => {
-      problemTag.color = color;
-      problemTag.locales = localizedNames.map(([locale]) => locale);
-      await transactionalEntityManager.save(problemTag);
+      const updated = Object.assign(new ProblemTagEntity(), {
+        id: problemTag.id,
+        color,
+        locales: localizedNames.map(([locale]) => locale)
+      });
+      await transactionalEntityManager.save(updated);
 
       await this.localizedContentService.delete(
         problemTag.id,
@@ -103,24 +107,25 @@ export class ProblemTagService {
           transactionalEntityManager
         );
       }
+      return updated;
     };
-    if (manager) await update(manager);
-    else await this.connection.transaction("READ COMMITTED", update);
+    const saved = manager
+      ? await update(manager)
+      : await transactionWithRetry(this.connection, "READ COMMITTED", update);
+    Object.assign(problemTag, saved);
   }
 
-  async deleteProblemTag(problemTag: ProblemTagEntity): Promise<void> {
-    await this.connection.transaction("READ COMMITTED", async transactionalEntityManager => {
-      await transactionalEntityManager.delete(ProblemTagEntity, {
-        id: problemTag.id
-      });
-
-      await this.localizedContentService.delete(
-        problemTag.id,
-        LocalizedContentType.ProblemTagName,
-        null,
-        transactionalEntityManager
-      );
-    });
+  async deleteProblemTag(manager: EntityManager, tag: ProblemTagEntity, actorId: number): Promise<void> {
+    const localizedNames = await this.getProblemTagAllLocalizedNames(tag, manager);
+    await manager.delete(ProblemTagEntity, { id: tag.id });
+    await this.localizedContentService.delete(tag.id, LocalizedContentType.ProblemTagName, null, manager);
+    await this.auditService.logInTransaction(
+      manager,
+      actorId,
+      "problem_tag.delete",
+      { localizedNames, color: tag.color },
+      { type: AuditLogObjectType.ProblemTag, id: tag.id }
+    );
   }
 
   async getProblemTagLocalizedName(problemTag: ProblemTagEntity, locale: Locale): Promise<string> {

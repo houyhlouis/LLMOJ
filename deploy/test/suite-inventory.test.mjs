@@ -242,7 +242,7 @@ test('the requested groups require the same database variables CI provisions and
   const env = { PATH: directory };
   assert.deepEqual(missingRequiredServices(['judge', 'wiki', 'frontend'], env), []);
   assert.deepEqual(missingRequiredServices(['ai'], env),
-    ['HYHOJ_AI_TEST_DB_CONFIG', 'LLMOJ_AI_BUDGET_TEST_DB_CONFIG', 'LLMOJ_AI_JOB_ACTION_TEST_DB_CONFIG',
+    ['HYHOJ_AI_TEST_DB_CONFIG', 'LLMOJ_AI_ATTACHMENT_TEST_DB_CONFIG', 'LLMOJ_AI_BUDGET_TEST_DB_CONFIG', 'LLMOJ_AI_JOB_ACTION_TEST_DB_CONFIG',
       'LLMOJ_AI_MANIFEST_TEST_DB_CONFIG', 'LLMOJ_AI_SCHEDULER_TEST_DB_CONFIG', 'LLMOJ_OPERATIONS_TEST_DB_CONFIG']);
   assert.deepEqual(missingRequiredServices(['deploy'], env),
     ['HYHOJ_COMMUNITY_SCHEMA_TEST_DB_CONFIG', 'LLMOJ_FAKE_TEST_DB_CONFIG', 'LLMOJ_SCHEMA_TEST_DB_CONFIG',
@@ -252,6 +252,7 @@ test('the requested groups require the same database variables CI provisions and
   assert.ok(backend.includes('LLMOJ_SESSION_REVOCATION_TEST_DB_CONFIG'));
   assert.ok(backend.includes('LLMOJ_PROBLEM_PACKAGE_TEST_DB_CONFIG'));
   assert.ok(backend.includes('LLMOJ_PROBLEM_LIFECYCLE_TEST_DB_CONFIG'));
+  assert.ok(backend.includes('LLMOJ_PROBLEM_STATEMENT_TEST_DB_CONFIG'));
   assert.ok(backend.includes('LLMOJ_SUBMISSION_OPERATION_TEST_DB_CONFIG'));
   assert.ok(backend.includes('LLMOJ_CONTEST_CLARIFICATION_TEST_DB_CONFIG'));
   const services = ['redis-server', 'LLMOJ_REGISTRATION_TEST_DATABASE', 'LLMOJ_MINIO_BINARY'];
@@ -269,8 +270,13 @@ test('the requested groups require the same database variables CI provisions and
 
 test('the real runner owns every repository suite and CI provisions its MariaDB configuration', () => {
   const registered = validateSuiteInventory(root, suiteGroups);
+  for (const name of ['ai-attachment-review.test.cjs','ai-attachment-review.mariadb.test.cjs','ai-test-plan.test.cjs','ai-generation-estimate.test.cjs'])
+    assert.ok(registered.ai.includes('apps/backend/src/ai/' + name), name);
+  assert.ok(registered.deploy.includes('deploy/test/ai-import-audit.test.mjs'));
+  assert.ok(registered.deploy.includes('deploy/test/problem-authoring-schema.test.mjs'));
   for (const name of ['config/config-privacy.test.cjs', 'group/group-discussion-counts.mariadb.test.cjs',
-    'problem-type/common/checker.test.cjs', 'contest/contest-admission.mariadb.test.cjs'])
+    'problem-type/common/checker.test.cjs', 'contest/contest-admission.mariadb.test.cjs',
+    'problem/problem-statement.mariadb.test.cjs'])
     assert.ok(registered.backend.includes('apps/backend/src/' + name), name);
   for (const [group, files] of Object.entries(registered)) {
     const required = requiredDatabaseConfigs([group]);
