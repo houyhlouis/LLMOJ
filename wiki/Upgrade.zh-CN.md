@@ -48,14 +48,14 @@ sudo bash /tmp/llmoj-upgrade.zh-CN.sh --prefix /opt/LLMOJ --plan
    它会要求你输入 `UPGRADE`，以确认所有工作都已完成。如需不提问执行，请改用 `--apply --drained`；`--drained` 表示你确认工作已停止，它本身不会停止任何东西。
 
 之后升级器会：
-1. 获取维护锁（期间不能进行备份和评测扩缩容），检查服务和可用磁盘空间；
+1. 获取维护锁（期间不能进行备份和评测扩缩容），检查服务、可用磁盘空间与数据库预检（只允许十个具名评测失效触发器，并在导出前核对确切的表、事件、时机和语句体；写入前拒绝孤儿触发器 `DEFINER`；若 `log_bin=1`、`log_bin_trust_function_creators=0` 且无 `SUPER` 权限，则提示 MariaDB `1419` 风险并跳过新评测触发器）；
 2. 使用独立的依赖副本构建新版本（依赖有变化时先安装新依赖），核对文件，并检查新后端接受你的 `config/backend.yaml`；
-3. 备份配置、AI 主密钥和数据库，把备份导入临时数据库，并在其中测试所有结构和数据修改；
+3. 备份配置、AI 主密钥和数据库（可移植 SQL 导出使用 `--skip-triggers`，以便目标版本应用表结构时在目标账号下重建触发器），把备份导入临时数据库，并在其中测试所有结构和数据修改；
 4. 停止 Nginx、评测机和后端，重新备份数据库并再次检查；
 5. 切换到新文件并执行数据库修改；
 6. 等待新后端[就绪](Operations-Configuration.zh-CN.md#存活与就绪检查)（能连接数据库、Redis 和对象存储，最多等待三分钟）并检查本机评测机，然后启动之前在运行的服务，最后启动 Nginx。
 
-升级较早的站点后，可运行 `sudo bash /opt/LLMOJ/deploy/judge-inventory.sh --prefix /opt/LLMOJ`（加 `--json` 输出 JSON；无问题时退出码为 `0`，发现问题时为 `1`，无法执行时为 `2`）。它在单次只读数据库检查中列出存在子任务分值总和异常、`subtasks: null` 下文件名有歧义、旧式空数据版本绑定或缺失绑定、`domjudge`/`qduoj`/`hustoj` 自定义校验器 `JudgementFailed` 记录或失效 Hack 目标的 `affectedProblemIds`，便于修正设置并仅重测受影响的题目（见[运维手册](Runbook.zh-CN.md#评测)）。恢复每台[远程评测机](Remote-Judge.zh-CN.md#更新远程评测机)前，请先将其更新并重启至与服务器当前生效的已验证版本一致。
+升级较早的站点后，可运行 `sudo bash /opt/LLMOJ/deploy/judge-inventory.sh --prefix /opt/LLMOJ`（加 `--json` 输出 JSON；无问题时退出码为 `0`，发现问题时为 `1`，无法执行时为 `2`）。它在单次只读数据库检查中列出存在子任务分值总和异常、`subtasks: null` 下文件名有歧义、旧式空数据版本绑定或缺失绑定、`domjudge`/`qduoj`/`hustoj` 自定义校验器 `JudgementFailed` 记录或失效 Hack 目标的 `affectedProblemIds`，便于修正设置并仅重测受影响的题目（见[运维手册](Runbook.zh-CN.md#评测)）。如需核对 `problem_active_data` 指针与当前评测输入是否一致，可运行 `LIBREOJ_CONFIG_FILE=/opt/LLMOJ/config/backend.yaml /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/check-judging-data.mjs`（默认只读；加 `--repair` 修复后再只读复查一次）。恢复每台[远程评测机](Remote-Judge.zh-CN.md#更新远程评测机)前，请先将其更新并重启至与服务器当前生效的已验证版本一致。
 
 ## 查看升级进度
 
@@ -164,6 +164,8 @@ sudo bash /opt/LLMOJ/deploy/upgrade.sh --prefix /opt/LLMOJ \
   - 仍有使用 v2 格式（`v2:...`）计分修订基线或发布的待处理或已发布候选重测，且目标后端的 `contestCandidateRejudge` 低于版本 2（请先放弃待处理候选、撤销已发布候选，或保留当前版本）。
 
   切换失败触发自动回滚时（包括仅更新锁文件的依赖升级），原本在升级前已停止或被屏蔽的服务仍保持停止状态。
+
+保持 `LIBREOJ_SCHEMA_SYNC=0` 时，新增的 `problem_active_data` 表、`submission.judgePriority` 与 `submission.judgePriorityTaskId` 列以及十个失效触发器会在回滚后安全保留：旧写入方会忽略新表新列，但其写入仍会使指针失效。不要开启旧版自动结构同步或删除触发器。再次升级时请使用新版本的升级器（旧版升级器会把这些触发器视为自定义结构而拒绝）；补装缺失触发器前会先使所有现有指针行失效，再重新启用命中。
 
 ## Redis 锁
 

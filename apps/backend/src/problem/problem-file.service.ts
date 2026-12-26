@@ -14,6 +14,7 @@ import { ProblemEntity, ProblemType } from "./problem.entity";
 import { deferTestDataDeletion } from "./deferred-file-deletion";
 import { ProblemAccessService } from "./problem-access.service";
 import { ProblemLockService } from "./problem-lock.service";
+import { publishJudgingData } from "./problem-publication";
 import { invalidatePreprocessedJudgeInfo } from "./problem-judge-info-cache";
 
 import { ProblemFileDto } from "./dto";
@@ -34,6 +35,12 @@ import { ProblemTypeFactoryService } from "../problem-type/problem-type-factory.
 import { FileEntity } from "../file/file.entity";
 import { FileUploadInfoDto, SignedFileUploadRequestDto } from "../file/dto";
 
+/** Legacy transfers resume by deterministic UUID after the object upload has completed. */
+export async function registerMigratedProblemFile(manager: EntityManager, file: FileEntity, record: ProblemFileEntity) {
+  await manager.save(FileEntity, { ...file });
+  await manager.save(ProblemFileEntity, { ...record });
+}
+
 /** Install already verified, server-owned objects inside the caller's locked publication transaction. */
 export async function registerSealedProblemFiles(
   manager: EntityManager,
@@ -41,6 +48,7 @@ export async function registerSealedProblemFiles(
   files: (Pick<ProblemFileEntity, "filename" | "uuid" | "type"> & Pick<FileEntity, "size" | "sha256">)[],
   retiredTestData: Pick<ProblemFileEntity, "uuid" | "filename">[] = []
 ) {
+  publishJudgingData(manager, problemId);
   if (retiredTestData.length) {
     await manager.delete(ProblemFileEntity, {
       problemId,
@@ -168,7 +176,7 @@ export class ProblemFileService {
             const removals: (() => Promise<void>)[] = [];
             let problemType = problem.type;
             let { noLimit } = options;
-            if (options.authorizeCommit) {
+            if (options.authorizeCommit || type === ProblemFileType.TestData) {
               const currentProblem = await manager.findOne(ProblemEntity, {
                 where: { id: problem.id },
                 lock: { mode: "pessimistic_write" }
@@ -177,7 +185,7 @@ export class ProblemFileService {
                 where: { problemId: problem.id },
                 lock: { mode: "pessimistic_write" }
               });
-              const permission = await options.authorizeCommit(manager, currentProblem, afterCommit);
+              const permission = await options.authorizeCommit?.(manager, currentProblem, afterCommit);
               if (permission) noLimit = permission.noLimit;
               problemType = currentProblem.type;
             }
@@ -257,6 +265,7 @@ export class ProblemFileService {
                 prepared.map(({ uuid, filename, size }) => ({ uuid, filename, size })),
                 afterCommit
               );
+            if (type === ProblemFileType.TestData) publishJudgingData(manager, problem.id);
             return removals;
           }
         );
@@ -399,7 +408,8 @@ export class ProblemFileService {
         const unlimited = await this.problemAccess.authorizeProblemMutation(
           transactionalEntityManager,
           problem,
-          actingUser
+          actingUser,
+          "pessimistic_write"
         );
         const result = await this.fileService.processUploadRequest(
           uploadInfo,
@@ -436,11 +446,12 @@ export class ProblemFileService {
         if (type === ProblemFileType.TestData && managedTestDataName(filename))
           await transactionalEntityManager.update(ProblemEntity, problem.id, { privateTestData: true });
         await transactionalEntityManager.save(ProblemFileEntity, problemFile);
+        if (type === ProblemFileType.TestData) publishJudgingData(transactionalEntityManager, problem.id);
 
         return null;
       };
       // Sealing a client upload can consume its single-use handle. Never replay it automatically.
-      const ret = await this.connection.transaction("REPEATABLE READ", register).catch(error => {
+      const ret = await this.connection.transaction("READ COMMITTED", register).catch(error => {
         if (isTransactionConflict(error)) throw new ConflictException("Problem files changed. Reload and retry.");
         throw error;
       });
@@ -467,7 +478,12 @@ export class ProblemFileService {
         this.connection,
         "READ COMMITTED",
         async transactionalEntityManager => {
-          await this.problemAccess.authorizeProblemMutation(transactionalEntityManager, problem, actingUser);
+          await this.problemAccess.authorizeProblemMutation(
+            transactionalEntityManager,
+            problem,
+            actingUser,
+            "pessimistic_write"
+          );
           const problemFiles = await transactionalEntityManager.findBy(ProblemFileEntity, {
             problemId: problem.id,
             type,
@@ -485,6 +501,7 @@ export class ProblemFileService {
             return await this.fileService.deleteFile(uuids, transactionalEntityManager);
           // Submissions pinned to an earlier data version may still need the test data.
           await deferTestDataDeletion(uuids, transactionalEntityManager);
+          publishJudgingData(transactionalEntityManager, problem.id);
           return null;
         }
       );
@@ -544,7 +561,7 @@ export class ProblemFileService {
       if (!problem) return false;
 
       const renamed = await transactionWithRetry(this.connection, "READ COMMITTED", async manager => {
-        await this.problemAccess.authorizeProblemMutation(manager, problem, actingUser);
+        await this.problemAccess.authorizeProblemMutation(manager, problem, actingUser, "pessimistic_write");
         const repository = manager.getRepository(ProblemFileEntity);
         const findOptions: FindOptionsWhere<ProblemFileEntity> = {
           problemId: problem.id,
@@ -572,6 +589,7 @@ export class ProblemFileService {
 
         if (type === ProblemFileType.TestData && (managedTestDataName(filename) || managedTestDataName(newFilename)))
           await manager.update(ProblemEntity, problem.id, { privateTestData: true });
+        if (type === ProblemFileType.TestData) publishJudgingData(manager, problem.id);
         return true;
       });
       if (renamed === true && type === ProblemFileType.TestData)

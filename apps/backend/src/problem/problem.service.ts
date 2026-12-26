@@ -3,6 +3,7 @@ import { InjectDataSource, InjectRepository } from "@nestjs/typeorm";
 
 import { DataSource, Repository, EntityManager, Brackets, In } from "typeorm";
 
+import { publishJudgingData } from "./problem-publication";
 import { lockProblemRow } from "./problem-row-lock";
 import {
   advanceStatement,
@@ -22,7 +23,7 @@ import { ProblemSampleData } from "./problem-sample-data.interface";
 import { ProblemContentSection } from "./problem-content.interface";
 import { ProblemTagMapEntity } from "./problem-tag-map.entity";
 import { ProblemTagEntity } from "./problem-tag.entity";
-import { ProblemFileType } from "./problem-file.entity";
+import { ProblemFileType, ProblemFileEntity } from "./problem-file.entity";
 import { ProblemSampleEntity } from "./problem-sample.entity";
 import { ProblemJudgeInfoEntity } from "./problem-judge-info.entity";
 import { ProblemEntity, ProblemType } from "./problem.entity";
@@ -62,6 +63,22 @@ import { escapeLike } from "../database/database.utils";
 import { teamResourceVisibilitySql } from "../team/team-access";
 
 export class MissingStatementTag extends Error {}
+
+export async function readJudgingInputs(problemId: number, manager: EntityManager, types: ProblemTypeFactoryService) {
+  // Publishers can already have a snapshot. Read every input at its current, locked version.
+  const lock = { mode: "pessimistic_read" as const };
+  const problem = await manager.findOneOrFail(ProblemEntity, { where: { id: problemId }, lock });
+  const settings = await manager.findOneOrFail(ProblemJudgeInfoEntity, { where: { problemId }, lock });
+  const samples = (settings.judgeInfo as { runSamples?: boolean })?.runSamples
+    ? (await manager.findOneOrFail(ProblemSampleEntity, { where: { problemId }, lock })).data
+    : null;
+  const files = await manager.find(ProblemFileEntity, {
+    where: { problemId, type: ProblemFileType.TestData },
+    lock
+  });
+  const judgeInfo = types.type(problem.type).preprocessJudgeInfo(settings.judgeInfo, files);
+  return { problemType: problem.type, judgeInfo, files, samples };
+}
 
 /**
  * The problem catalog: finding and listing problems, creating them, their statements, samples and judge info, who
@@ -288,7 +305,10 @@ export class ProblemService {
     const sample = new ProblemSampleEntity();
     sample.problemId = problem.id;
     sample.data = data.samples;
-    if (!before || JSON.stringify(before.samples) !== JSON.stringify(data.samples)) await manager.save(sample);
+    if (!before || JSON.stringify(before.samples) !== JSON.stringify(data.samples)) {
+      await manager.save(sample);
+      publishJudgingData(manager, problem.id);
+    }
     /* eslint-disable no-await-in-loop -- Persist the ordered languages on a single transaction connection. */
     for (const locale of problem.locales) {
       if (locales.includes(locale)) continue;
@@ -565,6 +585,7 @@ export class ProblemService {
       settings.judgeInfo = judgeInfo;
       settings.submittable = submittable;
       await manager.save(settings);
+      publishJudgingData(manager, problem.id);
       return { judgeInfoRevision: judgeInfoRevision(current.type, settings, files) };
     };
     let result: UpdateProblemJudgeInfoResponseDto;
@@ -588,17 +609,7 @@ export class ProblemService {
 
   /** Read each pinned input at the instant the file set is read, including while a setter is editing. */
   async readJudgingInputs(problemId: number, manager: EntityManager) {
-    // The submission transaction uses READ COMMITTED. Shared locks hold the type, settings and optional samples
-    // stable while the file list is read in one statement. Its UUIDs name immutable objects.
-    const lock = { mode: "pessimistic_read" as const };
-    const problem = await manager.findOneOrFail(ProblemEntity, { where: { id: problemId }, lock });
-    const settings = await manager.findOneOrFail(ProblemJudgeInfoEntity, { where: { problemId }, lock });
-    const samples = (settings.judgeInfo as { runSamples?: boolean })?.runSamples
-      ? (await manager.findOneOrFail(ProblemSampleEntity, { where: { problemId }, lock })).data
-      : null;
-    const files = await this.problemFiles.getProblemFiles(problem, ProblemFileType.TestData, manager);
-    const judgeInfo = this.problemTypeFactoryService.type(problem.type).preprocessJudgeInfo(settings.judgeInfo, files);
-    return { problemType: problem.type, judgeInfo, files, samples };
+    return await readJudgingInputs(problemId, manager, this.problemTypeFactoryService);
   }
 
   /** Use one MVCC snapshot for the editor's fields, displayed files and revision. */
@@ -800,6 +811,7 @@ export class ProblemService {
 
   private async setProblemTypeDefaults(manager: EntityManager, problemId: number, type: ProblemType): Promise<void> {
     await manager.update(ProblemEntity, problemId, { type });
+    publishJudgingData(manager, problemId);
     // Conversion preserves the stored submittable flag. Updating only judgeInfo also preserves a concurrent flag edit.
     await manager.update(
       ProblemJudgeInfoEntity,

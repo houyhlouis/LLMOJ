@@ -41,6 +41,7 @@ const { ContestScoreRevisionService } = require("./contest-score-revision.servic
 const { ContestScoreChangeEntity, ContestScoreRevisionEntity } = require("./contest-score-revision.entity.ts");
 const { ContestVirtualParticipationEntity } = require("../contest/contest-virtual-participation.entity.ts");
 const { ProblemDataVersionService, canonicalJson } = require("../problem/problem-data-version.service.ts");
+const { ProblemActiveDataEntity: Active } = require("../problem/problem-active-data.entity.ts");
 const { ProblemDataVersionEntity } = require("../problem/problem-data-version.entity.ts");
 const { ProblemTypeFactoryService } = require("../problem-type/problem-type-factory.service.ts");
 const { ProblemTypeTraditionalService } = require("../problem-type/types/traditional/problem-type.service.ts");
@@ -205,6 +206,63 @@ test("a valid pin dispatches the original settings, files and samples after a pr
   });
 });
 
+test("legacy pins require every registry row even before hash backfill", async () => {
+  const {dataVersionDigest}=require("../problem/problem-data-version.service.ts");
+  const row=submissionPinFixture().original;
+  const digest=row.digest=dataVersionDigest(row);
+  let files=[{uuid:"input",sha256:null},{uuid:"answer-A",sha256:"b".repeat(64)}];
+  const store=Object.assign(Object.create(FileService.prototype),{fileRepository:{find:({where})=>{
+    assert.deepEqual(where.uuid.value,["input","answer-A"]);
+    return files;
+  }}});
+  const versions=new ProblemDataVersionService({findOneBy:()=>row},null,store);
+  assert.equal(await versions.findById(row.id,"dispatch"),row);
+  files=files.slice(1);
+  assert.equal(await versions.findById(row.id,"dispatch"),null);
+  assert.equal(row.digest,digest);
+});
+
+test("an expired Hack target and rejudge keep their pin, a conflicting hash quarantines it", async () => {
+  const {dataVersionDigest}=require("../problem/problem-data-version.service.ts");
+  const {HackService}=require("../hack/hack.service.ts");
+  const {ContestRejudgeCandidates}=require("../contest/contest-rejudge-candidate.ts");
+  const f=submissionPinFixture();
+  await f.submit();
+  const row=f.original;
+  row.testData[0].sha256="a".repeat(64);
+  row.testData[1].sha256="b".repeat(64);
+  const digest=row.digest=dataVersionDigest(row);
+  const saved=structuredClone(row);
+  const hashes={"answer-A":"b".repeat(64)};
+  const manager={
+    transaction:(_isolation,work)=>work(manager),
+    findOne:()=>f.problem,
+    getRepository:()=>({update:(where,changes)=>{
+      assert.deepEqual(where,{id:row.id,digest});
+      Object.assign(row,changes);
+    }})
+  };
+  f.judging.problemDataVersionService=new ProblemDataVersionService(
+    {manager,findOneBy:()=>row},null,{getContentHashes:async()=>hashes});
+  const {submission,detail}=f.committed;
+  await assert.rejects(HackService.prototype.targetData.call({submissionJudging:f.judging},submission,f.problem),
+    error=>error.getResponse().error==="HACK_TARGET_DATA_UNAVAILABLE");
+  assert.deepEqual(row,saved);
+  const candidate=Object.assign(Object.create(ContestRejudgeCandidates.prototype),{
+    judging:f.judging,task:()=>({dataVersionId:row.id}),
+    db:{manager:{findOneBy:entity=>entity===SubmissionEntity?{...submission}:entity===SubmissionDetailEntity?detail:f.problem}}
+  });
+  await assert.rejects(candidate.prepare("historical",1),/Pinned data version 9 is missing/);
+  assert.deepEqual(row,saved);
+  hashes.input="a".repeat(64);
+  assert.equal((await f.dispatchAfterEdit()).answer,"answer-A");
+  delete hashes.input;
+  row.testData[1].sha256="c".repeat(64);
+  assert.equal(dataVersionDigest(row),digest);
+  await assert.rejects(f.dispatchAfterEdit(),/Pinned data version 9 is missing/);
+  assert.equal(row.digest,"invalid-9");
+});
+
 test("only a historical null pin uses current files, settings and samples", async () => {
   const f = submissionPinFixture();
   await f.submit();
@@ -245,7 +303,7 @@ test(
         SubmissionDetailEntity,
         SubmissionResultHistoryEntity,
         JudgeJobEntity,
-        ProblemDataVersionEntity,
+        ProblemDataVersionEntity, Active,
         DeferredFileDeletionEntity,
         StatisticsOutboxEntity,
         ContestScoreRevisionEntity, ContestScoreChangeEntity,
@@ -311,8 +369,8 @@ test(
         };
       },
       signDownloadLink: async () => "signed",
-      getContentHashes: (uuids, manager) =>
-        FileService.prototype.getContentHashes.call({ fileRepository: ds.getRepository(FileEntity) }, uuids, manager)
+      getContentHashes: (uuids, manager, includeUnhashed) =>
+        FileService.prototype.getContentHashes.call({ fileRepository: ds.getRepository(FileEntity) }, uuids, manager, includeUnhashed)
     };
     const configService = {
       config: {
@@ -428,9 +486,254 @@ test(
       plain(await ds.query("SELECT submissionCount, acceptedProblemCount FROM user WHERE id = ?", [u.id]))[0]
     ];
 
+    await t.test("guarded admission, old writers, sealed manifest replacement, rollback and maintenance", async t => {
+      const {JUDGING_TRIGGERS, missingJudgingGuards} = await import("../../../../deploy/judging-schema.mjs");
+      const {checkJudgingData} = await import("../../../../deploy/check-judging-data.mjs");
+      const {transactionWithRetry} = require("../database/transaction-retry.ts");
+      const {registerSealedProblemFiles} = require("../problem/problem-file.service.ts");
+      const {readJudgingInputs} = require("../problem/problem.service.ts");
+      const factory = new ProblemTypeFactoryService(new ProblemTypeTraditionalService());
+      for (const sql of JUDGING_TRIGGERS) await ds.query(sql);
+      assert.deepEqual(await missingJudgingGuards(ds),[]);
+      const p=await problem(), problemId=p.id, actor=await user(), counts=[];
+      const settings={runSamples:true,timeLimit:1000,subtasks:null};
+      await ds.manager.insert(ProblemJudgeInfoEntity,{problemId,judgeInfo:settings});
+      await ds.manager.insert(ProblemSampleEntity,{problemId,data:[]});
+      const inputs = {readJudgingInputs:(id,tx)=>readJudgingInputs(id,tx,factory)};
+      const live=new ProblemDataVersionService(ds.getRepository(ProblemDataVersionEntity),inputs,fileService,configService,
+        { counter:()=>({inc:({result})=>counts.push(result)}) });
+      await live.onModuleInit();
+      const active=()=>ds.manager.findOneByOrFail(Active,{problemId});
+      const pin=()=>transactionWithRetry(ds,"READ COMMITTED",tx=>live.current(p,tx,"pin"));
+      const makeFile=(filename)=>({filename,type:"TestData",size:3,sha256:"b".repeat(64),uuid:crypto.randomUUID()});
+      const original=[makeFile("1.in"),makeFile("1.out"),makeFile("private.zip")];
+      const install=async(tx,entries,retire,limit)=>{
+        await tx.findOne(ProblemEntity,{where:{id:problemId},lock:{mode:"pessimistic_write"}});
+        await registerSealedProblemFiles(tx,problemId,entries,retire);
+        await tx.update(ProblemJudgeInfoEntity,{problemId},{judgeInfo:{...settings,timeLimit:limit}});
+      };
+      try {
+        assert.equal((await checkJudgingData(ds,live,transactionWithRetry)).missing,1);
+        assert.equal(await ds.manager.count(Active),0);
+        assert.equal(await ds.manager.count(ProblemDataVersionEntity),0);
+        const cold=await Promise.all(Array.from({length:8},()=>pin()));
+        const first=await active();
+        assert.ok(cold.every(row=>row.id===first.versionId));
+        assert.equal(Number(first.generation),1);
+        await transactionWithRetry(ds,"READ COMMITTED",tx=>install(tx,original,[],2000));
+        const next=await active();
+        assert.equal(Number(next.generation),Number(first.generation)+1);
+        const retained=await live.findById(next.versionId);
+        assert.equal(retained.judgeInfo.timeLimit,2000);
+        assert.equal(retained.testData.length,3);
+        assert.deepEqual(retained.judgeInfo.subtasks[0].testcases,[{inputFile:"1.in",outputFile:"1.out"}]);
+        assert.equal(next.digest,(await live.current(p)).digest);
+        const before=inputs.readJudgingInputs;
+        inputs.readJudgingInputs=()=>assert.fail("warm admission must not rebuild");
+        judging.problemDataVersionService=live;
+        const submission=await submit(actor,p);
+        assert.equal(submission.problemDataVersionId,next.versionId);
+        inputs.readJudgingInputs=before;
+        const dispatched=await judging.getTaskToBeSentToJudgeByTaskId(submission.taskId,1);
+        assert.deepEqual(Object.keys(dispatched.extraInfo.testData).sort(),["1.in","1.out"]);
+        assert.equal(Object.keys(dispatched.fileHashes).length,2);
+        assert.equal(counts.at(-1),"hit");
+        await assert.rejects(transactionWithRetry(ds,"READ COMMITTED",async tx=>{
+          await install(tx,[makeFile("1.in")],[original[0]],3000);
+          throw Error("undo");
+        }),/undo/);
+        assert.deepEqual(await active(),next);
+        const held=Promise.withResolvers(), commit=Promise.withResolvers();
+        const writer=transactionWithRetry(ds,"READ COMMITTED",async tx=>{
+          await install(tx,[makeFile("1.in")],[original[0]],2000);
+          held.resolve(); await commit.promise;
+        });
+        await Promise.race([held.promise,writer]);
+        const reader=pin();
+        commit.resolve();
+        await writer;
+        const replaced=await reader;
+        assert.notEqual(replaced.id,next.versionId);
+        assert.equal(replaced.digest,(await live.current(p)).digest);
+        assert.equal((await live.findById(next.versionId)).testData[0].uuid,retained.testData[0].uuid);
+        const retired=await ds.manager.findOneByOrFail(FileEntity,{uuid:original[0].uuid});
+        await ds.manager.delete(FileEntity,retired.id);
+        try {
+          for(const repair of [false,true]){
+            const scan=await checkJudgingData(ds,live,transactionWithRetry,repair);
+            assert.deepEqual([scan.match,scan.activeExpired,scan.historicalExpired,scan.repaired,scan.errors],[1,0,1,0,0]);
+          }
+          await assert.rejects(judging.getTaskToBeSentToJudgeByTaskId(submission.taskId,1),/Pinned data version/);
+          assert.equal((await live.findById(next.versionId)).digest,next.digest);
+        } finally {
+          await ds.manager.insert(FileEntity,retired);
+        }
+        await transactionWithRetry(ds,"READ COMMITTED",tx=>install(tx,[],[original[1]],2000));
+        assert.notEqual((await active()).versionId,replaced.id);
+        await ds.query("UPDATE problem_file SET uuid=? WHERE problemId=? AND filename='1.in'",[original[1].uuid,problemId]);
+        assert.equal((await active()).revision,"");
+        assert.equal((await pin()).digest,(await live.current(p)).digest);
+        const prior=await active();
+        await ds.manager.update(ProblemSampleEntity,{problemId},{data:[{inputData:"new sample"}]});
+        assert.equal((await active()).revision,"");
+        await ds.manager.update(Active,{problemId},{revision:prior.revision}); // Simulate a missed invalidation.
+        const audit=await checkJudgingData(ds,live,transactionWithRetry);
+        assert.equal(audit.mismatch,1);
+        assert.deepEqual(await active(),prior);
+        live.admissions=255;
+        assert.notEqual((await pin()).digest,prior.digest);
+        assert.equal(counts.at(-1),"mismatch");
+        await ds.manager.update(Active,{problemId},{versionId:next.versionId});
+        assert.equal((await checkJudgingData(ds,live,transactionWithRetry,true)).repaired,1);
+        assert.equal((await checkJudgingData(ds,live,transactionWithRetry)).match,1);
+        await ds.manager.delete(Active,{problemId});
+        assert.equal((await pin()).id,(await active()).versionId);
+        await ds.manager.update(ProblemJudgeInfoEntity,{problemId},{judgeInfo:settings});
+        assert.equal((await active()).revision,"");
+        assert.equal((await pin()).digest,(await live.current(p)).digest);
+        await finish(submission.id,"Accepted");
+
+        await t.test("simultaneous admissions repair a stale nonempty revision only once",async()=>{
+          const previous=await active();
+          await ds.manager.update(Active,{problemId},{revision:"prior-guard-signature"});
+          const start=counts.length;
+          const admitted=await Promise.all(Array.from({length:8},()=>submit(actor,p)));
+          assert.ok(admitted.every(row=>row.problemDataVersionId===previous.versionId));
+          assert.equal(Number((await active()).generation),Number(previous.generation)+1);
+          assert.equal(counts.slice(start).filter(result=>result==="stale").length,1);
+          for (const row of admitted) await finish(row.id,"Accepted");
+        });
+
+        await t.test("an internal upload locks before sealing and publishes a current registry during competing edits",async()=>{
+          const uploader=bareProblemServices();
+          let seal;
+          Object.assign(uploader,{
+            connection:ds, lockManageProblemFile:(_id,_type,work)=>work(p),
+            redisService:{generationCache:{invalidate:async()=>{}}},
+            fileService:{async processUploadRequest(_upload,_limit,tx){
+              await tx.findBy(ProblemFileEntity,{problemId});
+              await seal(tx);
+              return tx.save(FileEntity,tx.create(FileEntity,{uuid:crypto.randomUUID(),uploadTime:new Date(),size:3}));
+            }}
+          });
+          const upload=name=>uploader.addProblemFile(p,"TestData",{},name,true);
+          const started=Promise.withResolvers(),release=Promise.withResolvers();
+          seal=async()=>{
+            await assert.rejects(transactionWithRetry(ds,"READ COMMITTED",tx=>
+              tx.query("SELECT id FROM problem WHERE id=? FOR UPDATE NOWAIT",[problemId])),
+              error=>error.driverError?.errno===1205);
+            started.resolve();
+            await release.promise;
+          };
+          const uploading=upload("extra.txt");
+          await Promise.race([started.promise,uploading]);
+          const editing=transactionWithRetry(ds,"READ COMMITTED",tx=>install(tx,[],[],3210));
+          release.resolve();
+          await Promise.all([uploading,editing]);
+          assert.equal((await active()).digest,(await live.current(p)).digest);
+          assert.equal((await live.findById((await active()).versionId)).judgeInfo.timeLimit,3210);
+
+          seal=async()=>ds.query("UPDATE problem_file SET uuid=? WHERE problemId=? AND filename='1.in'",
+            [original[2].uuid,problemId]);
+          assert.equal(await upload("extra2.txt"),null);
+          const published=await active();
+          assert.ok(published.revision);
+          assert.equal((await pin()).id,published.versionId);
+          assert.equal(published.digest,(await live.current(p)).digest);
+        });
+
+        await t.test("corrupt retained JSON is reported read-only and replaced for both repair and unsampled pins",async()=>{
+          for(const column of ["judgeInfo","testData","sha256"]){
+            const healthy=await active();
+            const id=healthy.versionId;
+            const change=column==="judgeInfo"?{judgeInfo:{timeLimit:17}}:{testData:[]};
+            if(column==="sha256"){
+              const {testData}=await live.findById(id);
+              testData.find(file=>file.sha256).sha256="f".repeat(64);
+              change.testData=testData;
+            }
+            await ds.manager.update(ProblemDataVersionEntity,id,change);
+            if(column!=="sha256")assert.equal(await live.findById(id),null);
+            const dirty=await active();
+            assert.equal(dirty.revision,"");
+            assert.equal((await checkJudgingData(ds,live,transactionWithRetry)).mismatch,1);
+            assert.deepEqual(await active(),dirty);
+            assert.equal((await ds.manager.findOneByOrFail(ProblemDataVersionEntity,{id})).digest,healthy.digest);
+            if(column!=="testData")assert.equal((await checkJudgingData(ds,live,transactionWithRetry,true)).repaired,1);
+            const fresh=await pin();
+            assert.equal((await ds.manager.findOneByOrFail(ProblemDataVersionEntity,{id})).digest,"invalid-"+id);
+            assert.notEqual(fresh.id,id);
+            assert.equal(fresh.digest,healthy.digest);
+            assert.equal((await live.current(p)).id,fresh.id);
+            assert.equal((await checkJudgingData(ds,live,transactionWithRetry)).match,1);
+          }
+        });
+
+        // One transition per bulk statement even for thousands of trigger firings.
+        await ds.query("CREATE TRIGGER count_invalidations AFTER UPDATE ON problem_active_data FOR EACH ROW SET @changes=COALESCE(@changes,0)+1");
+        try {
+          await assert.rejects(transactionWithRetry(ds,"READ COMMITTED",async tx=>{
+            const rows=Array.from({length:2048},(_,i)=>[problemId,"TestData",`bulk-${i}`,crypto.randomUUID()]);
+            await tx.query("SET @changes=0");
+            const started=performance.now();
+            await tx.query("INSERT INTO problem_file (problemId,type,filename,uuid) VALUES "+rows.map(()=>"(?,?,?,?)").join(","),rows.flat());
+            t.diagnostic(`2048 guarded inserts in ${Math.round(performance.now()-started)} ms`);
+            assert.equal(Number((await tx.query("SELECT @changes AS n"))[0].n),1);
+            throw Error("discard bulk fixture");
+          }),/discard bulk fixture/);
+        } finally { await ds.query("DROP TRIGGER count_invalidations"); }
+        await t.test("trigger recreation fences an edit during the gap, and a dummy replacement disables hits",async()=>{
+          const create=JUDGING_TRIGGERS.find(sql=>sql.startsWith("CREATE TRIGGER invalidate_problem_file_update "));
+          const drop="DROP TRIGGER invalidate_problem_file_update";
+          const previous=await active();
+          await ds.query("SELECT SLEEP(0.03)"); // MariaDB CREATED has hundredth-second resolution.
+          await ds.query(drop);
+          await ds.query("UPDATE problem_file SET uuid=? WHERE problemId=? AND filename='1.in'",[original[0].uuid,problemId]);
+          await ds.query(create);
+          await live.refreshGuards();
+          const repaired=await pin();
+          assert.equal(counts.at(-1),"stale");
+          assert.notEqual(repaired.digest,previous.digest);
+          assert.equal(repaired.digest,(await live.current(p)).digest);
+          await ds.query(drop);
+          await ds.query("CREATE TRIGGER invalidate_problem_file_update AFTER UPDATE ON problem_file FOR EACH ROW SET @dummy=1");
+          try {
+            await live.refreshGuards();
+            await pin();
+            await pin();
+            assert.deepEqual(counts.slice(-2),["stale","match"]);
+          } finally {
+            await ds.query(drop);
+            await ds.query(create);
+          }
+          await live.refreshGuards();
+          await pin();
+          await pin();
+          assert.deepEqual(counts.slice(-2),["stale","hit"]);
+        });
+        live.onModuleDestroy();
+        await ds.query("DROP TRIGGER invalidate_problem_sample_update");
+        await live.onModuleInit();
+        try {
+          const last=await active();
+          await ds.manager.update(ProblemSampleEntity,{problemId},{data:[]});
+          assert.equal((await active()).revision,last.revision);
+          assert.notEqual((await pin()).digest,last.digest);
+          await pin();
+          assert.deepEqual(counts.slice(-2),["stale","match"]);
+        } finally {
+          await ds.query(JUDGING_TRIGGERS.find(sql=>sql.startsWith("CREATE TRIGGER invalidate_problem_sample_update ")));
+        }
+      } finally {
+        judging.problemDataVersionService=versions;
+        live.onModuleDestroy();
+        await ds.manager.delete(DeferredFileDeletionEntity,{uuid:In(original.map(row=>row.uuid))});
+      }
+    });
+
     await t.test("pin, submission, detail, outbox and durable judge job commit or roll back together", async () => {
       const submitter = await user(), p = await problem();
-      const registered = () => Promise.all([ProblemDataVersionEntity, SubmissionEntity, SubmissionDetailEntity,
+      const registered = () => Promise.all([Active, ProblemDataVersionEntity, SubmissionEntity, SubmissionDetailEntity,
         JudgeJobEntity, StatisticsOutboxEntity, SubmissionResultHistoryEntity].map(entity => ds.manager.count(entity)));
       const queue = judging.judgeQueueService, enqueue = queue.enqueue, record = outbox.record, read = versions.current;
       queue.enqueue = JudgeQueueService.prototype.enqueue;
@@ -493,7 +796,7 @@ test(
         const p = await problem({
           timeLimit: 1000,
           runSamples: true,
-          subtasks: [{ scoringType: "Sum", testcases: [] }]
+          subtasks: [{ scoringType: "Sum", testcases: [{inputFile:"1.in"}] }]
         });
         content.get(p.id).samples = [{ inputData: "1" }, { inputData: "2" }, { inputData: "3" }];
         const before = await file(p.id, "1.in");
@@ -624,6 +927,7 @@ test(
         const sha256 = text => crypto.createHash("sha256").update(text).digest("hex");
         const submitter = await user();
         const p = await problem();
+        content.get(p.id).judgeInfo.subtasks=[{testcases:[{inputFile:"1.in"},{inputFile:"2.in"}]}];
         const older = await file(p.id, "1.in");
         const first = await versions.current(p);
         assert.deepEqual(plain(first.testData), [{ filename: "1.in", uuid: older }]);
@@ -692,7 +996,8 @@ test(
       await setPolicy({ contestDays: 0, resultDays: 0 });
       const submitter = await user();
       const p = await problem();
-      const kept = await file(p.id, "1.in");
+      content.get(p.id).judgeInfo.subtasks=[{testcases:[{inputFile:"1.in"},{inputFile:"2.in"}]}];
+        const kept = await file(p.id, "1.in");
       const removed = await file(p.id, "2.in");
       const attachment = await file(p.id, "statement.pdf", ProblemFileType.AdditionalFile);
       const waiting = await submit(submitter, p);
@@ -1135,5 +1440,405 @@ test(
         { submissionCount: 12, acceptedProblemCount: 1 }
       ]);
     });
+
+    await t.test("dynamic bursts use one connection per admission and missing jobs keep their full priority", {timeout:45000},async()=>{
+      const {AsyncLocalStorage}=require("node:async_hooks");
+      const {SubmissionOccupancyService}=require("./submission-occupancy.service.ts");
+      const small=new DataSource({...config,entities:ds.options.entities,extra:{connectionLimit:2,queueLimit:64},
+        logging:false,synchronize:false,dropSchema:false});
+      await small.initialize();
+      try {
+        const p=await problem(),actor=await user();
+        const dynamic={config:{...configService.config,preference:{serverSideOnly:{dynamicTaskPriority:true}}}};
+        const live=new ProblemDataVersionService(small.getRepository(ProblemDataVersionEntity),problemService,fileService,dynamic);
+        await live.onModuleInit();
+        await small.transaction("READ COMMITTED",tx=>live.publish(tx,p.id));
+        const context=new AsyncLocalStorage();
+        const waits=[],elapsed=[],sources=[],violations=[];
+        const timings={pool:{observe:value=>waits.push(value)},transaction:{observe:value=>{
+          elapsed.push(value);
+          const scope=context.getStore();
+          if(scope)scope.done=true;
+        }},priorities:{inc:({source})=>sources.push(source)}};
+        let aggregates=0;
+        small.subscribers.push({beforeQuery({queryRunner,query}) {
+          if (/SUM\(totalOccupiedTime\)/i.test(query)) aggregates++;
+          const scope=context.getStore();
+          if(!scope||scope.done)return;
+          scope.runner??=queryRunner;
+          if(scope.runner!==queryRunner || /SUM\(|AVG\(|STD\(|FROM .?problem_file/i.test(query))violations.push(scope.id);
+        }});
+        await small.manager.insert(SubmissionEntity,{problemId:p.id,submitterId:actor.id,submitTime:new Date(),
+          isPublic:true,status:"Accepted",score:100,totalOccupiedTime:100});
+        const occupancy=new SubmissionOccupancyService(small,dynamic);
+        await occupancy.refresh();
+        const queue=Object.assign(Object.create(JudgeQueueService.prototype),{
+          connection:small,taskServices:new Map(),notifyJobsAvailable(){}
+        });
+        const countsService=Object.assign(Object.create(outbox),{connection:small});
+        const services={connection:small,configService:dynamic,submissionRepository:small.getRepository(SubmissionEntity),
+          statisticsOutboxService:countsService,problemDataVersionService:live,admissionMetrics:timings,
+          occupancy,judgeQueueService:queue};
+        const dispatcher=Object.assign(Object.create(judging),services);
+        const submitter=Object.assign(Object.create(svc),services,{submissionJudgingService:dispatcher});
+        await small.manager.update(ContestEntity,5,{endTime:new Date(Date.now()+3600000)});
+        const submitted=await Promise.all(Array.from({length:16},(_,id)=>context.run({id},async()=>{
+          const [,row]=await submitter.createSubmission(actor,p,code,null,id%2 ? undefined :
+            async tx=>{assert.equal(tx.connection,small);return {contestId:5,contestProblemId:1,submitTime:new Date()};});
+          return row;
+        })));
+        assert.deepEqual(violations,[]);
+        assert.equal(aggregates,1);
+        assert.equal(waits.length,16);assert.equal(elapsed.length,16);
+        assert.deepEqual(sources,Array(16).fill("snapshot"));
+        const ids=submitted.map(row=>row.taskId);
+        const jobs=async()=>new Map((await small.manager.findBy(JudgeJobEntity,{taskId:In(ids)}))
+          .map(row=>[row.taskId,Number(row.priority)]));
+        const originals=await jobs();
+        assert.equal(originals.size,16);
+        for(const [i,row] of submitted.entries()){
+          assert.equal(originals.get(row.taskId),row.judgePriority);
+          assert.equal(Math.round(row.judgePriority)||0,i%2);
+        }
+        await small.manager.update(ContestEntity,5,{endTime:new Date(Date.now()-60000)});
+        await small.manager.delete(JudgeJobEntity,{taskId:In(ids)});
+        assert.equal((await jobs()).size,0);
+        queue.registerTaskType("Submission",{listActiveTasks:async()=>(await dispatcher.listActiveTasks()).filter(job=>ids.includes(job.taskId))});
+        await queue.recoverActiveTasks(true);
+        assert.deepEqual(await jobs(),originals);
+        live.onModuleDestroy();
+      } finally {
+        await small.destroy();
+      }
+    });
   }
 );
+
+test("automatic pairing, hidden samples, language-specific sources and custom checkers select only required files",async()=>{
+  const {judging,original}=submissionPinFixture();
+  const names=["1.in","1.ans","hidden-input","hidden-output","extra.h","checker.cpp","ignored.txt","other.h"];
+  original.testData=names.map((filename,i)=>({filename,uuid:"id"+i,sha256:String(i).repeat(64)}));
+  const raw={...original.judgeInfo,subtasks:null,hiddenSamples:[{inputFile:names[2],outputFile:names[3]}],
+    extraSourceFiles:{cpp:{"lib.h":names[4]},java:{"other.h":names[7]}},checker:{type:"custom",filename:names[5]}};
+  original.judgeInfo=new ProblemTypeTraditionalService().preprocessJudgeInfo(raw,original.testData);
+  const before=structuredClone(original);
+  const data=await judging.resolveJudgingData({problemDataVersionId:9,contestId:7,contestSubtaskAllOrNothing:true,
+    contestInputFilename:"contest.in",contestOutputFilename:"contest.out"},{id:1});
+  const task=await judging.buildSubmissionTask("assigned",0,{content:code},data);
+  assert.deepEqual(Object.keys(task.extraInfo.testData),names.slice(0,6));
+  assert.deepEqual(Object.keys(task.fileHashes),original.testData.slice(0,6).map(file=>file.uuid));
+  assert.equal(task.extraInfo.judgeInfo.subtasks[0].scoringType,"GroupMin");
+  assert.equal(task.extraInfo.judgeInfo.fileIo.inputFilename,"contest.in");
+  assert.deepEqual(task.extraInfo.judgeInfo.extraSourceFiles,{cpp:{"lib.h":"extra.h"}});
+  assert.deepEqual(task.extraInfo.samples.at(-1),{inputFileUuid:"id2",outputFileUuid:"id3",hidden:true});
+  const skip=await judging.buildSubmissionTask("skip",0,{content:{...code,skipSamples:true}},data);
+  assert.equal(skip.extraInfo.samples,null);
+  assert.deepEqual(Object.keys(skip.extraInfo.testData),["1.in","1.ans","extra.h","checker.cpp"]);
+  assert.deepEqual(original,before);
+});
+
+test("communication, interaction and submit-answer each get their own helpers and data",async()=>{
+  const {judging,original}=submissionPinFixture();
+  judging.problemTypeFactoryService={type:kind=>({shouldUploadAnswerFile:()=>kind==="SubmitAnswer"})};
+  judging.fileService={signDownloadLink:async()=>"signed"};
+  const files=["in","out","grader","manager","interactor","cpp.h","helper.h","unused","checker"];
+  const data={...original,testData:files.map(filename=>({filename,uuid:filename})),
+    judgeInfo:{subtasks:[{testcases:[{inputFile:"in",outputFile:"out"}]}],
+      extraSourceFiles:{cpp:{"cpp.h":"cpp.h"},c:{"c.h":"helper.h"},java:{"java.h":"unused"}}}};
+  for(const [problemType,options,expected] of [
+    ["Communication",{manager:{filename:"manager",language:"c"},grader:{filename:"grader"}},["in","grader","manager","cpp.h","helper.h"]],
+    ["Interaction",{interactor:{filename:"interactor",language:"c"}},["in","interactor","cpp.h","helper.h"]],
+    ["SubmitAnswer",{checker:{type:"custom",filename:"checker"}},["in","out","checker"]]
+  ]) {
+    const {extraInfo}=await judging.buildSubmissionTask("id",1,{content:problemType==="SubmitAnswer"?{}:code,fileUuid:"answer"},
+      {...data,problemType,judgeInfo:{...data.judgeInfo,...options}});
+    assert.deepEqual(Object.keys(extraInfo.testData),expected);
+    if(problemType==="SubmitAnswer")assert.equal(extraInfo.file.uuid,"answer");
+  }
+});
+
+test("shared occupancy refresh coalesces, computes population spread, expires and tolerates missing data",async()=>{
+  const {SubmissionOccupancyService}=require("./submission-occupancy.service.ts");
+  const pending=Promise.withResolvers();
+  let calls=0;
+  const occupancy=new SubmissionOccupancyService({query:async sql=>{
+    assert.match(sql,/SUM\(totalOccupiedTime\).*INTERVAL 15 MINUTE GROUP BY submitterId/);
+    if(++calls===1)return await pending.promise;
+    throw Error("offline");
+  }});
+  const first=occupancy.refresh();
+  assert.equal(occupancy.refresh(),first);
+  assert.equal(occupancy.get(2),null);
+  pending.resolve([{submitterId:2,total:"20"},{submitterId:3,total:10},{submitterId:4,total:null}]);
+  await first;
+  assert.deepEqual(occupancy.get(2),{total:20,average:15,deviation:5});
+  assert.deepEqual(occupancy.get(4),{total:0,average:15,deviation:5});
+  assert.equal(calls,1);
+  await occupancy.refresh();
+  assert.equal(occupancy.get(2).total,20);
+  occupancy.snapshot.started-=30000;
+  assert.equal(occupancy.get(2),null);
+  assert.equal(calls,2);
+  const empty=new SubmissionOccupancyService({query:async()=>[{submitterId:2,total:null}]});
+  await empty.refresh();
+  assert.equal(empty.get(2),null);
+});
+
+test("dynamic admission reads only the transaction, degrades to static order and repairs the original operation",async()=>{
+  const {makeSubmissionPriority}=require("./submission-priority.ts");
+  const {judging}=submissionPinFixture();
+  judging.configService.config.preference.serverSideOnly.dynamicTaskPriority=true;
+  let snapshot={total:25,average:15,deviation:5}, reads=0, live=true;
+  const saved=[], queued=[];
+  const manager={
+    async query(sql,args){assert.match(sql,/^SELECT 1 FROM contest/);assert.deepEqual(args,[9]);return live?[{}]:[];},
+    async save(row){saved.push(structuredClone(row));},
+    async countBy(entity,filter){
+      assert.equal(entity,SubmissionEntity);
+      assert.deepEqual(filter,{status:"Pending",submitterId:7});
+      reads++;return 4;
+    }
+  };
+  judging.connection=judging.submissionRepository=new Proxy({},{get(){assert.fail("outside read");}});
+  judging.occupancy={get:id=>{assert.equal(id,7);return snapshot;}};
+  judging.judgeQueueService={enqueue:(taskId,type,priority,tx)=>{
+    assert.equal(tx,manager);assert.equal(type,"Submission");queued.push({taskId,priority});
+  }};
+  const row=(id,contestId)=>({id,contestId,submitterId:7});
+  await judging.queueJudgeTask(row(10,9),false,manager);
+  await judging.queueJudgeTask(row(11),false,manager);
+  live=false;
+  await judging.queueJudgeTask(row(12,9),true,manager);
+  snapshot=null;
+  await judging.queueJudgeTask(row(13,9),false,manager);
+  assert.equal(reads,2);
+  assert.deepEqual(queued.map(j=>j.priority),[
+    makeSubmissionPriority(10,4,25,15,5,0),makeSubmissionPriority(11,4,25,15,5,1),
+    makeSubmissionPriority(12,0,0,0,0,2),makeSubmissionPriority(13,0,0,0,0,1)
+  ]);
+  judging.submissionRepository={createQueryBuilder:()=>({
+    select(fields){assert.ok(fields.includes("judgePriority"));return this;},where(){return this;},getRawMany:()=>saved
+  })};
+  assert.deepEqual(await judging.listActiveTasks(),queued);
+  saved[0].taskId=crypto.randomUUID();
+  delete saved[1].judgePriority;
+  const old=await judging.listActiveTasks();
+  assert.deepEqual(old.slice(0,2).map(job=>Math.round(job.priority)),[2,2]);
+});
+
+test("priority counters publish once after commit, even on a deadlock after enqueue",async()=>{
+  for(const commit of [true,false]){
+    const {judging,connection,submit,committed}=submissionPinFixture();
+    const counted=[];
+    judging.admissionMetrics={priorities:{inc:labels=>{
+      assert.equal(committed.jobs.length,1);
+      counted.push(labels.source);
+    }}};
+    const transact=connection.transaction.bind(connection);
+    let attempts=0;
+    connection.transaction=(level,work)=>transact(level,async tx=>{
+      const result=await work(tx);
+      assert.equal(tx.jobs.length,1);
+      assert.deepEqual(counted,[]);
+      if(++attempts===1)throw Object.assign(Error("deadlock"),{errno:1213});
+      if(!commit)throw Error("rollback");
+      return result;
+    });
+    if(commit)await submit();
+    else await assert.rejects(submit(),/rollback/);
+    assert.equal(attempts,2);
+    assert.deepEqual(counted,commit?["static"]:[]);
+  }
+});
+
+test("pool wait and transaction timings cover complete attempts and only the committed rejudge mutates the caller",async()=>{
+  const {SubmissionAdmissionMetrics}=require("./submission-admission.ts");
+  const {judging,problem}=submissionPinFixture();
+  const records=[],events=[];
+  const histogram=Object.assign(name=>({observe:value=>records.push({name,value})}),{exponentialBuckets:()=>[]});
+  judging.admissionMetrics=new SubmissionAdmissionMetrics({histogram,counter:()=>({inc(){}})});
+  const original=Object.assign(new SubmissionEntity(),{id:23,score:100,taskId:"initial"});
+  const seen=[];
+  const manager={transaction:async(level,run)=>{
+    assert.equal(level,"READ COMMITTED");
+    const result=await run(manager);
+    assert.equal(original.taskId,"initial");
+    if(seen.length<=2)throw Object.assign(Error("conflict"),{errno:seen.length===1?1020:1213});
+    events.push("commit");
+    return result;
+  }};
+  judging.connection={createQueryRunner:()=>({manager,connect:async()=>events.push("checkout"),release:async()=>events.push("release")})};
+  judging.queuePinnedSubmission=async(tx,attempt)=>{
+    assert.equal(tx,manager);assert.notEqual(attempt,original);
+    assert.equal(attempt.taskId,"initial");
+    attempt.taskId=crypto.randomUUID();seen.push(attempt.taskId);
+    return async()=>events.push("notify");
+  };
+  await judging.judgeSubmission(original,true,problem);
+  assert.equal(seen.length,3);
+  assert.equal(original.taskId,seen.at(-1));
+  assert.deepEqual(events,["checkout","commit","release","notify"]);
+  assert.deepEqual(records.map(row=>row.name),["libreoj_submission_admission_pool_wait_seconds","libreoj_submission_admission_transaction_seconds"]);
+  assert.ok(records.every(row=>row.value>=0));
+});
+
+test("publication takes current locking reads of every judging input in problem-first order",async()=>{
+  const {readJudgingInputs}=require("../problem/problem.service.ts");
+  const records=new Map([
+    [ProblemEntity,{type:"Traditional"}],
+    [ProblemJudgeInfoEntity,{judgeInfo:{runSamples:true}}],
+    [ProblemSampleEntity,{data:[]}],
+    [ProblemFileEntity,[]]
+  ]);
+  const order=[];
+  const read=async(entity,options)=>{
+    assert.equal(options.lock.mode,"pessimistic_read");
+    order.push(entity);
+    return records.get(entity);
+  };
+  await readJudgingInputs(1,{findOneOrFail:read,find:read},{type:()=>({preprocessJudgeInfo:info=>info})});
+  assert.deepEqual(order,[...records.keys()]);
+});
+
+test("a precommit publication reads final settings once, warm pins avoid the manifest, sampled disagreement repairs it",async()=>{
+  const {publishJudgingData}=require("../problem/problem-publication.ts");
+  const {dataVersionDigest}=require("../problem/problem-data-version.service.ts");
+  const p={id:21,type:"Traditional"},versions=new Map(),results=[],reads=[];
+  const content={problemType:p.type,judgeInfo:{timeLimit:1000},files:[{filename:"1.in",uuid:"a"}],samples:null};
+  let pointer;
+  const locks=[];
+  const expired=new Set();
+  const manager={
+    create:(_entity,fields)=>fields,
+    findOne:async(entity,options)=>{
+      assert.ok(options.lock);
+      return entity===Active?pointer:p;
+    },
+    createQueryBuilder(entity){
+      if (!entity) return {
+        insert(){return this;},into(target){assert.equal(target,Active);return this;},
+        values(){return this;},orUpdate(){return this;},execute(){locks.push("exclusive");}
+      };
+      assert.equal(entity,Active);
+      const query={
+        select(name){assert.doesNotMatch(name,/testData|judgeInfo|samples/);return this;},
+        leftJoin(){return this;},where(){return this;},andWhere(){return this;},
+        setLock(mode){assert.equal(mode,"pessimistic_read");locks.push("shared");return this;},
+        getRawOne:()=>({...pointer,versionDigest:versions.get(pointer.versionId).digest,problemType:p.type})
+      };
+      query.addSelect=query.select;
+      return query;
+    },
+    getRepository(entity){
+      assert.equal(entity,ProblemDataVersionEntity);
+      return {
+        findOne:({where,lock})=>{
+          assert.equal(lock.mode,"pessimistic_read");
+          return [...versions.values()].find(row=>Object.entries(where).every(([key,value])=>row[key]===value));
+        },
+        update:({id,digest},changes)=>{
+          assert.equal(versions.get(id).digest,digest);
+          Object.assign(versions.get(id),changes);
+        },
+        createQueryBuilder:()=>({select(){return this;},where(){return this;},getRawOne:()=>({version:versions.size})}),
+        create:row=>row,
+        insert:row=>{row.id=versions.size+1;versions.set(row.id,structuredClone(row));}
+      };
+    },
+    async insert(entity,row){assert.equal(entity,Active);pointer=row;},
+    async update(entity,where,row){assert.equal(entity,Active);assert.equal(where.problemId,p.id);pointer=row;}
+  };
+  const service=new ProblemDataVersionService({},{
+    readJudgingInputs:(id,tx)=>{assert.equal(id,p.id);assert.equal(tx,manager);reads.push("read");return structuredClone(content);}
+  },{getContentHashes:(ids,tx)=>{assert.equal(tx,manager);return Object.fromEntries(ids.filter(id=>!expired.has(id)).map(id=>[id,"b".repeat(64)]));}},
+  {config:{resourceLimit:{problemSamplesToRun:2}}},
+  {counter:()=>({inc:({result})=>results.push(result)})});
+  const {JUDGING_TRIGGERS}=await import("../../../../deploy/judging-schema.mjs");
+  const definitions=JUDGING_TRIGGERS.map(sql=>({definition:sql.slice("CREATE TRIGGER ".length),created:"2026-01-01"}));
+  let triggers=definitions;
+  service.problemDataVersionRepository.manager={query:async()=>structuredClone(triggers)};
+  await service.refreshGuards();
+  publishJudgingData(manager,p.id);
+  content.judgeInfo.timeLimit=2000;
+  publishJudgingData(manager,p.id);
+  await service.beforeTransactionCommit({manager,queryRunner:{transactionDepth:1}});
+  assert.equal(reads.length,1);
+  assert.equal(versions.get(pointer.versionId).judgeInfo.timeLimit,2000);
+  assert.equal(pointer.digest,dataVersionDigest(versions.get(pointer.versionId)));
+  const pin=()=>service.current(p,manager,"pin");
+  const warm=await pin();
+  assert.deepEqual(warm,{id:pointer.versionId,digest:pointer.digest});
+  assert.equal(reads.length,1);
+  expired.add("a");
+  const savedPointer=structuredClone(pointer);
+  const {checkJudgingData,judgingDataExitCode}=await import("../../../../deploy/check-judging-data.mjs");
+  const db={query:async(sql,args)=>sql.includes("COUNT(DISTINCT v.id)")?[{expired:"2"}]:args[0]?[]:[p]};
+  const audit=await checkJudgingData(db,service,(_db,_isolation,work)=>work(manager),true);
+  assert.deepEqual([audit.activeExpired,audit.historicalExpired,audit.mismatch,audit.errors,audit.repaired],[1,2,0,0,0]);
+  assert.equal(judgingDataExitCode(audit),1);
+  assert.equal(judgingDataExitCode({...audit,activeExpired:0}),0);
+  service.admissions=255;
+  assert.equal(await pin(),null);
+  assert.equal(results.at(-1),"expired");
+  assert.deepEqual(pointer,savedPointer);
+  assert.equal(versions.get(warm.id).digest,warm.digest);
+  content.files[0].uuid="b";
+  service.admissions=255;
+  service.lastCheck=-Infinity;
+  const changed=await pin();
+  assert.equal(results.at(-1),"mismatch");
+  assert.notEqual(changed.id,warm.id);
+  assert.equal(versions.get(warm.id).testData[0].uuid,"a");
+  assert.equal(versions.get(warm.id).digest,warm.digest);
+  assert.equal(versions.get(changed.id).testData[0].uuid,"b");
+  assert.equal(Number(pointer.generation),2);
+  const before=structuredClone(pointer);
+  pointer.revision="old-format";
+  assert.equal((await service.check(manager,p.id)).result,"stale");
+  assert.equal(pointer.revision,"old-format");
+  locks.length=0;
+  assert.equal((await pin()).digest,before.digest);
+  assert.deepEqual(locks,["exclusive","shared"]);
+  assert.equal(Number(pointer.generation),3);
+  assert.notEqual(pointer.revision,"old-format");
+  for(const column of ["judgeInfo","testData","sha256"]){
+    const id=pointer.versionId;
+    if(column==="sha256") versions.get(id).testData[0].sha256="d".repeat(64);
+    else versions.get(id)[column]=column==="judgeInfo"?{timeLimit:999}:[{filename:"1.in",uuid:"wrong"}];
+    const saved=structuredClone(pointer);
+    assert.equal((await service.check(manager,p.id)).result,"mismatch");
+    assert.deepEqual(pointer,saved);
+    assert.equal(versions.get(id).digest,saved.digest);
+    service.admissions=255;
+    service.lastCheck=-Infinity;
+    const fixed=await pin();
+    assert.equal(results.at(-1),"mismatch");
+    assert.notEqual(fixed.id,id);
+    assert.equal(versions.get(id).digest,"invalid-"+id);
+    assert.equal(versions.get(fixed.id).testData[0].sha256,"b".repeat(64));
+    assert.equal(fixed.digest,saved.digest);
+    assert.equal(dataVersionDigest(versions.get(fixed.id)),saved.digest);
+    assert.equal((await pin()).id,fixed.id);
+  }
+  triggers[0].created="2026-01-02";
+  await service.refreshGuards();
+  await pin();
+  assert.equal(results.at(-1),"stale");
+  await pin();
+  assert.equal(results.at(-1),"hit");
+  triggers[0].definition+=" ";
+  await service.refreshGuards();
+  await pin();
+  await pin();
+  assert.deepEqual(results.slice(-2),["stale","match"]);
+  triggers=definitions.slice(1);
+  await service.refreshGuards();
+  assert.equal(service.guards,null);
+  triggers=definitions;
+  triggers[0].definition=triggers[0].definition.trim();
+  await service.refreshGuards();
+  assert.ok(service.guards);
+  service.guardsValidUntil=0;
+  await pin();
+  assert.equal(results.at(-1),"match");
+});

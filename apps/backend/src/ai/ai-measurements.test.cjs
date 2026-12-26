@@ -1182,7 +1182,7 @@ test("two delivered leases count late work without accepting stale results or du
   });
   const queue = Object.assign(Object.create(JudgeQueueService.prototype), {
     connection: db,
-    claimsSinceAged: 0,
+    agingTurns: new Map(),
     taskServices: new Map([["AiExecution", service]]),
     taskArchitectures: new Map(),
     metricJudgeTaskQueueTime: { observe: (_, seconds) => queueSeconds.push(seconds) },
@@ -1222,6 +1222,8 @@ test("two delivered leases count late work without accepting stale results or du
         protocolVersion: protocol.AI_EXECUTION_PROTOCOL_VERSION,
         aiCapabilities: protocol.AI_RUNNER_CAPABILITIES,
         consumerThreads: 2,
+        executionSlots: 2,
+        aiExecutionSlots: 1,
         aiQualityPolicyVersions: [protocol.AI_QUALITY_POLICY_VERSION],
         aiReceiptVersions: [protocol.AI_RECEIPT_VERSION]
       }

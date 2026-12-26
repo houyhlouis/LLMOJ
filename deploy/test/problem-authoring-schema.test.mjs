@@ -92,3 +92,63 @@ test('statement upgrade refuses drift in the table, columns, primary key or rela
     {foreign:[{...fk,onDelete:'RESTRICT'}]},{foreign:[{...fk,localTarget:0}]},{foreign:[{...fk,targetColumn:'other'}]}])
     await assert.rejects(validateProblemAuthoringSchema(fixture(input),[]),/Unsupported/);
 });
+
+test('active judging data has exact additive DDL and only the expected invalidation triggers', async () => {
+  const { JUDGING_SQL, JUDGING_TRIGGERS, missingJudgingGuards, validateJudgingSchema } = await import('../judging-schema.mjs');
+  const backend = createRequire(new URL('../../apps/backend/package.json', import.meta.url));
+  backend('reflect-metadata');
+  const { DataSource, Table, TableForeignKey } = backend('typeorm');
+  const ds = new DataSource({type:'mariadb',database:'llmoj_test_authoring',
+    entities:[fileURLToPath(new URL('../../apps/backend/dist/**/*.entity.js', import.meta.url))]});
+  await ds.buildMetadatas();
+  const meta = ds.getMetadata('problem_active_data'), runner=ds.createQueryRunner(), table=Table.create(meta,ds.driver);
+  const ddl=[runner.createTableSql(table,false),...meta.foreignKeys.map(key =>
+    runner.createForeignKeySql(table,TableForeignKey.create(key,ds.driver)))];
+  const current = Table.create(ds.getMetadata('submission'),ds.driver);
+  const old = current.clone();
+  const names = ['judgePriority','judgePriorityTaskId'];
+  for (const name of names) old.removeColumn(old.findColumnByName(name));
+  runner.enableSqlMemory();
+  for (const name of names) await runner.addColumn(old,current.findColumnByName(name));
+  ddl.push(...runner.getMemorySql().upQueries);
+  assert.deepEqual(validateQueries(ddl),JUDGING_SQL);
+  assert.deepEqual(validateQueries(JUDGING_TRIGGERS),JUDGING_TRIGGERS);
+  for(const sql of [JUDGING_SQL[0].replace('bigint','int'),JUDGING_SQL[1].replace('CASCADE','RESTRICT'),
+    JUDGING_TRIGGERS[0].replace('AFTER','BEFORE')])assert.throws(()=>validateQueries([sql]));
+  const guards=JUDGING_TRIGGERS.map(sql=>{
+    const [,name,evt,tbl,body]=sql.match(/^CREATE TRIGGER (\w+) AFTER (\w+) ON (\w+) FOR EACH ROW (.*)$/);
+    return {name,evt,tbl,body,timing:'AFTER'};
+  });
+  assert.equal(guards.length,10);
+  assert.deepEqual(await missingJudgingGuards({query:async()=>guards.slice(1)}),[JUDGING_TRIGGERS[0]]);
+  for(const drift of [{body:'SELECT 1'},{timing:'BEFORE'},{name:'custom'},{evt:'DELETE'},{tbl:'submission'}])
+    await assert.rejects(missingJudgingGuards({query:async()=>[{...guards[0],...drift}]}),/Unsupported/);
+  const rights={logging:0,trusted:0,allowed:1,privileged:0};
+  const empty={query:async sql=>sql.includes('USER_PRIVILEGES')?[rights]:[]};
+  await validateJudgingSchema(empty,[...JUDGING_SQL,...JUDGING_TRIGGERS]);
+  await assert.rejects(validateJudgingSchema(empty,JUDGING_SQL),/addition/);
+  const column={name:'judgePriority',type:'double',nullable:'YES',initial:'NULL',extra:'',collation:null,idx:'',comment:''};
+  const partial=field=>({query:async sql=>sql.includes('information_schema.COLUMNS')?[field]:empty.query(sql)});
+  const plan=[JUDGING_SQL[0],JUDGING_SQL[1],JUDGING_SQL[3],...JUDGING_TRIGGERS];
+  await validateJudgingSchema(partial(column),plan);
+  for(const drift of [{type:'float'},{nullable:'NO'},{idx:'MUL'},{initial:'0'},{name:'judgePriorityTaskId'}])
+    await assert.rejects(validateJudgingSchema(partial({...column,...drift}),plan),/Unsupported/);
+});
+
+test('trigger preflight checks grants and logging before any DDL and permits an unguarded schema',async t=>{
+  const {JUDGING_TRIGGERS, JUDGING_SQL, judgingGuardPlan, validateJudgingSchema}=await import('../judging-schema.mjs');
+  const warning=t.mock.method(console,'error',()=>{});
+  for(const [logging,trusted,privileged,allowed,enabled] of [
+    [1,0,0,1,false],[1,1,0,1,true],[1,0,1,1,true],[0,0,0,1,true],[0,0,0,0,false]
+  ]){
+    const db={query:async sql=>{
+      assert.match(sql,/^SELECT/);
+      return sql.includes('USER_PRIVILEGES')?[{logging,trusted,privileged,allowed}]:[];
+    }};
+    const plan=await judgingGuardPlan(db);
+    assert.deepEqual(plan.create,enabled?JUDGING_TRIGGERS:[]);
+    if(!enabled)await validateJudgingSchema(db,JUDGING_SQL,Error,plan);
+  }
+  assert.match(warning.mock.calls[0].arguments[0],/1419.*log_bin_trust_function_creators/);
+  assert.match(warning.mock.calls[1].arguments[0],/TRIGGER privilege/);
+});

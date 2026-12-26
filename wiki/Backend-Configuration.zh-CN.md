@@ -187,7 +187,7 @@ LLMOJ 不会检查邮件能否真正发出。开启邮箱验证之前，请先�
 | 设置 | 示例 | 含义 |
 | --- | --- | --- |
 | `preference.serverSideOnly.discussionReactionCustomEmojisBlacklist` | `/(\uD83C[\uDDE6-\uDDFF]){2}/` | 禁止用于回应的表情：一个表情、一个 `/正则表达式/`，或由它们组成的一层列表（`[]` 表示不屏蔽）。示例屏蔽旗帜。不支持正则表达式标志 |
-| `preference.serverSideOnly.dynamicTaskPriority` | `true` | 根据提交、题目和用户调整评测队列的顺序；`false` 时按到达顺序评测 |
+| `preference.serverSideOnly.dynamicTaskPriority` | `true` | 使用在入队路径外每 10 秒刷新一次的 15 分钟共享占用快照，按提交、题目和用户调整评测队列顺序（快照缺失、为空、失败或超过 30 秒过期时回退为按类别和递增提交 ID 排序）；`false` 时按静态类别和 ID 顺序评测。入队时的优先级保存在 `submission.judgePriority` 与 `judgePriorityTaskId` 中，比赛结束后恢复队列仍保留原优先级 |
 
 ## `resourceLimit`：题目与文件限制
 

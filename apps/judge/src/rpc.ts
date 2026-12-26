@@ -31,6 +31,7 @@ const FINAL_PROGRESS_ACK_TIMEOUT = 120 * 1000;
 interface JudgeServerCapabilities {
   // A "progress" message is acknowledged once the server has processed (for a final result: stored) it.
   progressAck?: boolean;
+  executionScheduling?: 1;
 }
 
 export class RPC {
@@ -46,10 +47,12 @@ export class RPC {
   private pendingTaskCancelCallback: Map<string, Set<() => void>> = new Map();
 
   private serverCapabilities: JudgeServerCapabilities = {};
+  private executionReportTimer?: ReturnType<typeof setInterval>;
 
   async connect() {
     winston.info("Trying to connect to the server...");
 
+    clearInterval(this.executionReportTimer);
     if (this.socket) {
       this.socket.removeAllListeners();
       this.socket.close();
@@ -74,6 +77,7 @@ export class RPC {
     });
 
     this.socket.on("disconnect", () => {
+      clearInterval(this.executionReportTimer);
       this.restart();
     });
 
@@ -97,6 +101,7 @@ export class RPC {
           const announced: JudgeClientCapabilities = {
             protocolVersion: JUDGE_PROTOCOL_VERSION,
             exactSubmissionScoring: true,
+            executionScheduling: 1,
             aiCapabilities: AI_RUNNER_CAPABILITIES,
             aiQualityPolicyVersions: [AI_QUALITY_POLICY_VERSION],
             aiReceiptVersions: [AI_RECEIPT_VERSION],
@@ -109,6 +114,13 @@ export class RPC {
             architectures: [...C_ARCHITECTURES]
           };
           this.socket.emit("capabilities", announced);
+          clearInterval(this.executionReportTimer);
+          if (this.serverCapabilities.executionScheduling === 1) {
+            const report = () => this.socket.volatile.emit("executionStatus", executionScheduler.snapshot());
+            report();
+            this.executionReportTimer = setInterval(report, 5000);
+            this.executionReportTimer.unref();
+          }
 
           resolve();
         });

@@ -57,7 +57,7 @@ export function judgeOptions(options) {
     validNumber(slots, 1, 511) && validNumber(memoryMiB, 1, 1048576) && validNumber(aiSlots, 1, slots),
     "Invalid execution capacity."
   );
-  return { dir, tree, rootfs, account, slots, memoryMiB, aiSlots };
+  return { dir, tree, rootfs, account, slots, memoryMiB, aiSlots: Math.min(aiSlots, Math.max(1, slots - 1)) };
 }
 
 // Retain pnpm's relative workspace links. The two local packages are copied

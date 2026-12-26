@@ -211,9 +211,11 @@ test("a fresh backend measures the second queue interval from the durable requeu
   t.after(() => restarted.destroy());
   const next = new JudgeQueueService(restarted, notifications, metrics);
   new AiExecutionService(restarted, files, next, gateway, { takeTurn: async () => true });
-  next.claimsSinceAged = 4;
+  // The turns are counted per kind of judge: this one takes AI tasks, on every architecture
+  const kind = JSON.stringify([["AiExecution"], [], false]);
+  next.agingTurns.set(kind, 4);
   await deliver(next, 2);
-  assert.equal(next.claimsSinceAged, 0);
+  assert.equal(next.agingTurns.get(kind), 0);
   const report = await jobMeasurements(restarted, 1, jobId, { includeSpans: true });
   const intervals = report.spans.filter(span => span.kind === "remoteQueue");
   assert.deepEqual(

@@ -149,7 +149,13 @@ export class Config {
   @IsOptional()
   memoryBudget?: number;
 
-  // Execution slots local AI validation may use (default: all but one), keeping capacity for judging
+  // MiB kept for official work on multi-slot judges (default: half the budget, up to 512 MiB).
+  @IsPositive()
+  @IsInt()
+  @IsOptional()
+  officialMemoryReserve?: number;
+
+  // Local and remote AI work can use at most all but one slot on multi-slot judges.
   @IsPositive()
   @IsInt()
   @IsOptional()
@@ -258,7 +264,7 @@ if (config.maxConcurrentTasks > cpuCount) {
 
 if (config.taskWorkingDirectories.length < config.maxConcurrentTasks) {
   winston.warn(
-    `Length of config.taskWorkingDirectories (= ${config.taskWorkingDirectories.length}) < config.maxConcurrentTasks (= ${config.maxConcurrentDownloads}). Max concurrent tasks will be ${config.taskWorkingDirectories.length}.`
+    `Length of config.taskWorkingDirectories (= ${config.taskWorkingDirectories.length}) < config.maxConcurrentTasks (= ${config.maxConcurrentTasks}). Max concurrent tasks will be ${config.taskWorkingDirectories.length}.`
   );
 }
 

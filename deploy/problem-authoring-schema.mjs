@@ -74,7 +74,7 @@ async function validatePrivateData(db, expect, ErrorType) {
   expect(privateData, !columns.length);
 }
 
-async function validateProblemTable(db, expect, ErrorType, statements, tableName, expected) {
+export async function validateProblemTable(db, expect, ErrorType, statements, tableName, expected) {
   const query = sql => db.query(sql, [tableName]);
   const tables = await query('SELECT TABLE_TYPE AS type, ENGINE AS engine, TABLE_COLLATION AS collation ' +
     'FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?');

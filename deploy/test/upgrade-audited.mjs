@@ -13,6 +13,7 @@ import { JOB_SESSION_STATE_SQL } from '../job-session-state-schema.mjs';
 import { CONTEST_REJUDGE_SQL } from '../contest-rejudge-schema.mjs';
 import { PROBLEM_ARCHIVE_PLAN_SQL } from '../problem-archive-plan-schema.mjs';
 import { AI_MEASUREMENTS_SQL } from '../ai-measurements-schema.mjs';
+import { JUDGING_SQL, JUDGING_TRIGGERS } from '../judging-schema.mjs';
 import { PROBLEM_AUTHORING_SQL } from '../problem-authoring-schema.mjs';
 import { PROBLEM_ARCHIVE_UPLOAD_SQL } from '../problem-archive-upload-schema.mjs';
 import { SUBMISSION_INTEGRITY_SQL } from '../submission-integrity-schema.mjs';
@@ -23,7 +24,7 @@ const backend = createRequire(path.join(root, 'apps/backend/package.json'));
 const original = 'efd20690c1b68b8207629aca13a087bb8b9b067f';
 const tree = 'cb8d5281d72d8cbb27813f8eb1d23e42c124e440';
 const adjacent = [...JOB_SESSION_STATE_SQL, ...CONTEST_REJUDGE_SQL, ...PROBLEM_ARCHIVE_PLAN_SQL, ...PROBLEM_ARCHIVE_UPLOAD_SQL];
-const required = [...adjacent, ...REVIEW_PUBLICATION_SQL, ...AI_MEASUREMENTS_SQL, ...SUBMISSION_INTEGRITY_SQL, ...PROBLEM_AUTHORING_SQL];
+const required = [...adjacent, ...REVIEW_PUBLICATION_SQL, ...AI_MEASUREMENTS_SQL, ...SUBMISSION_INTEGRITY_SQL, ...PROBLEM_AUTHORING_SQL, ...JUDGING_SQL, ...JUDGING_TRIGGERS];
 const tables = required.flatMap(sql => /^CREATE TABLE /.test(sql) ? [sql.split('\x60')[1]] : []);
 const sha = text => createHash('sha256').update(text).digest('hex');
 
@@ -107,6 +108,12 @@ async function fingerprints(ds) {
   for (const table of ['submission', 'submission_detail', 'submission_result_history', 'problem_data_version', 'contest']) {
     const rows = await ds.query('SELECT * FROM ' + table + ' ORDER BY 1');
     assert.equal(rows.length, table === 'problem_data_version' ? 2 : 1);
+    if (table === 'submission') for (const row of rows) {
+      assert.equal(row.judgePriority ?? null, null);
+      assert.equal(row.judgePriorityTaskId ?? null, null);
+      delete row.judgePriority;
+      delete row.judgePriorityTaskId;
+    }
     data[table] = sha(JSON.stringify(rows));
   }
   const [row] = await ds.query('SELECT s.score, v.version, h.score AS oldScore, priorPin.version AS oldVersion FROM submission s ' +
@@ -204,8 +211,24 @@ export async function rehearseAuditedUpgrade({ clone, caseRun, mysql }) {
         assert.deepEqual([...applied.queries].sort(), expected);
         assert.deepEqual((await applySchema(ds)).queries, []);
         assert.deepEqual((await auditSchema(ds)).queries, []);
+        assert.deepEqual(await ds.query('SELECT * FROM problem_active_data'), []);
+        assert.deepEqual(await ds.query('SELECT judgePriority,judgePriorityTaskId FROM submission'),
+          [{judgePriority:null,judgePriorityTaskId:null}]);
         assert.deepEqual(await ds.query('SELECT * FROM problem_statement_revision'), []);
         assert.equal(Number((await ds.query('SELECT privateTestData FROM problem WHERE id=1'))[0].privateTestData), 0);
+        await ds.query("INSERT INTO problem_active_data VALUES (1,2,REPEAT('a',64),REPEAT('b',64),1)");
+        await ds.query("INSERT INTO problem_file (problemId,type,filename,uuid) VALUES (1,'TestData','legacy-input',UUID())");
+        assert.deepEqual(await ds.query("SELECT revision FROM problem_active_data"), [{revision:''}]);
+        await ds.query("DELETE FROM problem_file WHERE problemId=1 AND filename='legacy-input'");
+        // A logical dump carries the row but no source-account definer.
+        for (const sql of JUDGING_TRIGGERS) await ds.query('DROP TRIGGER ' + sql.split(' ')[2]);
+        await ds.query("UPDATE problem_active_data SET revision=REPEAT('b',64)");
+        assert.deepEqual((await applySchema(ds)).queries, JUDGING_TRIGGERS);
+        assert.deepEqual(await ds.query("SELECT revision FROM problem_active_data"), [{revision:''}]);
+        const rebound = await ds.query('SELECT DEFINER=CURRENT_USER() AS localOwner FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE()');
+        assert.equal(rebound.length,JUDGING_TRIGGERS.length);
+        assert.ok(rebound.every(row => Number(row.localOwner) === 1));
+        assert.deepEqual((await auditSchema(ds)).installedJudgingGuards, JUDGING_TRIGGERS);
         // A copy can retain managed files without any local job or manifest.
         for (const [initialValue, filename] of [[null, 'sample-managed-id-original.zip'], [0, 'set__AI-managed-case.in']]) {
           await ds.query('UPDATE problem SET privateTestData=? WHERE id=1', [initialValue]);

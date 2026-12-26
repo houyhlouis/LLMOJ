@@ -393,6 +393,10 @@ class Verifier:
         missing = [name for name in CORE_TABLES if name not in self.table_names]
         if missing:
             raise Refused(say(f'The database lacks the tables {", ".join(missing)}', f'数据库缺少数据表 {"、".join(missing)}'))
+        orphan = self.rows("SELECT COUNT(*) FROM information_schema.TRIGGERS t WHERE TRIGGER_SCHEMA=DATABASE() "
+                           "AND NOT EXISTS (SELECT 1 FROM mysql.global_priv p WHERE BINARY CONCAT(p.User,'@',p.Host)=BINARY t.DEFINER)")
+        if orphan != [['0']]:
+            raise Refused(say('Missing database trigger DEFINER in the backup', '备份缺少数据库触发器的定义者账号'))
         counts = self.rows('SELECT (SELECT COUNT(*) FROM `user`), (SELECT COUNT(*) FROM problem), '
                            '(SELECT COUNT(*) FROM submission), (SELECT COUNT(*) FROM `file`)')[0]
         users, problems, submissions, files = map(int, counts)

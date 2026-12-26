@@ -147,7 +147,8 @@ done
 | `deploy/benchmark/ai/compare.mjs` | 配对比较 JSON 结果（`--baseline`、`--candidate`、可选 `--capacity`），报告完成率、开销、尾延迟、配对差值，以及 2,000 次按题目聚类的自助法置信区间（少于两道题时为未知）。失败或未核验的配对会扣留延迟门禁判定。只有当每个匹配负载组至少有 5 次重复且无未匹配行时，`principalSample` 才为 `true` |
 | `deploy/benchmark/ai/offline.cjs` | 不启动数据库、评测机或服务商，离线重放工作流回调与序列化状态字节数 |
 | `deploy/benchmark/ai/fixtures/check.mjs` | 编译并校验仓库内置的 12 道基准题夹具（`ledger`、`pairs`、`weave`、`cairns`、`signal`、`summit`、`interval`、`transit`、`ferry`、`reservoir`、`lantern`、`relay`，覆盖传统题、SPJ、子任务、交互题与通信题 grader） |
-| `deploy/benchmark/judge-load.mjs` | 在同一套全新测试栈上对比**无并发 AI 任务**与**有并发 AI 任务**时的普通页面访问与真实编译提交（`--dir`、`--rootfs`、`--account`、`--base-port`、`--slots`、`--memory-mib`、`--ai-slots`、`--execution local\|judges`、`--rate`、`--seconds`、`--submissions`、`--jobs`、`--contest`、`--timing fast\|realistic`、`--time-scale N`、`--out FILE`，以及用于绑定已核验快照的 `--tree`、`--build`、`--arm`、`--variant`、`--adapter`）。输出页面、提交、判题结果、队列、事件循环延迟、cgroup CPU/内存及调度槽位采样，并将 `submitP95Ratio` 与目标 `1.05` 比较。`withinTarget: null` 表示缺少数据或 AI 运行未完整重叠，绝不视为通过 |
+| `deploy/benchmark/judge-load.mjs` | 在同一套全新测试栈上对比**无并发 AI 任务**与**有并发 AI 任务**时的普通页面访问与真实编译提交（`--dir`、`--rootfs`、`--account`、`--base-port`、`--slots`、`--memory-mib`、`--ai-slots`、`--execution local\|judges`、`--rate`、`--seconds`、`--submissions`、`--jobs`、`--contest`、`--timing fast\|realistic`、`--time-scale N`、`--out FILE`，以及用于绑定已核验快照的 `--tree`、`--build`、`--arm`、`--variant`、`--adapter`）；也可传入 `--baseline`、`--baseline-build`、`--baseline-account` 和 `--pairs` 并排比较两个版本，并用 `--merge` 合并兼容结果。输出页面、提交、判题结果、队列、事件循环延迟、cgroup CPU/内存及调度槽位采样；单栈模式将 `submitP95Ratio` 与目标 `1.05` 比较（`withinTarget: null` 表示缺少数据或 AI 运行未完整重叠，绝不视为通过） |
+| `deploy/benchmark/judge-comparison.mjs` | 供 `judge-load.mjs` 成对双版本对比使用的统计配对与判定模块：生成交替的 `AB`/`BA` 窗口计划，读取入队直方图增量（`libreoj_request_sql_*`、连接池等待与事务耗时），并计算整窗口自助法置信区间与判定结论 |
 
 ### 模拟耗时预设、宿主机采样、容量门禁与日志
 
@@ -158,3 +159,58 @@ done
 - **日志与分阶段错误码。** 清理后每个测试栈目录仍保留私有的 `judge.log` 和 `backend.log`（权限 `0600`）。运行失败时，`run.mjs` 与 `judge-load.mjs` 会报告失败阶段、分阶段错误码（如 `JUDGE_RECONNECT_TIMEOUT` 或 `JUDGE_BUILD_MISMATCH`）以及对应的日志路径。两者结果均在 `ownership.proofs` 和 `ownership.retried` 中记录驱动连接套接字的归属校验次数（容量测试的普通窗口与并发窗口另分别记录 `before.ownership` 和 `during.ownership`）；归属校验失败会立即中止运行，并指明阶段与端口。
 
 模拟服务商（`deploy/benchmark/ai/provider.mjs`）仅监听本机回环地址，只记录计数和标签而不保留请求或回复正文，并使用 `arms.json` 中虚构的耗时和价格参数。在共享机器上或配合模拟服务商得到的结果仅用于检查流程与配对差值，不构成对真实模型服务商或独占生产服务器的性能、费用或质量结论。运行冻结对照不需要任何付费调用。
+
+## 两个版本的评测配对对比
+
+`deploy/benchmark/judge-load.mjs`（配合 `deploy/benchmark/judge-comparison.mjs`）也在同一台机器上直接对比两个版本，使机器自身的波动同样作用于双方。目前尚未产出实测数据。
+
+### 在 GitHub Actions 上启动
+
+通过手动触发工作流并传入基线提交启动（设置 `baseline` 后，CI 只运行 `judging-benchmark` 矩阵，而不运行常规测试作业）：
+
+```bash
+gh workflow run ci.yml --ref BRANCH -f baseline=COMMIT
+```
+
+- **前提条件：** 工作流会从缓存恢复经过测试的 amd64 沙箱镜像（`native-rootfs-v1-amd64-<rootfs>`，`fail-on-cache-miss: true`）。须先由 `main` 分支的运行生成该缓存。
+- **矩阵：** `execution`（`judges`、`local`）× `rate`（`20`、`40`、`80` 次页面访问/秒）。每格运行两次重复（`--seed 1` 和 `--seed 2`）并合并为 `combined.json`，参数为 `--slots 2 --memory-mib 1024 --ai-slots 1 --pairs 8 --seconds 7 --submissions 13 --jobs 2 --timing fast`。
+- **产物：** 下载 `judging-<execution>-<rate>`，内含 `1.json`、`2.json`、`combined.json` 和 `logs.txt`。
+
+### 在自己的机器上运行
+
+仅在装有一次性服务和构建工具链的隔离机器上运行配对对比——**切勿与线上站点并排运行**。它会同时启动两套私有测试栈（端口 `28700` 和 `28710` 及各自偏移），需要两个专用、空闲且不可登录的评测账号（例如 `llmoj-dev-judge` 与 `llmoj-dev-base`）、只读的独立沙箱镜像、`LLMOJ_MINIO_BINARY` 以及有效的 `sudo` 凭据。先在计时之外构建两份快照，再运行 `judge-load.mjs` 并合并重复结果：
+
+```bash
+for arm in base current; do
+  tree=$PWD
+  [ "$arm" = current ] || tree=/path/to/baseline
+  for action in js native verify; do
+    node deploy/benchmark/ai/build.mjs "$action" --tree "$tree" --build "$results/$arm"
+  done
+done
+
+for seed in 1 2; do
+  node deploy/benchmark/judge-load.mjs \
+    --baseline /path/to/baseline --baseline-build "$results/base" --baseline-account llmoj-dev-base \
+    --tree "$PWD" --build "$results/current" --account llmoj-dev-judge \
+    --rootfs "$image" --dir "$batch/judges-20-$seed" --base-port 28700 \
+    --slots 2 --memory-mib 1024 --ai-slots 1 --execution judges --rate 20 \
+    --pairs 8 --seconds 7 --submissions 13 --jobs 2 --timing fast --seed "$seed" \
+    --out "$results/judges-20-$seed.json"
+done
+node deploy/benchmark/judge-load.mjs \
+  --merge "$results/judges-20-1.json" --merge "$results/judges-20-2.json" --out "$results/combined.json"
+```
+
+### 如何解读判定结果
+
+每次运行以交替的 `AB`/`BA` 窗口评估 6 个分层（`live`、`contest`、`practice`，各分 `WithoutAi` 与 `WithAi`；默认每层每臂 104 份提交）。使用合并后的最近秩 p95 与 4,000 次确定性整窗口配对自助法重采样，给出 `100 × (current / baseline − 1)` 的 95% 置信区间：
+
+| 判定 | 条件 |
+| --- | --- |
+| `better` | 观测变化与整个 95% 置信区间均低于 `−5%`。 |
+| `worse` | 观测变化与整个 95% 置信区间均高于 `+5%`。 |
+| `within 5%` | 观测变化与整个 95% 置信区间均位于 `[−5%, +5%]` 内，且双方都满足 `stablePercentile`（截断点上方至少有 5 个秩、至少 4 个窗口出现不低于截断点的值，且相邻两个秩均在该臂 p95 的 ±5% 以内）。 |
+| `undecided` | 其余情况——包括配对数少于 8、延迟样本少于 100、基线非正、测量不完整、存在错误或尾部不稳定。 |
+
+当观测变化与区间上限均不超过 `+5%` 且满足 `stablePercentile` 时，`submitWithinTarget` 与 `queueWithinTarget` 为 `true`；当估计值与区间下限均高于 `+5%` 时为 `false`；其余情况为 `null`。入队路由同时报告 `libreoj_request_sql_queries`、`libreoj_request_sql_seconds`（仅统计超过 1 ms 的查询）、`libreoj_submission_admission_pool_wait_seconds` 与 `libreoj_submission_admission_transaction_seconds` 的窗口均值差；缺少基线指标时相对判定为 `undecided`。解读结论前请先核查 `runs[].complete` 和 `summary.*.errors`。

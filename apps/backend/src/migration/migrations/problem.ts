@@ -2,11 +2,9 @@
 import path from "path";
 import fs from "fs";
 import os from "os";
-import { Readable } from "stream";
 
 import { Logger } from "@nestjs/common";
 
-import { EntityManager } from "typeorm";
 import yaml from "js-yaml";
 import { v5 as uuid } from "uuid";
 import unzipper from "unzipper";
@@ -14,6 +12,10 @@ import unzipper from "unzipper";
 import { rememberProtectedFiles } from "../../ai/ai-sample-provenance";
 import { Locale } from "../../common/locale.type";
 import { isValidFilename } from "../../common/validators";
+import { transactionWithRetry } from "../../database/transaction-retry";
+import { lockProblemRow } from "../../problem/problem-row-lock";
+import { registerMigratedProblemFile } from "../../problem/problem-file.service";
+import { ProblemDataVersionService } from "../../problem/problem-data-version.service";
 import { ProblemEntity, ProblemType } from "../../problem/problem.entity";
 import { ProblemSampleDataMember } from "../../problem/problem-sample-data.interface";
 import { ProblemSampleEntity } from "../../problem/problem-sample.entity";
@@ -508,8 +510,6 @@ export const migrationProblem: MigrationInterface = {
       "id",
       async oldProblem => {
         const problem = new ProblemEntity();
-        const previous = await entityManager.findOneBy(ProblemEntity, { id: oldProblem.id });
-        problem.privateTestData = previous ? previous.privateTestData !== false : false;
         problem.id = oldProblem.id;
         problem.displayId = oldProblem.id;
         problem.type = parseProblemType(oldProblem.type);
@@ -519,22 +519,14 @@ export const migrationProblem: MigrationInterface = {
         problem.locales = [Locale.zh_CN];
         problem.submissionCount = 0;
         problem.acceptedSubmissionCount = 0;
-        await entityManager.save(problem);
 
         const samples = parseSamples(oldProblem.example);
 
         const problemSample = new ProblemSampleEntity();
         problemSample.problemId = problem.id;
         problemSample.data = samples ? samples.map(([sample]) => sample) : [];
-        await entityManager.save(problemSample);
 
-        async function migrateFile(
-          filename: string,
-          size: number,
-          streamOrFile: Readable | string,
-          type: ProblemFileType,
-          transactionalEntityManager: EntityManager
-        ) {
+        async function migrateFile(filename: string, size: number, streamOrFile: string, type: ProblemFileType) {
           if (!isValidFilename(filename)) {
             Logger.warn(
               `Ignoring invalid problem file ${JSON.stringify(filename)} of problem ${displayProblem(oldProblem)}`
@@ -552,24 +544,19 @@ export const migrationProblem: MigrationInterface = {
             fileEntity.uuid = fileUuid;
             if (!(await fileService.fileExistsInMinio(fileEntity.uuid)))
               fileEntity.sha256 = await fileService.uploadFile(fileEntity.uuid, streamOrFile);
-            await transactionalEntityManager.save(fileEntity);
           }
-          if (type === ProblemFileType.TestData) {
-            // The old database has no provenance. On a resumed import use the actual stored bytes.
-            const sha256 = fileEntity.sha256 || (await fileService.hashStoredObject(fileEntity.uuid, size)).sha256;
-            await rememberProtectedFiles(transactionalEntityManager, problem.id, [sha256]);
-          }
+          // The old database has no provenance. On a resumed import use the actual stored bytes.
+          const protectedHash =
+            type === ProblemFileType.TestData
+              ? fileEntity.sha256 || (await fileService.hashStoredObject(fileEntity.uuid, size)).sha256
+              : null;
 
           const problemFile = new ProblemFileEntity();
           problemFile.problemId = problem.id;
           problemFile.filename = filename;
           problemFile.type = type;
           problemFile.uuid = fileEntity.uuid;
-          if (type === ProblemFileType.TestData && managedTestDataName(filename))
-            await transactionalEntityManager.update(ProblemEntity, problem.id, { privateTestData: true });
-          await transactionalEntityManager.save(problemFile);
-
-          return problemFile;
+          return { problemFile, fileEntity, protectedHash };
         }
 
         const oldDataDirectory = path.join(config.uploads, "testdata", String(oldProblem.id));
@@ -586,29 +573,16 @@ export const migrationProblem: MigrationInterface = {
                 throw e;
               }
 
-              return await entityManager.transaction(
-                "READ COMMITTED",
-                async transactionalEntityManager =>
-                  await Promise.all(
-                    dataFiles.map(async file => {
-                      const fullPath = path.join(oldDataDirectory, file);
-                      const stat = await fs.promises.stat(fullPath);
-                      if (!stat.isFile()) {
-                        Logger.warn(`Ignoring non-file file ${fullPath} of problem ${displayProblem(oldProblem)}`);
-                        return;
-                      }
-                      const { size } = stat;
-                      const stream = fs.createReadStream(fullPath);
-                      const promise = new Promise<ProblemFileEntity>((resolve, reject) => {
-                        stream.on("error", reject);
-                        migrateFile(file, size, stream, ProblemFileType.TestData, transactionalEntityManager)
-                          .then(resolve)
-                          .catch(reject);
-                      });
-                      const result = await promise;
-                      return result;
-                    })
-                  )
+              return await Promise.all(
+                dataFiles.map(async file => {
+                  const fullPath = path.join(oldDataDirectory, file);
+                  const stat = await fs.promises.stat(fullPath);
+                  if (!stat.isFile()) {
+                    Logger.warn(`Ignoring non-file file ${fullPath} of problem ${displayProblem(oldProblem)}`);
+                    return null;
+                  }
+                  return await migrateFile(file, stat.size, fullPath, ProblemFileType.TestData);
+                })
               );
             } catch (e) {
               Logger.error(`Failed to migrate testdata files for problem ${displayProblem(oldProblem)}, ${e}`);
@@ -617,6 +591,7 @@ export const migrationProblem: MigrationInterface = {
           })()
         ).filter(x => x);
 
+        const prepared = [...migratedTestDataFiles];
         if (oldProblem.additional_file_id) {
           let md5: string;
           try {
@@ -636,25 +611,18 @@ export const migrationProblem: MigrationInterface = {
             try {
               const additionalFile = path.join(config.uploads, "additional_file", md5);
 
-              await entityManager.transaction("READ COMMITTED", async transactionalEntityManager => {
-                await (await unzipper.Open.file(additionalFile)).extract({ path: tempDirectory });
-                const files = await fs.promises.readdir(tempDirectory);
-                await Promise.all(
-                  files.map(async file => {
-                    const fullPath = path.join(tempDirectory, file);
-                    const stat = await fs.promises.lstat(fullPath);
-                    if (stat.isFile()) {
-                      await migrateFile(
-                        file,
-                        stat.size,
-                        fullPath,
-                        ProblemFileType.AdditionalFile,
-                        transactionalEntityManager
-                      );
-                    }
-                  })
-                );
-              });
+              await (await unzipper.Open.file(additionalFile)).extract({ path: tempDirectory });
+              const files = await fs.promises.readdir(tempDirectory);
+              const additional = await Promise.all(
+                files.map(async file => {
+                  const fullPath = path.join(tempDirectory, file);
+                  const stat = await fs.promises.lstat(fullPath);
+                  return stat.isFile()
+                    ? await migrateFile(file, stat.size, fullPath, ProblemFileType.AdditionalFile)
+                    : null;
+                })
+              );
+              prepared.push(...additional.filter(Boolean));
             } catch (e) {
               Logger.error(`Failed to migrate additional files for problem ${displayProblem(oldProblem)}, ${e}`);
             } finally {
@@ -669,9 +637,26 @@ export const migrationProblem: MigrationInterface = {
           oldProblem,
           problemTypeFactoryService.type(problem.type),
           oldDataDirectory,
-          migratedTestDataFiles
+          migratedTestDataFiles.map(item => item.problemFile)
         );
-        await entityManager.save(problemJudgeInfo);
+        // Upload once. Publish the registry, samples and settings together even on a resumed migration.
+        await transactionWithRetry(entityManager, "READ COMMITTED", async manager => {
+          const previous = await lockProblemRow(manager, problem.id, "pessimistic_write");
+          const privateTestData =
+            (previous && previous.privateTestData !== false) ||
+            prepared.some(
+              ({ problemFile }) =>
+                problemFile.type === ProblemFileType.TestData && managedTestDataName(problemFile.filename)
+            );
+          await manager.save(ProblemEntity, { ...problem, privateTestData });
+          await manager.save(ProblemSampleEntity, { ...problemSample });
+          for (const { fileEntity, problemFile, protectedHash } of prepared) {
+            await registerMigratedProblemFile(manager, fileEntity, problemFile);
+            if (protectedHash) await rememberProtectedFiles(manager, problem.id, [protectedHash]);
+          }
+          await manager.save(ProblemJudgeInfoEntity, { ...problemJudgeInfo });
+          await app.get(ProblemDataVersionService).publish(manager, problem.id);
+        });
 
         const contentSections: ProblemContentSection[] = Object.keys(sectionNames)
           .map((section: keyof OldDatabaseProblemEntity) => {

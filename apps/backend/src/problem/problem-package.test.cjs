@@ -107,7 +107,9 @@ test("an offline migration protects legacy cases, including a resumed transfer w
   let uploadsMade=0, resumed=0;
   const manager={
     findOneBy:async(entity,where)=>entity.name==="FileEntity"?files.get(where.uuid):null,
-    save:async row=>{
+    findOne:async () => null,
+    save:async (entity, values)=>{
+      const row=Object.assign(new entity(), values);
       if(row.constructor.name==="FileEntity") files.set(row.uuid,row);
       if(row.constructor.name==="ProblemFileEntity") registered.push(row);
     },
@@ -122,14 +124,21 @@ test("an offline migration protects legacy cases, including a resumed transfer w
     fileExistsInMinio:async uuid=>objects.has(uuid),
     uploadFile:async (uuid,input)=>{
       const chunks=[];
-      for await (const chunk of input) chunks.push(chunk);
+      for await (const chunk of require("node:fs").createReadStream(input)) chunks.push(chunk);
       objects.set(uuid,Buffer.concat(chunks));
       uploadsMade++;
       return hash(objects.get(uuid));
     },
     hashStoredObject:async uuid=>{resumed++;return {sha256:hash(objects.get(uuid))};}
   };
+  let publications=0;
   const app={get:entity=>({FileService:store,ProblemTypeFactoryService:types,
+    ProblemDataVersionService:{publish:async(tx,id)=>{
+      assert.equal(tx,manager);
+      assert.equal(id,12);
+      assert.equal(registered.length,2);
+      publications++;
+    }},
     LocalizedContentService:{createOrUpdate:async()=>{}}})[entity.name]};
   for(const attempt of [1,2]) {
     history.clear();registered.length=0;
@@ -138,6 +147,7 @@ test("an offline migration protects legacy cases, including a resumed transfer w
       if(table==="problem") await read({id:12,title:"Legacy",type:"traditional",time_limit:1000,memory_limit:128});
     },app);
     assert.equal(uploadsMade,2);
+    assert.equal(publications,attempt);
     assert.equal(resumed,attempt===1?0:2);
     assert.equal(registered.length,2);
     assert.deepEqual(history,new Set([...objects.values()].map(hash)));

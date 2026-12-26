@@ -119,7 +119,12 @@ test("locked problem lifecycle, cascades, counters and recoverable cleanup", {
     assert.deepEqual(await scores.contestScores(contest, [slot]), standing);
     assert.deepEqual(await userCounts(), before);
     assert.equal(await repo("deferred_file_deletion").count(), 0);
-    await restore(id);
+    const versions=await require("./problem-test-services.cjs").trackJudgingData(db);
+    try {
+      await restore(id);
+      const active=await repo("problem_active_data").findOneByOrFail({problemId:id});
+      assert.equal(active.digest,(await versions.current({id})).digest);
+    } finally {versions.onModuleDestroy();}
     assert.equal((await problems.findProblemById(id)).isArchived, false);
     await repo("contest_problem").delete({ id: slot.id });
     const retained = await remove(id);

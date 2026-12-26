@@ -289,9 +289,10 @@ export class ProblemAccessService {
     lock: "pessimistic_read" | "pessimistic_write" = "pessimistic_read",
     mutation: "files" | "type" = "files"
   ): Promise<boolean> {
-    // HTTP callers supply the actor. Internal jobs use their own commit guards.
-    if (!actingUser) return false;
     const current = await lockProblemRow(manager, problem.id, lock);
+    // Internal jobs have their own authorization, but still serialize with every publisher.
+    if (!current) throw new ForbiddenException();
+    if (!actingUser) return false;
     const actor = await this.lockedEditor(manager, current, actingUser.id, ProblemPermissionType.Modify);
     if (!actor) throw new ForbiddenException();
     if (mutation === "type") {

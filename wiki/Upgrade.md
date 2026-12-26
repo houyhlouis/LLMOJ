@@ -48,14 +48,14 @@ The script turns `main` into a specific commit before downloading it; use `--ref
    It asks you to type `UPGRADE` to confirm that everything has finished. Without questions, use `--apply --drained` instead; `--drained` is your confirmation that work has stopped, and doesn't stop anything itself.
 
 The upgrader then:
-1. takes the maintenance lock, which keeps backups and judge resizing out, and checks the services and free disk space;
+1. takes the maintenance lock, which keeps backups and judge resizing out, and checks the services, free disk space and database preflight (only the ten named judging invalidation triggers are admitted, with exact tables, events, timing and bodies checked before dumping; orphan trigger `DEFINER`s are refused before writes; if `log_bin=1`, `log_bin_trust_function_creators=0` and `SUPER` is absent, new judging triggers are skipped with a MariaDB `1419` risk warning);
 2. builds the new version with its own copy of the dependencies, installing the new ones if they changed, checks the files, and checks that the new backend accepts your `config/backend.yaml`;
-3. backs up the configuration, the AI master key and the database, loads the backup into a temporary database, and tests every schema and data change there;
+3. backs up the configuration, the AI master key and the database (portable SQL dumps use `--skip-triggers`, so the target schema application recreates guards under the destination account), loads the backup into a temporary database, and tests every schema and data change there;
 4. stops Nginx, the judge and the backend, makes a fresh database backup and checks it again;
 5. switches to the new files and applies the database changes;
 6. waits up to three minutes until the new backend is [ready](Operations-Configuration.md#liveness-and-readiness) (it reaches the database, Redis and object storage) and checks the local judge, then starts the services that were running before, Nginx last.
 
-After upgrading an older site, you can run `sudo bash /opt/LLMOJ/deploy/judge-inventory.sh --prefix /opt/LLMOJ` (`--json` for JSON; exits `0` when clean, `1` when findings exist, `2` when it couldn't run). It performs one read-only database check and lists `affectedProblemIds` for problems with invalid subtask point totals, ambiguous `subtasks: null` files, legacy null or missing data-version pins, `JudgementFailed` results on `domjudge`, `qduoj` or `hustoj` custom checkers, or broken hack targets, so you can fix settings and rejudge only those problems (see [Runbook](Runbook.md#judging)). Update and restart each [remote judge](Remote-Judge.md#updating-a-remote-judge) to match the server's active verified revision before resuming it.
+After upgrading an older site, you can run `sudo bash /opt/LLMOJ/deploy/judge-inventory.sh --prefix /opt/LLMOJ` (`--json` for JSON; exits `0` when clean, `1` when findings exist, `2` when it couldn't run). It performs one read-only database check and lists `affectedProblemIds` for problems with invalid subtask point totals, ambiguous `subtasks: null` files, legacy null or missing data-version pins, `JudgementFailed` results on `domjudge`, `qduoj` or `hustoj` custom checkers, or broken hack targets, so you can fix settings and rejudge only those problems (see [Runbook](Runbook.md#judging)). To verify `problem_active_data` pointers against current judging inputs, run `LIBREOJ_CONFIG_FILE=/opt/LLMOJ/config/backend.yaml /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/check-judging-data.mjs` (read-only; add `--repair` to fix, then rerun read-only). Update and restart each [remote judge](Remote-Judge.md#updating-a-remote-judge) to match the server's active verified revision before resuming it.
 
 ## Following an upgrade
 
@@ -164,6 +164,8 @@ The upgrader refuses to roll back to a version that can't handle data you now ha
   - any pending or applied reviewed contest rejudge candidate uses the revision-bearing v2 baseline/publication format (`v2:...`) and the target backend lacks `contestCandidateRejudge` version 2 or newer (discard pending candidates and revert applied candidates first, or stay on this release).
 
   Automatic rollback after a failed cutover (including lockfile-only dependency upgrades) also keeps services that were stopped or masked before the upgrade stopped.
+
+With `LIBREOJ_SCHEMA_SYNC=0` left in place, the additive `problem_active_data` table, `submission.judgePriority` and `submission.judgePriorityTaskId` columns and the ten invalidation triggers remain safely installed across rollbacks: older writers ignore the additions while their writes still invalidate pointers. Do not enable old schema sync or drop the triggers. When upgrading again, use the new release's upgrader (an older upgrader rejects those triggers as custom schema), and note that reinstalling any missing trigger invalidates all existing pointer rows before re-enabling fast hits.
 
 ## Redis locks
 

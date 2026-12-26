@@ -242,6 +242,8 @@ export async function withStack(options, work) {
     await options.verifyBuild?.();
     return phase(runner ? "BACKEND_RESTART_FAILED" : "BACKEND_START_FAILED", boot, path.join(dir, "backend.log"));
   };
+  options.deadline?.throwIfAborted();
+  options.deadline?.addEventListener("abort", interrupt, { once: true });
   process.once("SIGINT", interrupt);
   process.once("SIGTERM", interrupt);
   let failed = false;
@@ -293,6 +295,15 @@ export async function withStack(options, work) {
           )
         );
         ordinary.slotId = Number(slot.insertId);
+        if (options.paired) {
+          const ended = await phase("QUERY_FAILED", () =>
+            db.query(
+              "INSERT INTO contest_problem (contestId,problemId,position,title,attachments) VALUES (2,?,7,'Double 7','[]')",
+              [problemId]
+            )
+          );
+          ordinary.endedSlotId = Number(ended.insertId);
+        }
       }
     }
     await phase("QUERY_FAILED", () => db.query("SET SESSION TRANSACTION READ ONLY"));
@@ -348,6 +359,7 @@ export async function withStack(options, work) {
     failed = true;
     throw error;
   } finally {
+    options.deadline?.removeEventListener("abort", interrupt);
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", interrupt);
     // A teardown failure must not hide the original measurement failure.

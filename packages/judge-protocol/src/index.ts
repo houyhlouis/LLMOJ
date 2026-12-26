@@ -13,6 +13,7 @@ export * from "./ai-abi";
 export * from "./testcase-pairing";
 export * from "./point-allocation";
 export * from "./submission-samples";
+export * from "./execution-scheduling";
 export * from "./statement-template";
 
 export enum JudgeTaskType {
@@ -61,6 +62,8 @@ export interface JudgeClientCapabilities {
   protocolVersion: number;
   /** Uses exact unrounded scores for early exits and dependency checks. */
   exactSubmissionScoring?: true;
+  /** Per-class execution reservations and optional executionStatus reports. */
+  executionScheduling?: 1;
   aiCapabilities?: import("./ai-task-contract").AiRunnerCapabilities;
   aiQualityPolicyVersions?: number[];
   aiReceiptVersions?: number[];
@@ -90,6 +93,15 @@ export interface JudgeTaskPayload<ExtraInfo> extends JudgeTaskMeta {
   // The SHA-256 of the stored files the task uses, by UUID, for those whose content hash is recorded. A judge checks
   // each file against it before using it, also a file it has kept from an earlier task.
   fileHashes?: Record<string, string>;
+}
+
+/** Wire priority classes are stable across protocol 9. Shadow comparisons are lowest-priority submissions. */
+export function judgeWorkClass(
+  task: Pick<JudgeTaskPayload<unknown>, "type" | "priorityType">
+): import("./execution-scheduling").JudgeWorkClass {
+  if (task.type === JudgeTaskType.AiExecution || task.priorityType === 4) return "background";
+  if (task.type !== JudgeTaskType.Submission || task.priorityType >= 2) return "verification";
+  return task.priorityType === 0 ? "live_contest" : "ordinary";
 }
 
 /** The progress of an AiExecution task; the final one has `finished`. */

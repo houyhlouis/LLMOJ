@@ -36,6 +36,8 @@ test('real metadata: mature legacy upgrade, new-schema no-op, preserved data, re
     await assert.rejects(() => auditSchema(ds), /compatibility contract|schema change|table definition/i);
     // Creating the full schema is a test fixture setup only. The upgrader refuses empty databases.
     await ds.synchronize(false);
+    const { JUDGING_TRIGGERS } = await import('../judging-schema.mjs');
+    assert.deepEqual((await applySchema(ds)).queries, [...JUDGING_TRIGGERS]);
     const fresh = await auditSchema(ds);
     assert.deepEqual(fresh.queries, []); assert.deepEqual(fresh.solutions, { pending: 0, schemaPending: false });
     const noop = await applySchema(ds);
@@ -81,7 +83,10 @@ test('real metadata: mature legacy upgrade, new-schema no-op, preserved data, re
       console.error('Rejected legacy schema proposal:', (await ds.driver.createSchemaBuilder().log()).upQueries.map(query => query.query));
       throw error;
     }
-    assert.equal(legacy.queries.length, 49);
+    // Dropping problem_data_version also removes its UPDATE trigger.
+    const versionGuards = JUDGING_TRIGGERS.filter(sql => sql.includes(' ON problem_data_version '));
+    assert.equal(legacy.queries.length, 49 + versionGuards.length);
+    for (const sql of versionGuards) assert(legacy.queries.includes(sql));
     // The judge queue and data version tables are created with their runtime column
     const runtimeAdditions = RUNTIME_IDENTITY_SQL.filter(sql => !/`(judge_job_attempt|submission_result_history)`/.test(sql));
     for (const sql of [...CONTEST_VIRTUAL_SQL, ...TWO_FACTOR_SQL, ...JUDGE_QUEUE_SQL, JUDGE_CLIENT_DRAINING_SQL, ...DATA_VERSION_SQL, ...AI_BUDGET_SQL, ...runtimeAdditions, ...AI_EXECUTION_SQL, ...DATA_RETENTION_SQL, ...AI_EVIDENCE_SQL]) assert(legacy.queries.includes(sql), sql);
@@ -89,7 +94,7 @@ test('real metadata: mature legacy upgrade, new-schema no-op, preserved data, re
     assert.deepEqual(legacy.solutions, { pending: 0, schemaPending: true });
     assert(!legacy.queries.some(query => /DROP|TRUNCATE/.test(query)));
     const applied = await applySchema(ds);
-    assert.equal(applied.queries.length, 49);
+    assert.equal(applied.queries.length, legacy.queries.length);
     assert.equal(applied.solutions.classified, 1); assert.equal(applied.solutions.pending, 0);
     // Existing submissions have no data version, and no recorded runtime
     assert.deepEqual(await ds.query('SELECT * FROM submission ORDER BY id'),

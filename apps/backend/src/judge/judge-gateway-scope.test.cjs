@@ -70,6 +70,8 @@ const { JudgeGateway, aiExecutionLimit } = load("judge.gateway.ts", {
   },
   "./judge-runtime.service": judgeRuntimeModule,
   "./judge-architecture": judgeArchitectureModule,
+  "./judge-task-files": require("./judge-task-files.ts"),
+  "./judge-execution-metrics": require("./judge-execution-metrics.ts"),
   "../logger": { logger: gatewayLogger },
   "../file/file.service": { MinioSignFor: { Judge: "Judge" }, JUDGE_FILE_DOWNLOAD_EXPIRE_TIME: 21600 },
   "../event-report/event-report.service": { EventReportType: { Success: "Success", Warning: "Warning" } },
@@ -223,7 +225,7 @@ test("judge clients learn that the server acknowledges processed progress", asyn
   const { connect } = fixture();
   const { emitted } = await connect(1);
   const ready = emitted.find(([event]) => event === "ready");
-  assert.deepEqual(ready.slice(1), ["judge-1", { limit: {} }, { progressAck: true }]);
+  assert.deepEqual(ready.slice(1), ["judge-1", { limit: {} }, { progressAck: true, executionScheduling: 1 }]);
 });
 
 test("progress is only accepted from the client the task was leased to, with that lease", async () => {
@@ -426,7 +428,10 @@ test("files are only signed when referenced by the requesting client's tasks, wi
   const { gateway, queue, signed, connect } = fixture();
   const a = await connect(1);
   const b = await connect(2);
-  queue.push(submissionTask("task-a", [uuid(1), uuid(2)]));
+  const assigned = submissionTask("task-a", [uuid(1), uuid(2)]);
+  assigned.extraInfo.submissionContent.code = uuid(3);
+  assigned.extraInfo.file = { uuid: uuid(4) };
+  queue.push(assigned);
   await gateway.onConsumeTask(a.client, 0);
 
   assert.deepEqual(await gateway.onRequestFiles(a.client, [uuid(1), uuid(2)]), [
@@ -439,6 +444,7 @@ test("files are only signed when referenced by the requesting client's tasks, wi
   );
   assert(signed.every(options => !("noExpire" in options)));
 
+  assert.deepEqual(await gateway.onRequestFiles(a.client,[uuid(4)]), [`https://storage.invalid/${uuid(4)}`]);
   signed.length = 0;
   assert.deepEqual(await gateway.onRequestFiles(a.client, [uuid(1), uuid(3)]), []);
   assert.deepEqual(await gateway.onRequestFiles(b.client, [uuid(1)]), []);
@@ -720,9 +726,10 @@ test("while a contest runs, judge machines keep the policy's task threads for it
 async function consumeThreeThreads({ gateway, queue }, { client, emitted }, nextArrival) {
   const leases = [];
   const gate = Promise.withResolvers();
-  gateway.judgeQueueService.claim = async (_owner, types, { liveContestOnly }) => {
+  gateway.judgeQueueService.claim = async (_owner, types, { liveContestOnly, excludeBackground }) => {
     await gate.promise;
-    const index = queue.findIndex(task => types.includes(task.type) && (!liveContestOnly || task.priorityType === 0));
+    const index = queue.findIndex(task => types.includes(task.type) && (!liveContestOnly || task.priorityType === 0)
+      && (!excludeBackground || task.priorityType < 4));
     if (index < 0) return null;
     const [task] = queue.splice(index, 1);
     leases.push(task.taskId);
@@ -920,4 +927,77 @@ test("reconnection cannot open new capacity while a previous connection's durabl
   const ready = await f.connect(1);
   assert.equal(ready.emitted.some(([event]) => event === "ready"), true);
   assert.deepEqual(f.releasedEarlier, [[1, ready.client.id]]);
+});
+
+test("AI shadow submissions and remote executions share the capacity of a two-slot judge", async () => {
+  for (const first of ["shadow", "remote"]) {
+    const f = fixture();
+    const judge = await f.connect(1);
+    await f.gateway.onCapabilities(judge.client, capabilities({
+      protocolVersion: 9, aiCapabilities: protocol.AI_RUNNER_CAPABILITIES,
+      taskTypes: ["Submission", "AiExecution"], consumerThreads: 3, executionSlots: 2, aiExecutionSlots: 2
+    }));
+    const shadow = { ...submissionTask("shadow", []), priorityType: 4, priority: 4 };
+    const remote = aiTask("remote");
+    f.queue.push(...(first === "shadow" ? [shadow, remote] : [remote, shadow]));
+    const leases = await consumeThreeThreads(f, judge, i => submissionTask("practice-" + i, []));
+    assert.deepEqual(leases, [first, "practice-1", "practice-2"].sort());
+  }
+});
+
+test("gateway metrics pair assignments with negotiated, bounded, expiring execution readings", async t => {
+  const { ExecutionScheduler } = load("../../../judge/src/executionScheduler.ts", {
+    os: require("node:os"), "@libreoj/judge-protocol": protocol
+  });
+  const s = new ExecutionScheduler(2, 1024);
+  const release = await s.acquire({ workClass: "live_contest", memory: 512 });
+  const pending = s.acquire({ ai: true, memory: 1024 });
+  const f = fixture();
+  const collect = new Map();
+  f.gateway.metricsService = { gauge: (name, labels, read) => collect.set(name, read) };
+  f.gateway.onModuleInit();
+  t.after(() => f.gateway.onModuleDestroy());
+  const read = name => {
+    const rows = [];
+    collect.get("libreoj_judge_" + name)({ reset: () => rows.splice(0), set: (labels, value) => rows.push({ ...labels, value }) });
+    return rows;
+  };
+  const { client } = await f.connect(1);
+  const state = f.gateway.mapSessionIdToJudgeClient.get(client.id);
+  await f.gateway.onCapabilities(client, capabilities({ protocolVersion: 9 }));
+  f.gateway.onExecutionStatus(client, s.snapshot());
+  assert.equal(state.execution, undefined);
+  await f.gateway.onCapabilities(client, capabilities({
+    protocolVersion: 9, executionScheduling: 1, executionSlots: 2, memoryBudget: 1024, aiExecutionSlots: 1
+  }));
+  f.queue.push({ ...submissionTask("contest", []), priorityType: 0, priority: 0 });
+  await f.gateway.onConsumeTask(client, 0);
+  const snapshot = s.snapshot();
+  snapshot.classes.live_contest.extra = "discard";
+  snapshot.extra = "discard";
+  f.gateway.onExecutionStatus(client, snapshot);
+  const value = (metric, work) => read(metric).find(labels => labels.judge === "1" && labels.class === work)?.value;
+  assert.equal(value("assigned_tasks", "live_contest"), 1);
+  assert.equal(value("execution_waiting", "background"), 1);
+  assert.equal(value("execution_reserved_mib", "live_contest"), 512);
+  assert.equal(value("execution_official_reserve_mib"), 512);
+  assert.equal(value("execution_slots"), 2);
+  assert.equal(state.execution.snapshot.extra, undefined);
+  assert.equal(state.execution.snapshot.classes.live_contest.extra, undefined);
+  const valid = state.execution;
+  for (const invalid of [null, {}, { ...snapshot, classes: {} }, { ...snapshot, compilerSamples: Infinity }]) {
+    f.gateway.onExecutionStatus(client, invalid);
+    assert.equal(state.execution, valid);
+  }
+  release();
+  const done = await pending;
+  f.gateway.onExecutionStatus(client, s.snapshot());
+  assert.equal(value("execution_exclusive_starts", "background"), 1);
+  assert.equal(value("execution_ai_memory_mib"), 1024);
+  state.execution.at -= 16000;
+  assert.deepEqual(read("execution_running"), []);
+  assert.equal(value("assigned_tasks", "live_contest"), 1);
+  done();
+  await f.gateway.handleDisconnect(client);
+  assert.deepEqual(read("assigned_tasks"), []);
 });

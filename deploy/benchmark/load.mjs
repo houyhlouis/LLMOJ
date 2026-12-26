@@ -353,7 +353,7 @@ export async function runLoad(
   options,
   manifest,
   profile,
-  { fetchImpl = fetch, now = () => performance.now(), pause = sleep, duringWindow } = {}
+  { fetchImpl = fetch, now = () => performance.now(), pause = sleep, duringWindow, onPage } = {}
 ) {
   if (
     manifest.version !== 1 ||
@@ -452,7 +452,9 @@ export async function runLoad(
           record(routes, request.route, now() - since, failure);
           if (failure) break;
         }
-        record(pages, page.name, now() - start, failure);
+        const elapsed = now() - start;
+        record(pages, page.name, elapsed, failure);
+        onPage?.(elapsed);
       },
       now,
       pause

@@ -13,6 +13,8 @@ import { JudgeTaskType, SelfEvalProgress, SubmissionStatus } from "@libreoj/judg
 import { SelfEvalEntity, SelfEvalQuotaEntity, SelfEvalSetEntity } from "./self-eval.entity";
 import { SelfEvalRequestDto } from "./self-eval-request.dto";
 
+import { judgeTaskFiles } from "../judge/judge-task-files";
+
 import { UserEntity } from "../user/user.entity";
 import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
 import { ProblemService } from "../problem/problem.service";
@@ -617,13 +619,10 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
         });
         return null;
       }
-      return new JudgeTask(
-        taskId,
-        JudgeTaskType.SelfEvalPrepare,
-        JudgeTaskPriorityType.Medium,
-        priority,
-        set.snapshot as Record<string, unknown>
-      );
+      return new JudgeTask(taskId, JudgeTaskType.SelfEvalPrepare, JudgeTaskPriorityType.Medium, priority, {
+        ...(set.snapshot as SelfEvalSnapshot),
+        ...judgeTaskFiles(set.snapshot as SelfEvalSnapshot, { kind: "prepare" })
+      });
     }
     const record = await this.db.getRepository(SelfEvalEntity).findOneBy({ taskId });
     if (!record) return null;
@@ -643,6 +642,7 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
     }
     return new JudgeTask(taskId, JudgeTaskType.SelfEval, JudgeTaskPriorityType.Low, priority, {
       ...(record.snapshot as SelfEvalSnapshot),
+      ...judgeTaskFiles(record.snapshot as SelfEvalSnapshot, { kind: "evaluate", content: record.content }),
       cases: prepared.cases,
       content: record.content
     });

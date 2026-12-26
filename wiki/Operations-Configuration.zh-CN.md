@@ -133,6 +133,15 @@ sudo bash /opt/LLMOJ/deploy/doctor.sh
 | `libreoj_judge_expired_leases` | 评测机不再响应、尚未重新排队的任务 | 超过一分钟仍大于 0 |
 | `libreoj_judge_failed_jobs_last_day` | 过去 24 小时内失败的任务 | 大于 0：查看 **评测机状态** 页面的 **评测队列** |
 | `libreoj_judge_queued_jobs_by_class{class}` | 按[类别](Distributed-Judging.zh-CN.md#下一个任务是哪个)统计的等待中任务：`live_contest`、`practice`、`rejudge`、`hack_and_self_evaluation`、`ai` | `live_contest` 持续大于 0 |
+| `libreoj_judge_task_queue_time_seconds{type,priority_type}` | 任务从 `availableAt` 到成功领取并准备完成的等待耗时（`priority_type`：`0` 进行中比赛、`1` 练习、`2` 重测/自测准备、`3` Hack/自测/候选、`4` 后台） | 正常负载下尾延迟增长 |
+| `libreoj_judge_assigned_tasks{judge,class}` | 按数字评测机 ID 与工作类别（`live_contest`、`ordinary`、`verification`、`background`）统计的网关当前分配任务数 | |
+| `libreoj_submission_admission_pool_wait_seconds` | 提交或直接重测获取数据库连接池连接的等待时间（含失败；20 个从 `0.0001` 秒起倍增的指数桶） | 突发流量时等待时间上升 |
+| `libreoj_submission_admission_transaction_seconds` | 入队事务从获取连接至最终提交或回滚的耗时（含重试；同上指数桶） | 事务耗时增长 |
+| `libreoj_submission_priority_total{source}` | 已提交入队（跨重试只计一次）的优先级来源：`snapshot`、`fallback`（占用快照缺失或超过 30 秒过期）或 `static` | 开启 `dynamicTaskPriority` 时 `fallback` 上升 |
+| `libreoj_problem_active_data_total{result}` | 活动评测数据指针检查结果：`hit`、`match`、`missing`、`stale`、`mismatch`、`expired`（当前测试数据有文件缺失；每进程最多每 256 次热命中且每秒 1 次完整重算摘要） | `stale`、`mismatch` 或 `expired` 上升：见[运维手册](Runbook.zh-CN.md#评测) |
+| `libreoj_judge_execution_{slots,ai_slots,budget_mib,official_reserve_mib,running_ai,ai_memory_mib}{judge}` | 按数字评测机 ID 报告的容量、保留内存与实时 AI 占用（`executionScheduling: 1` 评测机每 5 秒上报；静默 15 秒或断开后消失；旧版评测机无此指标） | 已连接评测机缺少读数 |
+| `libreoj_judge_execution_compiler_{samples,peak_bytes,limit_at_peak_bytes,max_limit_ratio,over_estimate,memory_failures}{judge}` | 编译器亲和性沙箱内存使用相对于 512 MiB 调度估算值和实际沙箱上限的观测值（自评测机启动累计） | `over_estimate` 或 `memory_failures` 上升 |
+| `libreoj_judge_execution_{waiting,running,reserved_mib,oldest_wait_ms,admitted,wait_ms,max_wait_ms,bypassed,protected_starts,exclusive_starts}{judge,class}` | 按评测机和工作类别（`live_contest`、`ordinary`、`verification`、`background`）统计的调度状态与自启动累计计数 | `oldest_wait_ms` 或 `bypassed` 增长 |
 | `libreoj_statistics_outbox_pending`、`libreoj_statistics_outbox_oldest_seconds` | 尚未应用的[计数变化](#提交数与通过数)及最早一项的时长 | 时长超过几分钟 |
 | `libreoj_ai_jobs{state}`、`libreoj_ai_oldest_queued_job_seconds` | `queued`（排队）和 `running`（运行）的 AI 任务，及最早一个的等待时间 | |
 | `libreoj_ai_provider_requests{state}` | 正在进行（`running`）和在 **网站管理** 的 AI 限制下等待空位（`waiting`）的模型请求 | 大量请求长时间等待 |
@@ -242,7 +251,7 @@ WantedBy=timers.target
 
 然后运行 `sudo systemctl daemon-reload && sudo systemctl enable --now llmoj-backup.timer`。每次运行都会让网站短暂不可用，请选择访问较少的时间。
 
-备份不包括沙箱镜像、已安装的运行环境、`/etc/systemd/system` 中的 drop-in、`data/ai-generated` 中未发布的 AI 结果，也不包括远程评测机。请另外保存你需要的其他内容，把备份存放到其他机器上，并实际演练恢复。备份中包含网站的全部密钥：离开服务器的备份请加密。
+备份不包括沙箱镜像、已安装的运行环境、`/etc/systemd/system` 中的 drop-in、`data/ai-generated` 中未发布的 AI 结果，也不包括远程评测机。`backup.sh` 生成的物理备份会一并归档 MariaDB 数据目录（包含账号、主机与触发器）。如需制作可移植的逻辑 SQL 导出（与 `upgrade.py` 相同），请加上 `--skip-triggers`，导入空数据库后使用目标版本应用表结构，以在目标账号下重建评测失效触发器；切勿重放孤儿 `DEFINER` 或向正在写入的库导入。站点运行时不要在 SQL 中直接修改测试数据：进行直接 SQL、触发器 DDL 或恢复操作前先停止全部写入进程，事后运行 `deploy/check-judging-data.mjs`（先只读检查，按需 `--repair`，再只读复查）并重启后端。请另外保存你需要的其他内容，把备份存放到其他机器上，并实际演练恢复。备份中包含网站的全部密钥：离开服务器的备份请加密。
 
 ### 检查备份
 
@@ -254,7 +263,7 @@ sudo bash /opt/LLMOJ/deploy/verify-backup.zh-CN.sh --strict /opt/LLMOJ/backups/l
 
 1. 归档与其 `.sha256` 文件一致，并且只包含 `backup.sh` 写入的内容：没有指向归档以外的路径或链接，没有设备文件。加密的备份（`.tar.gz.gpg`）用 root 的 GnuPG 密钥环中的私钥解密到私有工作目录中：请先在进行检查的机器上导入私钥（`sudo gpg --import llmoj-backups-private.asc`），最好不是服务器本身；
 2. 把归档解到 `/var/tmp` 中的私有临时目录。可用 `--work-dir` 指定其他有足够空间的目录；它必须位于 `/var/tmp` 或 `/tmp` 下，这是 AppArmor 允许 MariaDB 在其自身目录之外工作的仅有位置；
-3. 在该数据库副本上启动一个独立的 MariaDB（不联网、使用自己的套接字），并对每张数据表运行 `CHECK TABLE`；
+3. 在该数据库副本上启动一个独立的 MariaDB（不联网、使用自己的套接字），检查是否存在孤儿数据库触发器 `DEFINER`，并对每张数据表运行 `CHECK TABLE`；
 4. 检查数据库列出的每个文件都在备份的对象存储中；
 5. 在该存储副本上启动一个临时 MinIO（只监听本机接口，以无特权用户运行），读取数据库记录了内容哈希的每个文件，比较哈希和大小。如果临时 MinIO 未能完成启动（重试后仍返回 `XMinioServerNotInitialized`），文件内容计为未读取（给出警告并返回 `partial`，加 `--strict` 时退出码为 `1`），不会将备份判为损坏。`--no-contents` 跳过内容读取；未记录哈希的文件（`sha256 IS NULL`，或早于内容哈希机制的备份）计入 `hashless` 和 `unchecked`；
 6. 用 `data/ai/master.key` 和 `data/ai/two-factor.key` 尝试解密它们保护的已保存 AI 设置（`ai_configuration.encrypted`）和验证器密钥（`user_two_factor.totpSecret`）：默认每把密钥最多抽样检查 20 行，`--strict` 则以每批 100 行检查全部加密记录；

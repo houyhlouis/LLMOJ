@@ -13,6 +13,7 @@ import { submissionDisplayProgress } from "./submission-display-progress";
 import { SubmissionProgressService, SubmissionEventType } from "./submission-progress.service";
 
 import { SubmissionStatisticsService } from "./submission-statistics.service";
+import { admissionTransaction, SubmissionAdmissionMetrics } from "./submission-admission";
 import { SubmissionJudgingService } from "./submission-judging.service";
 
 import { SubmissionEntity } from "./submission.entity";
@@ -96,7 +97,8 @@ export class SubmissionService {
     private readonly problemDataVersionService: ProblemDataVersionService,
     private readonly statisticsOutboxService: StatisticsOutboxService,
     @Inject(forwardRef(() => TestDataRetentionService))
-    private readonly testDataRetentionService: TestDataRetentionService
+    private readonly testDataRetentionService: TestDataRetentionService,
+    private readonly admissionMetrics: SubmissionAdmissionMetrics
   ) {
     this.auditService.registerObjectTypeQueryHandler(AuditLogObjectType.Submission, async submissionId => {
       const submission = await this.findSubmissionById(submissionId);
@@ -262,45 +264,57 @@ export class SubmissionService {
 
     const needsFile = problemTypeService.shouldUploadAnswerFile();
     const insert = (registerFile?: RegisterUpload<"FILE_TOO_LARGE">, observedAt?: number) =>
-      this.connection.transaction<CreateSubmissionResult>("READ COMMITTED", async transactionalEntityManager => {
-        // Admission precedes registration. The slot and language policy stay locked through commit.
-        const submission = new SubmissionEntity();
-        submission.isPublic = admitToContest ? false : problem.isPublic;
-        if (admitToContest) Object.assign(submission, await admitToContest(transactionalEntityManager, observedAt));
-        const dataVersion = await this.submissionJudgingService.dataVersionToPin(problem, transactionalEntityManager);
-        let file: FileEntity = null;
-        if (registerFile) {
-          const result = await registerFile(transactionalEntityManager);
-          if (result instanceof FileEntity) file = result;
-          else return [result, null];
+      admissionTransaction<CreateSubmissionResult>(
+        this.connection,
+        this.admissionMetrics,
+        async (transactionalEntityManager, afterCommit) => {
+          // Admission precedes registration. The slot and language policy stay locked through commit.
+          const submission = new SubmissionEntity();
+          submission.isPublic = admitToContest ? false : problem.isPublic;
+          if (admitToContest) Object.assign(submission, await admitToContest(transactionalEntityManager, observedAt));
+          const dataVersion = await this.submissionJudgingService.dataVersionToPin(problem, transactionalEntityManager);
+          let file: FileEntity = null;
+          if (registerFile) {
+            const result = await registerFile(transactionalEntityManager);
+            if (result instanceof FileEntity) file = result;
+            else return [result, null];
+          }
+
+          const pair = await problemTypeService.getCodeLanguageAndAnswerSizeFromSubmissionContentAndFile(content, file);
+          submission.codeLanguage = pair.language;
+          submission.answerSize = pair.answerSize;
+          submission.score = null;
+          submission.status = SubmissionStatus.Pending;
+          submission.submitTime ??= new Date(observedAt ?? Date.now());
+          submission.problemId = problem.id;
+          submission.submitterId = submitter.id;
+          submission.problemDataVersionId = dataVersion.id;
+          await transactionalEntityManager.save(submission);
+
+          const submissionDetail = new SubmissionDetailEntity();
+          submissionDetail.submissionId = submission.id;
+          submissionDetail.content = content;
+          // The sealed copy of the answer, not the upload
+          submissionDetail.fileUuid = file?.uuid;
+          submissionDetail.result = null;
+          await transactionalEntityManager.save(submissionDetail);
+          await saveOperation(transactionalEntityManager, operation, submission.id, submission.submitTime);
+
+          // The submission and its judge task are committed together, so a new submission is never left unjudged.
+          const countAdmission = await this.submissionJudgingService.queueJudgeTask(
+            submission,
+            false,
+            transactionalEntityManager
+          );
+          const changes = await this.statisticsOutboxService.record(transactionalEntityManager, null, submission);
+          afterCommit(() => {
+            countChanges = changes;
+            countAdmission?.();
+          });
+
+          return [null, submission];
         }
-
-        const pair = await problemTypeService.getCodeLanguageAndAnswerSizeFromSubmissionContentAndFile(content, file);
-        submission.codeLanguage = pair.language;
-        submission.answerSize = pair.answerSize;
-        submission.score = null;
-        submission.status = SubmissionStatus.Pending;
-        submission.submitTime ??= new Date(observedAt ?? Date.now());
-        submission.problemId = problem.id;
-        submission.submitterId = submitter.id;
-        submission.problemDataVersionId = dataVersion.id;
-        await transactionalEntityManager.save(submission);
-
-        const submissionDetail = new SubmissionDetailEntity();
-        submissionDetail.submissionId = submission.id;
-        submissionDetail.content = content;
-        // The sealed copy of the answer, not the upload
-        submissionDetail.fileUuid = file?.uuid;
-        submissionDetail.result = null;
-        await transactionalEntityManager.save(submissionDetail);
-        await saveOperation(transactionalEntityManager, operation, submission.id, submission.submitTime);
-
-        // The submission and its judge task are committed together, so a new submission is never left unjudged.
-        await this.submissionJudgingService.queueJudgeTask(submission, false, transactionalEntityManager);
-        countChanges = await this.statisticsOutboxService.record(transactionalEntityManager, null, submission);
-
-        return [null, submission];
-      });
+      );
 
     const checkSize = (size: number): "FILE_TOO_LARGE" | null =>
       size <= this.configService.config.resourceLimit.submissionFileSize ? null : "FILE_TOO_LARGE";

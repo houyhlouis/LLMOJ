@@ -34,6 +34,15 @@ const configPath = process.env.LLMOJ_JUDGE_QUEUE_TEST_DB_CONFIG;
 const redisAvailable = spawnSync("redis-server", ["--version"], { stdio: "ignore" }).status === 0;
 const skip = (!configPath || !redisAvailable) && "needs LLMOJ_JUDGE_QUEUE_TEST_DB_CONFIG and redis-server";
 
+test("a task cannot override an immutable registry hash",async()=>{
+  const uuid=crypto.randomUUID();
+  const queue=Object.assign(Object.create(JudgeQueueService.prototype),{
+    fileService:{getContentHashes:async()=>({[uuid]:"a".repeat(64)})}
+  });
+  const task={...meta("hash"),extraInfo:{testData:{"1.in":uuid}},fileHashes:{[uuid]:"b".repeat(64)}};
+  await assert.rejects(queue.attachFileHashes(task),/hash differs from the registry/);
+});
+
 test("results are recognized in both progress formats", () => {
   assert.equal(isFinalProgress({ progressType: "Finished", status: "Accepted" }), true);
   assert.equal(isFinalProgress({ progressType: "Running" }), false);
@@ -172,10 +181,13 @@ async function startRedis(t) {
 }
 
 const metrics = () => {
-  const observed = [];
-  const histogram = () => ({ observe: (labels, value) => observed.push(value) });
+  const observed = [], waits=[];
+  const histogram = name => ({ observe: (labels, value) => {
+    observed.push(value);
+    if(name==="libreoj_judge_task_queue_time_seconds")waits.push({labels,value});
+  }});
   histogram.BUCKETS_TIME_10M_30 = [];
-  return { histogram, gauge: () => ({ set() {} }), observed };
+  return { histogram, gauge: () => ({ set() {} }), observed, waits };
 };
 
 /**
@@ -308,7 +320,7 @@ test(
     assert.deepEqual(await results(sooner), ["Accepted"]);
 
     // The runtime the judge client announced is recorded with its lease and passed on with the result. A task is
-    // sent with the recorded content hashes of the files it uses; the hashes its service gives are kept.
+    // sent with the recorded content hashes of the files it uses.
     const hashedTask = await newTask(a, 0.1);
     const [pinned, recorded, unrecorded] = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
     const prepare = tasks.prepare;
@@ -321,7 +333,7 @@ test(
     a.fileService = {
       getContentHashes: async uuids => {
         lookups.push(uuids);
-        return { [pinned]: "f".repeat(64), [recorded]: "b".repeat(64) };
+        return { [pinned]: "a".repeat(64), [recorded]: "b".repeat(64) };
       }
     };
     const hashedClaim = await a.claim({ ...owner(5), judgeRuntimeId: 9 });
@@ -329,7 +341,7 @@ test(
     delete a.fileService;
     assert.equal(hashedClaim.task.taskId, hashedTask);
     assert.deepEqual(hashedClaim.task.fileHashes, { [pinned]: "a".repeat(64), [recorded]: "b".repeat(64) });
-    assert.deepEqual(new Set(lookups[0]), new Set([hashedTask, pinned, recorded, unrecorded]));
+    assert.deepEqual(new Set(lookups[0]), new Set([pinned, recorded, unrecorded]));
     const [hashedAttempt] = await ds.query("SELECT judgeRuntimeId FROM judge_job_attempt WHERE taskId = ?", [
       hashedTask
     ]);
@@ -619,6 +631,33 @@ test("job classes follow their priority, including live contests", () => {
   assert.equal(judgeTaskPriorityTypeOf(99), T.Lowest);
 });
 
+test("a continuous live stream still leaves every fifth shared opportunity for old practice",async()=>{
+  const claim=agingFixture({type:"Submission",priority:1},0);
+  for(let i=0;i<4;i++)assert.equal(await claim(),"new");
+  assert.equal(await claim({liveContestOnly:true}),"new");
+  assert.equal(await claim(),"old");
+  assert.equal(await claim(),"new");
+});
+
+test("an AI-ineligible consumer cannot spend the AI-capable consumer's aged turn",async()=>{
+  const claim=agingFixture({type:"AiExecution",priority:4},1);
+  for(let i=0;i<4;i++)assert.equal(await claim(),"new");
+  assert.equal(await claim({excludeBackground:true},["Submission"]),"new");
+  assert.equal(await claim(),"old");
+});
+
+function agingFixture(old,priority){
+  const query=async(sql,[,types])=>{
+    if(!sql.includes("INTERVAL"))return [{taskId:"new",type:"Submission",priority,fence:0}];
+    return types.includes(old.type)?[{taskId:"old",fence:0,...old}]:[];
+  };
+  const queue=new JudgeQueueService({query},{getClient:()=>({})},metrics());
+  queue.lease=async()=>true;
+  queue.prepare=async job=>job;
+  return async(options={},types=["Submission","AiExecution"])=>
+    (await queue.claim({},types,{agingSeconds:60,...options})).task.taskId;
+}
+
 test(
   "judge queue classes: threads kept for live contests, and aged jobs get every fifth task",
   { skip, timeout: 120000 },
@@ -646,7 +685,10 @@ test(
     );
 
     const tasks = fakeTaskService(ds);
-    const queue = new JudgeQueueService(ds, redisService, metrics());
+    const measured=metrics();
+    const queue = new JudgeQueueService(ds, redisService, measured);
+    tasks.prepare=taskId=>({taskId,type:"Submission",priority:tasks.active.get(taskId),
+      priorityType:Math.round(tasks.active.get(taskId))||0,extraInfo:{}});
     queue.registerTaskType("Submission", tasks);
     await queue.onModuleInit();
     t.after(() => queue.onModuleDestroy());
@@ -685,26 +727,39 @@ test(
     assert.equal(await next({ liveContestOnly: true }), "contest-2");
     assert.equal(await next(), "rejudge");
 
+    assert.deepEqual(measured.waits.map(({labels})=>labels.priority_type),[0,1,0,2]);
+    assert.ok(measured.waits.every(({labels,value})=>labels.type==="Submission" && value>=0));
+
     // With aging, every fifth task goes to the job waiting longest once it has waited long enough; the others follow
     // the classes. Without aging, the old rejudge waits behind every practice submission.
-    queue.claimsSinceAged = 0;
+    queue.agingTurns.clear();
     await enqueue("old-rejudge", 2 - 1e-7, 120);
     for (let i = 0; i < 6; i++) await enqueue(`practice-${i}`, 1 - 1e-7);
     const order = [];
     for (let i = 0; i < 7; i++) order.push(await next({ agingSeconds: 3600 }));
     assert.equal(order.indexOf("old-rejudge"), 4, order.join(" "));
-    // A waiting live contest submission is never passed over for an aged job
-    queue.claimsSinceAged = 0;
-    await enqueue("old-hack", 3 - 1e-7, 120);
-    for (let i = 0; i < 4; i++) await enqueue(`practice-late-${i}`, 1 - 1e-7);
-    for (let i = 0; i < 4; i++) assert.match(await next({ agingSeconds: 3600 }), /^practice-late-/);
-    await enqueue("contest-3", -1e-7);
-    assert.equal(await next({ agingSeconds: 3600 }), "contest-3");
-    assert.equal(await next({ agingSeconds: 3600 }), "old-hack");
+    // Continuous live arrivals keep priority except on the shared capacity's aged turn.
+    queue.agingTurns.clear();
+    await enqueue("old-practice", 1, 120);
+    for (let i = 0; i < 6; i++) await enqueue(`live-${i}`, -1e-7);
+    for (let i = 0; i < 4; i++) assert.match(await next({ agingSeconds: 3600 }), /^live-/);
+    assert.match(await next({ liveContestOnly:true, agingSeconds:3600 }), /^live-/);
+    assert.equal(await next({ agingSeconds: 3600 }), "old-practice");
+    assert.match(await next({ agingSeconds: 3600 }), /^live-/);
     await enqueue("old-rejudge-2", 2 - 1e-7, 120);
     await enqueue("practice-new", 1 - 1e-7);
     assert.equal(await next({ agingSeconds: 0 }), "practice-new");
     assert.equal(await next({ agingSeconds: 0 }), "old-rejudge-2");
+
+    // A shadow comparison uses the submission handler but must not take the reserved consumer, even when aged.
+    await enqueue("shadow", 4, 120);
+    assert.equal(await next({ excludeBackground: true }), null);
+    queue.agingTurns.clear();
+    for(let i=0;i<5;i++){
+      await enqueue("official", 1 - 1e-7);
+      assert.equal(await next({ excludeBackground: true, agingSeconds: 3600 }), "official");
+    }
+    assert.equal(await next(), "shadow");
 
     // Whether a contest is running now
     assert.equal(await queue.liveContestRunning(), false);

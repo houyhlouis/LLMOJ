@@ -31,6 +31,7 @@ import { AccessTransaction, accessLock, accessManager } from "../access/access-t
 import { AuditLogEntity } from "../audit/audit-log.entity";
 import { getCurrentRequest } from "../auth/auth.middleware";
 import { sqlIdEquals, sqlTextId } from "../database/database.utils";
+import { transactionWithRetry } from "../database/transaction-retry";
 import { logger } from "../logger";
 import { UserEntity } from "../user/user.entity";
 import { SubmissionEntity } from "../submission/submission.entity";
@@ -260,7 +261,7 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
       return (await this.describe([batch], manager))[0];
     };
     try {
-      const batch = await this.db.transaction("READ COMMITTED", create);
+      const batch = await transactionWithRetry(this.db, "READ COMMITTED", create);
       this.wake();
       return { batch };
     } catch (error) {

@@ -14,7 +14,8 @@ new Function(
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true }
   }).outputText
 )(require, loaded, loaded.exports);
-const { ExecutionScheduler, defaultMemoryBudget, defaultAiSlots, DEFAULT_RESERVATION } = loaded.exports;
+const { ExecutionScheduler, defaultMemoryBudget, defaultAiSlots, DEFAULT_RESERVATION, MAX_BYPASSES, AGING_MS } =
+  loaded.exports;
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
@@ -40,7 +41,7 @@ test("work waits until its memory fits the budget, and at most `slots` run", asy
     freeSlots: 2,
     memoryBudget: 1000,
     freeMemory: 400,
-    aiSlots: 3,
+    aiSlots: 2,
     runningAi: 0,
     waiting: 1
   });
@@ -109,7 +110,7 @@ test("defaults: undeclared work reserves the old per-slot estimate; budgets leav
   assert.equal(defaultMemoryBudget(3396 * 1024 ** 2), 2374);
   assert.equal(defaultMemoryBudget(256 * 1024 ** 2), DEFAULT_RESERVATION);
   assert.deepEqual([defaultAiSlots(1), defaultAiSlots(2), defaultAiSlots(7)], [1, 1, 6]);
-  assert.equal(new ExecutionScheduler(3, 1000, 10).aiSlots, 3);
+  assert.equal(new ExecutionScheduler(3, 1000, 10).aiSlots, 2);
 });
 
 // Review Part III, H09: an AI run's canceled work leaves the queue
@@ -174,4 +175,148 @@ test("an already canceled scope is never admitted; admitted work stops listening
   assert.equal(scheduler.status.freeSlots, 1);
   release();
   assert.equal(scheduler.status.freeSlots, 2);
+});
+
+test("small official work uses the idle slot before an oversized AI request, then AI runs alone", async () => {
+  const scheduler = new ExecutionScheduler(2, 1024, 1);
+  assert.equal(scheduler.officialMemoryReserve, 512);
+  const log = [];
+  const first = await scheduler.acquire({ memory: 512 });
+  const huge = request(scheduler, { memory: 1024, ai: true }, log, "huge");
+  const small = request(scheduler, { memory: 128 }, log, "small");
+  await flush();
+  assert.deepEqual(log, ["small"]);
+  assert.equal(scheduler.status.freeMemory, 384);
+  assert.equal(scheduler.status.waiting, 1);
+  first();
+  await flush();
+  assert.deepEqual(log, ["small"]);
+  small.release();
+  await flush();
+  assert.deepEqual(log, ["small", "huge"]);
+  assert.equal(scheduler.status.freeMemory, 0);
+  assert.equal(scheduler.snapshot().classes.background.exclusiveStarts, 1);
+  const later = request(scheduler, { memory: 0 }, log, "later");
+  await flush();
+  assert.equal(later.release, null, "zero-memory checks also wait during an exclusive execution");
+  huge.release();
+  await flush();
+  later.release();
+  assert.equal(scheduler.status.freeMemory, 1024);
+});
+
+test("reserve is aggregate across background and AI verification, and only AI usage is charged against its share", async () => {
+  const s = new ExecutionScheduler(4, 1024, 4, 384);
+  assert.equal(s.aiSlots, 3);
+  assert.throws(() => new ExecutionScheduler(2, 1024, 1, 1025), /officialMemoryReserve/);
+  const release = await s.acquire({ ai: true, memory: 512 });
+  const log = [];
+  const next = request(s, { ai: true, workClass: "verification", memory: 129 }, log, "verification");
+  const official = request(s, { workClass: "live_contest", memory: 384 }, log, "live");
+  await flush();
+  assert.deepEqual(log, ["live"]);
+  assert.equal(s.snapshot().aiMemoryMiB, 512);
+  release();
+  await flush();
+  assert.deepEqual(log, ["live", "verification"]);
+  assert.equal(s.snapshot().aiMemoryMiB, 129);
+  const rest = await s.acquire({ ai: true, memory: 511 });
+  assert.equal(s.status.freeMemory, 0);
+  rest();
+  next.release();
+  official.release();
+  assert.equal(s.snapshot().aiMemoryMiB, 0);
+  assert.equal(s.status.freeSlots, 4);
+});
+
+test("a steady stream cannot keep either of two waiting AI requests behind more than the maximum bypass", async () => {
+  const s = new ExecutionScheduler(2, 1024, 1, 512, () => 0);
+  const release = await s.acquire({ memory: 256 });
+  const log = [];
+  const large = [0, 1].map(i => request(s, { ai: true, memory: 2048 }, log, "large-" + i));
+  const waiting = [];
+  for (let i = 0; i <= MAX_BYPASSES; i++) {
+    const live = request(s, { memory: 128, workClass: "live_contest" }, log, i);
+    await flush();
+    if (i < MAX_BYPASSES) live.release();
+    else waiting.push(live);
+  }
+  assert.deepEqual(log, Array.from({ length: MAX_BYPASSES }, (_, i) => i));
+  assert.equal(s.snapshot().classes.background.bypassed, MAX_BYPASSES);
+  assert.equal(s.status.freeSlots, 1);
+  release();
+  for (const item of large) {
+    await flush();
+    assert.equal(s.status.freeMemory, 0);
+    item.release();
+  }
+  await flush();
+  assert.deepEqual(log.slice(-3), ["large-0", "large-1", MAX_BYPASSES]);
+  assert.equal(s.snapshot().classes.background.protectedStarts, 2);
+  waiting[0].release();
+  assert.equal(s.status.freeMemory, 1024);
+});
+
+test("age forces a quiet window before the count limit and canceling a protected head unblocks the queue", async () => {
+  for (const cancel of [false, true]) {
+    let now = 0;
+    const s = new ExecutionScheduler(2, 1024, 1, 512, () => now);
+    const first = await s.acquire({ memory: 256 });
+    const owner = scope();
+    const huge = s.acquire({ memory: 600, ai: true }, owner);
+    now = AGING_MS;
+    const log = [];
+    const live = request(s, { memory: 100, workClass: "live_contest" }, log, "live");
+    await flush();
+    assert.deepEqual(log, []);
+    assert.equal(s.snapshot().classes.background.oldestWaitMs, AGING_MS);
+    if (cancel) {
+      owner.cancel();
+      await assert.rejects(huge, error => error.canceled);
+      await flush();
+      assert.equal(s.status.freeSlots, 0);
+      first();
+    } else {
+      first();
+      const release = await huge;
+      assert.equal(s.snapshot().classes.background.waitMs, AGING_MS);
+      assert.deepEqual(log, []);
+      release();
+    }
+    await flush();
+    assert.deepEqual(log, ["live"]);
+    live.release();
+    assert.equal(s.status.freeSlots, 2);
+  }
+});
+
+test("unaged class order and FIFO apply on a single-slot judge with no artificial memory deduction", async () => {
+  const s = new ExecutionScheduler(1, 1024);
+  assert.equal(s.officialMemoryReserve, 0);
+  const release = await s.acquire({ memory: 1 });
+  const order = [];
+  const classes = ["background", "verification", "ordinary", "live_contest", "ordinary"];
+  const pending = classes.map(async (workClass, index) => {
+    const done = await s.acquire({ workClass, memory: 128 });
+    order.push(index);
+    assert.equal(s.status.freeMemory, 896);
+    done();
+  });
+  release();
+  await Promise.all(pending);
+  assert.deepEqual(order, [3, 2, 4, 1, 0]);
+});
+
+test("compiler peaks retain their own limits separately from worst utilization and estimate misses", () => {
+  const s = new ExecutionScheduler(2, 1024);
+  const mib = 1048576;
+  s.recordCompiler(768 * mib, 2048 * mib, false);
+  s.recordCompiler(512 * mib, 512 * mib, true);
+  const stats = require("@libreoj/judge-protocol").parseExecutionSnapshot(s.snapshot());
+  assert.equal(stats.compilerSamples, 2);
+  assert.equal(stats.compilerMemoryFailures, 1);
+  assert.equal(stats.compilerOverEstimate, 1);
+  assert.equal(stats.compilerPeakBytes, 768 * mib);
+  assert.equal(stats.compilerLimitAtPeakBytes, 2048 * mib);
+  assert.equal(stats.compilerMaxLimitRatio, 1);
 });

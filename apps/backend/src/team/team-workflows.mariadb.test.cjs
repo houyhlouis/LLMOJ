@@ -220,7 +220,10 @@ test('team creation, membership, private resources, assignments and files (real 
       const tag = await db.getRepository(ProblemTagEntity).save({ locales: ['zh_CN'], color: 'red' });
       await db.getRepository(ProblemTagMapEntity).save({ problemId: source.id, problemTagId: tag.id });
       await db.getRepository(ProblemEntity).update(source.id, { privateTestData: true });
-      copiedProblemId = (await teams.createProblem(owner, { teamId, sourceProblemId: source.id })).problemId;
+      const versions=await require("../problem/problem-test-services.cjs").trackJudgingData(db);
+      try {
+        copiedProblemId = (await teams.createProblem(owner, { teamId, sourceProblemId: source.id })).problemId;
+      } finally { versions.onModuleDestroy(); }
       const copy = await problems.findProblemById(copiedProblemId);
       assert.equal(copy.isPublic, false); assert.equal(copy.displayId, null); assert.equal(copy.submissionCount, 0);
       assert.deepEqual((await db.getRepository(ProblemSampleEntity).findOneBy({ problemId: copy.id })).data, [{ inputData: '1', outputData: '2' }]);
@@ -228,6 +231,10 @@ test('team creation, membership, private resources, assignments and files (real 
       assert.equal((await db.getRepository(ProblemTagMapEntity).findOneBy({ problemId: copy.id })).problemTagId, tag.id);
       assert.deepEqual(await problems.getProblemAllLocalizedContents(copy), await problems.getProblemAllLocalizedContents(source));
       const copiedFile = await db.getRepository(ProblemFileEntity).findOneBy({ problemId: copy.id, filename: '1.in' });
+      const active=await db.getRepository("problem_active_data").findOneByOrFail({problemId:copy.id});
+      const pinned=await versions.findById(active.versionId);
+      assert.equal(active.digest,(await versions.current(copy)).digest);
+      assert.equal(pinned.testData[0].uuid,copiedFile.uuid);
       assert.notEqual(copiedFile.uuid, objectId); assert.deepEqual(objectData.get(copiedFile.uuid), objectData.get(objectId));
       assert.equal(copy.privateTestData, true);
       const originalUpload = files.uploadFile.bind(files);

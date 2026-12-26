@@ -638,3 +638,68 @@ test("legacy min and product groups still score independently of unused testcase
     assert.deepEqual([result.status,result.score], ["Accepted",100]);
   }
 });
+
+test("parallel task handlers preserve their wire classes through asynchronous reservation and release", async () => {
+  const queue = load("../../taskQueue.ts", {
+    "./config": { maxConcurrentTasks: 2, memoryBudget: 1024, taskWorkingDirectories: ["a", "b"] },
+    "./utils": { ensureDirectoryEmpty: async () => {} },
+    "./posixUtils": { Disposer: class { dispose() {} } }
+  });
+  const log = [];
+  const handler = async task => {
+    await nextTurn();
+    await queue.runTaskQueued({ memory: task.memory }, async directory => {
+      log.push([task.taskId, directory]);
+      await task.finish.promise;
+    });
+  };
+  const dispatch = load("../index.ts", {
+    "../file": { withTaskFiles: run => run() }, "../taskQueue": queue, "./submission": handler, "./hack": handler, "./self-eval": {}, "./ai-execution": handler
+  }).default;
+  const tasks = [
+    { taskId: "comparison", type: "Submission", priorityType: 4, memory: 512 },
+    { taskId: "remote", type: "AiExecution", priorityType: 4, memory: 128 },
+    { taskId: "live", type: "Submission", priorityType: 0, memory: 512 },
+    { taskId: "verify", type: "Hack", priorityType: 3, memory: 128 }
+  ].map(task => ({ ...task, finish: Promise.withResolvers() }));
+  const pending = tasks.map(dispatch);
+  await nextTurn();
+  await nextTurn();
+  assert.deepEqual(log, [["comparison", "b"], ["live", "a"]]);
+  const { classes, runningAi } = queue.executionScheduler.snapshot();
+  assert.equal(runningAi, 1);
+  assert.equal(classes.background.waiting, 1);
+  assert.equal(classes.live_contest.reservedMiB, 512);
+  assert.equal(classes.verification.waiting, 1);
+  tasks[2].finish.resolve();
+  await pending[2];
+  await nextTurn();
+  assert.deepEqual(log[2], ["verify", "a"]);
+  tasks[0].finish.resolve();
+  await pending[0];
+  await nextTurn();
+  for (const task of tasks) task.finish.resolve();
+  await Promise.all(pending);
+  assert.deepEqual(log[3], ["remote", "b"]);
+  assert.equal(queue.executionScheduler.status.freeSlots, 2);
+});
+
+test("a cleanup failure returns both the AI reservation and the working directory to the next task", async () => {
+  let failed = false;
+  const queue = load("../../taskQueue.ts", {
+    "./config": { maxConcurrentTasks: 1, memoryBudget: 1024, taskWorkingDirectories: ["a"] },
+    "./utils": { ensureDirectoryEmpty: async () => {} },
+    "./posixUtils": { Disposer: class {
+      dispose() {
+        if (failed) return;
+        failed = true;
+        throw new Error("close failed");
+      }
+    } }
+  });
+  await assert.rejects(queue.runTaskQueued({ ai: true, memory: 512 }, async () => {}), /close failed/);
+  assert.equal(queue.executionScheduler.status.runningAi, 0);
+  assert.equal(queue.executionScheduler.status.freeSlots, 1);
+  assert.equal(queue.executionScheduler.status.freeMemory, 1024);
+  assert.equal(await queue.runTaskQueued({ memory: 1024 }, async directory => directory), "a");
+});

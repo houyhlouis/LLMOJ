@@ -22,6 +22,9 @@ import {
   AiProgressWindow,
   type AiRunnerCapabilities,
   currentRunnerCapabilities,
+  type ExecutionSnapshot,
+  judgeWorkClass,
+  parseExecutionSnapshot,
   JudgeClientCapabilities,
   JudgeClientSystemInfo,
   JudgeTaskMeta,
@@ -33,9 +36,11 @@ import {
   JudgeUploadTarget
 } from "@libreoj/judge-protocol";
 
+import { collectTaskFileUuids } from "./judge-task-files";
 import { JudgeClientChange, JudgeClientService, REDIS_CHANNEL_JUDGE_CLIENT_CHANGED } from "./judge-client.service";
 
 import { JudgeClientEntity } from "./judge-client.entity";
+import { registerExecutionMetrics } from "./judge-execution-metrics";
 
 import {
   JudgeClaimOptions,
@@ -80,6 +85,7 @@ interface JudgeClientState {
   judgeClient: JudgeClientEntity;
   // As announced by the judge client; null for one that announces nothing (protocol version 1)
   capabilities: JudgeClientCapabilities;
+  execution?: { at: number; snapshot: ExecutionSnapshot };
   // The record of the runtime it announced (protocol version 3), once recorded; null for none
   judgeRuntimeId: Promise<number>;
   // Tasks sent to this client, by task ID: until it acknowledges them, plus a grace time.
@@ -118,18 +124,24 @@ function logJudgeLockFailure(message: string, error: unknown): void {
   if (!LockLeaseLostError.isShutdown(error)) logger.error(`${message}: ${error}`);
 }
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 // Sent as the third argument of "ready"; judge clients that predate it ignore it (see apps/judge/src/rpc.ts).
 // progressAck: a "progress" message is acknowledged once processed (for a final result: stored).
 const SERVER_CAPABILITIES = {
-  progressAck: true
+  progressAck: true,
+  executionScheduling: 1
 };
 
 // Judge clients older than protocol version 2 announce nothing and are sent only submissions.
 const LEGACY_TASK_TYPES = [JudgeTaskType.Submission];
 
 const MAX_UPLOADS_PER_REQUEST = 20000;
+
+function backgroundLimit(capabilities: JudgeClientCapabilities): number {
+  return Math.max(
+    1,
+    Math.min(capabilities.aiExecutionSlots || 1, capabilities.consumerThreads - 1, capabilities.executionSlots - 1)
+  );
+}
 
 // A judge must advertise the required AI protocol, capabilities, quality policy and receipt version before it can
 // take an AI task. Its AI slots are capped to reserve at least one task thread for other work.
@@ -142,7 +154,7 @@ export function aiExecutionLimit(capabilities: JudgeClientCapabilities): number 
     !capabilities.aiReceiptVersions?.includes(AI_RECEIPT_VERSION)
   )
     return 0;
-  return Math.max(1, Math.min(capabilities.aiExecutionSlots || 1, capabilities.consumerThreads - 1));
+  return backgroundLimit(capabilities);
 }
 
 const isCount = (value: unknown, maximum: number) =>
@@ -170,6 +182,8 @@ function parseCapabilities(value: unknown): JudgeClientCapabilities {
     return null;
   return {
     protocolVersion: capabilities.protocolVersion,
+    ...(capabilities.protocolVersion >= 9 &&
+      capabilities.executionScheduling === 1 && { executionScheduling: 1 as const }),
     ...(capabilities.exactSubmissionScoring === true && { exactSubmissionScoring: true as const }),
     ...(currentRunnerCapabilities(capabilities.aiCapabilities) ? { aiCapabilities: capabilities.aiCapabilities } : {}),
     ...(Array.isArray(capabilities.aiQualityPolicyVersions)
@@ -196,14 +210,6 @@ function isJudgeTaskMeta(value: unknown): value is JudgeTaskMeta {
     typeof taskMeta.taskId === "string" &&
     (Object.values(JudgeTaskType) as unknown[]).includes(taskMeta.type)
   );
-}
-
-// Every file a judge client needs for a task is referenced by its UUID somewhere in the task's payload.
-function collectFileUuids(value: unknown, result: Set<string>): void {
-  if (typeof value === "string") {
-    if (UUID_PATTERN.test(value)) result.add(value);
-  } else if (Array.isArray(value)) value.forEach(item => collectFileUuids(item, result));
-  else if (value && typeof value === "object") Object.values(value).forEach(item => collectFileUuids(item, result));
 }
 
 @WebSocketGateway({
@@ -257,6 +263,8 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
   }
 
   onModuleInit(): void {
+    if (this.metricsService)
+      registerExecutionMetrics(this.metricsService, () => this.mapSessionIdToJudgeClient.values());
     // Judge clients connected to this process
     this.metricsService?.gauge("libreoj_judge_clients", ["state"], gauge => {
       const states = [...this.mapSessionIdToJudgeClient.values()];
@@ -522,6 +530,14 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
     await this.judgeClientService.updateJudgeClientSystemInfo(state.judgeClient, systemInfo);
   }
 
+  @SubscribeMessage("executionStatus")
+  onExecutionStatus(@ConnectedSocket() client: Socket, @MessageBody() message: unknown): void {
+    const state = this.mapSessionIdToJudgeClient.get(client.id);
+    if (state?.capabilities?.executionScheduling !== 1) return;
+    const snapshot = parseExecutionSnapshot(message);
+    if (snapshot) state.execution = { at: Date.now(), snapshot };
+  }
+
   @SubscribeMessage("capabilities")
   async onCapabilities(@ConnectedSocket() client: Socket, @MessageBody() message: unknown): Promise<void> {
     const state = this.mapSessionIdToJudgeClient.get(client.id);
@@ -535,6 +551,7 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
       return;
     }
     state.capabilities = capabilities;
+    state.execution = undefined;
     // Before anything is awaited, so that the tasks this connection is sent next are recorded with it
     if (capabilities.runtime) state.judgeRuntimeId = this.recordRuntime(state, capabilities.runtime);
     logger.log(
@@ -575,7 +592,7 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
     }
 
     const allowedFileUuids = new Set<string>();
-    state.assignedTasks.forEach(({ task }) => collectFileUuids(task.extraInfo, allowedFileUuids));
+    state.assignedTasks.forEach(({ task }) => collectTaskFileUuids(task, allowedFileUuids));
     const deniedCount = fileUuids.filter(fileUuid => !allowedFileUuids.has(fileUuid)).length;
     if (deniedCount > 0) {
       logger.warn(
@@ -681,15 +698,19 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
       await this.releaseForClient(client, state, id, release);
     const active = [...state.assignedTasks.values()].filter(assignment => !assignment.finished);
     if (state.capabilities && active.length >= state.capabilities.consumerThreads) return false;
-    const aiExecutions = active.filter(({ task }) => task.type === JudgeTaskType.AiExecution).length;
+    const background = active.filter(({ task }) => judgeWorkClass(task) === "background").length;
     const taskTypes = (state.capabilities?.taskTypes ?? LEGACY_TASK_TYPES).filter(
-      type => type !== JudgeTaskType.AiExecution || aiExecutions < aiExecutionLimit(state.capabilities)
+      type => type !== JudgeTaskType.AiExecution || background < aiExecutionLimit(state.capabilities)
     );
+    const options = await this.claimOptions(state, active);
+    // AI candidate comparisons are Submission jobs. Reserve a consumer even if every task is a comparison.
+    if (state.capabilities?.consumerThreads > 1 && background >= backgroundLimit(state.capabilities))
+      options.excludeBackground = true;
     const judgeRuntimeId = await state.judgeRuntimeId;
     const leased: LeasedJudgeTask = await this.judgeQueueService.claim(
       { connectionId: client.id, judgeClientId: state.judgeClient.id, judgeRuntimeId },
       taskTypes,
-      await this.claimOptions(state, active)
+      options
     );
     if (!leased) return false;
     const { task, fence } = leased;

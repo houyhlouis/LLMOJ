@@ -70,4 +70,19 @@ function beforeJudgeSettingsTransaction(problems, change) {
   };
 }
 
-module.exports = { bareProblemServices, beforeJudgeSettingsTransaction };
+// Fixtures constructing services directly need the same precommit hook as Nest.
+async function trackJudgingData(db) {
+  const {ProblemDataVersionService} = require("./problem-data-version.service.ts");
+  const {readJudgingInputs} = require("./problem.service.ts");
+  const {readContentHashes} = require("../file/file.service.ts");
+  const {FileEntity} = require("../file/file.entity.ts");
+  const {ProblemDataVersionEntity} = require("./problem-data-version.entity.ts");
+  const {types, config} = require("./archive-plan-harness.cjs").judgeTypes();
+  const versions = new ProblemDataVersionService(db.getRepository(ProblemDataVersionEntity),
+    {readJudgingInputs:(id,manager)=>readJudgingInputs(id,manager,types)},
+    {getContentHashes:(ids,manager,includeUnhashed)=>readContentHashes(ids,manager.getRepository(FileEntity),includeUnhashed)}, config);
+  await versions.onModuleInit();
+  return versions;
+}
+
+module.exports = { bareProblemServices, beforeJudgeSettingsTransaction, trackJudgingData };

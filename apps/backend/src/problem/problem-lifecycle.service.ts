@@ -7,6 +7,7 @@ import { ProblemAccessService, ProblemPermissionType } from "./problem-access.se
 import { recordCleanup } from "./problem-cleanup.entity";
 import { problemDependencies, ProblemDependencies } from "./problem-dependencies";
 import { ProblemFileService } from "./problem-file.service";
+import { publishJudgingData } from "./problem-publication";
 import { invalidatePreprocessedJudgeInfo } from "./problem-judge-info-cache";
 import { ProblemLockService } from "./problem-lock.service";
 import { lockProblemRow } from "./problem-row-lock";
@@ -77,6 +78,7 @@ export class ProblemLifecycleService {
             const isArchived = action === "archive";
             if (isArchived !== problem.isArchived) {
               await manager.update(ProblemEntity, id, { isArchived });
+              if (!isArchived) publishJudgingData(manager, id);
               await this.invalidateListEditors(manager, id);
               await this.audit.logInTransaction(manager, actor.id, `problem.${action}`, { problemId: id }, object);
             }

@@ -101,6 +101,7 @@ AI 目录变量（`HYHOJ_AI_STATE_DIR`、`HYHOJ_AI_GENERATED_DIR`、`HYHOJ_AI_SA
 | `deploy/doctor.sh`、`deploy/doctor.zh-CN.sh` | 只读检查安装的健康状况：`--prefix`、`--json`。见[安装后运维](Operations-Configuration.zh-CN.md#运行-doctor) |
 | `deploy/active-revision.mjs` | 核验并输出网站服务器（`all` 或 `web`）当前实际生效的已部署版本：`--prefix DIRECTORY`、`--json`（`status` 为 `"verified"` 时退出码 `0`，`"unknown"` 时 `1`，参数有误时 `2`）。见[升级](Upgrade.zh-CN.md#发布清单)和[远程评测机](Remote-Judge.zh-CN.md) |
 | `deploy/judge-inventory.sh` | 只读数据库清查题目计分配置、旧式/缺失的数据版本绑定、自定义校验器 `JudgementFailed` 结果及 Hack 目标：`--prefix DIR`、`--json`（`deploy/judge-inventory.mjs` 还接受 `--root DIR` 和 `--config FILE`；无问题时退出码 `0`，发现问题时 `1`，无法执行时 `2`）。见[运维手册](Runbook.zh-CN.md#评测) |
+| `deploy/check-judging-data.mjs` | 依赖已构建的后端核对 `problem_active_data` 指针与当前评测输入（需设置 `LIBREOJ_CONFIG_FILE`；按每页 128 个题目 ID 扫描，每题一个加锁事务；不启动应用、Redis 或对象存储）。默认只读；加 `--repair` 保留缺失版本并修复指针（修复后须再只读复查一次）。输出 JSON 中分别统计 `activeExpired`（当前测试数据缺失文件，需重新上传，退出码为 `1`）与 `historicalExpired`（已被保留策略清理的旧版本缺失文件，仅计数）。无问题退出 `0`，存在 `activeExpired`、未修复差异或无法读取退出 `1`，初始化失败退出 `2`。见[运维手册](Runbook.zh-CN.md#评测) |
 | `deploy/ai-import-audit.mjs` | 只读清查缺少 `attachmentSelection.digest` 的 AI 导入任务及其当前 `AdditionalFile` 映射：`--config FILE`（无风险项退出码 `0`，存在待复核条目为 `1`，无法执行或参数无效时输出 `IMPORT_INVENTORY_UNAVAILABLE` 并以 `2` 退出）。见[运维手册](Runbook.zh-CN.md#ai) |
 | `deploy/bootstrap-admin.mjs` | 创建第一个管理员：`--root`、`--config`、`--email`（默认 `admin@localhost.invalid`）、`--show-credentials`。它不能用来重置密码 |
 | `deploy/bootstrap-services.mjs` | 由安装器使用：`--root` 和 `--phase storage\|judge\|verify-judge` 分别创建存储桶、注册本机评测机或检查其连接 |

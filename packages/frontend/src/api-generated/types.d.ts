@@ -2101,6 +2101,10 @@ declare namespace ApiTypes {
     memoryBudget: number;
     aiExecutionSlots: number;
     /**
+     * Version of the worker's memory reservations and scheduling metrics
+     */
+    executionScheduling?: number;
+    /**
      * What it judges with; absent for judge clients older than protocol version 3
      */
     runtime?: {
@@ -2165,6 +2169,10 @@ declare namespace ApiTypes {
        */
       memoryBudget: number;
       aiExecutionSlots: number;
+      /**
+       * Version of the worker's memory reservations and scheduling metrics
+       */
+      executionScheduling?: number;
       /**
        * What it judges with; absent for judge clients older than protocol version 3
        */

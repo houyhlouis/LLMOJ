@@ -161,6 +161,18 @@ export enum MinioSignFor {
   Judge = "Judge"
 }
 
+export async function readContentHashes(
+  uuids: string[],
+  repository: Repository<FileEntity>,
+  includeUnhashed = false
+): Promise<Record<string, string>> {
+  const unique = [...new Set(uuids.filter(uuid => typeof uuid === "string"))];
+  if (unique.length === 0) return {};
+  const files = await repository.find({ select: ["uuid", "sha256"], where: { uuid: In(unique) } });
+  const entries = files.map(({ uuid, sha256 }) => [uuid, SHA256_PATTERN.test(sha256 ?? "") ? sha256 : null]);
+  return Object.fromEntries(includeUnhashed ? entries : entries.filter(([, hash]) => hash !== null));
+}
+
 @Injectable()
 export class FileService implements OnModuleInit {
   private readonly minioClient: MinioClient;
@@ -324,14 +336,16 @@ export class FileService implements OnModuleInit {
     return { sha256: hash.digest("hex"), size };
   }
 
-  /** The recorded SHA-256 of the given files, by UUID; files without one are left out. */
-  async getContentHashes(uuids: string[], manager?: EntityManager): Promise<Record<string, string>> {
-    const unique = [...new Set(uuids.filter(uuid => typeof uuid === "string"))];
-    if (unique.length === 0) return {};
-    const repository = manager ? manager.getRepository(FileEntity) : this.fileRepository;
-    const files = await repository.find({ select: ["uuid", "sha256"], where: { uuid: In(unique) } });
-    return Object.fromEntries(
-      files.filter(file => SHA256_PATTERN.test(file.sha256 ?? "")).map(file => [file.uuid, file.sha256])
+  /** Include null for registered files awaiting hash backfill only when checking file availability. */
+  async getContentHashes(
+    uuids: string[],
+    manager?: EntityManager,
+    includeUnhashed = false
+  ): Promise<Record<string, string>> {
+    return await readContentHashes(
+      uuids,
+      manager ? manager.getRepository(FileEntity) : this.fileRepository,
+      includeUnhashed
     );
   }
 

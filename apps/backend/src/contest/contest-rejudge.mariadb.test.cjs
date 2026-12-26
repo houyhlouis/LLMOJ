@@ -50,7 +50,7 @@ const { SubmissionResultHistoryEntity: History } = require("../submission/submis
 const { FileEntity } = require("../file/file.entity.ts");
 const { JudgeJobEntity: Job, JudgeJobAttemptEntity: Attempt } = require("../judge/judge-job.entity.ts");
 const configPath = process.env.LLMOJ_CONTEST_REJUDGE_TEST_DB_CONFIG;
-const entities = [Batch, Item, Candidate, CandidateResult, Contest, Slot, Run, Problem, Info, ProblemSampleEntity, Version, User, UserAuthEntity,
+const entities = [Batch, Item, Candidate, CandidateResult, Contest, Slot, Run, Problem, Info, ProblemSampleEntity, Version, require("../problem/problem-active-data.entity.ts").ProblemActiveDataEntity, User, UserAuthEntity,
   Priv, Rule, TeamResourceEntity, Audit, Submission, Detail, History, Job, Attempt, FileEntity, ContestScoreRevisionEntity, ContestScoreChangeEntity];
 const verdict = { progressType: "Finished", status:"Accepted", score:100, totalOccupiedTime:5 };
 function judged(...scores) {
@@ -115,7 +115,7 @@ test("durable contest rejudge batches on MariaDB", {
   let queries = 0;
   db.subscribers.push({beforeQuery() {queries++;}});
   const queue = Object.assign(Object.create(JudgeQueueService.prototype), {
-    connection:db,taskServices:new Map(), taskArchitectures:new Map(), claimsSinceAged:0,
+    connection:db,taskServices:new Map(), taskArchitectures:new Map(), agingTurns:new Map(),
     metricJudgeTaskQueueTime:{observe(){}}, notifyJobsAvailable(){}
   });
   const config = {config:{resourceLimit:{problemSamplesToRun:2},preference:{serverSideOnly:{dynamicTaskPriority:false}}}};
@@ -192,6 +192,34 @@ test("durable contest rejudge batches on MariaDB", {
   const detail = (u,c,id,status,cursor) => controller.rejudgeBatch(u,{id:c.id,batchId:id,status,cursor});
   const stop = (u,c,id) => controller.cancelRejudge(u,{id:c.id,batchId:id});
   const resume = (u,c,id) => controller.resumeRejudge(u,{id:c.id,batchId:id});
+
+  await t.test("a batch racing admissions on a stale pin retries all writes on 1020 and 1213", async () => {
+    const { admissionTransaction } = require("../submission/submission-admission.ts");
+    const c=await createContest(), p=await createProblem(), sl=await slot(c,p);
+    await seed(c,p,sl,1);
+    const admit=()=>admissionTransaction(db,null,tx=>judging.dataVersionToPin(p,tx));
+    const original=await admit();
+    await db.query("UPDATE problem_active_data SET revision='old' WHERE problemId=?",[p.id]);
+    const batcher=coordinator(), audit=batcher.audit.bind(batcher);
+    const conflicts=[1020,1213], pins=[];
+    batcher.judging=Object.create(judging);
+    batcher.judging.dataVersionToPin=(problem,tx)=>{
+      if (!pins.length) for(let i=0;i<4;i++) pins.push(admit());
+      return judging.dataVersionToPin(problem,tx);
+    };
+    batcher.audit=async(...args)=>{
+      await audit(...args);
+      if (conflicts.length) throw Object.assign(Error("retry after audit"),{driverError:{errno:conflicts.shift()}});
+    };
+    const {batch}=await batcher.start(a,c.id,randomUUID());
+    assert.equal(conflicts.length,0);
+    assert.equal(pins.length,4);
+    assert.ok((await Promise.all(pins)).every(pin=>pin.id===original.id));
+    assert.equal(batch.problems[0].dataVersionId,original.id);
+    assert.equal(await m.count(Batch),1);
+    assert.equal(await m.count(Item),1);
+    assert.equal(await m.countBy(Audit,{action:"contest.rejudge.start"}),1);
+  });
 
   await t.test("two operators, fixed cutoff and pins, rollback after enqueue, crash after item one, 1000 items", async scenario => {
     const c = await createContest(), other = await createContest(), p = await createProblem(), sl = await slot(c,p);

@@ -928,10 +928,29 @@ class Upgrade:
         if not self.node_version.startswith('v24.') or self.pnpm_version != '11.13.1':
             fail('This upgrader supports Node 24 and pnpm 11.13.1 only')
         tables = self.sql("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA='libreoj' AND TABLE_TYPE <> 'BASE TABLE'")
-        extras = self.sql("SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA='libreoj'")+self.sql("SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA='libreoj'")+self.sql("SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA='libreoj'")
+        # Only the named invalidation triggers may reach the schema preflight.
+        # It verifies each event, table, timing and exact statement before the dump.
+        guards = ','.join(f"'invalidate_problem_{table}_{event}'" for table in ('judge_info', 'sample', 'file')
+                          for event in ('insert', 'update', 'delete'))
+        guards += ",'invalidate_problem_data_version_update'"
+        extras = self.sql(f"SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA='libreoj' AND BINARY TRIGGER_NAME NOT IN ({guards})")+self.sql("SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA='libreoj'")+self.sql("SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA='libreoj'")
         nontransactional = self.sql("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='libreoj' AND TABLE_TYPE='BASE TABLE' AND ENGINE <> 'InnoDB'")
         if tables or extras != '000' or nontransactional != '0':
             fail('Custom database views, triggers, routines or events require manual upgrade')
+        if not recovery:
+            # Physical backups include privilege tables. A logical import can leave
+            # an orphan that breaks every write, even when the fast path is off.
+            orphan = self.sql("SELECT COUNT(*) FROM information_schema.TRIGGERS t WHERE TRIGGER_SCHEMA='libreoj' "
+                              "AND NOT EXISTS (SELECT 1 FROM mysql.global_priv p WHERE BINARY CONCAT(p.User,'@',p.Host)=BINARY t.DEFINER)")
+            if orphan != '0':
+                fail('Missing trigger DEFINER. Restore a portable dump (--skip-triggers) and rerun the schema upgrade.')
+            restricted = self.sql("SELECT COUNT(*) FROM (SELECT 1) AS policy WHERE @@GLOBAL.log_bin=1 "
+                                  "AND @@GLOBAL.log_bin_trust_function_creators=0 AND NOT EXISTS "
+                                  "(SELECT 1 FROM information_schema.USER_PRIVILEGES WHERE PRIVILEGE_TYPE='SUPER' "
+                                  "AND GRANTEE=CONCAT(QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',1)),'@',QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',-1))))")
+            if restricted != '0':
+                self.progress.say('MariaDB 1419 risk (log_bin_trust_function_creators=0). Skipping new judging triggers. Missing guards force full reconstruction.',
+                                  '二进制日志策略可能导致 MariaDB 1419 错误。跳过新评测触发器，缺少触发器时将完整重建数据。')
         self.database_bytes = int(self.sql("SELECT COALESCE(SUM(DATA_LENGTH+INDEX_LENGTH),0) FROM information_schema.TABLES WHERE TABLE_SCHEMA='libreoj'"))
         if not recovery:
             unfinished = self.unfinished_upgrade()
@@ -1278,7 +1297,7 @@ class Upgrade:
     def dump(self, output):
         fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, 'wb') as stream:
-            self.host.run(['mariadb-dump', '--protocol=socket', f'--socket={self.root}/data/mariadb/mysql.sock', '--user=root', '--single-transaction', '--quick', '--skip-lock-tables', '--hex-blob', '--skip-add-locks', 'libreoj'], output=stream, timeout=1800)
+            self.host.run(['mariadb-dump', '--protocol=socket', f'--socket={self.root}/data/mariadb/mysql.sock', '--user=root', '--single-transaction', '--quick', '--skip-lock-tables', '--hex-blob', '--skip-add-locks', '--skip-triggers', 'libreoj'], output=stream, timeout=1800)
             stream.flush()
             os.fsync(stream.fileno())
         if output.stat().st_size < 100:
@@ -1590,14 +1609,17 @@ class Upgrade:
             live_audit = self.schema('libreoj')
             # Catalog enumeration can differ after restore. Compare exact SQL strings and counts,
             # without sorting or replacing the plan each database audits and applies for itself.
-            if Counter(live_audit['queries']) != Counter(self.manifest['schemaQueries']) or live_audit.get('migration', {}) != self.manifest['registrationMigration'] or live_audit.get('solutions', {}) != self.manifest.get('solutionMigration', {}) or live_audit.get('teamStorage', {}) != self.manifest.get('teamStorageMigration', {}):
+            # The portable clone has no source-account DEFINER. Add back exactly
+            # the validated triggers already installed on the live database.
+            existing = live_audit.get('installedJudgingGuards', [])
+            if Counter(live_audit['queries'] + existing) != Counter(self.manifest['schemaQueries']) or live_audit.get('migration', {}) != self.manifest['registrationMigration'] or live_audit.get('solutions', {}) != self.manifest.get('solutionMigration', {}) or live_audit.get('teamStorage', {}) != self.manifest.get('teamStorageMigration', {}):
                 fail('Database schema changed since the restored-copy audit')
         with self.progress.step('database'):
             # MariaDB DDL can commit before a later statement fails. Install and
             # record the guard before the first mutation so rollback cannot let an
             # older backend synchronize away a partially applied schema.
-            self.manifest['communitySchemaApplied'] = any(
-                re.search(r'`(?:team(?:_[a-z]+)*|file|discussion|submission|hack(?:_[a-z]+)*|self_eval(?:_[a-z]+)*|contest|user_privilege|user_permission_rule|user_two_factor|user_passkey|judge_job(?:_attempt)?|judge_client|problem_data_version(?:_keep)?|deferred_file_deletion|submission_result_history|statistics_outbox|ai_reservation|ai_observation)`', query)
+            self.manifest['communitySchemaApplied'] = bool(existing) or any(
+                re.search(r'CREATE TRIGGER invalidate_problem_|`(?:team(?:_[a-z]+)*|file|discussion|submission|hack(?:_[a-z]+)*|self_eval(?:_[a-z]+)*|contest|user_privilege|user_permission_rule|user_two_factor|user_passkey|judge_job(?:_attempt)?|judge_client|problem_active_data|problem_data_version(?:_keep)?|deferred_file_deletion|submission_result_history|statistics_outbox|ai_reservation|ai_observation)`', query)
                 for query in self.manifest['schemaQueries']
             )
             self.save()

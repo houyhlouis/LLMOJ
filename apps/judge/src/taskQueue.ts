@@ -1,3 +1,7 @@
+import { AsyncLocalStorage } from "async_hooks";
+
+import { judgeWorkClass, type JudgeWorkClass, type JudgeTaskPayload } from "@libreoj/judge-protocol";
+
 import { timed } from "./aiTelemetry";
 import config from "./config";
 import { ensureDirectoryEmpty } from "./utils";
@@ -10,8 +14,16 @@ const availableWorkingDirectories = config.taskWorkingDirectories;
 export const executionScheduler = new ExecutionScheduler(
   Math.min(availableWorkingDirectories.length, config.maxConcurrentTasks),
   config.memoryBudget,
-  config.aiExecutionSlots
+  config.aiExecutionSlots,
+  config.officialMemoryReserve
 );
+
+const taskClass = new AsyncLocalStorage<JudgeWorkClass>();
+
+// Compilers, checkers and all parallel testcase callbacks inherit the assignment's class.
+export function runForTask<T>(task: JudgeTaskPayload<T>, run: () => Promise<void>) {
+  return taskClass.run(judgeWorkClass(task), run);
+}
 
 /**
  * We have limited working directories and memory for tasks, so we couldn't run too many tasks in the same time.
@@ -28,7 +40,11 @@ export async function runTaskQueued<T>(
 ) {
   // Work of a canceled AI run leaves the queue, and never starts once admitted (review Part III, H09)
   const scope = currentCancelScope();
-  const release = await timed("judgeSlot", () => executionScheduler.acquire(reservation, scope));
+  const request: ExecutionReservation =
+    reservation.ai === true
+      ? reservation
+      : { memory: reservation.memory, workClass: reservation.workClass ?? taskClass.getStore() };
+  const release = await timed("judgeSlot", () => executionScheduler.acquire(request, scope));
   if (scope?.isCanceled()) {
     release();
     throw scope.error();
@@ -39,8 +55,11 @@ export async function runTaskQueued<T>(
     await ensureDirectoryEmpty(taskWorkingDirectory);
     return await task(taskWorkingDirectory, disposer);
   } finally {
-    availableWorkingDirectories.push(taskWorkingDirectory);
-    disposer.dispose();
-    release();
+    try {
+      disposer.dispose();
+    } finally {
+      availableWorkingDirectories.push(taskWorkingDirectory);
+      release();
+    }
   }
 }

@@ -27,8 +27,12 @@ test("reviewed ZIP activates atomically in MariaDB and a lost reply is replayed"
   const { FileEntity } = require("../file/file.entity.ts");
   const { ArchiveError } = require("../archive/safe-zip.ts");
 
+  const {ProblemActiveDataEntity: Active} = require("./problem-active-data.entity.ts");
+  const {ProblemDataVersionEntity: Version} = require("./problem-data-version.entity.ts");
+  const {ProblemDataVersionService: Versions} = require("./problem-data-version.service.ts");
+  const {readJudgingInputs} = require("./problem.service.ts");
   const entities = [UserEntity, UserAuthEntity, FileEntity, ProblemEntity, ProblemSampleEntity, ProblemJudgeInfoEntity,
-    ProblemFileEntity, DeferredFileDeletionEntity, ProblemArchivePlanEntity];
+    ProblemFileEntity, DeferredFileDeletionEntity, ProblemArchivePlanEntity, Active, Version];
   const prefix = "plan_" + randomBytes(6).toString("hex") + "_";
   const options = require("js-yaml").load(await fs.readFile(configPath, "utf8")).services.database;
   assert.equal(options.database, "llmoj_test_problem_archive_plan");
@@ -104,6 +108,14 @@ test("reviewed ZIP activates atomically in MariaDB and a lost reply is replayed"
     async discardUploads(uuids) { for (const id of uuids) objects.delete(id); },
     deleteUnfinishedUploadedFile(uuid) { objects.delete(uuid); }
   });
+  await repo(ProblemSampleEntity).insert({problemId,data:[]});
+  const versions = new Versions(repo(Version),{readJudgingInputs:(id,tx)=>readJudgingInputs(id,tx,types)},store,config);
+  await versions.onModuleInit();
+  const active = async () => {
+    const row=await repo(Active).findOneByOrFail({problemId});
+    assert.equal(row.digest,(await versions.current(problem)).digest);
+    return row;
+  };
   const files = new ProblemFileService(db, repo(ProblemFileEntity), types, store, config,
     { generationCache: { invalidate: async () => {} } }, locks, access,
     { lockProblemById: async (id, _mode, task) => await task(await repo(ProblemEntity).findOneBy({ id })) });
@@ -140,7 +152,7 @@ test("reviewed ZIP activates atomically in MariaDB and a lost reply is replayed"
   const upload = await archive([["set/1.in", "new"], ["set/1.ans", "ans"], ["__MACOSX/._set", "metadata"]]);
 
   await t.test("legacy raw upload, read-only validate/inspect, skipped/renamed files, exact apply and durable replay", async () => {
-    const before = await visible();
+    const before = await visible(), pin=await active();
     const validated = await validate({ ...raw, timeLimit: 160 });
     assert.notEqual(validated.report.digest, (await validate()).report.digest);
     assert.deepEqual(await inspect(upload, false), {error:"FILE_ALREADY_EXISTS"});
@@ -161,6 +173,11 @@ test("reviewed ZIP activates atomically in MariaDB and a lost reply is replayed"
     assert.deepEqual(first, duplicate);
     assert.equal(first.digest, plan.report.digest);
     assert.equal(first.importedFiles.length, 2);
+    const published=await active();
+    assert.equal(Number(published.generation),Number(pin.generation)+1);
+    assert.notEqual(published.versionId,pin.versionId);
+    const version=await versions.findById(published.versionId);
+    assert.deepEqual(version.judgeInfo.subtasks[0].testcases, [{inputFile:"1.in",outputFile:"1.ans"}]);
     assert.equal(events.length, 1);
     assert.deepEqual(first.detectedTestcases, [{inputFile:"1.in",outputFile:"1.ans"}]);
     assert.deepEqual((await validate()).report.digest, plan.report.digest);
@@ -278,9 +295,14 @@ test("reviewed ZIP activates atomically in MariaDB and a lost reply is replayed"
     assert.equal(await files.addProblemFile(problem,"TestData",{size:1,uuid:uploadId},name,false,actor),null);
     assert.equal(await classification(),true);
     await repo(ProblemEntity).update(problemId,{privateTestData:false});
+    const beforeRename = await active();
     assert.equal(await files.renameProblemFile(problem,"TestData","1.in","ai-managed-case-1.in",actor),true);
     assert.equal(await classification(),true);
+    assert.notEqual((await active()).versionId,beforeRename.versionId);
     assert.equal(await files.renameProblemFile(problem,"TestData","ai-managed-case-1.in","1.in",actor),true);
+    assert.equal((await active()).versionId,beforeRename.versionId);
+    await files.removeProblemFiles(problem,"TestData",["1.in"],actor);
+    assert.notEqual((await active()).versionId,beforeRename.versionId);
     assert.equal(await classification(),true);
   });
 });

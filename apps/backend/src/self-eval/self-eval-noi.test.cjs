@@ -99,3 +99,28 @@ test("Self Eval checks access to a contest slot before inspecting private proble
     await assert.rejects(service.create(user, { ...manual, problemId }), e => e.getStatus() === 403);
   assert.equal(reads,0);
 });
+
+test('preparation receives the formal programs and an evaluation receives only its compiler inputs and checker', async () => {
+  const {service,contest} = fixture();
+  const snapshot={
+    judgeInfo:{selfEval:{generatorFile:'gen', standardFile:'std', validatorFile:'valid'},
+      extraSourceFiles:{cpp:{'lib.h':'library'},java:{'util.java':'unused'}}, checker:{type:'custom',filename:'checker'}},
+    testData:{gen:'a',std:'b',valid:'c',checker:'d',library:'e',unused:'f',input:'g'},scope:'s'
+  };
+  const set={contestId:1,snapshot,status:'Ready',cases:[{inputData:'generated'}]};
+  const original=structuredClone(snapshot);
+  const record={snapshot,content:{language:'cpp'},scope:'s',submitterId:7};
+  service.db.getRepository = type => ({findOneBy: async ({taskId})=>{
+    if(type.name==='SelfEvalSetEntity')return taskId==='evaluate'?null:set;
+    if(type.name==='ContestEntity')return contest;
+    if(type.name==='SelfEvalEntity')return record;
+    return {id:7};
+  }});
+  service.context=async()=>({});
+  const prepare=await service.getTaskToBeSentToJudgeByTaskId('prepare',2);
+  assert.deepEqual(prepare.extraInfo.testData,{gen:'a',std:'b',valid:'c'});
+  const evaluate=await service.getTaskToBeSentToJudgeByTaskId('evaluate',3);
+  assert.deepEqual(evaluate.extraInfo.testData,{checker:'d',library:'e'});
+  assert.deepEqual(evaluate.extraInfo.cases,set.cases);
+  assert.deepEqual(snapshot,original);
+});

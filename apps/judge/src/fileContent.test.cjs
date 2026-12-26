@@ -250,3 +250,84 @@ test("the announced runtime names the judge program, the sandbox image, Node.js 
   });
   assert.equal(await getRuntimeInfo(), runtime, "computed once");
 });
+
+test("a file changed while another downloads is repaired before hydration completes",async t=>{
+  const {file,dataStore,stored,downloads,kept}=fileCache();
+  t.after(()=>fs.rmSync(dataStore,{recursive:true,force:true}));
+  stored[A]="good";
+  fs.writeFileSync(kept(A),stored[A]);
+  Object.defineProperty(stored,B,{get(){
+    fs.writeFileSync(kept(A),"evil");
+    return "second";
+  }});
+  await file.withTaskFiles(()=>file.ensureFiles([A,B],{[A]:sha256("good"),[B]:sha256("second")}));
+  assert.equal(fs.readFileSync(kept(A),"utf8"),stored[A]);
+  assert.deepEqual(downloads,[B,A]);
+});
+
+test("two testcases sharing a UUID verify identity and repair a replacement between uses",async t=>{
+  const {file,dataStore,stored,downloads,kept}=fileCache();
+  t.after(()=>fs.rmSync(dataStore,{recursive:true,force:true}));
+  stored[A]="good";
+  const digest=sha256(stored[A]);
+  await file.withTaskFiles(async()=>{
+    await file.ensureFiles([A],{[A]:digest});
+    assert.equal(await file.getFileHash(A),digest);
+    fs.writeFileSync(kept(B),"evil");
+    fs.renameSync(kept(B),kept(A));
+    assert.equal(await file.getFileHash(A),digest);
+    assert.equal(fs.readFileSync(kept(A),"utf8"),stored[A]);
+    assert.deepEqual(downloads,[A,A]);
+  });
+});
+
+test("independent stat and digest limits span assignments and unchanged UUIDs share one digest", async t => {
+  const { file, dataStore, io, kept, hashes } = fileCache();
+  t.after(() => fs.rmSync(dataStore, { recursive: true, force: true }));
+  const names = Array.from({length: 96}, () => crypto.randomUUID());
+  const expected = Object.fromEntries(names.map(name => [name, sha256(name)]));
+  const stats = [];
+  let metadata = 0, reading = 0, peakStats = 0, peakDigests = 0;
+  for (const name of names) fs.writeFileSync(kept(name), name);
+  io.promises.stat = async (filename, options) => {
+    stats.push(path.basename(filename));
+    peakStats = Math.max(peakStats, ++metadata);
+    try {
+      const info = await fs.promises.stat(filename, options);
+      return { ...info, ctimeNs: 1n };
+    } finally { metadata--; }
+  };
+  const read = io.createReadStream;
+  io.createReadStream = (...args) => {
+    peakDigests = Math.max(peakDigests, ++reading);
+    const stream = read(...args);
+    stream.once("end", () => reading--);
+    return stream;
+  };
+  const run = list => file.withTaskFiles(async () => {
+    await file.ensureFiles([...list, ...list], expected);
+    await file.ensureFiles(list, expected);
+    for (const name of list) assert.equal(await file.getFileHash(name), expected[name]);
+  });
+  await Promise.all([run(names.slice(0, 48)), run(names.slice(48))]);
+  assert.equal(hashes.length, names.length);
+  assert.ok(peakStats > 2 && peakStats <= 16, peakStats);
+  assert.ok(peakDigests > 1 && peakDigests <= 4, peakDigests);
+  stats.length = 0;
+  await run(names);
+  assert.equal(hashes.length, names.length);
+  // Initial check, two completed hydrations, and one testcase reuse.
+  assert.deepEqual(stats.sort(), names.flatMap(name=>Array(4).fill(name)).sort());
+  fs.writeFileSync(kept(names[0]), "edited");
+  assert.equal(await file.getFileHash(names[0]), sha256("edited"));
+});
+
+test("a concurrent waiter checks its own expected hash when joining another task's transfer", async t => {
+  const { file, dataStore, stored, downloads } = fileCache();
+  t.after(() => fs.rmSync(dataStore, { recursive: true, force: true }));
+  stored[A] = "actual";
+  const first = file.ensureFiles([A]);
+  const second = file.ensureFiles([A], { [A]: sha256("other") });
+  await Promise.all([first, assert.rejects(second, file.FileContentError)]);
+  assert.deepEqual(downloads, [A]);
+});

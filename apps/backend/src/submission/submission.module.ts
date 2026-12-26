@@ -1,6 +1,8 @@
 import { Module, forwardRef } from "@nestjs/common";
 import { TypeOrmModule } from "@nestjs/typeorm";
 
+import { SubmissionAdmissionMetrics } from "./submission-admission";
+import { SubmissionOccupancyService } from "./submission-occupancy.service";
 import { SubmissionOperationService } from "./submission-operation.service";
 import { SubmissionEntity } from "./submission.entity";
 
@@ -48,6 +50,8 @@ import { MetricsModule } from "../metrics/metrics.module";
     forwardRef(() => MetricsModule)
   ],
   providers: [
+    SubmissionAdmissionMetrics,
+    SubmissionOccupancyService,
     SubmissionOperationService,
     SubmissionService,
     SubmissionAccessService,

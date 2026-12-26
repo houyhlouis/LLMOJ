@@ -15,6 +15,7 @@ import {
   SubmissionProgressType
 } from "@libreoj/judge-protocol";
 
+import { collectTaskFileUuids } from "./judge-task-files";
 import {
   JudgeTaskCompletion,
   JudgeTaskService,
@@ -75,6 +76,7 @@ const LIVE_CONTEST_PRIORITY_LIMIT = JudgeTaskPriorityType.LiveContest + 0.5;
 export interface JudgeClaimOptions {
   // Only submissions to running contests: the thread is kept for them
   liveContestOnly?: boolean;
+  excludeBackground?: boolean;
   // Every AGED_TURN-th task goes to the job waiting longest, once it has waited this long (0: never)
   agingSeconds?: number;
   // C and C++ architectures the judge client doesn't build programs for, while another one does: tasks that need them
@@ -112,16 +114,6 @@ export interface JudgeJobOwner {
   judgeClientId: number;
   // The runtime it announced, if recorded
   judgeRuntimeId?: number;
-}
-
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-// The file UUIDs referenced anywhere in a task's payload
-function collectUuids(value: unknown, result: Set<string>): void {
-  if (typeof value === "string") {
-    if (UUID_PATTERN.test(value)) result.add(value);
-  } else if (Array.isArray(value)) value.forEach(item => collectUuids(item, result));
-  else if (value && typeof value === "object") Object.values(value).forEach(item => collectUuids(item, result));
 }
 
 /** A task leased to a judge client connection. */
@@ -235,8 +227,8 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
   // Active task IDs without a queued or leased job in the previous recovery scan: recovered if still so.
   private tasksMissingJobs = new Set<string>();
 
-  // Tasks this process gave out since the last one that went to an aged job
-  private claimsSinceAged = 0;
+  // Consumers with different eligibility must not spend one another's aged turns.
+  private readonly agingTurns = new Map<string, number>();
 
   private liveContest: { running: Promise<boolean>; until: number } = null;
 
@@ -438,6 +430,18 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
   ): Promise<LeasedJudgeTask> {
     if (taskTypes.length === 0) return null;
     const skip = options.skipArchitectures ?? [];
+    const priorityLimit = options.liveContestOnly
+      ? LIVE_CONTEST_PRIORITY_LIMIT
+      : options.excludeBackground
+        ? JudgeTaskPriorityType.Lowest - 0.5
+        : undefined;
+    const priorityFilter = priorityLimit === undefined ? "" : " AND priority < ?";
+    const claimParams = [JudgeJobState.Queued, taskTypes, ...(priorityLimit === undefined ? [] : [priorityLimit])];
+    const capacity =
+      options.agingSeconds > 0 && !options.liveContestOnly
+        ? JSON.stringify([[...taskTypes].sort(), [...skip].sort(), !!options.excludeBackground])
+        : null;
+    let agedTurn = false;
     /* eslint-disable no-await-in-loop */
     for (let round = 0; round < MAX_CLAIM_ROUNDS; round++) {
       // Jobs known to need an architecture the judge client doesn't build are never candidates, so that it isn't
@@ -446,33 +450,25 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
       const exclusion = excluded.length ? " AND taskId NOT IN (?)" : "";
       let candidates: JudgeJobRow[] = await this.connection.query(
         `SELECT taskId, type, priority, fence, availableAt FROM judge_job
-         WHERE state = ? AND availableAt <= NOW(3) AND type IN (?)${options.liveContestOnly ? " AND priority < ?" : ""}${exclusion}
+         WHERE state = ? AND availableAt <= NOW(3) AND type IN (?)${priorityFilter}${exclusion}
          ORDER BY priority, createdAt LIMIT ${CLAIM_CANDIDATES}`,
-        [
-          JudgeJobState.Queued,
-          taskTypes,
-          ...(options.liveContestOnly ? [LIVE_CONTEST_PRIORITY_LIMIT] : []),
-          ...(excluded.length ? [excluded] : [])
-        ]
+        [...claimParams, ...(excluded.length ? [excluded] : [])]
       );
-      // An aged turn, unless a running contest's submission waits
-      let agedIds = new Set<string>();
-      if (
-        options.agingSeconds > 0 &&
-        !options.liveContestOnly &&
-        this.claimsSinceAged >= AGED_TURN - 1 &&
-        candidates.length > 0 &&
-        Number(candidates[0].priority) >= LIVE_CONTEST_PRIORITY_LIMIT
-      ) {
+      // Reserve the opportunity before awaiting a lease, even under concurrent claims.
+      // An empty poll spends no turn. Contention retries keep the original turn.
+      if (capacity && round === 0 && candidates.length) {
+        const turn = (this.agingTurns.get(capacity) ?? 0) + 1;
+        agedTurn = turn === AGED_TURN;
+        this.agingTurns.set(capacity, agedTurn ? 0 : turn);
+      }
+      if (agedTurn && candidates.length) {
         const aged: JudgeJobRow[] = await this.connection.query(
           `SELECT taskId, type, priority, fence, availableAt FROM judge_job
-           WHERE state = ? AND availableAt <= NOW(3) AND type IN (?) AND createdAt <= NOW(3) - INTERVAL ? SECOND${exclusion}
+           WHERE state = ? AND availableAt <= NOW(3) AND type IN (?)${priorityFilter} AND createdAt <= NOW(3) - INTERVAL ? SECOND${exclusion}
            ORDER BY createdAt LIMIT ${CLAIM_CANDIDATES}`,
-          [JudgeJobState.Queued, taskTypes, options.agingSeconds, ...(excluded.length ? [excluded] : [])]
+          [...claimParams, options.agingSeconds, ...(excluded.length ? [excluded] : [])]
         );
-        agedIds = new Set(aged.map(job => job.taskId));
-        // Nothing waited that long: look again after the next AGED_TURN tasks
-        if (aged.length === 0) this.claimsSinceAged = 0;
+        const agedIds = new Set(aged.map(job => job.taskId));
         candidates = [...aged, ...candidates.filter(job => !agedIds.has(job.taskId))];
       }
       let contended = false;
@@ -488,7 +484,6 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
             const wait = queuedAt && Date.now() - +queuedAt;
             if (wait != null && wait >= 0)
               this.metricJudgeTaskQueueTime.observe({ type: task.type, priority_type: task.priorityType }, wait / 1000);
-            this.claimsSinceAged = agedIds.has(job.taskId) ? 0 : this.claimsSinceAged + 1;
             return { task, fence, ...(observation ? { observation } : {}) };
           }
           // Queued again for the judge clients that build its programs: the next round leaves it out
@@ -619,14 +614,16 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
     return task;
   }
 
-  // The judge checks each file the task uses against its recorded content hash. Hashes the task's service gives (e.g.
-  // those of its data version) are kept.
+  // No task source may override a registry hash.
   private async attachFileHashes(task: JudgeTask<JudgeTaskExtraInfo>): Promise<void> {
     if (!this.fileService) return;
     const uuids = new Set<string>();
-    collectUuids(task.extraInfo, uuids);
+    collectTaskFileUuids(task, uuids);
     if (uuids.size === 0) return;
-    const fileHashes = { ...(await this.fileService.getContentHashes([...uuids])), ...task.fileHashes };
+    const fileHashes = await this.fileService.getContentHashes([...uuids]);
+    for (const [uuid, hash] of Object.entries(task.fileHashes ?? {})) {
+      if (fileHashes[uuid] !== hash) throw new MissingJudgeDataError("Judge file hash differs from the registry");
+    }
     if (Object.keys(fileHashes).length !== 0) task.fileHashes = fileHashes;
   }
 

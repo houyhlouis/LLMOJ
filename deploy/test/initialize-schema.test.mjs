@@ -68,7 +68,18 @@ test('a new database gets the complete current schema, and running again changes
     assert.equal(first.status, 0, first.stderr);
     const created = await tables();
     assert.ok(created > 30);
-    assert.deepEqual(await ds.query("SELECT * FROM problem_statement_revision"), []);
+    const guards = await ds.query('SELECT DEFINER=CURRENT_USER() AS localOwner FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE()');
+    if (first.stderr.includes('1419')) {
+      const [flags] = await ds.query('SELECT @@log_bin AS logging, @@log_bin_trust_function_creators AS trusted');
+      assert.equal(Number(flags.logging), 1);
+      assert.equal(Number(flags.trusted), 0);
+      assert.equal(guards.length, 0);
+    } else {
+      assert.equal(guards.length, 10, 'The disposable installer account should have schema TRIGGER');
+      assert.ok(guards.every(row => Number(row.localOwner) === 1));
+    }
+    assert.deepEqual(await ds.query('SELECT * FROM problem_active_data'), []);
+    assert.deepEqual(await ds.query('SELECT * FROM problem_statement_revision'), []);
     assert.deepEqual(await ds.query("SELECT * FROM ai_generated_file"), []);
     assert.deepEqual(await ds.query("SELECT privateTestData FROM problem"), []);
     assert.deepEqual(JSON.parse(first.stdout), { initialized: true, tables: created });

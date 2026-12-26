@@ -280,6 +280,8 @@ test("unit arguments reject installed ports, related services, unsafe paths and 
     assert.throws(() => judgeOptions({ ...options, ...invalid }));
   for (const input of [{ uid: 0 }, { gid: 0 }, { node: "/bad:node" }])
     assert.throws(() => unitArguments(state, options, { ...caller, ...input }));
+  assert.equal(judgeOptions({ ...options, slots: 1, aiSlots: 1 }).aiSlots, 1);
+  assert.equal(judgeOptions({ ...options, slots: 3, aiSlots: 3 }).aiSlots, 2);
   const args = unitArguments(state, { ...options, slots: 10 }, caller);
   assert.ok(args.includes("--setenv=UV_THREADPOOL_SIZE=22"));
 });

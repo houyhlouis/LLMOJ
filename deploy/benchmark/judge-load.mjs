@@ -1,5 +1,7 @@
 // Two matched page and compiled-submission workloads against one fresh, warmed stack.
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
+import { admissionReading, admissionDelta, comparison, schedule, kinds } from "./judge-comparison.mjs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
@@ -7,7 +9,7 @@ import { stackFailure, withStack } from "../dev/benchmark-stack.mjs";
 import { ownershipPort, peerHttp } from "../dev/ownership.mjs";
 import { sampleBytes } from "../dev/judge-sampler.mjs";
 import { contributorExample } from "../dev/stack.mjs";
-import { actionProof, runLoad } from "./load.mjs";
+import { actionProof, apiClient, login, runLoad } from "./load.mjs";
 import profile from "./capacity.json" with { type: "json" };
 import { problem } from "./ai/fixtures/index.mjs";
 import { startProvider, scriptedModel, timingOptions } from "./ai/provider.mjs";
@@ -21,6 +23,9 @@ const usage = `node deploy/benchmark/judge-load.mjs --rootfs IMAGE --account USE
   [--adapter chat|responses|anthropic] [--base-port 28400] [--slots 2] [--memory-mib 1024] [--ai-slots 1] [--execution local|judges]
   [--seconds 8] [--rate 20] [--submissions 4] [--contest] [--jobs 2] [--seed 1] [--out FILE]
   [--timing fast|realistic] [--time-scale 1]
+For matched runs also pass --baseline CHECKOUT --baseline-build SNAPSHOT --baseline-account OTHER_USER
+  --build SNAPSHOT --out FILE [--pairs 8] [--seconds 7] [--submissions 13]. Use two dedicated accounts.
+Merge with --merge RUN1 --merge RUN2 [--out FILE].
 Supply --build to verify the selected checkout for comparison. Without it this is a standalone observation.
 Capacity defaults to fast. A positive time scale divides scripted delays.
 Use a valid sudo ticket for the transient judge unit. The disposable stack stops and retains its data.`;
@@ -132,11 +137,11 @@ export async function submitWork(
   api,
   token,
   ordinary,
-  { submissions, seconds },
+  { submissions, seconds, samples },
   label,
   { now = () => performance.now(), wait = delay } = {}
 ) {
-  const { problemId, slotId } = ordinary;
+  const { problemId, slotId, contestId = 1 } = ordinary;
   const start = now();
   const outcomes = await Promise.all(
     Array.from({ length: submissions }, async (_, index) => {
@@ -154,14 +159,14 @@ export async function submitWork(
         const begin = now();
         row.proofMs = begin - launched;
         const { submissionId } = slotId
-          ? await api("contest/submit", { id: 1, problemId: slotId, data: { content } }, { token, proof })
+          ? await api("contest/submit", { id: contestId, problemId: slotId, data: { content } }, { token, proof })
           : await api("submission/submit", { problemId, content }, { token, proof });
         row.submitMs = now() - begin;
         if (!integer(submissionId, 1, 2147483647)) throw new Error("Invalid submission.");
         row.id = submissionId;
         while (now() - begin < 30000) {
           const meta = slotId
-            ? (await api("contest/submission", { id: 1, submissionId }, { token })).submission
+            ? (await api("contest/submission", { id: contestId, submissionId }, { token })).submission
             : (
                 await api(
                   "submission/getSubmissionDetail",
@@ -183,6 +188,10 @@ export async function submitWork(
       return row;
     })
   );
+  if (samples) {
+    samples.submitMs = outcomes.map(row => row.submitMs).filter(observed);
+    samples.verdictMs = outcomes.map(row => row.verdictMs).filter(observed);
+  }
   const count = key => outcomes.filter(row => row[key]).length;
   const latencies = key => latency(outcomes.map(row => row[key]));
   return {
@@ -208,6 +217,8 @@ export async function measureWindow(
   const [{ marker }] = await stack.query("SELECT COALESCE(MAX(id),0) AS marker FROM judge_job_attempt");
   const initial = { ...stack.ownership };
   const readings = [];
+  const { samples } = options;
+  let first, admission;
   let timer,
     closing,
     opened = false;
@@ -220,8 +231,12 @@ export async function measureWindow(
       if (opened) {
         clearInterval(timer);
         record();
-        closing = eventLoop(await response.clone().text());
+        const text = await response.clone().text();
+        closing = eventLoop(text);
+        if (samples)
+          admission = admissionDelta(first, admissionReading(text, stack.ordinary.slotId), options.submissions);
       } else {
+        if (samples) first = admissionReading(await response.clone().text(), stack.ordinary.slotId);
         opened = true;
         record();
         timer = setInterval(record, 100);
@@ -244,6 +259,7 @@ export async function measureWindow(
       profile,
       {
         fetchImpl: capture,
+        onPage: ms => samples?.pageMs.push(ms),
         duringWindow: (api, token) => submit(api, token, stack.ordinary, options, label)
       }
     );
@@ -265,6 +281,9 @@ export async function measureWindow(
         leases[i]?.[key] == null ? null : Number(leases[i][key])
       )
     );
+  if (samples)
+    for (const key of ["queueMs", "gradingMs"])
+      samples[key] = leases.map(row => (row[key] == null ? null : Number(row[key]))).filter(observed);
   const judge = closing ? resourceDelta(readings) : null;
   const queueWait = measured("queueMs"),
     grading = measured("gradingMs");
@@ -277,6 +296,7 @@ export async function measureWindow(
   if (result.metrics?.error || !result.metrics?.judgeQueue) unknown.push("metrics scrape unavailable");
   return {
     label,
+    ...(samples ? { samples, admission: admission ?? {} } : {}),
     ownership: stack.ownership
       ? { proofs: stack.ownership.proofs - initial.proofs, retried: stack.ownership.retried - initial.retried }
       : null,
@@ -516,6 +536,250 @@ export function capacityFailure(error, phase, dir, ownership) {
   return code + detail + (logs.size ? ". Inspect " + [...logs].join(" and ") : "");
 }
 
+export function pairOptions(values) {
+  const pairs = Number(values.pairs ?? 8);
+  const seconds = Number(values.seconds ?? 7);
+  const submissions = Number(values.submissions ?? 13);
+  if (
+    !values.baseline ||
+    !values["baseline-build"] ||
+    !values.build ||
+    !values["baseline-account"] ||
+    values.account === values["baseline-account"] ||
+    values.contest ||
+    values.arm ||
+    values.variant ||
+    !integer(pairs, 1, 20) ||
+    !integer(seconds, 1, 60) ||
+    pairs * seconds * 12 > 800 ||
+    !integer(submissions, 1, Math.min(100, seconds * 4))
+  )
+    throw new Error(usage);
+  const common = { ...optionsFor({ ...values, seconds, submissions: 1 }), submissions, contest: true, paired: true };
+  if (!integer(common.basePort, 1024, 65509)) throw new Error(usage);
+  return {
+    pairs,
+    current: common,
+    baseline: {
+      ...common,
+      tree: path.resolve(values.baseline),
+      build: path.resolve(values["baseline-build"]),
+      account: values["baseline-account"],
+      basePort: common.basePort + 10,
+      arm: "B0",
+      dir: values.dir ? values.dir + "-baseline" : undefined
+    }
+  };
+}
+
+async function prepareArm(stack, options, provider, fixture) {
+  const manifest = JSON.parse(fs.readFileSync(path.join(stack.dir, "benchmark.json"), "utf8"));
+  const credentials = { username: stack.login, password: stack.password };
+  const api = await client({ url: stack.apiUrl, ...credentials, assertOwnership: stack.assertOwnership });
+  await verifyRuntime(api, stack.runner, options.identity, stack.dir, { signal: stack.signal });
+  await configure(api, provider, { adapter: options.adapter });
+  // An ended contest only accepts a manager's submissions. Keep the seeded
+  // viewer's privileges unchanged for live contests, practice and page views.
+  const manager = apiClient({ url: new URL(stack.apiUrl).origin, timeoutMs: 10000 }, async (url, init) => {
+    await stack.assertOwnership(Number(new URL(url).port));
+    return peerHttp.fetch(url, init, stack.assertOwnership);
+  });
+  const token = await login(manager, credentials, 10000);
+  const ordinary = {
+    live: stack.ordinary,
+    contest: { ...stack.ordinary, contestId: 2, slotId: stack.ordinary.endedSlotId },
+    practice: { problemId: stack.ordinary.problemId }
+  };
+  async function window({ kind, seed, index }, warm = false) {
+    const workload = { ...options, seed, samples: { pageMs: [] }, ...(warm ? { submissions: 1, seconds: 1 } : {}) };
+    const submit = kind === "contest" ? (_api, _token, ...args) => submitWork(manager, token, ...args) : submitWork;
+    const result = await measureWindow({ ...stack, ordinary: ordinary[kind] }, manifest, workload, kind + "-" + index, {
+      submit
+    });
+    const { judge, submissions, arrival, pages, requests, samples, admission, eventLoop, queueAge } = result;
+    const errors = [...result.unknown];
+    if (arrival.missed || pages.errorCount || requests.errorCount) errors.push("incomplete pages");
+    if (
+      submissions.submitted !== workload.submissions ||
+      submissions.accepted !== workload.submissions ||
+      submissions.attempts !== workload.submissions
+    )
+      errors.push("failed, missing or repeated submissions");
+    if (judge?.oomKills !== 0) errors.push("missing resource counter or OOM");
+    return {
+      errors,
+      samples,
+      admission,
+      judge,
+      eventLoop,
+      queueAge,
+      arrival,
+      submissions,
+      pageErrors: pages.errorCount,
+      requestErrors: requests.errorCount
+    };
+  }
+  const warmup = {};
+  for (const kind of kinds) {
+    warmup[kind] = await window({ kind, seed: options.seed, index: "warm" }, true);
+    if (warmup[kind].submissions.accepted !== 1 || warmup[kind].pageErrors) throw new Error("WARMUP_FAILED");
+  }
+  async function measure(meta) {
+    stack.signal.throwIfAborted();
+    if (!meta.ai) {
+      const result = await window(meta);
+      if (result.judge?.samplesWithAi !== 0) result.errors.push("unexpected AI activity");
+      return result;
+    }
+    const ids = [];
+    const states = () =>
+      stack.query("SELECT status FROM ai_job WHERE id IN (" + ids.map(() => "?").join(",") + ")", ids);
+    const count = rows => rows.filter(r => r.status === "running").length;
+    const requests = provider.log.length;
+    try {
+      for (let i = 0; i < options.jobs; i++) ids.push(await startJob(api, fixture, { track: "T4", count: 10 }));
+      const until = performance.now() + 15000;
+      let active = await states();
+      while (
+        performance.now() < until &&
+        !active.some(r => r.status === "failed") &&
+        (count(active) !== ids.length ||
+          provider.log.slice(requests).filter(r => r.role === "make" && r.status === 200).length < ids.length)
+      ) {
+        await delay(100, undefined, { signal: stack.signal });
+        active = await states();
+      }
+      const result = await window(meta);
+      const final = await states();
+      result.ai = {
+        requested: ids.length,
+        runningBefore: count(active),
+        runningAfter: count(final),
+        failed: final.filter(r => r.status === "failed").length,
+        requests: provider.log.length - requests
+      };
+      if (count(active) !== ids.length || !count(final) || result.ai.failed || !result.judge?.samplesWithAi)
+        result.errors.push("unconfirmed AI overlap or failure");
+      return result;
+    } finally {
+      // Do not leave the other arm sharing CPU with this arm's generators.
+      for (const id of ids) {
+        const [job] = await stack.query("SELECT status FROM ai_job WHERE id=?", [id]);
+        if (["running", "queued"].includes(job?.status)) await api("ai/cancel", { id });
+      }
+      const drain = performance.now() + 10000;
+      while (ids.length) {
+        await delay(150, undefined, { signal: stack.signal });
+        const sample = schedulerReading(stack.dir);
+        if (
+          sample?.slots === 0 &&
+          !sample.waiting &&
+          !(await states()).some(r => ["running", "queued"].includes(r.status))
+        )
+          break;
+        if (performance.now() >= drain) throw new Error("AI_DRAIN_TIMEOUT");
+      }
+    }
+  }
+  return { warmup, measure };
+}
+
+export async function pairedWindows(arms, pairs, seed, deadline) {
+  const windows = [];
+  for (const meta of schedule(pairs, seed)) {
+    if (performance.now() >= deadline) break;
+    const row = { ...meta };
+    for (const key of meta.first === "baseline" ? ["baseline", "current"] : ["current", "baseline"])
+      row[key] = await arms[key].measure(meta);
+    windows.push(row);
+  }
+  return windows;
+}
+
+async function pairedRun(values, begin) {
+  const { current, baseline, pairs } = pairOptions(values);
+  const {
+    rate,
+    seconds,
+    submissions,
+    seed,
+    jobs,
+    slots,
+    memoryMiB,
+    aiSlots,
+    execution,
+    timingPreset,
+    timeScale,
+    adapter
+  } = current;
+  const start = performance.now();
+  // Budget includes startup. Stop taking new pairs after 16 minutes and
+  // interrupt work after 18, leaving two minutes for both normal teardowns.
+  const deadline = AbortSignal.timeout(1080000);
+  const fixture = problem("ledger");
+  const providers = [];
+  const targets = {};
+  try {
+    for (const [key, plan] of Object.entries({ baseline, current })) {
+      begin("provider");
+      const provider = await startProvider({ fixture, timingPreset, timeScale });
+      providers.push(provider);
+      begin("build");
+      targets[key] = { ...capacityStack(plan, provider), deadline };
+    }
+    begin("startup");
+    return await withStack(targets.baseline, async left =>
+      withStack(targets.current, async right => {
+        if (!left.runner.sandboxImage || left.runner.sandboxImage !== right.runner.sandboxImage)
+          throw new Error("IMAGE_MISMATCH");
+        const profile = {
+          rate,
+          seconds,
+          submissions,
+          jobs,
+          slots,
+          memoryMiB,
+          aiSlots,
+          execution,
+          timingPreset,
+          timeScale,
+          adapter,
+          image: left.runner.sandboxImage,
+          baseline: targets.baseline.identity,
+          current: targets.current.identity
+        };
+        begin("warmup");
+        const arms = {
+          baseline: await prepareArm(left, targets.baseline, providers[0], fixture),
+          current: await prepareArm(right, targets.current, providers[1], fixture)
+        };
+        begin("paired");
+        const windows = await pairedWindows(arms, pairs, seed, start + 960000);
+        const run = {
+          id: randomUUID(),
+          seed,
+          pairs,
+          windows,
+          complete: windows.length === pairs * 6,
+          warmup: { baseline: arms.baseline.warmup, current: arms.current.warmup },
+          elapsedMs: performance.now() - start
+        };
+        return comparison([{ version: 2, profile, runs: [run] }]);
+      })
+    );
+  } finally {
+    for (const provider of providers) await provider.close();
+  }
+}
+
+function writeComparison(report, file) {
+  const text = JSON.stringify(report) + "\n";
+  if (file) fs.writeFileSync(file, text, { mode: 0o600, flag: "wx" });
+  else process.stdout.write(text);
+  if (report.runs.some(run => !run.complete) || Object.values(report.summary).some(row => row.errors.length))
+    process.exitCode = 1;
+}
+
 if (import.meta.main) {
   let phase = "options";
   let dir;
@@ -525,6 +789,10 @@ if (import.meta.main) {
       options: {
         ...Object.fromEntries(
           [
+            "baseline",
+            "baseline-build",
+            "baseline-account",
+            "pairs",
             "dir",
             "tree",
             "build",
@@ -548,12 +816,23 @@ if (import.meta.main) {
             "out"
           ].map(name => [name, { type: "string" }])
         ),
+        merge: { type: "string", multiple: true },
         help: { type: "boolean" },
         contest: { type: "boolean" }
       }
     });
     if (values.help) console.log(usage);
-    else {
+    else if (values.merge) {
+      if (Object.keys(values).some(name => !["merge", "out"].includes(name))) throw new Error(usage);
+      phase = "merge";
+      writeComparison(comparison(values.merge.map(file => JSON.parse(fs.readFileSync(file, "utf8")))), values.out);
+    } else if (["baseline", "baseline-build", "baseline-account", "pairs"].some(key => key in values)) {
+      const result = await pairedRun(values, next => {
+        phase = next;
+      });
+      phase = "output";
+      writeComparison(result, values.out);
+    } else {
       const options = optionsFor(values);
       if (options.dir) dir = path.resolve(options.dir);
       phase = "provider";

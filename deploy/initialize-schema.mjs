@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { judgingGuardPlan, validateJudgingSchema } from './judging-schema.mjs';
 import { recordSchemaMigration, validateAiLifecycleSchema } from "./ai-lifecycle-schema.mjs";
 import { validateReviewPublicationSchema } from "./review-publication-schema.mjs";
 import { validateAiMeasurementsSchema } from "./ai-measurements-schema.mjs";
@@ -54,7 +55,11 @@ async function main() {
     await ds.initialize();
     // Same entity definitions the backend used to synchronize at startup. Re-running it after an
     // interrupted installation completes the schema without touching existing rows.
+    const { create: guards } = await judgingGuardPlan(ds);
     await ds.synchronize();
+    if (guards.length) await ds.query("UPDATE problem_active_data SET revision='' WHERE revision<>''");
+    for (const sql of guards) await ds.query(sql);
+    await validateJudgingSchema(ds, []);
     await validateAiLifecycleSchema(ds, []);
     await validateContestVirtualSchema(ds, []);
     await validateSubmissionIntegritySchema(ds, []);

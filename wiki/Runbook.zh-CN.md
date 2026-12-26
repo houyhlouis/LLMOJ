@@ -69,6 +69,16 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 
 **清查旧题目设置、数据版本绑定、自定义校验器与 Hack（`deploy/judge-inventory.sh`）**：升级较早的站点后，或看到 `DATA_VERSION_UNAVAILABLE`、自定义校验器意外出现 `JudgementFailed` 时，可运行 `sudo bash /opt/LLMOJ/deploy/judge-inventory.sh --prefix /opt/LLMOJ`（加 `--json` 输出 JSON）。它在单个以 `ROLLBACK` 结束的 `REPEATABLE READ` 只读事务中检查数据库——不改动任何成绩或队列，也不输出源代码、文件内容、会话或用户身份——并报告 `configurations`（子任务分值分配错误、空分组，或 `subtasks: null` 下存在歧义的数据文件）、`legacyNullPins` 与 `danglingPins`、`checkerFailures`（`domjudge`、`qduoj` 或 `hustoj` 校验器上的 `JudgementFailed` 记录）、`hackTargets`（缺少目标提交、数据版本或保留文件、参考提交非 Accepted，或运行中 Hack 的目标指纹已过期）、排好序的 `affectedProblemIds` 以及 `notDeterminableFromDatabase`。全部计数为 0 时退出码为 `0`，发现问题时为 `1`，无法执行时输出 `JUDGE_INVENTORY_UNAVAILABLE` 并以 `2` 退出。可根据 `affectedProblemIds` 修正评测设置并按需重测受影响的题目。
 
+**`libreoj_problem_active_data_total{result="stale"}`、`mismatch` 或 `expired` 上升**：
+- **`stale`** 表示指针行的修订号与当前触发器签名、样例上限、题目类型、版本摘要或保留行不再匹配——通常出现在回滚期间旧写入方改动数据、修改 `problemSamplesToRun`、触发器缺失或变动，或直接执行 SQL 之后。升级或新装触发器后，所有指针会先失效（`stale`）一次；各题在首次提交入队时逐题串行修复。
+- **`mismatch`** 表示抽样或维护检查发现活动指针/保留快照的摘要或其记录的文件校验和与当前评测输入/文件登记表不一致（或保留 JSON 已损坏）。保留数据版本中记录的文件校验和会在交叉核对、`deploy/check-judging-data.mjs` 检查及派发前与文件登记表比对；校验和不一致的版本会被隔离（摘要改写为 `invalid-<id>`）并重建，绝不会被使用。日志仅记录数字题目 ID。
+- **`expired`** 表示题目**当前**使用的测试数据有文件缺失（需重新上传）。因保留策略清理而缺失文件的旧版本不会被隔离或改动，但会被拒绝用于重测和作为 Hack 目标。
+- **处理方法：** 后端每 30 秒刷新一次触发器元数据，因此手动删除或替换触发器最多需 30 秒才会被发现。请仅在站点停止时手动修改测试数据或触发器。完成后先运行 `LIBREOJ_CONFIG_FILE=/opt/LLMOJ/config/backend.yaml /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/check-judging-data.mjs`（默认只读；JSON 中 `activeExpired` 统计当前数据缺文件的题目并使退出码为 `1`，`historicalExpired` 仅统计已被清理的旧版本；全部一致退出 `0`，存在 `activeExpired`、未修复差异或错误退出 `1`，初始化失败退出 `2`）。对 `activeExpired` 题目重新上传缺失文件，其他差异加 `--repair` 修复，再只读复查直到退出 `0`，最后再重新启动站点。
+
+**缺少评测机指标（`libreoj_judge_execution_*`）或 `executionStatus` 上报**：工作进程每 5 秒上报一次，静默 15 秒或断开后指标消失。若在线评测机缺少指标，说明它早于 `executionScheduling: 1`（或已停止上报）：请排空、更新并重启该远程评测机以启用本地预留策略和监控指标。
+
+**触发器权限不足或 MariaDB `1419` 错误**：若数据库缺少 `TRIGGER` 权限，或在开启 `log_bin=1` 且 `log_bin_trust_function_creators=0` 的情况下没有 `SUPER` 权限，初始化和升级会发出警告并跳过十个失效触发器；入队时会自动安全回退到完整重建。逻辑恢复后请检查授权并确认不存在孤儿触发器 `DEFINER`。
+
 ## 统计数据
 
 **“题目和用户的统计数据落后提交……”**：统计变化会在一分钟内应用。如果一直落后，请查看后端日志，然后用 `deploy/rebuild-statistics.sh` 检查并修正（[提交数与通过数](Operations-Configuration.zh-CN.md#提交数与通过数)）。

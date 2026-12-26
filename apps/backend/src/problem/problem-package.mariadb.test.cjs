@@ -44,7 +44,9 @@ test("native package review, transfer, semantic readback and transactional rollb
   const {ProblemStatementRevisionEntity: Revision}=require("./problem-statement-revision.entity.ts");
   const {AiGeneratedFileEntity: Protected} = require("../ai/ai-generated-file.entity.ts");
   const {AiManifestFileEntity: Owned} = require("../ai/ai-testdata-manifest.entity.ts");
-  const entities = [User, Auth, Grant, Rule, File, Problem, Revision, Sample, Settings, Tag, TagMap, Localized, Mapping, Upload, Plan, Audit, Protected, Owned];
+  const {ProblemActiveDataEntity: Active} = require("./problem-active-data.entity.ts");
+  const {ProblemDataVersionEntity: Version} = require("./problem-data-version.entity.ts");
+  const entities = [User, Auth, Grant, Rule, File, Problem, Revision, Sample, Settings, Tag, TagMap, Localized, Mapping, Upload, Plan, Audit, Protected, Owned, Active, Version];
   const options = require("js-yaml").load(await fs.readFile(configPath, "utf8")).services.database;
   assert.equal(options.database, "llmoj_test_problem_package");
   const prefix = "pkg_" + randomBytes(6).toString("hex") + "_";
@@ -105,6 +107,7 @@ test("native package review, transfer, semantic readback and transactional rollb
   });
   const {types, config} = judgeTypes();
   Object.assign(config.config.resourceLimit, {problemAdditionalFileFiles:100, problemAdditionalFileSize:10**6});
+  const versions=await require("./problem-test-services.cjs").trackJudgingData(db);
   const problems = bareProblemServices();
   problems.connection=db;
   problems.problemRepository=repo(Problem);
@@ -166,6 +169,9 @@ test("native package review, transfer, semantic readback and transactional rollb
       assert.deepEqual(created,replay);
       assert.equal((await repo(Plan).findOneByOrFail({id:plan.id})).receipt.problemId,created.problemId);
       const first = await repo(Problem).findOneByOrFail({id:created.problemId});
+      const pointer=await repo(Active).findOneByOrFail({problemId:first.id});
+      assert.equal(Number(pointer.generation),1);
+      assert.equal(pointer.digest,(await versions.current(first)).digest);
       assert.equal(first.isPublic,false);
       assert.equal(first.privateTestData,true, "old archives lack a classification");
       assert.equal(first.ownerId,setter.id);

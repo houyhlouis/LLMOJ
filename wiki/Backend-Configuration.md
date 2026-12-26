@@ -187,7 +187,7 @@ Never sent to browsers.
 | Setting | Example | Meaning |
 | --- | --- | --- |
 | `preference.serverSideOnly.discussionReactionCustomEmojisBlacklist` | `/(\uD83C[\uDDE6-\uDDFF]){2}/` | Emoji users may not react with: one emoji, a `/regular expression/`, or a flat list of them (`[]` blocks nothing). The example blocks flags. Regular expression flags aren't supported. |
-| `preference.serverSideOnly.dynamicTaskPriority` | `true` | Order the judge queue by submission, problem and user; `false` judges everything in order of arrival |
+| `preference.serverSideOnly.dynamicTaskPriority` | `true` | Order the judge queue by submission, problem and user using a shared 15-minute occupancy snapshot refreshed every 10 s outside admission (missing, empty, failed or ≥30 s old snapshots fall back to static class and increasing submission ID order); `false` uses static class and ID order. Admitted priorities are saved in `submission.judgePriority` and `judgePriorityTaskId` so recovery keeps them even after a contest ends. |
 
 ## `resourceLimit`: problem and file limits
 

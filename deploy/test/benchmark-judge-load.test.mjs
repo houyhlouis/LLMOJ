@@ -1,4 +1,12 @@
 import assert from "node:assert/strict";
+import {
+  bootstrap,
+  verdict,
+  admissionReading,
+  admissionDelta,
+  comparison,
+  schedule
+} from "../benchmark/judge-comparison.mjs";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -8,6 +16,8 @@ import {
   capacityFailure,
   capacityStack,
   compareWindows,
+  pairOptions,
+  pairedWindows,
   eventLoop,
   latency,
   measureWindow,
@@ -220,7 +230,7 @@ test("seeded page workload, window scrapes and ordinary lease SQL produce one co
   const result = await measureWindow(
     stack,
     manifest,
-    { seed: 1, rate: 10, seconds: 0.2, submissions: 1 },
+    { seed: 1, rate: 10, seconds: 0.2, submissions: 1, samples: { pageMs: [] } },
     "concurrent",
     {
       fetchImpl,
@@ -237,6 +247,10 @@ test("seeded page workload, window scrapes and ordinary lease SQL produce one co
     }
   );
   assert.equal(result.pages.count, 2);
+  assert.equal(result.samples.pageMs.length, 2);
+  assert.deepEqual(result.samples.queueMs, [12.125]);
+  assert.deepEqual(result.samples.submitMs, [result.submissions.submit.p95Ms]);
+  assert.deepEqual(result.samples.verdictMs, [result.submissions.untilVerdict.p95Ms]);
   assert.equal(result.ownership.proofs, stack.ownership.proofs - 20);
   assert.equal(result.ownership.retried, 2);
   assert.equal(result.submissions.accepted, 1);
@@ -310,4 +324,154 @@ test("standalone capacity remains unbound and a verified plan accepts only known
   assert.equal(stackOptions(["seed"]).tree, undefined);
   assert.equal(stackOptions(["seed", "--tree", frozen.build]).tree, "/snapshot");
   assert.throws(() => stackOptions(["reset", "--tree", "/snapshot"]));
+});
+
+test("paired bootstrap uses pooled nearest ranks and the same window draws on both sides", () => {
+  const rows = Array.from({ length: 10 }, (_, i) => Array.from({ length: 10 }, (_, j) => i * 10 + j + 1));
+  const paired = factor => rows.map(row => [row, row.map(n => n * factor)]);
+  const result = bootstrap(paired(2));
+  assert.equal(result.baseline, 95);
+  assert.equal(result.current, 190);
+  assert.deepEqual(result.interval95, [100, 100]);
+  assert.equal(result.verdict, "worse");
+  assert.equal(bootstrap(paired(0.5)).verdict, "better");
+  assert.equal(bootstrap(paired(1.02)).verdict, "undecided"); // All high values occur in one window.
+  const spread = rows.map((_, i) => rows.map(row => row[i]));
+  assert.equal(bootstrap(spread.map(row => [row, row.map(n => n * 1.02)])).verdict, "within 5%");
+  assert.equal(bootstrap(paired(1).slice(1)).verdict, "undecided");
+  assert.equal(bootstrap(rows.map(row => [row.map(() => 0), row])).interval95, null);
+  const noisy = bootstrap(rows.map((row, i) => [row, rows[9 - i]]));
+  assert.ok(noisy.interval95[0] < -5 && noisy.interval95[1] > 5);
+  assert.equal(noisy.verdict, "undecided");
+  assert.equal(
+    bootstrap(
+      rows.map((_, i) => [[i + 1], [i + 1]]),
+      true
+    ).baseline,
+    5.5
+  );
+  assert.equal(verdict(-5, 5, 0), "within 5%");
+  assert.equal(verdict(-6, -4, -5), "undecided");
+  assert.equal(verdict(4, 6, 5), "undecided");
+  assert.equal(verdict(6, 9, 2), "undecided");
+  assert.equal(verdict(-9, -6, 0), "undecided");
+});
+
+test("a rare slow request doubles the observed p95 despite a zero-width paired interval", () => {
+  const arm = slow => {
+    const times = Array(31).fill(10).fill(20, 0, slow);
+    return {
+      samples: Object.fromEntries(["pageMs", "queueMs", "submitMs", "verdictMs", "gradingMs"].map(key => [key, times])),
+      admission: {},
+      errors: []
+    };
+  };
+  const windows = schedule(20, 1).map((meta, index) => {
+    const i = Math.floor((index % 60) / 3);
+    const slow = [16, 8, 4, 2, 1][i] ?? 0;
+    return { ...meta, baseline: arm(slow), current: arm(slow + Number(i === 0)) };
+  });
+  const report = comparison([
+    {
+      version: 2,
+      profile: { submissions: 31, rate: 31, seconds: 1 },
+      runs: [{ id: "rare", seed: 1, pairs: 20, windows }]
+    }
+  ]);
+  const { metrics, queueWithinTarget, submitWithinTarget } = report.summary.liveWithoutAi;
+  assert.deepEqual(metrics.queueMs.interval95, [0, 0]);
+  assert.equal(metrics.queueMs.relativePercent, 100);
+  assert.equal(metrics.queueMs.stablePercentile, false);
+  assert.equal(metrics.queueMs.verdict, "undecided");
+  assert.equal(queueWithinTarget, null);
+  assert.equal(submitWithinTarget, null);
+  const same = windows
+    .filter(row => row.kind === "live" && !row.ai)
+    .map(({ baseline }) => [baseline.samples.queueMs, baseline.samples.queueMs]);
+  assert.equal(bootstrap(same).verdict, "undecided");
+});
+
+test("submit route histogram deltas exclude page and other class traffic and withhold missing or reset counters", () => {
+  const snapshot = n =>
+    admissionReading(
+      [
+        'libreoj_request_sql_queries_sum{api="/api/contest/submit"} ' + n * 40,
+        'libreoj_request_sql_queries_count{api="/api/contest/submit"} ' + n,
+        'libreoj_request_sql_seconds_sum{api="/api/contest/submit"} ' + n / 4,
+        'libreoj_request_sql_seconds_count{api="/api/contest/submit"} ' + n,
+        'libreoj_request_sql_queries_sum{api="/api/submission/submit"} ' + n * 999,
+        'libreoj_request_sql_queries_sum{api="/api/contest/detail"} ' + n * 100,
+        "libreoj_submission_admission_pool_wait_seconds_sum " + n / 8,
+        "libreoj_submission_admission_pool_wait_seconds_count " + n
+      ].join("\n"),
+      true
+    );
+  assert.deepEqual(admissionDelta(snapshot(3), snapshot(6), 3), {
+    sqlQueries: 40,
+    sqlMs: 250,
+    poolMs: 125,
+    transactionMs: null
+  });
+  for (const n of [2, 5]) assert.equal(admissionDelta(snapshot(3), snapshot(n), 3).sqlMs, null);
+});
+
+test("matched windows alternate, stop at the deadline, merge compatible repetitions and keep failures", async () => {
+  const options = {
+    account: "testworker",
+    rootfs: "/image",
+    baseline: "/base",
+    "baseline-account": "otherworker",
+    "baseline-build": "/before",
+    build: "/after"
+  };
+  const plan = pairOptions(options);
+  assert.equal(plan.baseline.basePort, plan.current.basePort + 10);
+  assert.ok(plan.pairs * plan.current.submissions >= 100);
+  for (const extra of [{ "baseline-account": options.account }, { seconds: 10 }, { submissions: 200 }, { pairs: 0 }])
+    assert.throws(() => pairOptions({ ...options, ...extra }));
+  const order = [];
+  const arm = name => ({
+    measure: async meta => {
+      order.push([name, meta.seed]);
+      return {
+        samples: Object.fromEntries(
+          ["pageMs", "queueMs", "submitMs", "verdictMs", "gradingMs"].map(key => [key, Array(13).fill(2)])
+        ),
+        admission: { sqlMs: 10, sqlQueries: 20 },
+        errors: []
+      };
+    }
+  });
+  const arms = { baseline: arm("baseline"), current: arm("current") };
+  assert.deepEqual(await pairedWindows(arms, 4, 1, 0), []);
+  const run = async seed => ({
+    version: 2,
+    profile: { submissions: 13, rate: 13, seconds: 1 },
+    runs: [{ seed, pairs: 4, id: String(seed), windows: await pairedWindows(arms, 4, seed, Infinity) }]
+  });
+  const a = await run(1),
+    b = await run(2);
+  assert.deepEqual(order.slice(0, 4), [
+    ["baseline", 1],
+    ["current", 1],
+    ["current", 2],
+    ["baseline", 2]
+  ]);
+  assert.equal(schedule(8, 1).filter(row => row.kind === "live" && row.ai && row.first === "current").length, 4);
+  assert.equal(comparison([a]).summary.liveWithoutAi.metrics.submitMs.verdict, "undecided");
+  const combined = comparison([a, b]);
+  assert.equal(Object.keys(combined.summary).length, 6);
+  for (const row of Object.values(combined.summary)) {
+    assert.equal(row.metrics.queueMs.verdict, "within 5%");
+    assert.equal(row.metrics.sqlMs.verdict, "within 5%");
+    assert.equal(row.queueWithinTarget, true);
+    assert.equal(row.submitWithinTarget, true);
+    assert.equal(row.metrics.transactionMs.verdict, "undecided");
+  }
+  assert.throws(() => comparison([a, a]), /DUPLICATE/);
+  assert.throws(() => comparison([a, { ...b, profile: { ...b.profile, rate: 40 } }]), /INCOMPATIBLE/);
+  a.runs[0].windows[0].current.errors.push("OOM");
+  assert.equal(comparison([a, b]).summary.liveWithoutAi.metrics.submitMs.verdict, "undecided");
+  a.runs[0].windows[0].first = "current";
+  assert.throws(() => comparison([a, b]), /PAIRING/);
 });

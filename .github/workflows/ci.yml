@@ -6,9 +6,14 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      baseline:
+        description: Compare judging with this commit instead of running the tests, e.g. 965f1b4
+        type: string
+        default: ''
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}${{ inputs.baseline && '-benchmark' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -17,6 +22,7 @@ permissions:
 jobs:
   code:
     name: Code
+    if: ${{ !inputs.baseline }}
     runs-on: ubuntu-latest
     timeout-minutes: 85
     env:
@@ -201,6 +207,7 @@ jobs:
           if-no-files-found: error
 
   native-inputs:
+    if: ${{ !inputs.baseline }}
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.changes.outputs.run }}
@@ -236,7 +243,7 @@ jobs:
     name: Native (${{ matrix.architecture }})
     needs: native-inputs
     # A failed selector job or a missing output must still run both architectures.
-    if: ${{ !cancelled() && (needs.native-inputs.result != 'success' || needs.native-inputs.outputs.run != 'false') }}
+    if: ${{ !inputs.baseline && !cancelled() && (needs.native-inputs.result != 'success' || needs.native-inputs.outputs.run != 'false') }}
     env:
       LLMOJ_REQUIRE_NATIVE: '1'
       # Runtime is outside the release source digest, including when probes run before qualification.
@@ -361,4 +368,108 @@ jobs:
         with:
           name: test-evidence-native-${{ matrix.architecture }}
           path: runtime/verification/test-runs/*.json
+          if-no-files-found: error
+
+  # Both versions run on one machine and take turns in alternating windows, so that a slow runner slows both down.
+  # See wiki/Capacity.md for the numbers and what they can decide.
+  judging-benchmark:
+    name: Judging benchmark (${{ matrix.execution }}, ${{ matrix.rate }}/s)
+    if: ${{ inputs.baseline }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        execution: [judges, local]
+        rate: [20, 40, 80]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - name: Check out the version to compare with
+        env:
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
+          git worktree add --detach "$RUNNER_TEMP/baseline" "$commit"
+          git -C "$RUNNER_TEMP/baseline" submodule update --init --recursive
+          pnpm install --frozen-lockfile
+          pnpm --dir "$RUNNER_TEMP/baseline" install --frozen-lockfile
+      - name: Install the services and add two accounts for the judges
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes libfmt-dev mariadb-client mariadb-server redis-server
+          for account in llmoj-dev-judge llmoj-dev-base; do
+            sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$account"
+          done
+      - name: Identify the pinned MinIO build and the sandbox recipe
+        id: pinned
+        run: |
+          set -euo pipefail
+          source deploy/minio-source.sh
+          echo "minio=$MINIO_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "LLMOJ_MINIO_BINARY=$RUNNER_TEMP/llmoj-minio/minio" >> "$GITHUB_ENV"
+          rootfs=$(bash deploy/sandbox/build.sh plan | sed -n 's/^ROOTFS_ID=//p')
+          [[ "$rootfs" =~ ^[0-9a-f]{64}$ ]]
+          echo "rootfs=$rootfs" >> "$GITHUB_OUTPUT"
+      - id: minio-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llmoj-minio/minio
+          key: minio-${{ runner.os }}-${{ runner.arch }}-${{ steps.pinned.outputs.minio }}-${{ hashFiles('deploy/minio-source.sh', 'deploy/test/build-minio.sh') }}
+      - if: steps.minio-cache.outputs.cache-hit != 'true'
+        run: bash deploy/test/build-minio.sh "$LLMOJ_MINIO_BINARY"
+      # The runs of main keep a tested image. Without one, start them first: building it takes longer than measuring.
+      - uses: actions/cache/restore@v4
+        with:
+          path: runtime/sandbox-archives
+          key: native-rootfs-v1-amd64-${{ steps.pinned.outputs.rootfs }}
+          fail-on-cache-miss: true
+      - name: Stage the sandbox image
+        run: |
+          sudo -n env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD" \
+            LIBREOJ_X32_SUPPORTED=0 unshare --net --mount --propagation private -- \
+            bash deploy/sandbox/build.sh stage "$PWD/runtime/sandbox-archives/rootfs-${{ steps.pinned.outputs.rootfs }}.tar.gz"
+          rm -rf runtime/sandbox-archives
+      - name: Build both versions
+        run: |
+          set -euo pipefail
+          for arm in base current; do
+            tree=$PWD
+            [ "$arm" = current ] || tree=$RUNNER_TEMP/baseline
+            for action in js native verify; do
+              node deploy/benchmark/ai/build.mjs "$action" --tree "$tree" --build "$RUNNER_TEMP/$arm"
+            done
+          done
+      - name: Measure in two repetitions and combine them
+        run: |
+          set -uo pipefail
+          results=$RUNNER_TEMP/results
+          stacks=$(mktemp -d /var/tmp/llmoj-judging-XXXXXXXX)
+          mkdir "$results" && chmod 0711 "$stacks" || exit 1
+          status=0
+          for seed in 1 2; do
+            timeout --kill-after=30s 19m node deploy/benchmark/judge-load.mjs \
+              --baseline "$RUNNER_TEMP/baseline" --baseline-build "$RUNNER_TEMP/base" --baseline-account llmoj-dev-base \
+              --tree "$PWD" --build "$RUNNER_TEMP/current" --account llmoj-dev-judge \
+              --rootfs "$(realpath runtime/sandbox-rootfs)" --dir "$stacks/$seed" --base-port 28700 \
+              --slots 2 --memory-mib 1024 --ai-slots 1 --execution "${{ matrix.execution }}" --rate "${{ matrix.rate }}" \
+              --pairs 8 --seconds 7 --submissions 13 --jobs 2 --timing fast --seed "$seed" --out "$results/$seed.json" || status=1
+          done
+          node deploy/benchmark/judge-load.mjs --merge "$results/1.json" --merge "$results/2.json" --out "$results/combined.json" || status=1
+          sudo find "$stacks" -maxdepth 3 -name '*.log' -exec tail -n 40 {} + > "$results/logs.txt" 2>&1
+          exit "$status"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: judging-${{ matrix.execution }}-${{ matrix.rate }}
+          path: ${{ runner.temp }}/results
           if-no-files-found: error

@@ -13,6 +13,7 @@ import { FileDescriptor } from "./posixUtils";
 import * as fsNative from "./fsNative";
 import { launcher, LauncherSandbox } from "./launcherClient";
 import { openBeneathSync } from "./safeFile";
+import { executionScheduler } from "./taskQueue";
 
 export enum CpuAffinityStrategy {
   Compiler = "Compiler",
@@ -297,7 +298,15 @@ export async function startSandbox(taskId: string, sandboxConfig: SandboxConfig)
   // Canceled before its caller waits for it (an interaction waits for the other program first): not an unhandled
   // rejection, which would end the judge. The caller still gets it from waitForStop.
   resultPromise.then(
-    result => ended(false, 0, result.time / 1e6, result.memory),
+    result => {
+      if (sandboxConfig.cpuAffinity === CpuAffinityStrategy.Compiler)
+        executionScheduler.recordCompiler(
+          result.memory,
+          sandboxConfig.memory,
+          result.status === Sandbox.SandboxStatus.MemoryLimitExceeded
+        );
+      ended(false, 0, result.time / 1e6, result.memory);
+    },
     () => ended(true)
   );
 

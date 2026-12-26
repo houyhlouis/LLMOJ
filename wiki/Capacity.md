@@ -147,7 +147,8 @@ The scripts under `deploy/benchmark/ai/` and `deploy/benchmark/judge-load.mjs` c
 | `deploy/benchmark/ai/compare.mjs` | Pairs matched JSON results (`--baseline`, `--candidate`, optional `--capacity`), reports completion, spending, nearest-rank tails, paired deltas and a 2,000-draw problem-clustered bootstrap interval (unknown with fewer than two problems). Failed or unverified pairs withhold latency gates. `principalSample` is `true` only when every matched workload group has at least 5 repetitions with no unmatched rows. |
 | `deploy/benchmark/ai/offline.cjs` | Replays workflow callbacks and serialized state sizes without a database, judge or provider. |
 | `deploy/benchmark/ai/fixtures/check.mjs` | Compiles and checks the 12 checked-in benchmark fixtures (`ledger`, `pairs`, `weave`, `cairns`, `signal`, `summit`, `interval`, `transit`, `ferry`, `reservoir`, `lantern`, `relay`: traditional, custom checker, subtasks, interactive and communication grader). |
-| `deploy/benchmark/judge-load.mjs` | Measures ordinary page views and real compiled submissions on a single fresh stack **without** and **with** concurrent AI jobs (`--dir`, `--rootfs`, `--account`, `--base-port`, `--slots`, `--memory-mib`, `--ai-slots`, `--execution local\|judges`, `--rate`, `--seconds`, `--submissions`, `--jobs`, `--contest`, `--timing fast\|realistic`, `--time-scale N`, `--out FILE`, plus `--tree`, `--build`, `--arm`, `--variant` and `--adapter` to bind the run to a verified snapshot). Reports page, submit, verdict, queue, event-loop, cgroup CPU/memory and scheduler slot readings, comparing `submitP95Ratio` against the target `1.05`. `withinTarget: null` means missing data or incomplete AI overlap, never a pass. |
+| `deploy/benchmark/judge-load.mjs` | Measures ordinary page views and real compiled submissions on a single fresh stack **without** and **with** concurrent AI jobs (`--dir`, `--rootfs`, `--account`, `--base-port`, `--slots`, `--memory-mib`, `--ai-slots`, `--execution local\|judges`, `--rate`, `--seconds`, `--submissions`, `--jobs`, `--contest`, `--timing fast\|realistic`, `--time-scale N`, `--out FILE`, plus `--tree`, `--build`, `--arm`, `--variant` and `--adapter` to bind the run to a verified snapshot), or compares two versions side by side with `--baseline`, `--baseline-build`, `--baseline-account` and `--pairs`, and merges compatible runs with `--merge`. Reports page, submit, verdict, queue, event-loop, cgroup CPU/memory and scheduler slot readings; standalone runs compare `submitP95Ratio` against `1.05` (`withinTarget: null` means missing data or incomplete AI overlap, never a pass). |
+| `deploy/benchmark/judge-comparison.mjs` | Statistical pairing and verdict helper used by `judge-load.mjs` for matched two-version runs: schedules alternating `AB`/`BA` windows, reads admission histogram deltas (`libreoj_request_sql_*`, pool wait, transaction time), and computes whole-window bootstrap intervals and verdicts. |
 
 ### Timing presets, host samples, capacity gate and logs
 
@@ -158,3 +159,58 @@ The scripts under `deploy/benchmark/ai/` and `deploy/benchmark/judge-load.mjs` c
 - **Logs and phase errors.** Each stack directory keeps private `judge.log` and `backend.log` files (mode `0600`) after cleanup. On failure, `run.mjs` and `judge-load.mjs` report the phase, a phase-specific error code (such as `JUDGE_RECONNECT_TIMEOUT` or `JUDGE_BUILD_MISMATCH`) and those log paths. Both results record `ownership.proofs` and `ownership.retried` for the driver's connected sockets (and `before.ownership`/`during.ownership` per capacity window); a failed ownership proof aborts the run and names the phase and port.
 
 The scripted provider (`deploy/benchmark/ai/provider.mjs`) listens only on loopback, logs counters and labels without request or answer bodies, and uses invented timing and price values from `arms.json`. Results obtained on a shared machine or with the scripted provider check plumbing and paired deltas only; they are not performance, cost or quality claims about a real provider or uncontended production server. No paid trial is required to run the frozen controls.
+
+## Paired judging comparison of two versions
+
+`deploy/benchmark/judge-load.mjs` (with `deploy/benchmark/judge-comparison.mjs`) also compares two revisions directly on the same machine so that shared runner noise affects both sides equally. No measured numbers are published here yet.
+
+### Running on GitHub Actions
+
+Start the manual workflow dispatch with a baseline commit (when `baseline` is set, CI runs only the `judging-benchmark` matrix instead of the normal test jobs):
+
+```bash
+gh workflow run ci.yml --ref BRANCH -f baseline=COMMIT
+```
+
+- **Prerequisite:** the workflow restores the tested amd64 sandbox image from cache (`native-rootfs-v1-amd64-<rootfs>`, `fail-on-cache-miss: true`). A run of `main` must have cached that image first.
+- **Matrix:** `execution` (`judges`, `local`) × `rate` (`20`, `40`, `80` page views/s). Each cell runs two repetitions (`--seed 1` and `--seed 2`) and merges them into `combined.json`, using `--slots 2 --memory-mib 1024 --ai-slots 1 --pairs 8 --seconds 7 --submissions 13 --jobs 2 --timing fast`.
+- **Artifacts:** download `judging-<execution>-<rate>`, containing `1.json`, `2.json`, `combined.json` and `logs.txt`.
+
+### Running on your own machine
+
+Run paired comparisons only on an isolated machine with disposable services and the build toolchain—**never beside a live site**. It starts two private stacks at the same time (ports `28700` and `28710` plus offsets), needs two dedicated idle non-login judge accounts (`llmoj-dev-judge` and `llmoj-dev-base` or similar), a read-only standalone sandbox rootfs, `LLMOJ_MINIO_BINARY` and a valid `sudo` ticket. Build both snapshots first (outside timed runs), then invoke `judge-load.mjs` and merge repetitions:
+
+```bash
+for arm in base current; do
+  tree=$PWD
+  [ "$arm" = current ] || tree=/path/to/baseline
+  for action in js native verify; do
+    node deploy/benchmark/ai/build.mjs "$action" --tree "$tree" --build "$results/$arm"
+  done
+done
+
+for seed in 1 2; do
+  node deploy/benchmark/judge-load.mjs \
+    --baseline /path/to/baseline --baseline-build "$results/base" --baseline-account llmoj-dev-base \
+    --tree "$PWD" --build "$results/current" --account llmoj-dev-judge \
+    --rootfs "$image" --dir "$batch/judges-20-$seed" --base-port 28700 \
+    --slots 2 --memory-mib 1024 --ai-slots 1 --execution judges --rate 20 \
+    --pairs 8 --seconds 7 --submissions 13 --jobs 2 --timing fast --seed "$seed" \
+    --out "$results/judges-20-$seed.json"
+done
+node deploy/benchmark/judge-load.mjs \
+  --merge "$results/judges-20-1.json" --merge "$results/judges-20-2.json" --out "$results/combined.json"
+```
+
+### Reading the verdicts
+
+Each run evaluates six strata (`live`, `contest` and `practice`, each `WithoutAi` and `WithAi`; 104 submissions per stratum per arm at defaults) in alternating `AB`/`BA` windows. Nearest-rank pooled p95 and 4,000 deterministic paired bootstrap resamples over whole windows produce a 95% interval for `100 × (current / baseline − 1)`:
+
+| Verdict | Condition |
+| --- | --- |
+| `better` | Both the observed change and the entire 95% interval are below `−5%`. |
+| `worse` | Both the observed change and the entire 95% interval are above `+5%`. |
+| `within 5%` | The observed change and entire 95% interval lie inside `[−5%, +5%]`, and both arms pass `stablePercentile` (at least 5 upper ranks past the cutoff, cutoff or higher observed in at least 4 windows, and both adjacent ranks within 5% of that arm's p95). |
+| `undecided` | Otherwise—including fewer than 8 pairs, fewer than 100 latency samples, non-positive baseline, incomplete measurements, errors or an unstable tail. |
+
+`submitWithinTarget` and `queueWithinTarget` are `true` when both the observed change and upper interval bound are at most `+5%` with `stablePercentile`, `false` when both estimate and lower bound exceed `+5%`, and `null` otherwise. Admission routes also report window-mean deltas for `libreoj_request_sql_queries`, `libreoj_request_sql_seconds` (queries over 1 ms), `libreoj_submission_admission_pool_wait_seconds` and `libreoj_submission_admission_transaction_seconds`; missing baseline metrics leave the relative verdict `undecided`. Always inspect `runs[].complete` and `summary.*.errors` before reading a verdict.

@@ -59,7 +59,14 @@ LLMOJ 在原版 LibreOJ 之外增加的功能，例如团队、题解、Fake 处
 
 **题面修订号、私有测试数据标记与生成文件记录（`deploy/problem-authoring-schema.mjs`）：** 三项增量变更——InnoDB 表 `problem_statement_revision`（`problemId int NOT NULL` 主键、`revision bigint NOT NULL`、`digest char(64) NOT NULL`、`updatedAt datetime(3) NOT NULL`，外键 `FK_problem_statement_revision_problem` 关联 `problem(id)` 且 `ON DELETE CASCADE`）、可空列 `problem.privateTestData tinyint NULL`，以及 InnoDB 表 `ai_generated_file`（`problemId int NOT NULL`、`sha256 char(64) NOT NULL`，主键 `(problemId, sha256)`，外键 `FK_ai_generated_file_problem` 关联 `problem(id)` 且 `ON DELETE CASCADE`）。`ai_generated_file` 为每道题记录 AI 任务生成的每个文件的 SHA-256，使这些测试文件即使在改名、重新上传或用作隐藏样例后仍保持私有。升级期间在所有写入进程停止后，脚本会从仍然保留的数据回填 `ai_generated_file`：保留的清单、已登记的清单文件、较早的数据版本和已保存的生成语料（在所有来源中都不再出现的文件无法重建）。`problem.privateTestData` 的回填先将当前 `problem_file` 或 `problem_data_version` 中含有托管文件名（`sample-managed-`、`ai-managed-` 或 `original-<UUID>.zip`，忽略大小写及 `__` 展平路径）的 `NULL` 或 `0` 行标记为私有，再依据已批准的 `ai_testdata_manifest` 与历史 `ai_job` 记录为其余 `NULL` 行分类（已有的私有标记不会被清除）。旧题目无需回填 `problem_statement_revision`。备份时请一并包含 `problem_statement_revision`、`problem.privateTestData`、`ai_generated_file`、`ai_job`、`ai_testdata_manifest`、`ai_observation`、审计日志及存储对象。
 
-应用表结构和切换代码前，请先停止所有旧版后端写入进程和工作进程：先构建 `@libreoj/judge-protocol`，再构建后端与评测机（并依据新后端重新生成前端客户端），最后同步启动匹配版本。现有评测机仍可按保守证据策略处理普通请求；使用独立用例退役功能前需先更新评测机。
+**普通评测活动指针、入队优先级与失效触发器（`deploy/judging-schema.mjs`）：** 均为增量变更，无破坏性 DDL——
+- InnoDB 表 `problem_active_data`（`problemId int NOT NULL` 主键、`versionId int NOT NULL`、`digest char(64) NOT NULL`、`revision char(64) NOT NULL`、`generation bigint NOT NULL`，外键 `FK_problem_active_data_problem` 关联 `problem(id)` 且 `ON DELETE CASCADE`）；
+- `submission` 表新增两个可空列：`judgePriority double NULL` 和 `judgePriorityTaskId varchar(36) NULL`（保存入队时的精确优先级并绑定到当前任务 ID，使队列恢复时即使比赛已结束也能保留原优先级；未标记的旧操作沿用历史中等优先级回退）；
+- 十个 MariaDB `AFTER` 触发器：`problem_judge_info`、`problem_sample` 和 `problem_file`（仅 `TestData` 行）上的九个 `AFTER INSERT/UPDATE/DELETE` 触发器，以及 `problem_data_version` 上的一个 `AFTER UPDATE` 触发器（`invalidate_problem_data_version_update`）。当写入方未发布新指针或外部修改了保留版本时，它们会清空受影响题目（移动时含原、新两侧题目）的 `problem_active_data.revision`。
+
+创建触发器需要 `TRIGGER` 权限。若开启了二进制日志（`log_bin=1`）且 `log_bin_trust_function_creators=0` 同时没有 `SUPER` 权限，创建触发器可能触发 MariaDB `1419` 错误；初始化与结构规划会发出警告并跳过新触发器，不会改动全局日志策略。没有触发器（或在启动/每 30 秒刷新时发现定义、数量或创建时间缺失、被改动或已过期）时，后端会在每次提交入队时完整重建评测数据，而不是使用活动指针。
+
+应用表结构和切换代码前，请先停止所有旧版后端写入进程和工作进程：先构建 `@libreoj/judge-protocol`，再构建后端与评测机（并依据新后端重新生成前端客户端），最后同步启动匹配版本。现有评测机仍可按保守证据策略处理普通请求；使用独立用例退役功能前需先更新评测机，并请排空、更新并重启每台远程评测机以获得本地预留策略、受限文件校验和 `executionScheduling: 1` 指标。
 
 已有的编号、回复、账号、题目和提交的代码永远不会被修改。MariaDB 在已知修改前后重建索引时，升级器会先检查索引定义，并且从不删除任何内容。
 
@@ -112,5 +119,7 @@ LLMOJ 在原版 LibreOJ 之外增加的功能，例如团队、题解、Fake 处
 - 大于 2 GiB 的文件（旧的文件大小列无法保存）；
 - 尚未排空的 `session_revocation` 会话撤销记录、未过期的 `ai_job_action` 任务操作预留、正在运行的比赛重测批次或已派发的重测项、待处理或尚未完成的待确认比赛重测候选、进行中的测试数据 ZIP 或题目包断点续传上传、未过期且尚未应用的归档或题目包检查计划，或者暂存/待确认的 AI 测试数据清单、待完成的评测设置缓存失效及进行中的候选影子分数对比（请先完成、取消或丢弃这些工作，并等待待处理的会话撤销与租约排空）；
 - 已归档题目（`problem.isArchived = 1`）、仍在等待的 `problem_cleanup` 清理记录、未满 30 天保留期的 `submission_operation` 回执（含提交、Hack、单次自测及带幂等键的 `problem-create` 建题请求）、带上传附件且附件尚未安装、状态为排队中/运行中/失败的 AI 导入任务（失败的任务同样阻止回滚，因为其所有者可以重试；上传令牌过期也不能解除此限制；请先在当前版本上让任务完成、重试完成或取消），或使用 v2 计分修订格式（`v2:...`）的待处理/已发布候选重测，而目标后端不支持对应功能（`contestCandidateRejudge` 低于版本 2）。不要让旧版后端写入进程与新版混跑，也不要让旧版附件工作进程处理这些导入任务（旧版写入进程可能误批准未完成对比的候选数据）。
+
+回滚时在保持 `LIBREOJ_SCHEMA_SYNC=0` 的前提下，可保留 `problem_active_data`、`submission.judgePriority`、`submission.judgePriorityTaskId` 和十个失效触发器：旧写入方会忽略新表和新列，但其写入仍会使旧指针失效。不要删除触发器或重新开启旧版自动结构同步；再次升级时请使用新版本的升级器（旧版升级器会把这些触发器视为自定义结构而拒绝）。
 
 请修复新版本。旧的数据库备份不会被导入覆盖当前数据，阻止后端修改数据库的设置也会保留。

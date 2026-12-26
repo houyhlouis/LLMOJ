@@ -269,7 +269,7 @@ test('a practice challenge dispatches the target’s pinned I/O and checker file
   const f = editedTargetFixture();
   const { judgeInfo, testData } = await f.challenge();
   assert.deepEqual(judgeInfo.fileIo, ioNames('old'));
-  assert.equal(testData['checker.cpp'], 'checker-A');
+  assert.deepEqual(testData, {'checker.cpp':'checker-A'});
 });
 
 test('copying a practice target as STD saves its pinned I/O', async () => {
@@ -287,7 +287,7 @@ test('a contest target preserves its saved slot filenames over the pinned checke
   f.service.contestSubmissions = { submissionDetail: () => ({}) };
   const { judgeInfo, testData } = await f.challenge();
   assert.deepEqual(judgeInfo.fileIo, ioNames('slot'));
-  assert.equal(testData['checker.cpp'], 'checker-A');
+  assert.deepEqual(testData, {'checker.cpp':'checker-A'});
   await f.service.useSubmissionReference(f.user, f.submission.id);
   assert.deepEqual(f.store.get(f.problem.id).standardContent.fileIo, ioNames('slot'));
 });

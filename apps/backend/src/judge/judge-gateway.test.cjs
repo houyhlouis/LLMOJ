@@ -47,6 +47,8 @@ vm.runInNewContext(
     LEGACY_TASK_TYPES: ["Submission"],
     JudgeTaskPriorityType: { LiveContest: 0 },
     JudgeTaskType: require("@libreoj/judge-protocol").JudgeTaskType,
+    judgeWorkClass: require("@libreoj/judge-protocol").judgeWorkClass,
+    backgroundLimit: () => 1,
     // AI runs and architectures are covered by judge-gateway-scope.test.cjs
     aiExecutionLimit: () => 0,
     C_ARCHITECTURES: ["64", "32"],

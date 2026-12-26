@@ -402,6 +402,20 @@ class UpgradeTests(unittest.TestCase):
     def test_preflight_is_read_only(self):
         before=u.snapshot(self.root); self.up.preflight(); self.up.compatibility(self.source)
         self.assertEqual(before,u.snapshot(self.root)); self.assertFalse(any(c[0]=='service' for c in self.host.calls))
+    def test_trigger_preflight_and_portable_dump(self):
+        before = u.snapshot(self.root)
+        original = self.up.sql
+        def policy(query, database=None):
+            return '1' if 'log_bin_trust_function_creators' in query else original(query, database)
+        with patch.object(self.up,'sql',side_effect=policy), patch.object(self.up.progress,'say') as warn:
+            self.up.preflight()
+            self.assertIn('1419',warn.call_args.args[0])
+        with patch.object(self.up,'sql',side_effect=lambda q: '1' if 'mysql.global_priv' in q else original(q)):
+            with self.assertRaisesRegex(u.UpgradeError,'DEFINER'):
+                self.up.preflight()
+        self.assertEqual(before,u.snapshot(self.root))
+        self.up.dump(self.root/'portable.sql')
+        self.assertIn('--skip-triggers',self.host.calls[-1])
     def test_wrong_prefix_effective_unit_rejected(self):
         self.host.override[('libreoj-backend.service','WorkingDirectory')]='/other/apps/backend'
         with self.assertRaises(u.UpgradeError): self.up.preflight()
@@ -1367,6 +1381,16 @@ class SchemaAuditComparisonTests(unittest.TestCase):
         self.assertEqual((restored, live), before)
         fixture.guard_install.assert_called_once()
         fixture.switch.assert_called_once()
+
+    def test_portable_restore_rebinds_only_existing_guards_and_keeps_sync_off_on_rollback(self):
+        guard='CREATE TRIGGER invalidate_problem_file_update AFTER UPDATE'
+        live=self.audit([])
+        live['installedJudgingGuards']=[guard]
+        fixture=SchemaActivationFixture(self.audit([guard]),live)
+        fixture.run()
+        self.assertEqual(fixture.live_applied_queries,[])
+        self.assertTrue(fixture.manifest['communitySchemaApplied'])
+        self.refused(self.audit([guard+' changed']),live)
 
     def test_equal_multisets_with_duplicate_statements_pass(self):
         a, b = self.QUERIES[:2]

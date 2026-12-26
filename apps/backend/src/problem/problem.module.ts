@@ -47,6 +47,7 @@ import { ProblemTypeModule } from "../problem-type/problem-type.module";
 import { AuditModule } from "../audit/audit.module";
 import { DiscussionModule } from "../discussion/discussion.module";
 import { JudgeModule } from "../judge/judge.module";
+import { MetricsModule } from "../metrics/metrics.module";
 import { SettingsModule } from "../settings/settings.module";
 
 @Module({
@@ -70,7 +71,8 @@ import { SettingsModule } from "../settings/settings.module";
     forwardRef(() => DiscussionModule),
     forwardRef(() => JudgeModule),
     ProofOfWorkModule,
-    SettingsModule
+    SettingsModule,
+    MetricsModule
   ],
   providers: [
     ProblemLifecycleService,

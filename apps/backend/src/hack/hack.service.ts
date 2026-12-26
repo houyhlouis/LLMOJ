@@ -14,6 +14,8 @@ import { HackEntity, HackProblemEntity } from "./hack.entity";
 import { HackRequestDto } from "./hack-request.dto";
 import { validatorOptions } from "./validator-options";
 
+import { judgeTaskFiles } from "../judge/judge-task-files";
+
 import { UserEntity } from "../user/user.entity";
 import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
 import { ProblemService } from "../problem/problem.service";
@@ -734,8 +736,10 @@ export class HackService implements JudgeTaskService<HackProgress, HackSnapshot 
       await this.cancelUnauthorized(hack.id, taskId);
       return null;
     }
+    const snapshot = hack.snapshot as HackSnapshot;
     return new JudgeTask(taskId, JudgeTaskType.Hack, JudgeTaskPriorityType.Low, priority, {
-      ...(hack.snapshot as HackSnapshot),
+      ...snapshot,
+      ...judgeTaskFiles(snapshot, { kind: "hack", target: snapshot.target, reference: snapshot.reference }),
       inputData: hack.inputData
     });
   }

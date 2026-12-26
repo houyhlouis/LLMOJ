@@ -454,6 +454,7 @@ security:
         sql(f'''CREATE DATABASE oj_site; USE oj_site;
 CREATE TABLE `user` (id INT PRIMARY KEY); INSERT INTO `user` VALUES (1), (2);
 CREATE TABLE problem (id INT PRIMARY KEY); INSERT INTO problem VALUES (1);
+CREATE TRIGGER check_copy AFTER UPDATE ON problem FOR EACH ROW SET @updated = NEW.id;
 CREATE TABLE submission (id INT PRIMARY KEY, problemId INT); INSERT INTO submission VALUES (1, 1), (2, 1), (3, 1);
 CREATE TABLE `file` (uuid CHAR(36) PRIMARY KEY, size INT, sha256 CHAR(64)); INSERT INTO `file` VALUES {files};
 CREATE TABLE ai_configuration (userId INT PRIMARY KEY, encrypted LONGTEXT);
