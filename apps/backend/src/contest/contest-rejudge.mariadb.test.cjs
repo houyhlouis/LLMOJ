@@ -4,6 +4,8 @@ const assert = require("node:assert/strict");
 const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
 const test = require("node:test");
+const v8 = require("node:v8");
+const vm = require("node:vm");
 require("../redis/register-typescript.cjs");
 require("@nestjs/common").Logger.overrideLogger(false);
 const { DataSource } = require("typeorm");
@@ -63,6 +65,10 @@ function judged(...scores) {
   return { ...verdict, subtasks, testcaseResult, score: Math.round(scores.reduce((x,y) => x+y,0)),
     status: Object.values(testcaseResult).find(v => v.status !== "Accepted")?.status || "Accepted" };
 }
+v8.setFlagsFromString("--expose-gc");
+const collectGarbage = vm.runInNewContext("gc");
+// What is still in use. How much garbage waits beside it depends on the memory of the machine.
+const retainedHeap = () => { collectGarbage(); return process.memoryUsage().heapUsed; };
 const expectedCode = code => error => error.getResponse?.().error === code;
 const judge = { connectionId: "fake-judge", judgeClientId: 3 };
 
@@ -280,7 +286,7 @@ test("durable contest rejudge batches on MariaDB", {
     }
     await resume(a,c,batch.id);
 
-    const baselineQueries=queries, baselineHeap=process.memoryUsage().heapUsed;
+    const baselineQueries=queries, baselineHeap=retainedHeap();
     let highHeap=baselineHeap, peakQueries=0, largestWindow=0;
     for (let slice=0; slice<150; slice++) {
       const start=queries;
@@ -290,9 +296,10 @@ test("durable contest rejudge batches on MariaDB", {
       assert.ok(states.length<=8,"bounded outstanding replacements");
       for (const row of states) await finish();
       peakQueries=Math.max(peakQueries,(queries-start)/Math.max(1,states.length));
-      highHeap=Math.max(highHeap,process.memoryUsage().heapUsed);
+      if (slice%10===9) highHeap=Math.max(highHeap,retainedHeap());
       if (!states.length && !(await m.existsBy(Item,{batchId:batch.id,status:"queued"}))) break;
     }
+    highHeap=Math.max(highHeap,retainedHeap());
     const final = await detail(a,c,batch.id);
     assert.equal(final.batch.state,"completed");
     assert.equal(final.batch.counts.done,993);
@@ -314,7 +321,7 @@ test("durable contest rejudge batches on MariaDB", {
     assert.equal(firstPage.items.length,50); assert.equal(nextPage.items.length,50);
     assert.ok(nextPage.items[0].submissionId>firstPage.items.at(-1).submissionId);
     assert.ok(peakQueries<150,"SQL bounded per item independent of selection size");
-    assert.ok(highHeap-baselineHeap<192*1024*1024,"bounded Node heap while draining 1000 rows");
+    assert.ok(highHeap-baselineHeap<8*1024*1024,"bounded Node heap while draining 1000 rows");
     t.diagnostic(JSON.stringify({selected:1000,largestWindow,queries:queries-baselineQueries,peakQueriesPerItem:peakQueries,peakHeapGrowth:highHeap-baselineHeap}));
     assert.equal((await resume(a,c,batch.id)).batch.state,"completed");
     assert.equal((await controller.rejudgeBatches(a,{id:c.id})).batches[0].id,batch.id);
