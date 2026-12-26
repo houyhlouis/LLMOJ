@@ -167,7 +167,9 @@ if (import.meta.main) {
     console.error(
       error instanceof AccountError || error instanceof OwnershipError
         ? error.message
-        : "Could not launch the disposable judge. Check account, native modules, image ID and directory access."
+        : "Could not launch the disposable judge. Check account, native modules, image ID and directory access.\n" +
+            // The log belongs to the owner of this private stack
+            (error?.stack ?? error)
     );
     process.exit(1);
   }
