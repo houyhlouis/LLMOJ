@@ -590,7 +590,12 @@ async function prepareArm(stack, options, provider, fixture) {
     contest: { ...stack.ordinary, contestId: 2, slotId: stack.ordinary.endedSlotId },
     practice: { problemId: stack.ordinary.problemId }
   };
+  let opened = -Infinity;
   async function window({ kind, seed, index }, warm = false) {
+    // A person gets 20 challenges in ten seconds, and an arm can have two windows in a row
+    const rest = opened + 10500 - performance.now();
+    if (!warm && rest > 0) await delay(rest, undefined, { signal: stack.signal });
+    opened = performance.now();
     const workload = { ...options, seed, samples: { pageMs: [] }, ...(warm ? { submissions: 1, seconds: 1 } : {}) };
     const submit = kind === "contest" ? (_api, _token, ...args) => submitWork(manager, token, ...args) : submitWork;
     const result = await measureWindow({ ...stack, ordinary: ordinary[kind] }, manifest, workload, kind + "-" + index, {
@@ -638,13 +643,15 @@ async function prepareArm(stack, options, provider, fixture) {
     const requests = provider.log.length;
     try {
       for (let i = 0; i < options.jobs; i++) ids.push(await startJob(api, fixture, { track: "T4", count: 10 }));
-      const until = performance.now() + 15000;
+      // After its jobs were canceled in the window before, a judge takes a while to accept programs of new ones
+      const until = performance.now() + 30000;
       let active = await states();
       while (
         performance.now() < until &&
         !active.some(r => r.status === "failed") &&
         (count(active) !== ids.length ||
-          provider.log.slice(requests).filter(r => r.role === "make" && r.status === 200).length < ids.length)
+          provider.log.slice(requests).filter(r => r.role === "make" && r.status === 200).length < ids.length ||
+          !schedulerReading(stack.dir)?.runningAi)
       ) {
         await delay(100, undefined, { signal: stack.signal });
         active = await states();

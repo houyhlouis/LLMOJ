@@ -462,7 +462,7 @@ jobs:
               --tree "$PWD" --build "$RUNNER_TEMP/current" --account llmoj-dev-judge \
               --rootfs "$(realpath runtime/sandbox-rootfs)" --dir "$stacks/$seed" --base-port 28700 \
               --slots 2 --memory-mib 1024 --ai-slots 1 --execution "${{ matrix.execution }}" --rate "${{ matrix.rate }}" \
-              --pairs 8 --seconds 7 --submissions 13 --jobs 2 --timing fast --seed "$seed" --out "$results/$seed.json" || status=1
+              --pairs 8 --seconds 6 --submissions 13 --jobs 2 --timing fast --seed "$seed" --out "$results/$seed.json" || status=1
           done
           node deploy/benchmark/judge-load.mjs --merge "$results/1.json" --merge "$results/2.json" --out "$results/combined.json" || status=1
           sudo find "$stacks" -maxdepth 3 -name '*.log' -exec tail -n 40 {} + > "$results/logs.txt" 2>&1
