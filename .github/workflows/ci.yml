@@ -407,9 +407,9 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install --yes libfmt-dev mariadb-client mariadb-server redis-server
-          for account in llmoj-dev-judge llmoj-dev-base; do
-            sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$account"
-          done
+          # Not whichever number is free: that can be the one of the sandbox user inside the image
+          sudo useradd --system --uid 761 --user-group --no-create-home --shell /usr/sbin/nologin llmoj-dev-judge
+          sudo useradd --system --uid 762 --user-group --no-create-home --shell /usr/sbin/nologin llmoj-dev-base
       - name: Identify the pinned MinIO build and the sandbox recipe
         id: pinned
         run: |
