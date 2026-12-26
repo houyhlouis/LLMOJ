@@ -326,8 +326,11 @@ test("a regenerated traditional task keeps its registered testlib checker and ve
   const source = path.join(root, spec.filename), executable = path.join(root, "checker");
   fs.writeFileSync(source, '#include <testlib.h>\nint main(int argc,char** argv){registerTestlibCmd(argc,argv);'
     + 'if(ouf.readInt()!=ans.readInt())quitf(_wa,"different");quitf(_ok,"same");}\n');
+  // "64" is an option of its own only on x86-64
+  const { cArchitectureFlags } = load(path.join(__dirname, "../architecture.ts"));
   const build = spawnSync(spec.compileAndRunOptions.compiler, [
-    "-std=c++17", "-O2", "-m64", "-I" + path.resolve(__dirname, "../../vendor/testlib"), source, "-o", executable
+    "-std=c++17", "-O2", ...cArchitectureFlags(spec.compileAndRunOptions.m),
+    "-I" + path.resolve(__dirname, "../../vendor/testlib"), source, "-o", executable
   ], { encoding: "utf8" });
   assert.equal(build.status, 0, String(build.error || build.stderr));
   const work = { inside: root, outside: root };

@@ -106,7 +106,11 @@ jobs:
       - name: Run community and moderation regressions
         id: community
         timeout-minutes: 15
-        run: python3 -B deploy/test/with-service-fixture.py registration -- node deploy/test/run-tests.mjs --ci backend frontend
+        run: python3 -B deploy/test/with-service-fixture.py registration -- node deploy/test/run-tests.mjs --ci backend
+      - name: Run page regressions
+        id: pages
+        timeout-minutes: 15
+        run: node deploy/test/run-tests.mjs --ci frontend
       - name: Run deployment regressions and root-owned fixtures
         id: deploy
         timeout-minutes: 20
@@ -136,6 +140,7 @@ jobs:
             ${{ steps.ai.outcome }} Run test-data generation regressions
             ${{ steps.judge.outcome }} Run judge data-validation regressions
             ${{ steps.community.outcome }} Run community and moderation regressions
+            ${{ steps.pages.outcome }} Run page regressions
             ${{ steps.deploy.outcome }} Run deployment regressions and root-owned fixtures
             ${{ steps.wiki.outcome }} Check Wiki export and navigation
         # This also runs if checkout or Node setup failed, before the repository's reporter was available.
