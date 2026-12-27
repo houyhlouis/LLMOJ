@@ -217,12 +217,9 @@ Five create endpoints accept optional top-level `operationId` (client UUID, matc
 {"translationReview":{"revision":"r9","locale":"zh_CN","state":"partial","changes":[{"field":"text","sectionIndex":0,"current":"求和","proposed":"求两个整数的和。"}]}}
 ```
 
-- **Import review and attachment selection.** After uploading a ZIP with `ai/prepareAttachment`, call `ai/importPreflight` before `ai/start` to receive `attachmentReview` (`digest`, `entries`, `skippedFiles`, `originalPrivate: true`). Confirm with `ai/start` using the same fields plus `attachmentSelection: {digest, publicFileIds}` (`[]` keeps all files private, as does omitting `attachmentSelection` for older clients). On `ATTACHMENT_REVIEW_CHANGED` or `INVALID_ATTACHMENT_SELECTION`, clear the selection and re-run `ai/importPreflight`.
+- **Import review and attachment selection.** New clients use `POST /api/ai/v2/estimate` and `POST /api/ai/v2/jobs` (see [Authoring, Solve and verify (`api/ai/v2/estimate`, `api/ai/v2/jobs`)](#authoring-solve-and-verify-apiaiv2estimate-apiaiv2jobs)). The older `POST /api/ai/importPreflight` and `POST /api/ai/start` routes remain usable (accepting `workflow: "draft_only"` for `import`, `workflow: "metadata_only"` on the older `POST /api/ai/start` only, `metadataSteps`, `skipTutorial`, `stageMaterial`, `materialHandle` and `scopeDigest`). When using the older routes after `ai/prepareAttachment`, pass `attachmentSelection: {digest, publicFileIds}` (`[]` or omitting keeps all files private). On `ATTACHMENT_REVIEW_CHANGED` or `INVALID_ATTACHMENT_SELECTION`, clear the selection and preview again.
 
-```json
-// POST /api/ai/start (confirm import with selected public file ID "a")
-{"action":"import","markdown":"Add two integers.","attachmentToken":"<uploaded token>","attachmentSelection":{"digest":"<review digest>","publicFileIds":["a"]}}
-```
+- **Tutorial status (`POST /api/ai/tutorialStatus`).** Send `{"discussionId":123}`. Returns `{"tutorial":null}` when unavailable or unauthorized; otherwise returns the existing `status`, `samplesPassed` and `corrected` fields plus `assurance` (`"untested"`, `"sample-tested"`, `"independently-verified"`, `"active"`, `"superseded"`, `"rejected"`). Show `assurance` first; legacy fallback maps `no-code`/`unchecked` to `untested`, `passed-samples` to `sample-tested`, `qualified` to `active`, and keeps `rejected`/`superseded`. Tests cover code only. Corrections still use `POST /api/ai/correctTutorial`, preserving discussion IDs, titles and visibility.
 
 - **Generation estimates.** `ai/importPreflight.estimatedGenerations` and `ai/retryPreview.newGenerations` report logical new model generations for one attempt: `ordinary` (`{min, max}`), `contingent` (`{min, max}`), `maximum` (whole-attempt bound; do not sum individual `contingencies`), and `contingencies` (`[{step, max}]`). Legacy `min` and `max` mirror `ordinary.min` and `maximum`.
 
@@ -298,9 +295,57 @@ All routes below are `POST` under `/api/ai/` returning HTTP `201`. Expected doma
 
 Common error codes: `MODEL_SETTINGS_CHANGED`, `INVALID_MODEL_SETTINGS`, `INVALID_SITE_MODEL_POLICY`, `AI_BUSY`, `AI_PAUSED`, `AI_BUDGET_EXCEEDED`, `AI_REQUEST_EXCEEDS_BUDGET`, `AI_JOB_REQUEST_LIMIT`, `AI_TOOL_LIMIT`, `AI_CAPABILITY_REQUIRED`, `PROVIDER_RETENTION_DENIED`, `AI_PRICE_UNKNOWN`, `RESPONSE_PROVIDER_BINDING_CHANGED`, `PROVIDER_MODEL_CHANGED`, `PROVIDER_OUTPUT_LIMIT_EXCEEDED`, `PROVIDER_DATA_BLOCKED`, `PROVIDER_RATE_LIMITED`, `PROVIDER_ACKNOWLEDGEMENT_UNKNOWN`, `PROVIDER_RESULT_UNRECOVERABLE`, `RESPONSE_RECOVERY_EXPIRED`, `RESPONSE_RECOVERY_INTERRUPTED`, `RESPONSES_RECOVERY_UNSUPPORTED`, `INVALID_RESPONSES_RECOVERY`, `PROVIDER_CANCEL_UNSUPPORTED`, `INVALID_TOOL_CALL`, `CONTINUATION_UNAVAILABLE`, `CONTINUATION_TOO_LARGE`, `AI_TOOL_RESULT_LIMIT`, `TURN_IDENTITY_CONFLICT`, `TOOL_RESULT_MISMATCH`.
 
-## Starting and reading Solve and verify (`api/ai/v2/estimate`, `api/ai/v2/jobs`)
+## Authoring, Solve and verify (`api/ai/v2/estimate`, `api/ai/v2/jobs`)
 
-Read `serverPreference.misc.aiSolutions` from `/api/auth/getSessionInfo` (read-only boolean, `true` exactly when `LLMOJ_AI_AGENT_ENABLED=1`). Fetch the saved problem via `POST /api/problem/getProblem` with `localizedContentsOfAllLocales: true` and pass its full `statementRevision` (including `.digest`) as `expectedRevision`. `expectedOwnerId` must be the signed-in account. Writes return HTTP `201` with `Cache-Control: private, no-store`.
+These two routes handle step-by-step authoring as well as Solve and verify; `goal` selects the work (`import`, `metadata`, `translate`, `tutorial`, `complete`, `solve`, `verify` or `data`). Writes return HTTP `201` with `Cache-Control: private, no-store`. Check the existing HTTP `201` `{error, message?}` envelope before reading a success body. Never log material, handles, prompts, search results or provider replies.
+
+### Authoring goals (`import`, `metadata`, `translate`, `tutorial`, `complete`)
+
+`POST /api/ai/v2/estimate` (`AiAuthoringDto`) performs no model, search or judge calls; it may store an upload and return an opaque `materialHandle`. Do not send `null`s.
+
+| `goal` | Input | Work |
+| --- | --- | --- |
+| `import` | Upload | Private draft only; no metadata, tutorial or test data |
+| `metadata` | Upload or `problemId` | Private draft if uploaded, then selected metadata |
+| `translate` | `problemId` | Statement translation (defaults to filling missing content) |
+| `tutorial` | `problemId` | Two solution discussions from an active verified reference program |
+| `complete` | Upload or `problemId` | Draft if needed, selected metadata, Traditional test data and optionally tutorial |
+
+- **Material input:** provide `markdown` (1–500,000 chars), `image` (PNG/JPEG/WebP/GIF data URL, max 15,000,000 chars; 10 MiB client limit), or both; `attachmentToken` alone indicates a native v1/v2 site problem package (extracts statements, samples, type, named files and limits only—no local tags, identities, private assets, judge code or active data; use the dedicated package importer for a full restore). A separate `.zip` accompanying text/image uses `POST /api/ai/prepareAttachment` (22–67,108,864 bytes), uploaded once to `signedUploadRequest`.
+- **Material handles and file selection:** the first upload estimate returns `materialHandle` and `materialExpiresAt` (**9 minutes**; keep the original expiry across repeat estimates—it does not extend the ZIP upload's 24-hour lifetime). Subsequent estimates send `materialHandle` **instead of** `markdown`, `image` and `attachmentToken` (mixing raw material and a handle is invalid). Once confirmed, the reviewed ZIP copy is kept with the job so a long queue or restart needs no new upload (retired on installation or final cancellation). When an archive is included, `attachmentReview` (`{digest, entries, skippedFiles, originalPrivate: true}`) lists entries; send `attachmentSelection: {digest, publicFileIds}` on re-estimate and start (`[]` or omitted keeps all files private; never expose checkboxes for `private_helper`, `validation_pair`, `unknown` or skipped files).
+- **Authoring options:** `problemType` (`"Traditional"`, `"Interaction"`, `"Communication"`, omit to detect), `communicationMode` (`"run-twice"` or `"grader"`), `metadataSteps` (unique subset of `["source","translate","tags","difficulty"]`, omit for all four), `skipTutorial: true` on `complete`, `workflow` (`"default"` or `"qualify_first"`), `count` (`5`–`1000`, default `20`), `corpusPolicy` (`"private"`, `"summaries"`, `"model_visible"`), `allocationMode` (`"coverage"`, `"score_ratio"`), `candidatePreview` / `candidateSubmissionIds` (up to 10 distinct positive IDs; a selection forces review), `translationTarget` (`"zh_CN"`, `"en_US"`), `translationMode` (`"fill_missing"`, `"review"`), and on existing problems `problemId` plus optional `expectedRevision`.
+- **Preview response:** includes `engine`, `materialHandle` / `materialExpiresAt` (uploads) or `expectedRevision` (existing problems), `scopeDigest` (64 lowercase hex), `scope` (`actions`, `requirements`, `unavailable`, `optionalUnavailable`, `gaps` such as `UNSUPPORTED_AI_TASK_CONTRACT`, `TUTORIAL_CORRECTION_UNAVAILABLE`, `UNVERIFIED_AI_FILE_IO`), `sources` (`{kind: "photo" | "markdown" | "text" | "package", attachment}`), `extraction` (`"structured"` or `"model"`), `searchPolicy` (`"off" | "optional" | "required"`), `expectedCases`, `estimatedGenerations`, `phases` (`[{action, purpose, model?, optional}]`) and `limits` (`paused`, `jobRequests`, `userDailyRequests`, `userDailyTokens`, `concurrentRequests`; `0` means no limit). `extraction: "structured"` requires non-empty sections, adjacent sample pairs, explicit units (such as `1000 ms` and `256 MiB`) and clear named-file hints (also after samples); anything unclear, including the kind of a communication problem, goes to a model or the author. For `tutorial`, the preview checks the active reference's named files against current judge settings. Disable Start until `unavailable` and `gaps` are empty.
+
+```json
+// POST /api/ai/v2/estimate (first upload)
+{"goal":"import","markdown":"# Sum\n## Description\nAdd a and b.\n## Input\nTwo integers.\n## Output\nTheir sum.\n## Sample Input\n```\n1 2\n```\n## Sample Output\n```\n3\n```"}
+
+// Re-estimate with handle and narrowed metadata
+{"goal":"metadata","materialHandle":"<opaque>","metadataSteps":["translate","difficulty"]}
+
+// POST /api/ai/v2/jobs (confirm exact scope; never send raw material)
+{"goal":"import","materialHandle":"<opaque>","scopeDigest":"<64 lowercase hex>","expectedOwnerId":7,"clientOperationId":"970c37ab-f17c-41d7-9b1d-939c095b123e"}
+// -> {"id":"880fd264-3d60-46b9-9ca5-9bde7c5545dc","revision":1}
+```
+
+For all `POST /api/ai/v2/jobs` goals, send the exact confirmed options, `materialHandle` or `expectedRevision`, the fresh `scopeDigest`, `expectedOwnerId` and a per-confirmation UUID `clientOperationId`. Confirmed model, search and retention settings are pinned: if they change before execution, the job stops with `AI_SCOPE_CHANGED` and sends nothing. Editing the statement invalidates an earlier source check, and a refused answer is generated again only on a confirmed retry (which can cost again). Retry a lost reply with the identical body (including `clientOperationId`); a changed choice needs a new estimate, confirmation and UUID. Older `ai/importPreflight` and `ai/start` routes remain usable.
+
+| Error | Client action |
+| --- | --- |
+| `AI_SCOPE_CHANGED`, `AI_SCOPE_CONFIRMATION_REQUIRED` | Re-estimate and confirm again |
+| `OPERATION_CONFLICT`, `OPERATION_OWNER_CHANGED` (`409`) | Stop; check the signed-in account and job list |
+| `PROBLEM_CHANGED_DURING_AI`, `PROBLEM_AI_BUSY` | Reload the problem or open the running job |
+| `INVALID_IMPORT_MATERIAL`, `INVALID_ATTACHMENT_TOKEN`, `ATTACHMENT_SIZE_MISMATCH`, `ATTACHMENT_REVIEW_CHANGED` | Clear expired or changed handle, upload again and review releases |
+| `INVALID_ATTACHMENT_SELECTION` | Clear the selection and inspect the current review |
+| `INVALID_IMAGE`, `INVALID_AI_SAMPLE`, `INVALID_AI_RESOURCE_LIMITS`, `INVALID_AI_FILE_IO`, `UNVERIFIED_AI_FILE_IO`, `UNREADABLE_STATEMENT`, `INVALID_AI_STATEMENT`, `INVALID_PACKAGE`, `INVALID_ZIP` | Keep the editor state and fix the input |
+| `AI_PROBLEM_TYPE_MISMATCH`, `INVALID_AI_PROTOCOL`, `AI_IMPORT_TYPE_UNSUPPORTED`, `UNSUPPORTED_AI_TASK_CONTRACT` | Check type/file evidence; offer private draft only where supported |
+| `PERMISSION_DENIED`, `LLM_NOT_CONFIGURED`, `SEARCH_NOT_CONFIGURED`, `AI_PAUSED`, `AI_BUDGET_EXCEEDED`, `AI_JOB_REQUEST_LIMIT` | Show the missing right, setting or limit; offer a narrower goal |
+| `AI_PROVENANCE_POLICY`, `TUTORIAL_CORRECTION_UNAVAILABLE` | Keep the draft; verify source or activate a compatible reference first |
+| `PROVIDER_DATA_BLOCKED`, `RESPONSE_PROVIDER_BINDING_CHANGED` | Stop and check provider settings; do not show provider content |
+
+### Solve and verify goals (`solve`, `verify`, `data`)
+
+Read `serverPreference.misc.aiSolutions` from `/api/auth/getSessionInfo` (read-only boolean, `true` exactly when `LLMOJ_AI_AGENT_ENABLED=1`). Fetch the saved problem via `POST /api/problem/getProblem` with `localizedContentsOfAllLocales: true` and pass its full `statementRevision` (including `.digest`) as `expectedRevision`. `expectedOwnerId` must be the signed-in account.
 
 - **`POST /api/ai/v2/estimate`** (`AiEstimateV2Dto` → `AiEstimateViewV2Dto`): repeatable, no paid work, no reservations, no object writes. Supported goals are `solve`, `verify` and `data`:
   - `solve`: `{goal: "solve", problemId, expectedOwnerId, expectedRevision, independent?: boolean, reading?: string, limits?: {...}}`. `independent` defaults to `true`; `false` requires at least one public sample. Optional `reading` (nonblank UTF-8, ≤512 chars, no NUL) is sent to both roles as owner-provided problem data.

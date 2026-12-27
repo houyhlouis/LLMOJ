@@ -12,6 +12,7 @@ import { afterPrimary } from "../../database/primary-key";
 
 import { transactionWithRetry } from "../../database/transaction-retry";
 
+import { retireArchive } from "../ai-import-material";
 import { AiTestdataManifestEntity } from "../ai-testdata-manifest.entity";
 import { AiSessionEntity } from "../operation/operation.entity";
 import { AiArtifactEntity } from "../artifact/artifact.entity";
@@ -211,6 +212,7 @@ export class AiJobLifecycle {
       if (status.status !== "cancelled" || before.status === "cancelled") return false;
       const now = await clock(manager);
       await settle(manager, job, now);
+      await retireArchive(manager, job);
       await scheduleStop(manager, job, before.status, status, now);
       return true;
     });

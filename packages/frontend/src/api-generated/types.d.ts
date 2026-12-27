@@ -160,6 +160,33 @@ declare namespace ApiTypes {
     retryable: boolean;
     kind?: string;
   }
+  export interface AiAuthoringEstimateV2Dto {
+    limits?: ApiTypes.AiAuthoringLimitsDto;
+    engine?: "legacy" | "graph";
+    attachmentReview?: ApiTypes.AiAttachmentReviewDto;
+    scope?: ApiTypes.AiImportScopeDto;
+    extraction?: "structured" | "model";
+    searchPolicy?: "required" | "optional" | "off";
+    goal: "import" | "metadata" | "translate" | "tutorial" | "complete";
+    scopeDigest?: string;
+    expectedRevision?: string;
+    materialHandle?: string;
+    materialExpiresAt?: string;
+    phases?: ApiTypes.AiImportPhaseDto[];
+    sources?: ApiTypes.AiImportSourcesDto;
+    expectedCases?: number;
+    estimatedGenerations?: ApiTypes.AiGenerationEstimateDto;
+    error?: string;
+    message?: string;
+    unchanged?: boolean;
+  }
+  export interface AiAuthoringLimitsDto {
+    jobRequests: number;
+    userDailyRequests: number;
+    userDailyTokens: number;
+    concurrentRequests: number;
+    paused: boolean;
+  }
   export interface AiBackendIdentityDto {
     sha256: string | null;
     status: "available" | "missing" | "truncated";
@@ -214,6 +241,53 @@ declare namespace ApiTypes {
     digest: string;
     reason: string;
   }
+  export interface AiCompleteEstimateV2Dto {
+    goal: "complete";
+    expectedOwnerId?: number;
+    problemId?: number;
+    expectedRevision?: string;
+    materialHandle?: string;
+    attachmentSelection?: {
+      digest: string; // ^[a-f0-9]{64}$
+      publicFileIds: string /* ^[a-f0-9]{64}$ */[];
+    };
+    problemType?: "Traditional" | "Interaction" | "Communication";
+    communicationMode?: "run-twice" | "grader";
+    markdown?: string;
+    image?: string;
+    attachmentToken?: string;
+    metadataSteps?: ("source" | "translate" | "tags" | "difficulty")[];
+    workflow?: "default" | "qualify_first";
+    skipTutorial?: boolean;
+    count?: number;
+    corpusPolicy?: "private" | "summaries" | "model_visible";
+    allocationMode?: "coverage" | "score_ratio";
+    candidatePreview?: boolean;
+    candidateSubmissionIds?: number[];
+  }
+  export interface AiCompleteStartV2Dto {
+    goal: "complete";
+    expectedOwnerId: number;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+    problemId?: number;
+    expectedRevision?: string;
+    materialHandle?: string;
+    attachmentSelection?: {
+      digest: string; // ^[a-f0-9]{64}$
+      publicFileIds: string /* ^[a-f0-9]{64}$ */[];
+    };
+    problemType?: "Traditional" | "Interaction" | "Communication";
+    communicationMode?: "run-twice" | "grader";
+    metadataSteps?: ("source" | "translate" | "tags" | "difficulty")[];
+    workflow?: "default" | "qualify_first";
+    skipTutorial?: boolean;
+    count?: number;
+    corpusPolicy?: "private" | "summaries" | "model_visible";
+    allocationMode?: "coverage" | "score_ratio";
+    candidatePreview?: boolean;
+    candidateSubmissionIds?: number[];
+  }
   export interface AiConflictV2Dto {
     error:
       | "AI_SCOPE_CHANGED"
@@ -239,6 +313,36 @@ declare namespace ApiTypes {
       | "AI_PAUSED"
       | "ARTIFACT_UNAVAILABLE"
       | "WORKSPACE_QUOTA";
+  }
+  export interface AiDataEstimateV2Dto {
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    goal: "data";
+    fromSolution: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      digest: string; // ^[a-f0-9]{64}$
+    };
+    count: number;
+  }
+  export interface AiDataStartV2Dto {
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    goal: "data";
+    fromSolution: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      digest: string; // ^[a-f0-9]{64}$
+    };
+    count: number;
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
   }
   export interface AiDeploymentIdentityResponseDto {
     backend?: ApiTypes.AiBackendIdentityDto;
@@ -304,31 +408,16 @@ declare namespace ApiTypes {
     customEndpoints: "public" | "approved";
     endpoints: ApiTypes.AiApprovedEndpointDto[];
   }
-  export interface AiEstimateV2Dto {
-    goal: "solve" | "verify" | "data";
-    problemId: number;
-    expectedOwnerId: number;
-    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
-    independent?: boolean;
-    reading?: string;
-    source?: string;
-    limits?: {
-      turns?: number;
-      toolCalls?: number;
-      sessions?: number;
-      wallSeconds?: number;
-      tokens?: number;
-      outputTokens?: number;
-      reasoningTokens?: number;
-      costMicros?: number;
-    };
-    fromSolution?: {
-      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
-      revision: number;
-      digest: string; // ^[a-f0-9]{64}$
-    };
-    count?: number;
-  }
+  export type AiEstimateResultV2Dto = ApiTypes.AiEstimateViewV2Dto | ApiTypes.AiAuthoringEstimateV2Dto;
+  export type AiEstimateV2Dto =
+    | ApiTypes.AiSolveEstimateV2Dto
+    | ApiTypes.AiVerifyEstimateV2Dto
+    | ApiTypes.AiDataEstimateV2Dto
+    | ApiTypes.AiImportEstimateV2Dto
+    | ApiTypes.AiMetadataEstimateV2Dto
+    | ApiTypes.AiTranslateEstimateV2Dto
+    | ApiTypes.AiTutorialEstimateV2Dto
+    | ApiTypes.AiCompleteEstimateV2Dto;
   export interface AiEstimateViewV2Dto {
     version: 1;
     goal: "solve" | "verify" | "data";
@@ -363,6 +452,11 @@ declare namespace ApiTypes {
       | "publication"
       | "tutorial"
       | "metadata"
+      | "translate"
+      | "import"
+      | "source"
+      | "tags"
+      | "difficulty"
       | "repair"
     )[];
     samples: number;
@@ -445,6 +539,20 @@ declare namespace ApiTypes {
     min: number;
     max: number;
   }
+  export interface AiImportEstimateV2Dto {
+    goal: "import";
+    expectedOwnerId?: number;
+    materialHandle?: string;
+    attachmentSelection?: {
+      digest: string; // ^[a-f0-9]{64}$
+      publicFileIds: string /* ^[a-f0-9]{64}$ */[];
+    };
+    problemType?: "Traditional" | "Interaction" | "Communication";
+    communicationMode?: "run-twice" | "grader";
+    markdown?: string;
+    image?: string;
+    attachmentToken?: string;
+  }
   export interface AiImportPhaseDto {
     action: string;
     purpose: string;
@@ -452,8 +560,16 @@ declare namespace ApiTypes {
     optional: boolean;
   }
   export interface AiImportPreflightResponseDto {
+    limits?: ApiTypes.AiAuthoringLimitsDto;
+    engine?: "legacy" | "graph";
     attachmentReview?: ApiTypes.AiAttachmentReviewDto;
+    scope?: ApiTypes.AiImportScopeDto;
+    extraction?: "structured" | "model";
     searchPolicy?: "required" | "optional" | "off";
+    scopeDigest?: string;
+    expectedRevision?: string;
+    materialHandle?: string;
+    materialExpiresAt?: string;
     phases?: ApiTypes.AiImportPhaseDto[];
     sources?: ApiTypes.AiImportSourcesDto;
     expectedCases?: number;
@@ -462,9 +578,29 @@ declare namespace ApiTypes {
     message?: string;
     unchanged?: boolean;
   }
+  export interface AiImportScopeDto {
+    gaps: string[];
+    actions: string[];
+    requirements: string[];
+    unavailable: string[];
+    optionalUnavailable: string[];
+  }
   export interface AiImportSourcesDto {
-    kind: "photo" | "markdown" | "text";
+    kind: "photo" | "markdown" | "text" | "package";
     attachment: boolean;
+  }
+  export interface AiImportStartV2Dto {
+    goal: "import";
+    expectedOwnerId: number;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+    materialHandle: string;
+    attachmentSelection?: {
+      digest: string; // ^[a-f0-9]{64}$
+      publicFileIds: string /* ^[a-f0-9]{64}$ */[];
+    };
+    problemType?: "Traditional" | "Interaction" | "Communication";
+    communicationMode?: "run-twice" | "grader";
   }
   /**
    * Changed metrics-only detail for an administrator without owner access.
@@ -565,6 +701,11 @@ declare namespace ApiTypes {
             | "publication"
             | "tutorial"
             | "metadata"
+            | "translate"
+            | "import"
+            | "source"
+            | "tags"
+            | "difficulty"
             | "repair";
           blocker?:
             | "configuration"
@@ -627,6 +768,11 @@ declare namespace ApiTypes {
             | "publication"
             | "tutorial"
             | "metadata"
+            | "translate"
+            | "import"
+            | "source"
+            | "tags"
+            | "difficulty"
             | "repair";
           count: number;
           total: null | number;
@@ -783,6 +929,11 @@ declare namespace ApiTypes {
       | "publication"
       | "tutorial"
       | "metadata"
+      | "translate"
+      | "import"
+      | "source"
+      | "tags"
+      | "difficulty"
       | "repair";
     blocker:
       | "configuration"
@@ -1000,6 +1151,39 @@ declare namespace ApiTypes {
     operationsOmitted: number;
     spans?: ApiTypes.AiSpanDto[];
     spansOmitted: number;
+  }
+  export interface AiMetadataEstimateV2Dto {
+    goal: "metadata";
+    expectedOwnerId?: number;
+    problemId?: number;
+    expectedRevision?: string;
+    materialHandle?: string;
+    attachmentSelection?: {
+      digest: string; // ^[a-f0-9]{64}$
+      publicFileIds: string /* ^[a-f0-9]{64}$ */[];
+    };
+    problemType?: "Traditional" | "Interaction" | "Communication";
+    communicationMode?: "run-twice" | "grader";
+    markdown?: string;
+    image?: string;
+    attachmentToken?: string;
+    metadataSteps?: ("source" | "translate" | "tags" | "difficulty")[];
+  }
+  export interface AiMetadataStartV2Dto {
+    goal: "metadata";
+    expectedOwnerId: number;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+    problemId?: number;
+    expectedRevision?: string;
+    materialHandle?: string;
+    attachmentSelection?: {
+      digest: string; // ^[a-f0-9]{64}$
+      publicFileIds: string /* ^[a-f0-9]{64}$ */[];
+    };
+    problemType?: "Traditional" | "Interaction" | "Communication";
+    communicationMode?: "run-twice" | "grader";
+    metadataSteps?: ("source" | "translate" | "tags" | "difficulty")[];
   }
   /**
    * Measured AI import work.
@@ -1221,6 +1405,11 @@ declare namespace ApiTypes {
       | "publication"
       | "tutorial"
       | "metadata"
+      | "translate"
+      | "import"
+      | "source"
+      | "tags"
+      | "difficulty"
       | "repair"
     )[];
     repeat: (
@@ -1247,6 +1436,11 @@ declare namespace ApiTypes {
       | "publication"
       | "tutorial"
       | "metadata"
+      | "translate"
+      | "import"
+      | "source"
+      | "tags"
+      | "difficulty"
       | "repair"
     )[];
     paid: {
@@ -1285,6 +1479,48 @@ declare namespace ApiTypes {
       output: number;
     } | null;
     reportedTokens: ApiTypes.AiMetricTokensDto;
+  }
+  export interface AiSolveEstimateV2Dto {
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    goal: "solve";
+    independent?: boolean;
+    reading?: string;
+    limits?: {
+      turns?: number;
+      toolCalls?: number;
+      sessions?: number;
+      wallSeconds?: number;
+      tokens?: number;
+      outputTokens?: number;
+      reasoningTokens?: number;
+      costMicros?: number;
+    };
+  }
+  export interface AiSolveStartV2Dto {
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    goal: "solve";
+    independent?: boolean;
+    reading?: string;
+    limits?: {
+      turns?: number;
+      toolCalls?: number;
+      sessions?: number;
+      wallSeconds?: number;
+      tokens?: number;
+      outputTokens?: number;
+      reasoningTokens?: number;
+      costMicros?: number;
+    };
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
   }
   export interface AiSpanDto {
     id: string;
@@ -1412,34 +1648,20 @@ declare namespace ApiTypes {
     reuses?: string[];
     invalidates?: string[];
   }
-  export interface AiStartV2Dto {
-    goal: "solve" | "verify" | "data";
-    problemId: number;
-    expectedOwnerId: number;
-    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
-    independent?: boolean;
-    reading?: string;
-    source?: string;
-    limits?: {
-      turns?: number;
-      toolCalls?: number;
-      sessions?: number;
-      wallSeconds?: number;
-      tokens?: number;
-      outputTokens?: number;
-      reasoningTokens?: number;
-      costMicros?: number;
-    };
-    fromSolution?: {
-      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
-      revision: number;
-      digest: string; // ^[a-f0-9]{64}$
-    };
-    count?: number;
-    optIn: "true";
-    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
-    scopeDigest: string; // ^[a-f0-9]{64}$
+  export interface AiStartErrorV2Dto {
+    statusCode: number;
+    error: string;
+    requestId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
   }
+  export type AiStartV2Dto =
+    | ApiTypes.AiSolveStartV2Dto
+    | ApiTypes.AiVerifyStartV2Dto
+    | ApiTypes.AiDataStartV2Dto
+    | ApiTypes.AiImportStartV2Dto
+    | ApiTypes.AiMetadataStartV2Dto
+    | ApiTypes.AiTranslateStartV2Dto
+    | ApiTypes.AiTutorialStartV2Dto
+    | ApiTypes.AiCompleteStartV2Dto;
   export interface AiTestDto {
     target: "llm" | "search";
   }
@@ -1447,6 +1669,24 @@ declare namespace ApiTypes {
     entries: ApiTypes.AiStageAttemptDto[];
     omitted: number;
     legacyHistoryUnavailable: boolean;
+  }
+  export interface AiTranslateEstimateV2Dto {
+    goal: "translate";
+    expectedOwnerId?: number;
+    problemId: number;
+    expectedRevision?: string;
+    translationTarget?: "zh_CN" | "en_US";
+    translationMode?: "fill_missing" | "review";
+  }
+  export interface AiTranslateStartV2Dto {
+    goal: "translate";
+    expectedOwnerId: number;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+    problemId: number;
+    expectedRevision: string;
+    translationTarget?: "zh_CN" | "en_US";
+    translationMode?: "fill_missing" | "review";
   }
   export interface AiTranslationChangeDto {
     field: "title" | "sectionTitle" | "text";
@@ -1459,6 +1699,20 @@ declare namespace ApiTypes {
     locale: "zh_CN" | "en_US";
     state: "absent" | "untouched" | "partial" | "complete";
     changes: ApiTypes.AiTranslationChangeDto[];
+  }
+  export interface AiTutorialEstimateV2Dto {
+    goal: "tutorial";
+    expectedOwnerId?: number;
+    problemId: number;
+    expectedRevision?: string;
+  }
+  export interface AiTutorialStartV2Dto {
+    goal: "tutorial";
+    expectedOwnerId: number;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+    problemId: number;
+    expectedRevision: string;
   }
   export interface AiTutorialStatusDto {
     discussionId: number;
@@ -1564,6 +1818,11 @@ declare namespace ApiTypes {
       | "publication"
       | "tutorial"
       | "metadata"
+      | "translate"
+      | "import"
+      | "source"
+      | "tags"
+      | "difficulty"
       | "repair"
     )[];
     publication: {
@@ -1591,6 +1850,54 @@ declare namespace ApiTypes {
       expired: number;
     };
     expired: boolean;
+  }
+  export interface AiVerifyEstimateV2Dto {
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    goal: "verify";
+    /**
+     * Must be true.
+     */
+    independent?: boolean;
+    source: string;
+    limits?: {
+      turns?: number;
+      toolCalls?: number;
+      sessions?: number;
+      wallSeconds?: number;
+      tokens?: number;
+      outputTokens?: number;
+      reasoningTokens?: number;
+      costMicros?: number;
+    };
+  }
+  export interface AiVerifyStartV2Dto {
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    goal: "verify";
+    /**
+     * Must be true.
+     */
+    independent?: boolean;
+    source: string;
+    limits?: {
+      turns?: number;
+      toolCalls?: number;
+      sessions?: number;
+      wallSeconds?: number;
+      tokens?: number;
+      outputTokens?: number;
+      reasoningTokens?: number;
+      costMicros?: number;
+    };
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
   }
   /**
    * Measured AI import work.
@@ -3861,10 +4168,11 @@ declare namespace ApiTypes {
   namespace Responses {
     export interface $200 {}
     export interface $201 {}
-    export interface $403 {}
-    export interface $404 {}
-    export type $409 = ApiTypes.AiConflictV2Dto;
-    export interface $429 {}
+    export type $400 = ApiTypes.AiStartErrorV2Dto;
+    export type $403 = ApiTypes.AiStartErrorV2Dto;
+    export type $404 = ApiTypes.AiStartErrorV2Dto;
+    export type $409 = ApiTypes.AiStartErrorV2Dto;
+    export type $429 = ApiTypes.AiStartErrorV2Dto;
   }
   export interface ReviewRegistrationRequestDto {
     applicationId: number;
@@ -4152,7 +4460,13 @@ declare namespace ApiTypes {
     translationMode?: "fill_missing" | "review";
     candidatePreview?: boolean;
     candidateSubmissionIds?: number[];
-    workflow?: "default" | "qualify_first" | "metadata_only";
+    expectedRevision?: string;
+    scopeDigest?: string; // ^[a-f0-9]{64}$
+    stageMaterial?: boolean;
+    materialHandle?: string;
+    metadataSteps?: ("tags" | "difficulty" | "translate" | "source")[];
+    skipTutorial?: boolean;
+    workflow?: "default" | "qualify_first" | "metadata_only" | "draft_only";
     corpusPolicy?: "private" | "summaries" | "model_visible";
     problemId?: number;
     action: "metadata" | "tags" | "source" | "difficulty" | "translate" | "tutorial" | "testdata" | "all" | "import";

@@ -18,7 +18,7 @@ export type AiWorkOrder =
   | { goal: "solve"; reading?: string }
   | { goal: "verify" }
   /** Test data around a solution that has passed its checks */
-  | { goal: "data"; fromSolution: AiWorkScope["fromSolution"] };
+  | { goal: "data"; fromSolution: ApiTypes.AiDataEstimateV2Dto["fromSolution"] };
 
 type Text = [zh: string, en: string];
 const MAX_SOURCE_BYTES = 256 * 1024;
@@ -269,7 +269,7 @@ export default observer(function AiWorkDialog({
     wrongReading ||
     (goal === "verify" && !isSource(source)) ||
     (goal === "data" && !(Number.isInteger(cases) && cases >= 5 && cases <= 1000));
-  const scope: AiWorkScope = problem &&
+  const scope = (problem &&
     !invalid && {
       goal,
       problemId,
@@ -280,7 +280,7 @@ export default observer(function AiWorkDialog({
       ...(goal === "verify" ? { source } : {}),
       ...(order.goal === "data" ? { fromSolution: order.fromSolution, count: cases } : {}),
       ...(Object.keys(chosen).length ? { limits: chosen } : {})
-    };
+    }) as AiWorkScope;
   const asked = scope && !unsaved ? JSON.stringify(scope) : "";
   const current = estimate && estimate.of === asked ? estimate.view : null;
 

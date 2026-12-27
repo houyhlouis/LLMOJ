@@ -70,19 +70,74 @@ test("the registered v2 routes describe their request, conditional response and 
     { SwaggerModule, DocumentBuilder } = require("@nestjs/swagger");
   class Fixture {}
   const { AiStartController } = require("../../dist/ai/agent/start.controller");
+  const { AiController } = require("../../dist/ai/ai.controller");
+  const { PATH_METADATA, METHOD_METADATA } = require("@nestjs/common/constants");
+  const { RequestMethod } = require("@nestjs/common");
+  const routes = [AiController, AiStartController].flatMap(controller =>
+    Object.getOwnPropertyNames(controller.prototype)
+      .filter(name => Reflect.getMetadata(METHOD_METADATA, controller.prototype[name]) === RequestMethod.POST)
+      .map(
+        name =>
+          Reflect.getMetadata(PATH_METADATA, controller) +
+          "/" +
+          Reflect.getMetadata(PATH_METADATA, controller.prototype[name])
+      )
+  );
+  for (const path of ["ai/v2/estimate", "ai/v2/jobs"]) assert.equal(routes.filter(route => route === path).length, 1);
   const { SolutionAdmission } = require("../../dist/ai/agent/admission");
+  const { AiService } = require("../../dist/ai/ai.service");
   const admission = require("../../dist/ai/agent/admission-schema");
+  const authoring = require("../../dist/ai/ai-import-goals");
   Module({
     controllers: [AiJobsController, AiStartController],
-    providers: [AiJobReader, AiJobActions, AiJobStreams, SolutionAdmission].map(provide => ({ provide, useValue: {} }))
+    providers: [AiJobReader, AiJobActions, AiJobStreams, SolutionAdmission, AiService].map(provide => ({
+      provide,
+      useValue: {}
+    }))
   })(Fixture);
   const app = await NestFactory.create(Fixture, { abortOnError: false });
   try {
     app.setGlobalPrefix("api");
     const { paths, components } = SwaggerModule.createDocument(app, new DocumentBuilder().setTitle("Jobs").build());
     const root = "/api/ai/v2/jobs/{id}";
-    for (const route of ["jobs", "estimate"])
-      assert.ok(paths["/api/ai/v2/" + route]?.post?.requestBody.content["application/json"]);
+    const goals = ["complete", "data", "import", "metadata", "solve", "translate", "tutorial", "verify"];
+    const component = ref => components.schemas[ref.split("/").pop()];
+    for (const route of ["jobs", "estimate"]) {
+      const post = paths["/api/ai/v2/" + route].post;
+      const body = component(post.requestBody.content["application/json"].schema.$ref);
+      assert.equal(body.discriminator.propertyName, "goal");
+      const { mapping } = body.discriminator;
+      assert.deepEqual(Object.keys(mapping).sort(), goals);
+      assert.deepEqual(body.oneOf.map(item => item.$ref).sort(), Object.values(mapping).sort());
+      const contracts =
+        route === "jobs"
+          ? { ...admission.solutionStarts, ...authoring.authoringStarts }
+          : { ...admission.solutionEstimates, ...authoring.authoringEstimates };
+      for (const goal of goals) {
+        const schema = component(mapping[goal]);
+        assert.deepEqual(schema, contracts[goal].spec);
+        assert.deepEqual(schema.properties.goal.enum, [goal]);
+        assert(schema.required.includes("goal"));
+        assert.equal(schema.required.includes("optIn"), route === "jobs" && ["solve", "data", "verify"].includes(goal));
+        if (schema.properties.optIn) {
+          assert.equal(schema.properties.optIn.type, "boolean");
+          assert.equal(schema.properties.optIn.enum, undefined, "the client emits boolean enums as strings");
+        }
+        for (const field of ["scopeDigest", "clientOperationId"])
+          assert.equal(schema.required.includes(field), route === "jobs");
+        if (route === "jobs") assert(schema.required.includes("expectedOwnerId"));
+      }
+      for (const status of [400, 403, 404, 409, 429])
+        assert.equal(
+          post.responses[status].content["application/json"].schema.$ref,
+          "#/components/schemas/AiStartErrorV2Dto"
+        );
+      const created = component(post.responses[201].content["application/json"].schema.$ref);
+      if (route === "estimate") {
+        assert.equal(created.oneOf.length, 2);
+        assert.deepEqual(created.oneOf.flatMap(ref => component(ref.$ref).properties.goal.enum).sort(), goals);
+      } else assert.deepEqual(created, admission.admittedView.spec);
+    }
     assert.ok(paths[root + "/solution"].get.responses[200].content["application/octet-stream"]);
     for (const path of ["", "/artifacts", "/verification", "/retry", "/events"])
       assert.ok(paths[root + path]?.get, path);
@@ -92,8 +147,6 @@ test("the registered v2 routes describe their request, conditional response and 
     assert.ok(paths[root + "/events"].get.responses[200].content["text/event-stream"]);
     for (const [name, schema] of [
       ["AiJobStatusV2Dto", views.statusView],
-      ["AiEstimateV2Dto", admission.estimateRequest],
-      ["AiStartV2Dto", admission.startRequest],
       ["AiRetryV2Dto", views.retryRequest],
       ["AiArtifactsV2Dto", views.artifactView],
       ["AiVerificationV2Dto", views.verificationView]
@@ -102,6 +155,48 @@ test("the registered v2 routes describe their request, conditional response and 
   } finally {
     await app.close();
   }
+});
+
+test("authoring uses the shared start route without pilot consent or access to solution inputs", async () => {
+  const { AiStartController } = require("../../dist/ai/agent/start.controller");
+  const scopeDigest = "a".repeat(64);
+  const expectedRevision = "9." + "b".repeat(64);
+  const service = {
+    estimateAuthoring: async (_, input) => ({ scopeDigest, expectedRevision, action: input.action }),
+    start: async (_, input) => {
+      assert(!("optIn" in input || "clientOperationId" in input || "goal" in input));
+      assert.equal(input.expectedRevision, expectedRevision);
+      return { job: { id: input.operationId, revision: 3 } };
+    }
+  };
+  const controller = new AiStartController(null, service);
+  for (const [goal, action] of Object.entries({
+    metadata: "metadata",
+    complete: "all",
+    translate: "translate",
+    tutorial: "tutorial"
+  })) {
+    const request = { goal, expectedOwnerId: user.id, problemId: 10 };
+    const preview = await controller.estimate(user, request);
+    assert.deepEqual(preview, { goal, scopeDigest, expectedRevision, action });
+    const clientOperationId = randomUUID();
+    const start = { ...request, clientOperationId, expectedRevision, scopeDigest };
+    const receipt = { version: 1, id: clientOperationId, revision: 3 };
+    assert.deepEqual(await controller.start(user, start), receipt);
+    const { clientOperationId: operationId, ...rest } = start;
+    assert.deepEqual(await controller.start(user, { ...rest, operationId }), receipt);
+    for (const extra of [{ optIn: true }, { source: "private" }, { materialHandle: "foreign" }, { automatic: true }])
+      await assert.rejects(controller.start(user, { ...start, ...extra }), e => e.getStatus() === 400);
+  }
+  for (const body of [
+    null,
+    [],
+    { goal: "constructor" },
+    { goal: "metadata", metadataSteps: ["tags", "tags"] },
+    { goal: "complete", candidateSubmissionIds: [1, 1] },
+    { goal: "tutorial", problemId: null }
+  ])
+    await assert.rejects(controller.estimate(user, body), e => e.getResponse().error === "INVALID_AI_CONTRACT");
 });
 
 test("unchanged owner detail, with both HTTP contracts, only selects scope and revision and repeats current access checks", async () => {

@@ -103,7 +103,10 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     clearInterval(this.timer);
   }
 
-  async publications(jobs: PublicationJob[], manager?: EntityManager) {
+  async publications(
+    jobs: PublicationJob[],
+    manager?: EntityManager
+  ): Promise<Map<string, import("./ai-publication").PublicationEvidence>> {
     if (!enabled() || !jobs.some(job => job.state?.testdataManifestId))
       return new Map(jobs.map(job => [job.id, unverifiedPublication(job.state)]));
     const read = (tx: EntityManager) =>

@@ -3,6 +3,7 @@ import { aiContractDigest } from "@libreoj/judge-protocol";
 import type { AiJobEntity } from "./ai.entity";
 import type { AiProblemSnapshot } from "./ai-artifact-publisher.service";
 import { releasedHeaders } from "./ai-attachment-review";
+import { deterministicStatement } from "./ai-import-extraction";
 import { parseAiImportHints } from "./ai-import-hints";
 import { detectImportFileIoEvidence } from "./ai-import-metadata";
 import { mathematicalContext } from "./ai-model-policy";
@@ -33,11 +34,13 @@ type Program =
 export type GenerationRole =
   | "import.extract"
   | "import.file-io"
+  | "import.field-repair"
   | "source.review"
   | "translate"
   | "tags"
   | "difficulty"
   | "tutorial"
+  | "tutorial.translate"
   | "tutorial.correct"
   | `testdata.${Program | "contract" | "plan" | "quality-plan" | "field-repair" | "compiler-fix" | "repair"}`;
 
@@ -55,11 +58,12 @@ export function draftSteps(input: TaskInput, state: TaskState, created: boolean,
     !created &&
     traditional &&
     input.image &&
+    input.authoring !== 1 &&
     !state.importIoVerification &&
     !Object.prototype.hasOwnProperty.call(parseAiImportHints(markdown), "fileIo") &&
     detectImportFileIoEvidence(markdown).kind === "unspecified";
   return {
-    extract: missing("import.extract", created || state.importStatement),
+    extract: missing("import.extract", created || state.importStatement || deterministicStatement(input)),
     fileIo: conditional("import.file-io", imageCheck ? 1 : 0)
   };
 }

@@ -10,6 +10,7 @@ const metadata = ["source", "translate", "tags", "difficulty"] as const;
 
 function taskOrder(action: AiAction, option: AiWorkflowOption): TaskAction[] {
   const draft: TaskAction[] = action === "import" ? ["import"] : [];
+  if (action === "import" && option === "draft_only") return draft;
   if (option === "metadata_only") return [...draft, ...metadata];
   if (action === "import" || action === "all")
     return option === "qualify_first"
@@ -36,19 +37,40 @@ export function compileAiTask(
   state: TaskState = {}
 ) {
   const option = input.workflow || "default";
-  const order = taskOrder(action, option);
+  if (option === "draft_only" && action !== "import") throw new AiError("INVALID_IMPORT_TARGET");
+  const grouped = ["import", "metadata", "all"].includes(action);
+  const order = taskOrder(action, option).filter(name => {
+    if (!grouped) return true;
+    if (name === "tutorial") return !input.skipTutorial;
+    return !input.metadataSteps || !metadata.some(key => key === name) || input.metadataSteps.some(key => key === name);
+  });
+  if (!order.length) throw new AiError("INVALID_AI_ACTION");
   const testdata = order.includes("testdata");
   const required = provenanceRequired(config);
-  if (required && testdata) {
+  if (required && order.some(name => name !== "import")) {
     const source = order.indexOf("source");
     if (source >= 0) order.splice(source, 1);
     order.splice(order[0] === "import" ? 1 : 0, 0, "source");
+  }
+  if (input.authoring === 1 && testdata) {
+    if (order.includes("tutorial")) {
+      order.splice(order.indexOf("tutorial"), 1);
+      order.push("tutorial");
+    }
+    if (input.engine === "graph") {
+      const later = order.filter(name => ["tags", "difficulty", "translate"].includes(name));
+      for (const name of later) order.splice(order.indexOf(name), 1);
+      order.push(...later);
+    }
   }
   const actions = order.map(name => ({
     name,
     completed: !!state.completed?.includes(name),
     contract:
-      name !== "import" && (testdata || name === "tutorial" || (name === "difficulty" && option !== "metadata_only"))
+      input.authoring === 1
+        ? name === "testdata"
+        : name !== "import" &&
+          (testdata || name === "tutorial" || (name === "difficulty" && option !== "metadata_only"))
   }));
   const searchPolicy = required
     ? "required"
@@ -58,7 +80,7 @@ export function compileAiTask(
   return {
     actions,
     testdata,
-    requiresGenerationRight: ["testdata", "all", "import"].includes(action),
+    requiresGenerationRight: testdata,
     required,
     searchPolicy,
     count: input.count || 20,

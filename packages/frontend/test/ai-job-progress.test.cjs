@@ -189,6 +189,28 @@ test("a reason is given once: not when the headline or a panel below says it", (
   assert.doesNotMatch(text(JobProgress({ job: failed, counts: new Map(), blocked: true })), /usage limit/);
 });
 
+test("an import begins with the private draft, and the chosen work follows", () => {
+  const { jobSteps } = page();
+  const counters = { planned: null, generated: null, qualified: null, models: 1, judges: 0 };
+  const admitted = [{ phase: "admitted", at: "2026-12-27T00:00:00.000Z" }];
+  const steps = fields =>
+    Array.from(
+      jobSteps(job({ action: "import", counters, milestones: admitted, phase: "wait-model", ...fields })),
+      ({ name, state }) => `${name}: ${state}`
+    );
+  assert.deepEqual(steps({ goal: "import", obligation: "import" }), ["Create private draft: current"]);
+  assert.deepEqual(steps({ goal: "metadata", obligation: "tags" }), [
+    "Create private draft: visited",
+    "Prepare problem: current"
+  ]);
+  const complete = steps({ goal: "complete", obligation: "import" });
+  assert.deepEqual(complete.slice(0, 3), [
+    "Create private draft: current",
+    "Prepare problem: next",
+    "Plan test data: next"
+  ]);
+});
+
 test("counts are shown for the work in progress, as they were reported", () => {
   const shown = (fields, counts = [], chinese) =>
     text(page(chinese).default({ job: job(fields), counts: new Map(counts), blocked: false })).replace(/\s+/g, " ");

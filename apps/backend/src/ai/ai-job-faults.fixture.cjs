@@ -181,12 +181,15 @@ function makeRunner(db, files, job) {
 async function execute(db, dir, id, step = async () => {}) {
   const job = await jobRow(db, id);
   const files = artifactFiles(dir, step);
-  const service = Object.create(AiExecutionService.prototype);
+  const service = new AiExecutionService(db);
   const runner = makeRunner(db, files, job);
   const graph = new GraphRun(runner, service);
   const usage = new AiUsageService(db, null, db.getRepository(Checkpoint));
   const runtime = usage.context(job.ownerId, id, runner.authorize, job.runToken);
-  const admission = new AiAdmissionService(db, { get: async () => ({ concurrentRequests: 2 }) });
+  const admission = new AiAdmissionService(db, { get: async manager => {
+    if (manager) assert(manager.queryRunner.isTransactionActive);
+    return { concurrentRequests: 2 };
+  } });
   admission.lastCleanup = Date.now();
   usage.admission = admission;
   runtime.admit = metadata => admission.admit(job.ownerId, id, metadata);
@@ -248,9 +251,7 @@ async function execute(db, dir, id, step = async () => {}) {
   });
   // The judge commits a physical response independently. Recollection goes through the real operation-key lookup.
   Object.assign(service, {
-    connection: db,
     coordinator,
-    deferredChecks: new WeakMap(),
     outputDirectory: () => path.join(dir, id),
     judgeQueueService: {
       enqueue: async (taskId, type, priority, manager, requirements) => {

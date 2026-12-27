@@ -126,7 +126,7 @@ export function trials(args) {
     repetitions > 1000 ||
     !Object.hasOwn(frozen.arms, baseline) ||
     !Object.hasOwn(frozen.arms, variant) ||
-    !["T2", "T4", "T5", "T7", "T8", "T9"].includes(track)
+    !["T1","T2", "T4", "T5", "T7", "T8", "T9"].includes(track)
   )
     throw new Error("Invalid trial parameters");
   const selected = problems.filter(

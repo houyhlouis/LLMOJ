@@ -8,6 +8,12 @@ const {ContestService}=require("../contest/contest.service.ts");
 const {AiJobCoordinator}=require("../ai/ai-job-coordinator.service.ts");
 const {TeamService}=require("../team/team.service.ts");
 
+const aiAdmission = {
+  configuration: { config: async () => ({ llm: { type: "chat", model: "test", apiKey: crypto.randomUUID() } }) },
+  privileges: { userHasPrivilege: async () => true, permissionDecision: async () => true },
+  workflow: { canDiscuss: async () => true }
+};
+
 test("new discussions, replies, contests, teams and jobs recover their committed records only",async()=>{
   const owner={id:1,isAdmin:true},receipts=new Map(),records=new Map(),key=row=>row.action+":"+row.operationId;
   let id=0,visible=true,writes=0;
@@ -44,7 +50,11 @@ test("new discussions, replies, contests, teams and jobs recover their committed
   const contests=bare(ContestService,{db,access:{requirePrivilege:async()=>{},get:async(_,id)=>({manager:visible,contest:records.get(id)})}});
   const teams=bare(TeamService,{db,privileges:{userHasPrivilege:async()=>true,permissionDecision:async()=>true},
     audit:{logInTransaction:async()=>{}},requireMember:async(_,id)=>({team:records.get(id)})});
-  const jobs=bare(AiJobCoordinator,{db,problemAccess:{userHasPermission:async()=>visible}});
+  const jobs = bare(AiJobCoordinator, {
+    ...aiAdmission,
+    db,
+    problemAccess: { userHasPermission: async () => visible, userHasCreateProblemPermission: async () => true }
+  });
   const create={operationId:crypto.randomUUID(),expectedOwnerId:owner.id};
   const inputs=[
     [r=>community.createDiscussion(owner,r.title,r.content,null,undefined,undefined,undefined,r),{title:"post",content:"text"}],
@@ -86,6 +96,15 @@ test("lost import responses recover one job after draft creation only with curre
   const problem = { id: 98 };
   for (const attached of [false, true]) await t.test(attached ? "installed attachment" : "text", async () => {
     let receipt, job, inserts = 0, grants = true, draft = problem, reviews = 0, audits = 0;
+    const upload = attached ? require("../ai/ai-attachment.fixture.cjs").fixture(t, "Traditional", owner.id) : null;
+    const configuration = upload?.svc.services.configuration ?? aiAdmission.configuration;
+    const problemAccess = {
+      userHasCreateProblemPermission: async () => true,
+      userHasPermission: async (actor, resource, permission) => {
+        assert.deepEqual([actor.id, resource.id, permission], [owner.id, problem.id, "Modify"]);
+        return grants;
+      }
+    };
     const repository = {
       findOne: async ({ where, lock }) => {
         assert.equal(lock.mode, "pessimistic_write");
@@ -121,30 +140,50 @@ test("lost import responses recover one job after draft creation only with curre
     const coordinator = bare(AiJobCoordinator, {
       db: { transaction: async (...args) => args.at(-1)(tx) },
       jobs: repository,
-      problems: { findProblemById: async id => id === problem.id ? draft : null },
-      problemAccess: { userHasPermission: async (actor, resource, permission) => {
-        assert.deepEqual([actor.id, resource.id, permission], [owner.id, problem.id, "Modify"]);
-        return grants;
-      } },
-      privileges: { userHasPrivilege: async () => true, permissionDecision: async () => true },
+      ...aiAdmission,
+      configuration,
+      problemAccess,
       recordAiAudit: async () => { audits++; },
       wake() {}
     });
     const service = bare(AiService, {
       coordinator,
       workflow: { retryOptions: () => [], repairRoles: () => [] },
-      validateStart: async () => {},
-      reviewAttachment: async () => {
-        if (++reviews > 1) throw Error("staging upload expired");
-        return { digest: "a".repeat(64), entries: [] };
+      configuration,
+      problemAccess,
+      files: attached && {
+        ...upload.svc.files,
+        holdAiUpload: async uuid => {
+          assert.equal(uuid, upload.attachment.uuid);
+          if (++reviews > 1) throw Error("staging upload expired");
+          return {
+            archive: crypto.randomUUID(),
+            transfer: async manager => assert.equal(manager, tx),
+            release: async () => {}
+          };
+        },
+        registerSealedUpload: async ({ uuid }, manager) => {
+          assert.equal(manager, tx);
+          assert.deepEqual(upload.state.archives.get(uuid), upload.state.bytes);
+        }
       }
     });
-    const input = { action: "import", markdown: "A test", expectedOwnerId: owner.id, operationId: crypto.randomUUID(),
-      ...(attached && { attachmentToken: crypto.randomUUID() }) };
+    const input = {
+      action: "import",
+      markdown: "A test",
+      expectedOwnerId: owner.id,
+      operationId: crypto.randomUUID(),
+      ...(attached && { attachmentToken: upload.input.attachmentToken })
+    };
     await service.start(owner, { ...input });
     job.problemId = problem.id;
     job.status = "running";
     job.state.attachmentInstalled = attached;
+    if (attached) {
+      assert.equal(upload.state.copies, 1);
+      assert.ok(job.input.attachmentArchive);
+      assert.ok(job.input.attachmentSelection.digest);
+    }
     const replay = await service.start(owner, { ...input });
     assert.deepEqual([replay.job.id, replay.job.problemId, replay.job.status], [receipt.recordId, problem.id, "running"]);
     await assert.rejects(service.start(owner, { ...input, markdown: "other" }), e => e.getResponse().error === "OPERATION_CONFLICT");

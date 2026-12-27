@@ -2,6 +2,7 @@ import { appState } from "@/appState";
 import { noteSessionEnded, sessionHeaders } from "@/utils/session";
 import { describeFailure, errorCode, send } from "@/utils/transport";
 import { aiError } from "./api";
+import type { AuthoringPlan } from "./authoring";
 
 /*
  * One AI job for its author (`api/ai/v2/jobs/{id}`): its current state, what happens to it while it runs, and the two
@@ -21,7 +22,7 @@ export type AiRetryPlan = ApiTypes.AiRetryPreviewV2Dto;
 export type AiJobEvent = ApiTypes.AiJobEventDto;
 export type AiSolutionReport = AiJobVerification["solution"];
 export type AiSolutionCheck = AiSolutionReport["checks"][number];
-export type AiWorkScope = ApiTypes.AiEstimateV2Dto;
+export type AiWorkScope = ApiTypes.AiSolveEstimateV2Dto | ApiTypes.AiVerifyEstimateV2Dto | ApiTypes.AiDataEstimateV2Dto;
 export type AiWorkEstimate = ApiTypes.AiEstimateViewV2Dto;
 export type AiWorkConfirmation = ApiTypes.AiStartV2Dto;
 
@@ -55,7 +56,8 @@ async function request<T>(path: string, options: JobRequest): Promise<T> {
   const reply = await send({ path, ...options });
   if (reply.lost === "cancelled") throw new DOMException("Cancelled.", "AbortError");
   const code = errorCode(reply.data);
-  if (reply.lost || ![200, 201].includes(reply.status))
+  // Some refusals come with a status of success
+  if (reply.lost || code || ![200, 201].includes(reply.status))
     throw new AiJobError(
       code ? aiError(code) : describeFailure(reply),
       code ?? { 403: "PERMISSION_DENIED", 404: "NO_SUCH_JOB" }[reply.status],
@@ -92,6 +94,13 @@ export const estimateWork = (body: AiWorkScope, signal: AbortSignal) =>
   request<AiWorkEstimate>("ai/v2/estimate", { method: "post", body, signal });
 /** Sent again with the same body, it's still the same job */
 export const startWork = (body: AiWorkConfirmation) =>
+  request<ApiTypes.AiAdmittedV2Dto>("ai/v2/jobs", { method: "post", body });
+
+/** What creating or completing a problem would do. Nothing is started or paid for; an upload is kept for a while. */
+export const estimateAuthoring = (body: Record<string, unknown>, signal: AbortSignal) =>
+  request<AuthoringPlan>("ai/v2/estimate", { method: "post", body, signal });
+/** Sent again with the same body, it's still the same job */
+export const startAuthoring = (body: Record<string, unknown>) =>
   request<ApiTypes.AiAdmittedV2Dto>("ai/v2/jobs", { method: "post", body });
 
 /** The program that passed its checks, as it was checked. It's only for the account that asked for it. */

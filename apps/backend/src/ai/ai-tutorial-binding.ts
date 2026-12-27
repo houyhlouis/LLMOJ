@@ -30,6 +30,8 @@ export type AiTutorialCodeStatus = "no-code" | "unchecked" | "passed-samples" | 
 export interface AiTutorialBinding {
   discussionId: number;
   locale: AiTutorialLocale;
+  reference?: import("./ai-tutorial-reference").ReferenceBinding;
+  normalized?: string;
   // SHA-256 of its first C++ implementation, as the reference solution check reads it; null if it has none
   sha256: string | null;
   at: string;
@@ -63,7 +65,7 @@ export function tutorialCodeSha(content: unknown, grader: boolean): string | nul
  * (`published`: its SHA-256, or null while no test data is published).
  */
 export function tutorialCodeStatus(
-  binding: Pick<AiTutorialBinding, "sha256">,
+  binding: Pick<AiTutorialBinding, "sha256" | "reference" | "normalized">,
   checks: Record<string, AiTutorialCheck>,
   published: string | null,
   superseded = false
@@ -72,6 +74,8 @@ export function tutorialCodeStatus(
   const check = checks?.[binding.sha256];
   if (check?.result === "rejected") return "rejected";
   if (superseded) return "superseded";
+  if (published && binding.reference)
+    return published === binding.reference.source && binding.sha256 === binding.normalized ? "qualified" : "superseded";
   if (published) return published === binding.sha256 ? "qualified" : "superseded";
   return check?.result === "passed" ? "passed-samples" : "unchecked";
 }
@@ -81,7 +85,26 @@ export function publishedReference(evidence?: PublicationEvidence): string | nul
   return evidence?.publication.state === "active" ? evidence.reference : null;
 }
 
+export type TutorialAssurance =
+  "untested" | "sample-tested" | "independently-verified" | "active" | "superseded" | "rejected";
+export function tutorialAssurance(
+  binding: AiTutorialBinding,
+  status: AiTutorialCodeStatus,
+  evidence?: PublicationEvidence
+): TutorialAssurance {
+  if (status === "rejected" || status === "superseded") return status;
+  if (binding.reference && binding.sha256 === binding.normalized) {
+    if (evidence?.publication.state === "active")
+      return evidence.reference === binding.reference.source ? "active" : "superseded";
+    if (["discarded", "stale", "expired", "superseded"].includes(evidence?.publication.state)) return "superseded";
+    if (evidence?.publication.state === "pending") return "independently-verified";
+  }
+  if (status === "qualified") return "active";
+  return status === "passed-samples" ? "sample-tested" : "untested";
+}
+
 export interface AiTutorialView {
+  assurance?: TutorialAssurance;
   discussionId: number;
   locale: AiTutorialLocale;
   status: AiTutorialCodeStatus;
@@ -130,10 +153,12 @@ export function tutorialViews(
         status: code === null ? "no-code" : "unchecked"
       };
     const check = binding.sha256 ? checks[binding.sha256] : undefined;
+    const status = tutorialCodeStatus(binding, checks, published, evidence?.publication.state === "superseded");
     return {
       discussionId: binding.discussionId,
       locale: binding.locale,
-      status: tutorialCodeStatus(binding, checks, published, evidence?.publication.state === "superseded"),
+      status,
+      ...(binding.reference ? { assurance: tutorialAssurance(binding, status, evidence) } : {}),
       ...(check ? { samplesPassed: check.samples } : {}),
       ...(check?.result === "rejected"
         ? {

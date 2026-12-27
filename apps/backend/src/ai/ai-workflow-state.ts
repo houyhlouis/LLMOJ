@@ -8,7 +8,7 @@ import { compileAiTask } from "./ai-task-definition";
 import type { AiAction, AiJobEntity } from "./ai.entity";
 import type { AiPlanIssue } from "./ai-testdata-quality";
 
-export type AiWorkflowOption = "default" | "qualify_first" | "metadata_only";
+export type AiWorkflowOption = "default" | "qualify_first" | "metadata_only" | "draft_only";
 export type AiCorpusPolicy = "private" | "summaries" | "model_visible";
 export type AiBlockingReason =
   | { kind: "needs_configuration"; required: AiTaskContract; available: AiRunnerCapabilities[]; missing: string[] }

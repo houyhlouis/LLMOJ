@@ -529,7 +529,7 @@ class AiImportPhaseDto {
 }
 
 class AiImportSourcesDto {
-  @ApiProperty({ enum: ["photo", "markdown", "text"] }) kind: string;
+  @ApiProperty({ enum: ["photo", "markdown", "text", "package"] }) kind: string;
   attachment: boolean;
 }
 
@@ -552,8 +552,31 @@ class AiAttachmentReviewDto implements Review {
   @ApiProperty({ type: Boolean, enum: [true] }) originalPrivate: true;
 }
 
+class AiImportScopeDto {
+  @ApiProperty({ type: [String] }) gaps: string[];
+  @ApiProperty({ type: [String] }) actions: string[];
+  @ApiProperty({ type: [String] }) requirements: string[];
+  @ApiProperty({ type: [String] }) unavailable: string[];
+  @ApiProperty({ type: [String] }) optionalUnavailable: string[];
+}
+class AiAuthoringLimitsDto {
+  jobRequests: number;
+  userDailyRequests: number;
+  userDailyTokens: number;
+  concurrentRequests: number;
+  paused: boolean;
+}
+
 export class AiImportPreflightResponseDto extends AiViewResponseDto {
+  scopeDigest?: string;
+  expectedRevision?: string;
+  @ApiProperty({ type: AiAuthoringLimitsDto, required: false }) limits?: AiAuthoringLimitsDto;
+  @ApiProperty({ enum: ["legacy", "graph"], required: false }) engine?: string;
   @ApiProperty({ type: AiAttachmentReviewDto, required: false }) attachmentReview?: AiAttachmentReviewDto;
+  @ApiProperty({ type: AiImportScopeDto, required: false }) scope?: AiImportScopeDto;
+  materialHandle?: string;
+  materialExpiresAt?: string;
+  @ApiProperty({ enum: ["structured", "model"], required: false }) extraction?: string;
   phases?: AiImportPhaseDto[];
   sources?: AiImportSourcesDto;
   @ApiProperty({ enum: ["required", "optional", "off"], required: false }) searchPolicy?: string;

@@ -147,6 +147,11 @@ test("task, artifact, operation, receipt and event DTOs have the exact parser fi
 });
 
 test("graph tasks reject unsupported mode, scoring, scope and settings before work", () => {
+  const upload = { ...task, goal: "import", obligations: ["snapshot", "import"] };
+  delete upload.problemId;
+  delete upload.expectedRevision;
+  assert.deepEqual(api.task.parse(upload), upload);
+  for (const goal of ["data", "tutorial", "solve", "verify"]) assert.throws(() => api.task.parse({ ...upload, goal }));
   for (const bad of [
     { goal: "solve" },
     { goal: "unknown" },

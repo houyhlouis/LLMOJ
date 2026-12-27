@@ -35,7 +35,9 @@ test(
     await repo("problem_judge_info").save({ problemId, judgeInfo: {}, submittable: false });
     const storage = new Map();
     let corrupt = true;
-    Object.assign(svc.files, {
+    // Only the installation uploads stream entries. The separately sealed archive
+    // still uses the path-based upload and verification in the admission fixture.
+    const fileStorage = {
       async uploadFile(uuid, stream) {
         const chunks = [];
         for await (const chunk of stream) chunks.push(chunk);
@@ -50,7 +52,7 @@ test(
       deleteUnfinishedUploadedFile: uuid => storage.delete(uuid),
       getFileSizes: async ids => ids.map(id => storage.get(id).length),
       getContentHashes: async ids => Object.fromEntries(ids.map(id => [id, digest(storage.get(id))]))
-    });
+    };
     const resourceLimit = {
       problemTestdataFiles: 5,
       problemTestdataSize: 100000,
@@ -61,20 +63,24 @@ test(
       db,
       repo("problem_file"),
       { type: () => ({ validateAndFilterJudgeInfo: async () => {} }) },
-      svc.files,
+      fileStorage,
       { config: { resourceLimit } },
       { generationCache: { invalidate: async () => {} } }
     );
     service.lockManageProblemFile = async (_id, _type, callback) => callback(record);
     svc.problemFiles = service;
     svc.db = db;
-    svc.privileges = new UserPrivilegeService(db, repo("user_privilege"));
+    const privileges = new UserPrivilegeService(db, repo("user_privilege"));
+    // Keep the admission fixture's in-memory transaction separate from SQL access checks.
+    const { AiJobCoordinator } = require("./ai-job-coordinator.service.ts");
+    svc.canReadEvidence = AiJobCoordinator.prototype.canReadEvidence.bind({ db, privileges });
     const start = { ...input, attachmentSelection: await select() };
     assert.equal((await svc.start(user, start)).job.testDataWithheld, undefined);
     const rule = { userId: owner.id, permission: "ReadProblemData" };
     await repo("user_permission_rule").insert({ ...rule, allowed: false });
     assert.equal((await svc.start(user, start)).job.testDataWithheld, true);
     await repo("user_permission_rule").delete(rule);
+    svc.privileges = privileges;
     await repo(AiJobEntity).save(job);
     const stored = () => repo(AiJobEntity).findOneByOrFail({ id: job.id });
     const reload = async () => {

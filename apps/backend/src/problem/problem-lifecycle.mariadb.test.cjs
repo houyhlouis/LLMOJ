@@ -410,7 +410,12 @@ test("locked problem lifecycle, cascades, counters and recoverable cleanup", {
 
   for (const admitFirst of [true, false]) await t.test("same manager queues work vs deletes, admit first = " + admitFirst, async () => {
     const id = await problem();
-    const coordinator = Object.assign(Object.create(AiJobCoordinator.prototype), { db, problemAccess: access });
+    const coordinator = Object.assign(Object.create(AiJobCoordinator.prototype), {
+      db,
+      privileges,
+      problemAccess: access,
+      configuration: { config: async () => ({ llm: { type: "chat", model: "test" } }) }
+    });
     const admit = () => coordinator.enqueue(admin, { action: "metadata", problemId: id });
     const drop = () => remove(id);
     if (admitFirst) {

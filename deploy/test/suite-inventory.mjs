@@ -65,6 +65,7 @@ export const SUITE_EXCLUSIONS = {
   'apps/backend/src/ai/ai-integration.test.mjs': 'Host acceptance with a disposable backend, database, sandbox runner and mock provider.',
   'apps/backend/src/ai/ai-lifecycle.test.mjs': 'Host acceptance using the disposable AI integration fixture and its completed job.',
   'apps/backend/src/ai/ai-job-faults.fixture.cjs': 'The job that the fault matrix stops at each durable step, in a process of its own.',
+  'apps/backend/src/ai/ai-import-benchmark.fixture.cjs': 'Shared offline import and complete authoring probes used by the workflow and benchmark suites.',
   'apps/backend/src/ai/ai-job-graph.fixture.cjs': 'A scripted provider, judge and site for the suites of the AI job engine.',
   'apps/backend/src/ai/ai-job-sql.fixture.cjs': 'The job tables on SQLite, for runs without a disposable MariaDB.',
   'apps/backend/src/ai/ai-completion.fixture.cjs': 'Nest context for local and cross-process completion tests.',

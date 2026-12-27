@@ -14,7 +14,7 @@ import { draftPolicy } from "./fixtures/draft.mjs";
 import { verifyRuntime } from "./build.mjs";
 import { startProvider, scriptedModel, failureKinds, timingOptions } from "./provider.mjs";
 import { client, configure, prepareJob, scopeOf, startJob, waitJob } from "./site.mjs";
-import { evaluate } from "./evaluate.mjs";
+import { evaluate,evaluateDraft } from "./evaluate.mjs";
 import { collect, observationStart, receiptTotals } from "./collect.mjs";
 import { reconcile, tracedCount, judgeWorkKnown } from "./reconcile.mjs";
 import { operatorCheck } from "./check-model.mjs";
@@ -22,7 +22,7 @@ import { operatorCheck } from "./check-model.mjs";
 const root = path.resolve(import.meta.dirname, "../../..");
 const usage = `node deploy/benchmark/ai/run.mjs --tree DIR --build DIR --dir EMPTY --base-port N --rootfs DIR --account USER --output FILE
   [--arm graph|legacy|execution|current|B0|B1|B1-shared|B1-receipts|B1-promotion] [--variant B0|B1|B1-shared|B1-receipts|B1-promotion]
-  [--problem ledger] [--track T2|T4|T5|T7|T8|T9] [--count N] [--execution local|judges]
+  [--problem ledger] [--track T1|T2|T4|T5|T7|T8|T9] [--count N] [--execution local|judges]
   [--adapter chat|responses|anthropic] [--failure 429|poll-429|timeout|truncated|broken]
   [--interrupt model|judge|transfer|sealed|publication] [--cache cold|warm] [--repetition N]
   [--timing realistic|fast] [--time-scale 1] [--timeout-ms N] [--slots N] [--memory-mib N] [--ai-slots N] [--provider-config FILE]
@@ -79,7 +79,7 @@ export function options(args) {
     "provider-config"
   ];
   const { values: v } = parseArgs({ args, options: Object.fromEntries(keys.map(k => [k, { type: "string" }])) });
-  const track = choose(v.track ?? "T4", ["T2", "T4", "T5", "T7", "T8", "T9"]);
+  const track = choose(v.track ?? "T4", ["T1","T2", "T4", "T5", "T7", "T8", "T9"]);
   const failure = choose(v.failure ?? (track === "T7" ? "broken" : null), [null, ...failureKinds]);
   const interrupt = choose(v.interrupt ?? (track === "T9" ? "model" : null), [
     null,
@@ -337,6 +337,14 @@ export async function runJob(stack, api, fixture, plan, provider, result) {
     (result.interrupted !== "worker" || !result.judgeOperations?.some(op => op.attempts.length > 1))
   )
     throw new Error("MISSED_FAILOVER");
+  if(plan.track==="T1"){
+    result.phase="evaluation";
+    result.quality=await evaluateDraft(api,fixture,job);
+    result.verified=result.activations===0&&result.quality.verified;
+    if(!result.verified)result.failure="DRAFT_MISMATCH";
+    else result.phase="verified";
+    return;
+  }
   if (result.activations !== 1) throw new Error("ACTIVATION_COUNT");
   if (plan.track === "T7" && !provider.log.some(row => row.injected === "broken"))
     throw new Error("FAULT_NOT_INJECTED");
@@ -351,6 +359,10 @@ export async function runJob(stack, api, fixture, plan, provider, result) {
     plan.timeoutMs,
     stack.assertOwnership
   );
+  if(plan.track==="T8"&&plan.engine){
+    const statuses=await Promise.all(["zh_CN","en_US"].map(locale=>api("ai/tutorialStatus",{discussionId:job.result.discussionIds?.[locale]})));
+    result.quality.metadata.bound=statuses.every(value=>value.tutorial?.assurance==="active");
+  }
   if (plan.aiBenchmark) {
     const quality = job.result.testdataQuality || {};
     result.quality.targets = quality.challengeCount ?? null;

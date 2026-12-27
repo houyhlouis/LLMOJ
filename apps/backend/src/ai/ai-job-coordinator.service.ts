@@ -12,15 +12,18 @@ import { InjectDataSource, InjectRepository } from "@nestjs/typeorm";
 
 import { DataSource, EntityManager, In, LessThanOrEqual, MoreThan, Raw, Repository } from "typeorm";
 
+import type { AiAction } from "./ai.entity";
+
 import { traceWriter } from "./observability/writer";
 import { withJobEvents, sweepEvents } from "./observability/events";
 import { measure, milestone, currentSpan, wallWait, logicalId } from "./observability/trace";
 import { recordQueueWait } from "./ai-job-metrics";
 import { currentModelDispatch } from "./ai-model-dispatch";
 import { EMPTY_HEAD, lockJob, lockRun } from "./operation/job-lock";
-import { engineAtAdmission } from "./graph/admission";
+import { engineAtAdmission, workflowSettingsDigest } from "./graph/admission";
 import { compactState, shortProgress } from "./graph/state";
 import { currentNode } from "./graph/context";
+import { retireArchive } from "./ai-import-material";
 import { AiJobLifecycle } from "./events/lifecycle";
 import { progressChange, progressDue, type Counter } from "./events/phase";
 import type { AiStopWorker } from "./events/stopping";
@@ -28,7 +31,10 @@ import type { RetryRequest } from "./v2/views";
 import { lockLease } from "./operation/lease";
 import { AiOperationEntity } from "./operation/operation.entity";
 import type { Task } from "./v2/contracts";
+import { scopeDigest } from "./ai-import-goals";
 import { aiJobFeatures } from "./ai-job-options";
+import { checkLiveBinding } from "./ai-source-safety";
+import { searchSessions } from "./ai-search-session";
 import { compileAiTask } from "./ai-task-definition";
 import { retainedFieldRepair } from "./ai-plan-schema";
 import { tallyWorkflowRequest } from "./ai-workflow-state";
@@ -51,8 +57,10 @@ import { AiConfigurationService } from "./ai-configuration.service";
 import { withAiRuntime, aiWorkerLockName, AiUsageRecord } from "./ai-runtime";
 import { purposeOfStep, tallyUsage } from "./ai-session";
 
-import { beginCreate } from "../common/create-operation";
+import { afterPrimary } from "../database/primary-key";
+
 import { refreshRequestAccess } from "../access/access-transaction";
+import { beginCreate, CREATE_RECEIPT_AGE } from "../common/create-operation";
 import { UserEntity } from "../user/user.entity";
 import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
 import { AiPolicy, AiPolicyService, DEFAULT_AI_POLICY } from "../settings/ai-policy.service";
@@ -62,7 +70,6 @@ import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-
 import { lockProblemRow } from "../problem/problem-row-lock";
 import { ProblemEntity } from "../problem/problem.entity";
 import { retryTransaction, transactionWithRetry } from "../database/transaction-retry";
-import { afterPrimary } from "../database/primary-key";
 import { logger } from "../logger";
 import { MetricsService, sharedReading } from "../metrics/metrics.service";
 
@@ -70,6 +77,8 @@ import { AuditService, AuditLogObjectType } from "../audit/audit.service";
 
 /** Runs a job's steps; the workflow service registers itself. */
 export interface AiWorkflowRunner {
+  problemSnapshot(problem: ProblemEntity, manager?: EntityManager): Promise<{ statementRevision: string }>;
+  canDiscuss(owner: UserEntity, manager?: EntityManager): Promise<boolean>;
   execute(job: AiJobEntity): Promise<void>;
   beforeGeneration(job: AiJobEntity): Promise<void>;
   prepareSources(job: AiJobEntity): Promise<(manager: EntityManager, current: AiJobEntity) => Promise<void>>;
@@ -78,7 +87,8 @@ export interface AiWorkflowRunner {
     problem: ProblemEntity,
     ownerId: number,
     jobId: string,
-    input: AiJobEntity["input"]
+    input: AiJobEntity["input"],
+    action: AiAction
   ): Promise<{ task: Task; roots: import("./artifact/artifact-store").AiArtifactStore; digest: string }>;
   discardAdmission(uuids: string[]): Promise<unknown>;
 }
@@ -155,6 +165,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     }, 2000);
     this.timer.unref();
     this.traceTimer = setInterval(() => {
+      searchSessions.expire().catch(() => logger.warn("Search session cleanup deferred"));
       sweepEvents(this.db).catch(() => logger.warn("Job event expiry deferred"));
     }, 60000);
     this.traceTimer.unref();
@@ -164,6 +175,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     this.stopped = true;
     clearInterval(this.timer);
     clearInterval(this.traceTimer);
+    await searchSessions.close();
     await traceWriter.shutdown();
   }
 
@@ -202,7 +214,13 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
    * Queues a job for the user. A problem has at most one active job: the user's own job with the same action is
    * returned instead of a new one. A user has at most 100 active jobs.
    */
-  async enqueue(user: UserEntity, input: StartAiJobDto, selection = input.attachmentSelection): Promise<AiJobEntity> {
+  async enqueue(
+    user: UserEntity,
+    input: StartAiJobDto,
+    selection = input.attachmentSelection,
+    request = input,
+    archive?: Awaited<ReturnType<typeof import("./ai-attachment-review").sealAttachment>>
+  ): Promise<AiJobEntity> {
     if (input.action === "solve" || input.action === "verify") throw new AiError("UNSUPPORTED_AI_TASK_CONTRACT");
     const review = needsReview(input, process.env.LLMOJ_AI_CANDIDATE_PREVIEW === "1");
     const task = compileAiTask(input.action, input);
@@ -220,11 +238,11 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
         const projected =
           input.operationId &&
           (await manager.getRepository(AiJobEntity).findOne({
-            select: ["id"],
+            select: ["id", "createdAt"],
             where: { ownerId: user.id, clientOperationId: input.operationId.toLowerCase() },
             lock: { mode: "pessimistic_write" }
           }));
-        const operation = await beginCreate(manager, user, "ai", input);
+        const operation = await beginCreate(manager, user, "ai", request);
         const owner =
           operation?.actor ??
           (await manager.findOne(UserEntity, {
@@ -244,6 +262,22 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
         )
           throw new AiError("PERMISSION_DENIED");
         if (operation?.recordId) return await this.originalJob(manager, owner, operation.recordId, input);
+        // An earlier solution admission may have only the job projection, without a site receipt.
+        if (projected && +projected.createdAt > Date.now() - CREATE_RECEIPT_AGE)
+          throw new AiError("AI_OPERATION_CONFLICT");
+        const config = await this.configuration.config(owner.id, manager, true);
+        const confirmedSettings = workflowSettingsDigest(config);
+        if (request.scopeDigest) {
+          const limits = await this.policy(manager);
+          if (request.scopeDigest !== scopeDigest(owner.id, request, config, limits))
+            throw new AiError("AI_SCOPE_CHANGED");
+        }
+        if (
+          problem &&
+          request.expectedRevision &&
+          (await this.workflow.problemSnapshot(problem, manager)).statementRevision !== request.expectedRevision
+        )
+          throw new AiError("PROBLEM_CHANGED_DURING_AI");
         const repository = manager.getRepository(AiJobEntity);
         if (projected) await repository.update(projected.id, { clientOperationId: null, requestDigest: null });
         if (input.problemId) {
@@ -256,7 +290,11 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
               existing.ownerId === user.id &&
               (input.automatic ||
                 (existing.action === input.action &&
+                  (!request.scopeDigest || existing.input.confirmedSettings === confirmedSettings) &&
                   sameSelection(existing.input, input, review) &&
+                  (existing.input.workflow || "default") === (input.workflow || "default") &&
+                  !!existing.input.skipTutorial === !!input.skipTutorial &&
+                  JSON.stringify(existing.input.metadataSteps) === JSON.stringify(input.metadataSteps) &&
                   (input.action !== "translate" ||
                     (existing.input.translationTarget === input.translationTarget &&
                       (existing.input.translationMode ?? "fill_missing") ===
@@ -274,6 +312,9 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
         const { count } = task;
         const captured: AiJobEntity["input"] = {
           features,
+          authoring: 1,
+          confirmedSettings,
+          confirmedRevision: request.expectedRevision,
           candidatePreview: review,
           candidateSubmissionIds: input.candidateSubmissionIds,
           ...(input.action === "translate"
@@ -283,25 +324,21 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           workflow: input.workflow || "default",
           corpusPolicy: input.corpusPolicy || "private",
           allocationMode: input.allocationMode || "coverage",
+          nativeStatement: (input as AiJobEntity["input"]).nativeStatement,
+          packageImport: !!(input as AiJobEntity["input"]).nativeStatement,
+          metadataSteps: input.metadataSteps,
+          skipTutorial: input.skipTutorial,
           markdown: input.markdown,
           image: input.image,
-          attachmentToken: input.attachmentToken,
+          attachmentToken: (input as AiJobEntity["input"]).nativeStatement ? undefined : input.attachmentToken,
           attachmentSelection: selection,
           problemType: input.problemType,
           communicationMode: input.communicationMode
         };
         captured.engine = engine;
+        await this.scope(owner, input.action, captured, manager);
         if (engine === "graph") {
-          delete captured.markdown;
-          delete captured.image;
-          delete captured.attachmentToken;
-          delete captured.attachmentSelection;
-          await this.requirePrivilege(owner, UserPrivilegeType.ViewSite, manager);
-          await this.requirePrivilege(owner, UserPrivilegeType.UseAi, manager);
-          await this.requirePrivilege(owner, UserPrivilegeType.GenerateTestdata, manager);
-          if (!(await this.privileges.permissionDecision(owner, UserPrivilegeType.EditProblemData, true, manager)))
-            throw new AiError("PERMISSION_DENIED");
-          const current = await this.workflow.admission(manager, problem, user.id, id, captured);
+          const current = await this.workflow.admission(manager, problem, user.id, id, captured, input.action);
           if (!pending) {
             pending = current;
             return null;
@@ -309,7 +346,18 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           if (current.digest !== pending.digest) throw new AiError("AI_SCOPE_CHANGED");
           await pending.roots.registerRoots(manager);
           captured.task = pending.task;
+          delete captured.markdown;
+          delete captured.image;
+          delete captured.nativeStatement;
+          if (input.action !== "import") {
+            delete captured.attachmentToken;
+            delete captured.attachmentSelection;
+          }
           captured.policy = captured.task.policy;
+        }
+        if (archive) {
+          await archive.register(manager);
+          captured.attachmentArchive = archive.uuid;
         }
         const admitted = await repository.save({
           ...(features.dispatch === 1
@@ -689,10 +737,23 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           ...afterPrimary(manager, { status: "running" }),
           ...(job.runToken ? { runToken: job.runToken } : {})
         },
-        { ...changes, projection: projectJob({ ...job, ...changes }) }
+        {
+          ...changes,
+          ...(changes.state ? { state: compactState(job, changes.state) } : {}),
+          projection: projectJob({ ...job, ...changes })
+        }
       )
     );
     if (saved.affected === 0) throw new AiError("JOB_LEASE_LOST");
+  }
+
+  async finishAttachment(job: AiJobEntity) {
+    await transactionWithRetry(this.db, "READ COMMITTED", async manager => {
+      await this.assertImportAuthorization(job, manager);
+      await this.saveInTransaction(manager, job, { state: { ...job.state, attachmentInstalled: true } });
+      await retireArchive(manager, job);
+    });
+    job.state.attachmentInstalled = true;
   }
 
   /** Stops a cancelled job's run at once: its provider requests and programs are aborted. */
@@ -871,7 +932,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
         ...(this.endpointPolicies
           ? {
               checkEndpoint: async (url: URL, privateDestination: boolean) => {
-                const refusal = aiEndpointRefusal(await this.endpointPolicies.current(), url, {
+                const refusal = aiEndpointRefusal(await this.endpointPolicies.get(), url, {
                   privateDestination,
                   administrator: false,
                   serverApproved: isAllowedPrivateHost(url)
@@ -885,6 +946,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           ? {
               admit: async metadata => {
                 if (job && metadata.operation === "generate") await this.workflow?.beforeGeneration?.(job);
+                if (job?.input?.confirmedSettings) await checkLiveBinding();
                 return await this.admission.admit(ownerId, job?.id, metadata, signal);
               }
             }
@@ -907,15 +969,83 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     return problem;
   }
 
+  async scope(
+    owner: UserEntity,
+    action: AiAction,
+    input: Partial<AiJobEntity["input"]> & { preparingAttachment?: true },
+    manager?: EntityManager,
+    preview = false
+  ) {
+    if (!manager) refreshRequestAccess();
+    const task = compileAiTask(action, input);
+    const attachment = input.preparingAttachment || !!input.attachmentToken;
+    const requirements = [
+      "ViewSite",
+      "UseAi",
+      ...(action === "import" ? ["ImportProblem", "CreateProblem"] : ["Modify"])
+    ];
+    const unavailable: string[] = [];
+    await this.requirePrivilege(owner, UserPrivilegeType.ViewSite, manager);
+    await this.requirePrivilege(owner, UserPrivilegeType.UseAi, manager);
+    if (action === "import") {
+      await this.requirePrivilege(owner, UserPrivilegeType.ImportProblem, manager);
+      const native = !!input.nativeStatement || !!input.packageImport;
+      if (!(await this.problemAccess.userHasCreateProblemPermission(owner, manager, native ? "package" : "ordinary")))
+        throw new AiError("PERMISSION_DENIED");
+      if (native || attachment || task.actions.some(step => step.name !== "import")) {
+        requirements.push("ViewProblem", "EditOwnProblem");
+        await this.requirePrivilege(owner, UserPrivilegeType.ViewProblem, manager);
+        if (!(await this.privileges.permissionDecision(owner, UserPrivilegeType.EditOwnProblem, true, manager)))
+          throw new AiError("PERMISSION_DENIED");
+      }
+    }
+    if (task.testdata) {
+      requirements.push("GenerateTestdata");
+      if (!(await this.privileges.userHasPrivilege(owner, UserPrivilegeType.GenerateTestdata, manager)))
+        unavailable.push("GenerateTestdata");
+    }
+    if (task.testdata || attachment || input.nativeStatement || input.packageImport) {
+      requirements.push("EditProblemData");
+      if (!(await this.privileges.permissionDecision(owner, UserPrivilegeType.EditProblemData, true, manager)))
+        unavailable.push("EditProblemData");
+    }
+    if (task.actions.some(step => step.name === "tags")) {
+      requirements.push("ManageProblemTags");
+      if (!(await this.privileges.permissionDecision(owner, UserPrivilegeType.ManageProblemTags, true, manager)))
+        unavailable.push("ManageProblemTags");
+    }
+    if (task.actions.some(step => step.name === "tutorial")) {
+      requirements.push("CreateDiscussion", "ReadProblemData");
+      if (!(await this.canReadEvidence(owner, manager))) unavailable.push("ReadProblemData");
+      if (!(await this.workflow.canDiscuss(owner, manager))) unavailable.push("CreateDiscussion");
+    }
+    if (input.corpusPolicy && input.corpusPolicy !== "private" && task.testdata) {
+      requirements.push("ReadProblemData");
+      if (!(await this.canReadEvidence(owner, manager))) unavailable.push("ReadProblemData");
+    }
+    if (unavailable.length && !preview) throw new AiError("PERMISSION_DENIED");
+    return { requirements: [...new Set(requirements)], unavailable: [...new Set(unavailable)] };
+  }
+
+  async previewScope(user: UserEntity, input: StartAiJobDto) {
+    return await transactionWithRetry(this.db, "READ COMMITTED", async manager => {
+      const owner = await manager.findOne(UserEntity, { where: { id: user.id }, lock: { mode: "pessimistic_read" } });
+      return await this.scope(owner, input.action, input, manager, true);
+    });
+  }
+
   async assertJob(
-    job: Pick<AiJobEntity, "id"> & Partial<Pick<AiJobEntity, "runToken" | "problemId">>,
+    job: Pick<AiJobEntity, "id"> & Partial<Pick<AiJobEntity, "runToken" | "problemId" | "input">>,
     manager?: EntityManager,
     problem?: ProblemEntity
   ) {
-    if (!manager) refreshRequestAccess();
     const options = {
       where: { id: job.id },
-      select: { id: true, ownerId: true, problemId: true, action: true, status: true, runToken: true } as const
+      select: {
+        ...({ id: true, ownerId: true, problemId: true, action: true, status: true, runToken: true } as const),
+        // A delivery knows the job by its ID only
+        ...(job.input ? {} : { input: true })
+      }
     };
     if (manager && !problem && job.problemId) problem = await lockProblemRow(manager, job.problemId);
     const current = manager
@@ -924,16 +1054,24 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     if (job.runToken && current?.runToken !== job.runToken) throw new AiError("JOB_LEASE_LOST");
     if (!current || current.status === "cancelled") throw new AiError("JOB_CANCELLED");
     if (manager && current.status !== "running") throw new AiError("JOB_LEASE_LOST");
+    const input = job.input ?? current.input;
     const node = currentNode();
     if (node && manager) await lockLease(manager, node.lease);
     const user = manager
       ? await manager.findOne(UserEntity, { where: { id: current.ownerId }, lock: { mode: "pessimistic_read" } })
       : await this.db.getRepository(UserEntity).findOneBy({ id: current.ownerId });
-    await this.requirePrivilege(user, UserPrivilegeType.ViewSite, manager);
-    await this.requirePrivilege(user, UserPrivilegeType.UseAi, manager);
+    if (input?.authoring === 1) await this.scope(user, current.action, input, manager);
+    else {
+      if (!manager) refreshRequestAccess();
+      await this.requirePrivilege(user, UserPrivilegeType.ViewSite, manager);
+      await this.requirePrivilege(user, UserPrivilegeType.UseAi, manager);
+      if (compileAiTask(current.action, input).testdata) {
+        await this.requirePrivilege(user, UserPrivilegeType.GenerateTestdata, manager);
+        if (!(await this.privileges.permissionDecision(user, UserPrivilegeType.EditProblemData, true, manager)))
+          throw new AiError("PERMISSION_DENIED");
+      }
+    }
     if (current.action === "solve" || current.action === "verify") await this.assertEvidenceRead(user, manager);
-    if (["testdata", "all", "import"].includes(current.action))
-      await this.requirePrivilege(user, UserPrivilegeType.GenerateTestdata, manager);
     if (current.problemId) {
       if (manager) {
         if (
@@ -943,11 +1081,6 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           throw new AiError("PERMISSION_DENIED");
       } else await this.editable(user, current.problemId);
     }
-    if (
-      ["testdata", "all", "import"].includes(current.action) &&
-      !(await this.privileges.permissionDecision(user, UserPrivilegeType.EditProblemData, true, manager))
-    )
-      throw new AiError("PERMISSION_DENIED");
     return user;
   }
 
@@ -988,7 +1121,16 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
   ) {
     if (!user || !job || job.ownerId !== user.id) throw new AiError("NO_SUCH_JOB");
     await this.requirePrivilege(user, UserPrivilegeType.UseAi, manager);
-    const testdata = ["testdata", "all", "import"].includes(job.action);
+    const { input } = job as AiJobEntity;
+    const testdata = input
+      ? compileAiTask(job.action, input).testdata
+      : ["import", "all"].includes(job.action)
+        ? !(await (manager || this.db.manager)
+            .createQueryBuilder(AiJobEntity, "j")
+            .where({ id: job.id, ownerId: user.id })
+            .andWhere("JSON_VALUE(j.input,'$.workflow') IN ('metadata_only','draft_only')")
+            .getExists())
+        : job.action === "testdata";
     if (testdata) await this.requirePrivilege(user, UserPrivilegeType.GenerateTestdata, manager);
     if (job.problemId) {
       if (!manager) await this.editable(user, job.problemId);
@@ -1050,6 +1192,17 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     const data = shortProgress(job, step, progress);
     const saved = await this.writeStage(job, data, counter);
     if (!saved.affected) throw new AiError("JOB_LEASE_LOST");
+  }
+
+  async reloadPublication(job: AiJobEntity) {
+    const current = await this.jobs.findOne({
+      where: { id: job.id, ownerId: job.ownerId },
+      select: ["runToken", "status", "state", "problemId"]
+    });
+    if (!current || current.runToken !== job.runToken || current.status !== "running")
+      throw new AiError("JOB_LEASE_LOST");
+    job.state = current.state;
+    job.problemId = current.problemId;
   }
 
   async saveGraph(job: AiJobEntity) {
@@ -1199,7 +1352,13 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
                 translationTarget: job.input.translationTarget,
                 translationMode: job.input.translationMode,
                 allocationMode: job.input.allocationMode,
+                authoring: job.input.authoring,
+                confirmedSettings: job.input.confirmedSettings,
+                confirmedRevision: job.input.confirmedRevision,
+                packageImport: job.input.packageImport,
                 workflow: job.input.workflow,
+                metadataSteps: job.input.metadataSteps,
+                skipTutorial: job.input.skipTutorial,
                 corpusPolicy: job.input.corpusPolicy
               }
             }

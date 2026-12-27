@@ -31,7 +31,7 @@ const job = (tutorials, tutorialCorrection) => ({
   result: { warnings: [], tutorials, ...(tutorialCorrection ? { tutorialCorrection } : {}) }
 });
 
-test("the owner sees what each tutorial's code passed, and can have it replaced by the reference solution", () => {
+test("the owner sees what each tutorial's code passed, and can have it replaced by the reference solution", async () => {
   let corrected = 0;
   const h = componentHarness(page, {
     deps: deps(),
@@ -58,19 +58,35 @@ test("the owner sees what each tutorial's code passed, and can have it replaced 
   });
   const lines = h.all(node => node.type === "p").map(text);
   assert.deepEqual(lines, [
-    "题解-AI · its code failed an official sample check (sample 1: Output mismatch), so the test data doesn't use it (see Failure details)",
-    "Tutorial-AI · the test data in use was made with another reference solution; its code wasn't checked as the reference"
+    "题解-AI Code rejected · its code failed an official sample check (sample 1: Output mismatch), so the test data doesn't use it (see Failure details)",
+    "Tutorial-AI Superseded · the test data in use was made with another reference solution; its code wasn't checked as the reference",
+    "Code tests do not prove the explanation."
   ]);
   const button = h.find("Button");
   assert.equal(text(button), "Use the reference solution's code in the tutorials");
-  button.props.onClick();
+  const click = async node => {
+    node.props.onClick();
+    await h.settle();
+  };
+  await click(button);
+  assert.equal(corrected, 0, "it is asked first");
+  assert.match(text(h.all(node => node.type === "p")), /preserving each discussion and its visibility\./);
+  const [yes, no] = h.all(node => node.type?.name === "Button");
+  assert.deepEqual([text(yes), text(no)], ["Correct the tutorials", "Cancel"]);
+  await click(no);
+  assert.equal(h.all(node => node.type?.name === "Button").length, 1);
+  await click(h.find("Button"));
+  await click(h.find("Button"));
   assert.equal(corrected, 1);
 });
 
 test("each status reads as what the code passed; a corrected tutorial says so; no button when there's nothing to do", () => {
   for (const [view, shown] of [
     [{ status: "qualified" }, /its code is the reference solution that the test data in use was made and checked with/],
-    [{ status: "passed-samples", samplesPassed: 2 }, /passed the 2 official samples; it isn't verified with the test data in use/],
+    [
+      { status: "passed-samples", samplesPassed: 2 },
+      /passed the 2 official samples; it isn't verified with the test data in use/
+    ],
     [{ status: "unchecked" }, /its code hasn't been checked/],
     [{ status: "no-code" }, /shows no C\+\+ program the job could run/],
     [{ status: "qualified", corrected: "2026-11-05T10:00:00.000Z" }, /code replaced by the reference solution on/]
@@ -96,38 +112,41 @@ test("each status reads as what the code passed; a corrected tutorial says so; n
   assert.equal(text(none.all(() => true)[0]), "");
 });
 
-test("a tutorial's readers see what its code passed, never that its proof is verified", async () => {
-  for (const [status, shown, kind] of [
+test("a tutorial's readers see how far its code is tested, never that its proof is verified", async () => {
+  for (const [tutorial, shown, kind] of [
+    // From before the assurance was kept
+    [{ status: "qualified" }, "Active reference", "info"],
+    [{ status: "passed-samples" }, "Code passed samples", "info"],
+    [{ status: "rejected" }, "Code rejected", "warning"],
+    [{ status: "superseded" }, "Superseded", "warning"],
+    [{ status: "unchecked" }, "Code untested", "warning"],
+    [{ status: "no-code" }, "No code", "warning"],
+    // What the server says about it goes first
     [
-      "qualified",
-      /is the problem's reference solution: it passed the official samples and every check of the test data\. The explanation and proof aren't verified\./,
+      { status: "passed-samples", assurance: "independently-verified" },
+      "Code independently verified, awaiting activation",
       "info"
     ],
-    ["passed-samples", /passed the official samples\. The explanation and proof aren't verified\./, "info"],
-    ["rejected", /failed an official sample check, so it isn't the problem's reference solution\./, "warning"],
-    ["superseded", /wasn't used to make the problem's test data/, "warning"],
-    ["unchecked", /hasn't been checked/, "warning"]
+    [{ status: "passed-samples", assurance: "superseded" }, "Superseded", "warning"]
   ]) {
     const calls = [];
     const h = componentHarness(page, {
       component: "AiTutorialStatus",
-      deps: deps({ tutorialStatus: { tutorial: { status } } }, calls),
+      deps: deps({ tutorialStatus: { tutorial } }, calls),
       props: { discussionId: 7 }
     });
     await h.settle();
     assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ method: "tutorialStatus", body: { discussionId: 7 } }]);
     const message = h.find("Message");
-    assert.match(message.props.content, shown);
+    assert.equal(text(message), `AI-written tutorial ${shown} Code tests do not prove the explanation.`);
     assert.equal(message.props[kind], true);
   }
   // Not an AI job's tutorial (or not readable): nothing
-  for (const answer of [{ tutorial: null }, { tutorial: { status: "no-code" } }]) {
-    const h = componentHarness(page, {
-      component: "AiTutorialStatus",
-      deps: deps({ tutorialStatus: answer }),
-      props: { discussionId: 9 }
-    });
-    await h.settle();
-    assert.equal(h.all(node => node.type?.name === "Message").length, 0);
-  }
+  const h = componentHarness(page, {
+    component: "AiTutorialStatus",
+    deps: deps({ tutorialStatus: { tutorial: null } }),
+    props: { discussionId: 9 }
+  });
+  await h.settle();
+  assert.equal(h.all(node => node.type?.name === "Message").length, 0);
 });

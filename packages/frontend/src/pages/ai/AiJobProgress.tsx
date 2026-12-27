@@ -47,6 +47,11 @@ const names: Record<string, [string, string]> = {
   publication: ["启用数据", "Activate data"],
   tutorial: ["题解", "Tutorial"],
   metadata: ["题目信息", "Problem details"],
+  import: ["读取题面", "Reading the statement"],
+  translate: ["翻译", "Translation"],
+  source: ["来源", "Source"],
+  tags: ["标签", "Tags"],
+  difficulty: ["难度", "Difficulty"],
   repair: ["修复", "Repair"],
   patch: ["修复", "Repair"],
   settings: ["设置", "Settings"],
@@ -79,11 +84,17 @@ interface Step {
   work: string[];
 }
 
+const DRAFT: Step = {
+  key: "draft",
+  name: () => aiText("创建私有草稿", "Create private draft"),
+  phases: ["created", "admitted"],
+  work: ["import"]
+};
 const PROBLEM: Step = {
   key: "problem",
   name: () => aiText("整理题目", "Prepare problem"),
   phases: ["created", "admitted", "snapshot"],
-  work: ["snapshot", "metadata"]
+  work: ["snapshot", "metadata", "translate", "source", "tags", "difficulty"]
 };
 const TUTORIAL: Step = {
   key: "tutorial",
@@ -169,6 +180,10 @@ const madeCases = ({ goal, counters, publication }: AiJobStatus) =>
 /** The parts of this job in the order they usually come. Later checks can go back to an earlier one. */
 function stepsOf(job: AiJobStatus): Step[] {
   if (job.solution) return solutionSteps(job);
+  // The draft that an import creates is there before the rest of the work
+  const draft = job.action === "import" ? [DRAFT] : [];
+  if (!madeCases(job) && draft.length && ["import", "metadata"].includes(job.goal))
+    return job.goal === "metadata" ? [...draft, PROBLEM] : draft;
   if (!madeCases(job))
     return [
       { key: "only", name: () => actionName(job.action), phases: [], work: job.obligation ? [job.obligation] : [] }
@@ -176,7 +191,7 @@ function stepsOf(job: AiJobStatus): Step[] {
   const reviewed = awaitsReview(job) || job.milestones.some(({ phase }) => phase === "review");
   const data = reviewed ? [...DATA.slice(0, -1), REVIEW, ...DATA.slice(-1)] : DATA;
   if (job.goal === "data") return data;
-  return [PROBLEM, ...(job.obligation === "tutorial" ? [TUTORIAL] : []), ...data];
+  return [...draft, PROBLEM, ...(job.obligation === "tutorial" ? [TUTORIAL] : []), ...data];
 }
 
 export type StepState = "done" | "visited" | "current" | "next" | "stopped" | "unknown";

@@ -3,10 +3,14 @@ import { AsyncLocalStorage } from "async_hooks";
 import { aiContractDigest } from "@libreoj/judge-protocol";
 import type { EntityManager } from "typeorm";
 
+import { authoringParents } from "./authoring";
+
 import { graphContext, currentNode } from "./context";
 import { use, type Links } from "./dependencies";
 import { graphLinks, outputOf, hashBytes, sourceRole } from "./state";
 import { type Output, NodeRunner, type Use } from "./runner";
+
+import { inspectProviderData } from "../ai-source-safety";
 
 import { checkProposalShape, preparePlanProposal } from "../ai-plan-schema";
 import { currentExecution } from "../ai-operation";
@@ -33,9 +37,11 @@ const keyFor = (role: GenerationRole) =>
 export class GraphRun {
   original: Record<string, unknown>;
   readonly links: Links;
-  readonly source: Output;
+  source: Output;
   readonly settings: Output;
 
+  // A publication may have committed before its transaction returned to the caller.
+  publicationPending = false;
   readonly execution: AiExecutionService;
   constructor(
     readonly runner: NodeRunner,
@@ -127,11 +133,15 @@ export class GraphRun {
   }
 
   async text(role: GenerationRole, rendered: string, work: () => Promise<string>) {
-    const id = authoredRole.getStore() || keyFor(role);
+    const writing = !role.startsWith("testdata.") || role === "testdata.contract";
+    const id = writing ? role : authoredRole.getStore() || keyFor(role);
     const { job } = this.runner;
     const repair = role === "testdata.repair" || role === "testdata.compiler-fix";
     const parents = [use(this.source, "source"), use(this.settings, "settings")];
-    if (id !== "plan") parents.push(use(this.links.plan, "plan"));
+    if (writing) parents.push(...authoringParents(id));
+    else if (id !== "plan") parents.push(use(this.links.plan, "plan"));
+    else if (this.links.provenance && job.state.provenanceRequired)
+      parents.push(use(this.links.provenance, "evidence"));
     if (qualityRoles(id) && id !== "quality-plan") parents.push(use(this.links["quality-plan"], "plan"));
     if (id === "field-repair") parents.push(use(this.links["quality-proposal"], "prerequisite"));
     if (repair) parents.push(use(this.links[`src.${id}`], "source"));
@@ -154,10 +164,14 @@ export class GraphRun {
       },
       async lease => {
         const draft = await this.runner.proposal(lease);
-        return draft || { bytes: Buffer.from(await work()) };
+        if (draft) return draft;
+        const text = await work();
+        inspectProviderData(text);
+        return { bytes: Buffer.from(text) };
       }
     );
     this.links[name] = outputOf(result);
+    inspectProviderData(result.bytes.toString());
     return result.bytes.toString();
   }
 

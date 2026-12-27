@@ -167,7 +167,7 @@ async function workflow(api, options, prepare) {
     getProblemTagsByProblem: async () => [],
     getProblemTagIdsByProblem: async () => [],
     getAllProblemTags: async () => [{ id: tag.id }],
-    getProblemTagAllLocalizedNames: async () => ({ en_US: tag.en_US, zh_CN: tag.zh_CN }),
+    tagCatalog: async () => [{id:tag.id,names:{en_US:tag.en_US,zh_CN:tag.zh_CN}}],
     setProblemTags: empty,
     invalidateProblemTagCaches: empty,
     createProblem: async (_owner, _type, value, _tags, after) => {
@@ -182,7 +182,7 @@ async function workflow(api, options, prepare) {
       if (patch.localizedContents.some(entry => entry.title !== undefined)) source.statements = patch.localizedContents;
       if (patch.difficulty !== undefined) current.difficulty = patch.difficulty;
       if (patch.originalProblem !== undefined) current.originalProblem = patch.originalProblem;
-      return { revision: api.aiContractDigest(patch) };
+      return { revision: (await svc.snapshot(current, transaction)).statementRevision };
     },
     invalidateStatement: empty,
     updateProblemStatement: async (_problem, value) => {

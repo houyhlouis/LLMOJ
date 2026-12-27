@@ -53,6 +53,10 @@ export class AiJobEntity {
   @Column({ type: "varchar", length: 80, default: "queued" }) step: string;
 
   @JsonColumn() input: {
+    authoring?: 1;
+    confirmedSettings?: string;
+    confirmedRevision?: string;
+    packageImport?: boolean;
     engine?: "legacy" | "graph";
     task?: import("./v2/contracts").Task;
     policy?: import("./v2/contracts").Task["policy"];
@@ -65,9 +69,13 @@ export class AiJobEntity {
     workflow?: import("./ai-workflow-state").AiWorkflowOption;
     corpusPolicy?: import("./ai-workflow-state").AiCorpusPolicy;
     allocationMode?: "coverage" | "score_ratio";
+    metadataSteps?: import("./ai.dto").StartAiJobDto["metadataSteps"];
+    skipTutorial?: boolean;
+    nativeStatement?: import("./ai-import-extraction").ImportedStatement;
     markdown?: string;
     image?: string;
     attachmentToken?: string;
+    attachmentArchive?: string;
     attachmentSelection?: import("./ai-attachment-review").AttachmentSelection;
     problemType?: "Traditional" | "Interaction" | "Communication";
     communicationMode?: "run-twice" | "grader";

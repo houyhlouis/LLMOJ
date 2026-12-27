@@ -164,11 +164,12 @@ function memoryRunner(job, source) {
       Object.assign(item, { outputArtifactId: output.id, status: "completed" });
     },
     stop: async (lease, status) => {
-      claims.get(lease.operationId).status = status;
+      if (claims.get(lease.operationId).status !== "completed") claims.get(lease.operationId).status = status;
     },
     publish: async (_, lease, install) => {
-      await install();
+      const saved=await install();
       claims.get(lease.operationId).status = "completed";
+      return saved;
     }
   };
   return { runner, ops, bodies, proofs, claims };
@@ -348,7 +349,7 @@ async function dataFixture(t, options = {}) {
     );
   return {
     ...memory,
-    service,
+    service,config,source,
     replayRequests,
     run,
     calls,

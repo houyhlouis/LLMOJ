@@ -217,12 +217,9 @@ curl -s https://oj.example.com/api/problem/queryProblemSet \
 {"translationReview":{"revision":"r9","locale":"zh_CN","state":"partial","changes":[{"field":"text","sectionIndex":0,"current":"求和","proposed":"求两个整数的和。"}]}}
 ```
 
-- **导入预检与附件选择。** 通过 `ai/prepareAttachment` 上传 ZIP 后，在调用 `ai/start` 前先调用 `ai/importPreflight` 获取 `attachmentReview`（`digest`、`entries`、`skippedFiles`、`originalPrivate: true`）。确认启动时在 `ai/start` 中携带相同字段及 `attachmentSelection: {digest, publicFileIds}`（传 `[]` 或省略均保持全部文件私有）。遇到 `ATTACHMENT_REVIEW_CHANGED` 或 `INVALID_ATTACHMENT_SELECTION` 时，清空勾选并重新调用 `ai/importPreflight`。
+- **导入预检与附件选择。** 新客户端使用 `POST /api/ai/v2/estimate` 与 `POST /api/ai/v2/jobs`（见[分步出题与“求解并验证”（`api/ai/v2/estimate`、`api/ai/v2/jobs`）](#分步出题与求解并验证apiaiv2estimateapiaiv2jobs)）。旧有 `POST /api/ai/importPreflight` 与 `POST /api/ai/start` 路由仍可使用（支持 `import` 的 `workflow: "draft_only"`、仅限旧版 `POST /api/ai/start` 的 `workflow: "metadata_only"`，以及 `metadataSteps`、`skipTutorial`、`stageMaterial`、`materialHandle` 和 `scopeDigest`）。使用旧路由在 `ai/prepareAttachment` 之后确认导入时，传入 `attachmentSelection: {digest, publicFileIds}`（传 `[]` 或省略均保持全部文件私有）。遇到 `ATTACHMENT_REVIEW_CHANGED` 或 `INVALID_ATTACHMENT_SELECTION` 时，清空勾选并重新预检。
 
-```json
-// POST /api/ai/start（确认导入并公开文件 ID "a"）
-{"action":"import","markdown":"Add two integers.","attachmentToken":"<uploaded token>","attachmentSelection":{"digest":"<review digest>","publicFileIds":["a"]}}
-```
+- **题解状态（`POST /api/ai/tutorialStatus`）。** 传入 `{"discussionId":123}`。不可用或无权查看时返回 `{"tutorial":null}`；否则保留原有 `status`、`samplesPassed` 和 `corrected` 字段，并新增 `assurance`（`"untested"`、`"sample-tested"`、`"independently-verified"`、`"active"`、`"superseded"`、`"rejected"`）。请优先展示 `assurance`；旧记录回退映射为 `no-code`/`unchecked` → `untested`、`passed-samples` → `sample-tested`、`qualified` → `active`，`rejected`/`superseded` 不变。测试仅覆盖代码。修订仍使用 `POST /api/ai/correctTutorial`，保留原讨论编号、标题与可见性。
 
 - **生成次数预估。** `ai/importPreflight.estimatedGenerations` 与 `ai/retryPreview.newGenerations` 给出单次尝试的逻辑模型生成次数：`ordinary`（`{min, max}`）、`contingent`（`{min, max}`）、`maximum`（整次尝试上限，不要将 `contingencies` 逐项相加）及 `contingencies`（`[{step, max}]`）。兼容旧字段 `min` 和 `max` 分别等于 `ordinary.min` 与 `maximum`。
 
@@ -298,9 +295,57 @@ curl -s https://oj.example.com/api/problem/queryProblemSet \
 
 常见错误码：`MODEL_SETTINGS_CHANGED`、`INVALID_MODEL_SETTINGS`、`INVALID_SITE_MODEL_POLICY`、`AI_BUSY`、`AI_PAUSED`、`AI_BUDGET_EXCEEDED`、`AI_REQUEST_EXCEEDS_BUDGET`、`AI_JOB_REQUEST_LIMIT`、`AI_TOOL_LIMIT`、`AI_CAPABILITY_REQUIRED`、`PROVIDER_RETENTION_DENIED`、`AI_PRICE_UNKNOWN`、`RESPONSE_PROVIDER_BINDING_CHANGED`、`PROVIDER_MODEL_CHANGED`、`PROVIDER_OUTPUT_LIMIT_EXCEEDED`、`PROVIDER_DATA_BLOCKED`、`PROVIDER_RATE_LIMITED`、`PROVIDER_ACKNOWLEDGEMENT_UNKNOWN`、`PROVIDER_RESULT_UNRECOVERABLE`、`RESPONSE_RECOVERY_EXPIRED`、`RESPONSE_RECOVERY_INTERRUPTED`、`RESPONSES_RECOVERY_UNSUPPORTED`、`INVALID_RESPONSES_RECOVERY`、`PROVIDER_CANCEL_UNSUPPORTED`、`INVALID_TOOL_CALL`、`CONTINUATION_UNAVAILABLE`、`CONTINUATION_TOO_LARGE`、`AI_TOOL_RESULT_LIMIT`、`TURN_IDENTITY_CONFLICT`、`TOOL_RESULT_MISMATCH`。
 
-## 启动与读取“求解并验证”（`api/ai/v2/estimate`、`api/ai/v2/jobs`）
+## 分步出题与“求解并验证”（`api/ai/v2/estimate`、`api/ai/v2/jobs`）
 
-从 `/api/auth/getSessionInfo` 读取只读布尔值 `serverPreference.misc.aiSolutions`（仅在 `LLMOJ_AI_AGENT_ENABLED=1` 时为 `true`）。通过 `POST /api/problem/getProblem`（带 `localizedContentsOfAllLocales: true`）获取已保存的题目，并将完整的 `statementRevision`（含 `.digest`）作为 `expectedRevision` 传入。`expectedOwnerId` 必须是当前登录账号。写入返回 HTTP `201`，带 `Cache-Control: private, no-store`。
+这两个路由同时负责分步出题与“求解并验证”，由 `goal` 决定任务类型（`import`、`metadata`、`translate`、`tutorial`、`complete`、`solve`、`verify` 或 `data`）。写入返回 HTTP `201`，带 `Cache-Control: private, no-store`。读取成功响应体前先检查已有的 HTTP `201` `{error, message?}` 信封。切勿在日志中记录题面材料、句柄、提示词、搜索结果或服务商回复。
+
+### 分步出题目标（`import`、`metadata`、`translate`、`tutorial`、`complete`）
+
+`POST /api/ai/v2/estimate`（`AiAuthoringDto`）不调用模型、搜索或评测机；可暂存上传内容并返回不透明的 `materialHandle`。不要传入 `null`。
+
+| `goal` | 输入 | 执行内容 |
+| --- | --- | --- |
+| `import` | 上传材料 | 仅创建私有草稿；不补全信息、不写题解、不生成测试数据 |
+| `metadata` | 上传材料或 `problemId` | 上传时先建私有草稿，再执行所选题目信息任务 |
+| `translate` | `problemId` | 翻译题面（默认补全缺失内容） |
+| `tutorial` | `problemId` | 基于已启用的已验证参考程序创建中英文两篇题解 |
+| `complete` | 上传材料或 `problemId` | 按需建草稿、执行所选题目信息、生成传统题测试数据及可选题解 |
+
+- **材料输入：** 提供 `markdown`（1–500,000 字符）、`image`（PNG/JPEG/WebP/GIF data URL，最多 15,000,000 字符；客户端建议限制 10 MiB）或两者兼有；单独传 `attachmentToken` 表示本站原生 v1/v2 题目包（仅提取题面、样例、类型、具名文件与限制，不安装本地标签、标识、私有资源、评测程序或生效数据；完整迁移请使用专用题目包导入接口）。随文本/图片附带的 `.zip` 仍使用 `POST /api/ai/prepareAttachment`（22–67,108,864 字节）单次上传至 `signedUploadRequest`。
+- **材料句柄与文件选择：** 首次上传预估返回 `materialHandle` 与 `materialExpiresAt`（**9 分钟**；重复预估保留原到期时间，且不会延长 ZIP 上传令牌的 24 小时有效期）。后续预估改传 `materialHandle` **替代** `markdown`、`image` 和 `attachmentToken`（混传原材料与句柄无效）。确认后，已审核的 ZIP 副本会随任务保存，因此长时间排队或重启无需重新上传（在安装完成或最终取消后清理）。包含压缩包时，`attachmentReview`（`{digest, entries, skippedFiles, originalPrivate: true}`）列出条目；变更公开勾选时在重新预估和启动中传入 `attachmentSelection: {digest, publicFileIds}`（传 `[]` 或省略均保持全部私有；切勿为 `private_helper`、`validation_pair`、`unknown` 或跳过文件显示勾选框）。
+- **可选参数：** `problemType`（`"Traditional"`、`"Interaction"`、`"Communication"`，省略则自动识别）、`communicationMode`（`"run-twice"` 或 `"grader"`）、`metadataSteps`（`["source","translate","tags","difficulty"]` 的无重复子集，省略则四项全选）、`complete` 下的 `skipTutorial: true`、`workflow`（`"default"` 或 `"qualify_first"`）、`count`（`5`–`1000`，默认 `20`）、`corpusPolicy`（`"private"`、`"summaries"`、`"model_visible"`）、`allocationMode`（`"coverage"`、`"score_ratio"`）、`candidatePreview` / `candidateSubmissionIds`（最多 10 个不重复正整数；传入即强制审核）、`translationTarget`（`"zh_CN"`、`"en_US"`）、`translationMode`（`"fill_missing"`、`"review"`），已有题目传 `problemId` 与可选的 `expectedRevision`。
+- **预估响应：** 返回 `engine`、上传时的 `materialHandle` / `materialExpiresAt`（已有题目返回 `expectedRevision`）、`scopeDigest`（64 位小写十六进制）、`scope`（`actions`、`requirements`、`unavailable`、`optionalUnavailable`、`gaps` 如 `UNSUPPORTED_AI_TASK_CONTRACT`、`TUTORIAL_CORRECTION_UNAVAILABLE`、`UNVERIFIED_AI_FILE_IO`）、`sources`（`{kind: "photo" | "markdown" | "text" | "package", attachment}`）、`extraction`（`"structured"` 或 `"model"`）、`searchPolicy`（`"off" | "optional" | "required"`）、`expectedCases`、`estimatedGenerations`、`phases`（`[{action, purpose, model?, optional}]`）及 `limits`（`paused`、`jobRequests`、`userDailyRequests`、`userDailyTokens`、`concurrentRequests`；`0` 表示不限制）。`extraction: "structured"` 要求各栏目非空、样例成对紧邻、限制带明确单位（如 `1000 ms`、`256 MiB`）且具名文件提示清晰（写在样例之后也可）；任何不明确之处（含通信题类型）都会交给模型或作者。对于 `tutorial`，预览已会对照当前评测设置检查启用参考程序的具名文件。`unavailable` 和 `gaps` 非空前应禁用开始按钮。
+
+```json
+// POST /api/ai/v2/estimate（首次上传）
+{"goal":"import","markdown":"# Sum\n## Description\nAdd a and b.\n## Input\nTwo integers.\n## Output\nTheir sum.\n## Sample Input\n```\n1 2\n```\n## Sample Output\n```\n3\n```"}
+
+// 使用句柄重新预估并缩小题目信息范围
+{"goal":"metadata","materialHandle":"<opaque>","metadataSteps":["translate","difficulty"]}
+
+// POST /api/ai/v2/jobs（确认当前范围；切勿再发送原材料）
+{"goal":"import","materialHandle":"<opaque>","scopeDigest":"<64 lowercase hex>","expectedOwnerId":7,"clientOperationId":"970c37ab-f17c-41d7-9b1d-939c095b123e"}
+// -> {"id":"880fd264-3d60-46b9-9ca5-9bde7c5545dc","revision":1}
+```
+
+对于 `POST /api/ai/v2/jobs` 的所有目标，都须原样回传已确认的选项、`materialHandle` 或 `expectedRevision`、最新的 `scopeDigest`、`expectedOwnerId` 以及每次确认生成的 UUID `clientOperationId`。已确认的模型、搜索和保留设置会被固定：若在运行前变更，任务会以 `AI_SCOPE_CHANGED` 停止且不发送任何请求。编辑题面会使早先的来源核查失效；被拒绝的回答仅在确认重试时重新生成，可能再次计费。响应丢失时使用完全相同的请求体（含 `clientOperationId`）重试；更改选项后必须重新预估、确认并使用新 UUID。旧版 `ai/importPreflight` 与 `ai/start` 路由继续保留可用。
+
+| 错误码 | 客户端处理 |
+| --- | --- |
+| `AI_SCOPE_CHANGED`、`AI_SCOPE_CONFIRMATION_REQUIRED` | 重新预估并再次确认 |
+| `OPERATION_CONFLICT`、`OPERATION_OWNER_CHANGED`（`409`） | 停止；核对当前登录账号与任务列表 |
+| `PROBLEM_CHANGED_DURING_AI`、`PROBLEM_AI_BUSY` | 刷新题目或打开正在运行的任务 |
+| `INVALID_IMPORT_MATERIAL`、`INVALID_ATTACHMENT_TOKEN`、`ATTACHMENT_SIZE_MISMATCH`、`ATTACHMENT_REVIEW_CHANGED` | 清除过期或已变化的句柄，重新上传并重新勾选公开文件 |
+| `INVALID_ATTACHMENT_SELECTION` | 清空勾选并重新检查当前列表 |
+| `INVALID_IMAGE`、`INVALID_AI_SAMPLE`、`INVALID_AI_RESOURCE_LIMITS`、`INVALID_AI_FILE_IO`、`UNVERIFIED_AI_FILE_IO`、`UNREADABLE_STATEMENT`、`INVALID_AI_STATEMENT`、`INVALID_PACKAGE`、`INVALID_ZIP` | 保留编辑内容并修正提示的输入 |
+| `AI_PROBLEM_TYPE_MISMATCH`、`INVALID_AI_PROTOCOL`、`AI_IMPORT_TYPE_UNSUPPORTED`、`UNSUPPORTED_AI_TASK_CONTRACT` | 核对题目类型与文件证据；支持时提供仅创建私有草稿 |
+| `PERMISSION_DENIED`、`LLM_NOT_CONFIGURED`、`SEARCH_NOT_CONFIGURED`、`AI_PAUSED`、`AI_BUDGET_EXCEEDED`、`AI_JOB_REQUEST_LIMIT` | 显示缺少的权限、设置或上限；提供更小的范围 |
+| `AI_PROVENANCE_POLICY`、`TUTORIAL_CORRECTION_UNAVAILABLE` | 保留草稿；先核实来源或启用兼容的已验证参考程序 |
+| `PROVIDER_DATA_BLOCKED`、`RESPONSE_PROVIDER_BINDING_CHANGED` | 停止并检查服务商设置；不要展示服务商返回内容 |
+
+### “求解并验证”目标（`solve`、`verify`、`data`）
+
+从 `/api/auth/getSessionInfo` 读取只读布尔值 `serverPreference.misc.aiSolutions`（仅在 `LLMOJ_AI_AGENT_ENABLED=1` 时为 `true`）。通过 `POST /api/problem/getProblem`（带 `localizedContentsOfAllLocales: true`）获取已保存的题目，并将完整的 `statementRevision`（含 `.digest`）作为 `expectedRevision` 传入。`expectedOwnerId` 必须是当前登录账号。
 
 - **`POST /api/ai/v2/estimate`**（`AiEstimateV2Dto` → `AiEstimateViewV2Dto`）：可重复调用，不付费、不占预留、不写对象。支持 `solve`、`verify` 和 `data` 三个目标：
   - `solve`：`{goal: "solve", problemId, expectedOwnerId, expectedRevision, independent?: boolean, reading?: string, limits?: {...}}`。`independent` 默认 `true`；设为 `false` 时至少需要 1 个公开样例。可选的 `reading`（非空 UTF-8、≤512 字符、不含 NUL）作为所有者提供的题意说明发送给两个角色。

@@ -22,7 +22,11 @@ export type Publication = {
   activated: number | null;
 };
 export type PublicationJob = Pick<AiJobEntity, "id" | "problemId" | "state"> & Partial<Pick<AiJobEntity, "status">>;
-export type PublicationEvidence = { publication: Publication; reference: string | null };
+export type PublicationEvidence = {
+  publication: Publication;
+  reference: string | null;
+  tutorial?: PublicationEvidence;
+};
 
 function inactive(state: Exclude<Publication["state"], "active">): PublicationEvidence {
   return { publication: { state, activated: state === "unknown" ? null : 0 }, reference: null };

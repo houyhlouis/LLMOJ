@@ -6,7 +6,7 @@ import { InjectDataSource } from "@nestjs/typeorm";
 import { aiContractDigest } from "@libreoj/judge-protocol";
 import { DataSource, In, type EntityManager } from "typeorm";
 
-import { admittedView, estimateRequest, type Selection, type Confirmation } from "./admission-schema";
+import { admittedView, type Selection, type Confirmation } from "./admission-schema";
 import { estimateSolution } from "./estimate";
 import { estimateData } from "./handoff";
 import { captureSolution } from "./policy";
@@ -23,6 +23,7 @@ import { AiError } from "../ai.types";
 import { AiArtifactStore } from "../artifact/artifact-store";
 import { AiJobLifecycle } from "../events/lifecycle";
 import { captureTask } from "../graph/admission";
+import { beginCreate } from "../../common/create-operation";
 import { FileService } from "../../file/file.service";
 import { lockProblemRow } from "../../problem/problem-row-lock";
 import { AiEndpointPolicyService } from "../../settings/ai-endpoint-policy.service";
@@ -51,10 +52,12 @@ export class SolutionAdmission {
     return preview.view;
   }
   async start(user: UserEntity, body: Confirmation) {
-    const { optIn, scopeDigest, clientOperationId, ...selection } = body;
+    const { optIn, scopeDigest, clientOperationId, ...choice } = body;
     if (optIn !== true) throw new AiError("INVALID_AI_CONTRACT");
-    const choice = estimateRequest.parse(selection);
-    const confirmation = { scopeDigest, clientOperationId, requestDigest: aiContractDigest([1, body]) };
+    const confirmation = {
+      request: { ...choice, scopeDigest, optIn, operationId: clientOperationId },
+      legacyDigest: aiContractDigest([1, body])
+    };
     const preview = await this.prepare(user, choice, confirmation);
     if (preview.existing) return receipt(preview.existing);
     const cleanup: string[] = [];
@@ -74,14 +77,21 @@ export class SolutionAdmission {
           graphLinks: { "src.std": { ref: reference } },
           sharedQualificationOffset: randomInt(4096, 1073741824)
         };
-      } else input = captureSolution(store, scope, snapshot, plan.plan, choice.source);
+      } else
+        input = captureSolution(
+          store,
+          scope,
+          snapshot,
+          plan.plan,
+          choice.goal === "verify" ? choice.source : undefined
+        );
       await store.uploadRoots(cleanup);
       const saved = await this.db.transaction("READ COMMITTED", async manager => {
         const prepared = await this.locked(manager, user, choice, confirmation, false, preview.reads);
         if ("existing" in prepared) return { id: prepared.existing, created: false };
         if ("read" in prepared || prepared.plan.view.scopeDigest !== plan.view.scopeDigest)
           throw new AiError("AI_SCOPE_CHANGED");
-        const { owner, problem } = prepared;
+        const { owner, problem, operation } = prepared;
         await store.registerRoots(manager);
         const job = await manager.save(AiJobEntity, {
           id: scope.jobId,
@@ -89,7 +99,7 @@ export class SolutionAdmission {
           problemId: problem.id,
           action: prepared.action,
           clientOperationId,
-          requestDigest: confirmation.requestDigest,
+          requestDigest: operation.digest,
           status: "queued",
           step: "queued",
           progress: 0,
@@ -100,6 +110,7 @@ export class SolutionAdmission {
           projection: projectJob({ input, state, status: "queued" }),
           error: null
         });
+        await operation.save(job.id);
         await this.lifecycle.admit(manager, job);
         await this.coordinator.recordAiAudit(owner, "job.queue", job, {}, manager);
         return { id: job.id, created: true };
@@ -121,6 +132,7 @@ export class SolutionAdmission {
       this.db.transaction("READ COMMITTED", manager => this.locked(manager, user, choice, confirmation, true, reads));
     let prepared = await load();
     if ("read" in prepared) {
+      if (choice.goal !== "data") throw new AiError("INVALID_AI_CONTRACT");
       const result = new SolutionResult(this.db, this.files, prepared.read);
       await result.accepted(choice.fromSolution.digest);
       reads = result.reads;
@@ -147,28 +159,33 @@ export class SolutionAdmission {
     const action = goal === "data" ? ("testdata" as const) : goal;
     const problem = await lockProblemRow(manager, problemId, preview ? "pessimistic_read" : "pessimistic_write");
     if (!problem) throw new AiError("NO_SUCH_PROBLEM");
-    const owner = await manager.findOne(UserEntity, {
-      where: { id: user.id },
-      lock: { mode: preview ? "pessimistic_read" : "pessimistic_write" }
-    });
+    const operation = confirmation ? await beginCreate(manager, user, "ai", confirmation.request) : null;
+    const owner =
+      operation?.actor ??
+      (await manager.findOne(UserEntity, {
+        where: { id: user.id },
+        lock: { mode: preview ? "pessimistic_read" : "pessimistic_write" }
+      }));
     if (!owner || owner.id !== choice.expectedOwnerId) throw new AiError("PERMISSION_DENIED");
     await this.coordinator.requirePrivilege(owner, UserPrivilegeType.ViewSite, manager);
     await this.coordinator.assertJobAccess(owner, { id: "", action, ownerId: owner.id, problemId }, manager, problem);
     await this.coordinator.assertEvidenceRead(owner, manager);
     if (confirmation) {
       const previous = await manager.findOne(AiJobEntity, {
-        where: { ownerId: owner.id, clientOperationId: confirmation.clientOperationId },
+        where: { ownerId: owner.id, clientOperationId: operation.operationId },
         select: ["id", "requestDigest", "problemId", "action"]
       });
       if (previous) {
         if (
-          previous.requestDigest !== confirmation.requestDigest ||
+          (previous.requestDigest !== operation.digest && previous.requestDigest !== confirmation.legacyDigest) ||
+          (operation.recordId && previous.id !== operation.recordId) ||
           previous.problemId !== problemId ||
           previous.action !== action
         )
           throw new AiError("AI_OPERATION_CONFLICT");
         return { existing: previous.id } as const;
       }
+      if (operation.recordId) throw new AiError("NO_SUCH_JOB");
     }
     if (process.env.LLMOJ_AI_AGENT_ENABLED !== "1") throw new AiError("AI_SOLUTION_DISABLED");
     if (await manager.existsBy(AiJobEntity, { problemId, status: active })) throw new AiError("PROBLEM_AI_BUSY");
@@ -185,7 +202,8 @@ export class SolutionAdmission {
       goal === "data"
         ? await this.data(manager, choice, snapshot, policy, parent, reads)
         : await estimateSolution(choice, snapshot, this.configuration, policy, manager);
-    if (confirmation && plan.view.scopeDigest !== confirmation.scopeDigest) throw new AiError("AI_SCOPE_CHANGED");
+    if (confirmation && plan.view.scopeDigest !== confirmation.request.scopeDigest)
+      throw new AiError("AI_SCOPE_CHANGED");
     if (plan.view.generations.minimum > plan.view.budget.modelTurns) throw new AiError("AI_BUDGET_EXCEEDED");
     if (site.userDailyRequests || site.userDailyTokens) {
       const used = await this.admission.usage(owner.id, manager);
@@ -195,10 +213,14 @@ export class SolutionAdmission {
       )
         throw new AiError("AI_BUDGET_EXCEEDED");
     }
-    return { plan, site, snapshot, owner, problem, action } as const;
+    return { plan, site, snapshot, owner, problem, action, operation } as const;
   }
 
-  private async parent(manager: EntityManager, choice: Selection, snapshot: Parameters<typeof estimateData>[1]) {
+  private async parent(
+    manager: EntityManager,
+    choice: Extract<Selection, { goal: "data" }>,
+    snapshot: Parameters<typeof estimateData>[1]
+  ) {
     const from = choice.fromSolution;
     const job = await manager.findOne(AiJobEntity, {
       where: { id: from.id, ownerId: choice.expectedOwnerId, problemId: choice.problemId },
@@ -212,7 +234,7 @@ export class SolutionAdmission {
 
   private async data(
     manager: EntityManager,
-    choice: Selection,
+    choice: Extract<Selection, { goal: "data" }>,
     snapshot: Parameters<typeof estimateData>[1],
     policy: Parameters<typeof estimateData>[3],
     job: AiJobEntity,
@@ -221,12 +243,11 @@ export class SolutionAdmission {
     const source = await new SolutionResult(this.db, this.files, job, manager, reads).accepted(
       choice.fromSolution.digest
     );
-    const config = await this.configuration.config(job.ownerId, manager);
+    const config = await this.configuration.config(job.ownerId, manager, true);
     return { ...estimateData(choice, snapshot, config, policy, source), source, config };
   }
 }
 interface Identity {
-  scopeDigest: string;
-  clientOperationId: string;
-  requestDigest: string;
+  request: Selection & { operationId: string; optIn: true; scopeDigest: string };
+  legacyDigest: string;
 }

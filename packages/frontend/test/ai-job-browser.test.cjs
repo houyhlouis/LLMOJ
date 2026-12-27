@@ -293,6 +293,26 @@ test("a running job is cancelled after a question, also when it has moved on mea
   assert.deepEqual(revisions, [{ expectedRevision: 42 }, { expectedRevision: 51 }]);
 });
 
+test(
+  "the draft that a job creates can be opened before the rest is done, and after it has failed",
+  options,
+  async t => {
+    for (const status of [working(), failed()]) {
+      const record = recordOf(status);
+      const problem = { id: 77, displayId: null, title: "New" };
+      const summary = { ...record.summary, action: "import", problem };
+      const { tab } = await open(t, status, { answers: { "ai/jobDetail": () => ({ ...record, summary }) } });
+      await tab.sees("Open private draft");
+      assert.equal(
+        await tab.evaluate(
+          `[...document.querySelectorAll("a")].find(a => a.innerText === "Open private draft").pathname`
+        ),
+        "/p/id/77"
+      );
+    }
+  }
+);
+
 for (const [locale, texts] of [
   ["en_US", ["Job failed", "Review retry", "Checks", "Second solution"]],
   ["zh_CN", ["任务失败", "查看重试方案", "检查结果", "另一份解法"]]

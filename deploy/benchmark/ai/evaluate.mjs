@@ -362,3 +362,19 @@ export async function evaluate(api, port, fixture, job, bank, timeoutMs, assertO
       (fixture.type !== "Traditional" || (differential >= 64 && alternativeAgreement === cases))
   };
 }
+
+export async function evaluateDraft(api,fixture,job){
+  const value=await api("problem/getProblem",{id:job.problemId,judgeInfo:true,samples:true,localizedContentsOfAllLocales:true});
+  const statements=value.localizedContentsOfAllLocales;
+  const fields=["description","input","output","limitsAndHints"];
+  const faithful=Array.isArray(statements)&&statements.length===fixture.statements.length&&fixture.statements.every(original=>{
+    const result=statements.find(item=>item.locale===original.locale);
+    return result?.title===original.title&&fields.every(field=>!original[field]||result.contentSections.some(section=>section.type==="Text"&&section.text===original[field]));
+  });
+  const exact=Array.isArray(value.samples)&&value.samples.length===fixture.samples.length&&fixture.samples.every((sample,index)=>
+    sample.inputData===value.samples[index].inputData&&sample.outputData===value.samples[index].outputData);
+  const privateDraft=value.meta?.isPublic===false&&!value.judgeInfo?.subtasks?.length;
+  const limits=["timeLimit","memoryLimit"].every(key=>value.judgeInfo?.[key]===fixture.judgeInfo[key]);
+  const io=JSON.stringify(value.judgeInfo?.fileIo??null)===JSON.stringify(fixture.judgeInfo.fileIo??null);
+  return {faithful,exact,limits,io,privateDraft,verified:faithful&&exact&&limits&&io&&privateDraft};
+}

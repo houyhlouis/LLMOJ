@@ -341,7 +341,7 @@ test("metadata requests omit persistence fields and do not grow with generated f
     tag = { id: tagId };
   svc.problemTags = {
     getAllProblemTags: async () => [tag],
-    getProblemTagAllLocalizedNames: async () => ({ en_US: "Addition", zh_CN: "相加" })
+    tagCatalog: async () => [{id:tag.id,names:{en_US:"Addition",zh_CN:"相加"}}]
   };
   svc.discussions = { userHasCreateDiscussionPermission: async () => true };
   svc.checkpoint = async () => {};

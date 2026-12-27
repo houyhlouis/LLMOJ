@@ -4,6 +4,7 @@ const { randomUUID } = require("node:crypto");
 const { setup, solver, patch, sha, helpers } = require("./ai-solution.fixture.cjs");
 const { AiJobEntity } = require("./ai.entity.ts");
 const { UserEntity } = require("../user/user.entity.ts");
+const { CreateOperationEntity } = require("../common/create-operation.entity.ts");
 const { ProblemEntity } = require("../problem/problem.entity.ts");
 const { AiStartController } = require("./agent/start.controller.ts");
 const { SolutionAdmission } = require("./agent/admission.ts");
@@ -151,6 +152,12 @@ test("explicit estimate binds model, statement, scope and requirements and admit
   const response = await api.start(user, req);
   assert.deepEqual(response, { version: 1, id: initial[0].id, revision: 1 });
   assert.equal(initial[0].clientOperationId, req.clientOperationId);
+  const receipts = s.rows(CreateOperationEntity);
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].operationId, req.clientOperationId);
+  assert.equal(receipts[0].recordId, response.id);
+  assert.equal(receipts[0].digest, initial[0].requestDigest);
+  assert.equal(receipts[0].action, "ai");
   assert.equal(initial[0].input.task.policy.engine, "hybrid");
   assert.deepEqual(initial[0].input.task.budget, estimate.budget);
   assert(!JSON.stringify(initial).includes(s.model.apiKey));
@@ -166,6 +173,19 @@ test("explicit estimate binds model, statement, scope and requirements and admit
   assert.equal(s.writes.length, 3);
   assert.equal(initial.length, 1);
   assert.equal(s.requests.length, 0);
+});
+
+test("a lost reply with only the historical job digest still reconciles and never creates another receipt", async t => {
+  const s = await fixture(t);
+  const { aiContractDigest } = require("@libreoj/judge-protocol");
+  const request = await s.confirm(s.choice);
+  const response = await s.api.start(s.user, request);
+  s.initial[0].requestDigest = aiContractDigest([1, request]);
+  s.rows(CreateOperationEntity).length = 0;
+  assert.deepEqual(await s.api.start(s.user, request), response);
+  assert.equal(s.rows(CreateOperationEntity).length, 0);
+  assert.equal(s.initial.length, 1);
+  await assert.rejects(s.api.start(s.user, { ...request, operationId: randomUUID() }), refusal("INVALID_AI_CONTRACT"));
 });
 
 test("old and inadmissible requests fail before writing an object or spending a turn", async t => {

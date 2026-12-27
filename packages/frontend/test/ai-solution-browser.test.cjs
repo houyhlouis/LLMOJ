@@ -202,7 +202,7 @@ test("what changed since is shown, and agreed to anew", options, async t => {
   });
   await tab.choose("Solve and verify");
   await tab.click("Start solving");
-  await tab.sees("The problem, solution or settings changed. Review again.");
+  await tab.sees("The problem, solution or settings changed after they were confirmed.");
   await tab.sees("Cost unknown. Provider charges may apply.");
   await tab.sees("Before: At current prices, up to 0.412 USD.");
   assert.equal(sent("ai/v2/jobs").length, 1, "nothing goes on by itself");

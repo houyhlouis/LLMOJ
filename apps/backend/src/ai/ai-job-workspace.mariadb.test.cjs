@@ -21,6 +21,7 @@ const { ProblemCleanupEntity, recordCleanup } = require("../../dist/problem/prob
 const { ProblemFileEntity } = require("../../dist/problem/problem-file.entity");
 const { DeferredFileDeletionEntity } = require("../../dist/problem/deferred-file-deletion.entity");
 const { AiJobEntity } = require("../../dist/ai/ai.entity");
+const { CreateOperationEntity } = require("../../dist/common/create-operation.entity");
 const { UserEntity } = require("../../dist/user/user.entity");
 const { ProblemEntity } = require("../../dist/problem/problem.entity");
 const { AiJobEventEntity } = require("../../dist/ai/observability/ai-job-event.entity");
@@ -95,6 +96,7 @@ test(
     const prefix = "ws_" + randomUUID().replaceAll("-", "") + "_";
     const entities = [
       AiJobEntity,
+      CreateOperationEntity,
       ...[UserEntity, ProblemEntity].map(
         target =>
           new EntitySchema({
@@ -354,6 +356,7 @@ test(
       await t.test("two concurrent starts and a lost reply admit one verified scope", async t => {
         await clear();
         const { SolutionAdmission } = require("../../dist/ai/agent/admission");
+        const { AiStartController } = require("../../dist/ai/agent/start.controller");
         const previous = process.env.LLMOJ_AI_AGENT_ENABLED;
         t.after(() =>
           previous === undefined
@@ -406,9 +409,17 @@ test(
         assert.equal(await second.manager.countBy(AiJobEventEntity, { jobId: left.id, kind: "phase" }), 1);
         await jobs.update(left.id, { status: "completed" });
         assert.deepEqual(await service(second).start(user, request), left);
+        const receipt = await second.manager.findOneByOrFail(CreateOperationEntity, {
+          ownerId: user.id,
+          action: "ai",
+          operationId: request.clientOperationId
+        });
+        assert.equal(receipt.recordId, left.id);
+        assert.equal(receipt.digest, (await jobs.findOneByOrFail({ id: left.id })).requestDigest);
+        const api = new AiStartController(service(second));
         await assert.rejects(
-          service(second).start(user, { ...request, source: solver + " " }),
-          /AI_OPERATION_CONFLICT/
+          api.start(user, { ...request, source: solver + " " }),
+          error => error.getStatus() === 409 && error.getResponse().error === "AI_OPERATION_CONFLICT"
         );
         assert.equal(wake, 1);
       });

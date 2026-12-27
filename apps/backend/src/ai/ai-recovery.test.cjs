@@ -229,7 +229,7 @@ test("all-pipeline metadata and translation changes happen before generation fin
   job.action = "all";
   job.ownerId = 1;
   job.problemId = 8;
-  svc.config = async () => ({});
+  svc.config = async () => ({ llm: { type: "chat", model: "test" } });
   svc.assertJob = async () => ({ id: 1 });
   svc.editable = async () => ({ id: 8, type: "Traditional" });
   svc.snapshot = async () => structuredClone(snapshot);

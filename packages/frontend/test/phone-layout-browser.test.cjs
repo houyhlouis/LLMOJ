@@ -8,7 +8,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 const { skip, launchChrome } = require("./helpers/chrome.cjs");
-const { AT, LONG_NAME, LOST, SAMPLE, JOB_ID, jobDetail, startPhoneSite } = require("./helpers/phone-site.cjs");
+const { AT, LONG_NAME, LOST, SAMPLE, JOB_ID, jobDetail, refused, startPhoneSite } = require("./helpers/phone-site.cjs");
 const { byText, fits, misfits, openTab, press, received, tap } = require("./helpers/site-tab.cjs");
 
 // [width, height]: phones upright and turned, then both sides of every width the layout changes at
@@ -507,7 +507,13 @@ for (const [locale, words] of [
       ...extra
     });
     const { site, browser } = await fixture(t, {
-      "ai/importPreflight": () => ({
+      "ai/v2/estimate": (_state, { attachmentSelection }) => ({
+        ...{ engine: "graph", materialHandle: "handle", materialExpiresAt: "2099-01-01T00:00:00.000Z" },
+        ...{ scopeDigest: attachmentSelection ? "b".repeat(64) : "a".repeat(64), extraction: "model" },
+        scope: {
+          ...{ actions: ["import"], requirements: ["UseAi", "ImportProblem", "CreateProblem"] },
+          ...{ unavailable: [], optionalUnavailable: [], gaps: [] }
+        },
         phases: [
           { action: "testdata", purpose: "testdata.std", model: "a-provider/a-model-with-a-long-name", optional: true }
         ],
@@ -535,7 +541,7 @@ for (const [locale, words] of [
           skippedFiles: ["__MACOSX/._guide.pdf"]
         }
       }),
-      "ai/start": () => ({ job: {} })
+      "ai/v2/jobs": () => refused(201, { id: "11111111-2222-4333-8444-555555555555", revision: 1 })
     });
     site.state.locale = locale;
     const tab = await openTab(browser, site, locale);
@@ -544,9 +550,9 @@ for (const [locale, words] of [
     await tap(tab, `document.getElementById("ai-import-markdown")`);
     await tab.send("Input.insertText", { text: "Add two numbers." });
     await tap(tab, `document.querySelector("#root form .ui.primary.button")`);
-    const dialog = `document.querySelector(".ui.modal")`;
-    await tab.until(`!!${dialog}`, true);
-    await tab.evaluate(`${dialog}.querySelectorAll("details").forEach(element => (element.open = true))`);
+    const review = `document.querySelector('section[aria-labelledby="ai-attachment-review"]').parentElement`;
+    await tab.until(`!!document.getElementById("ai-attachment-review")`, true);
+    await tab.evaluate(`${review}.querySelectorAll("details").forEach(element => (element.open = true))`);
     for (const size of [
       [320, 568],
       [390, 844],
@@ -556,14 +562,20 @@ for (const [locale, words] of [
       fits(await tab.settled(), `the review at ${size.join("x")}`);
     }
     await tab.resize(320, 568);
-    assert.match(await tab.evaluate(`${dialog}.innerText`), words.none);
-    assert.equal(await tab.evaluate(`${dialog}.querySelectorAll("input[type=checkbox]").length`), 2);
-    await tap(tab, `${dialog}.querySelector('label[for="ai-attachment-a"]')`);
-    await tab.until(`${words.one}.test(${dialog}.innerText)`, true);
-    await tap(tab, `${dialog}.querySelector(".actions .primary.button")`);
-    const { body } = await received(site, ({ name }) => name === "ai/start");
+    assert.match(await tab.evaluate(`${review}.innerText`), words.none);
+    assert.equal(await tab.evaluate(`${review}.querySelectorAll(".ui.checkbox input[type=checkbox]").length`), 2);
+    await tap(tab, `${review}.querySelector('label[for="ai-attachment-a"]')`);
+    await tab.until(`${words.one}.test(${review}.innerText)`, true);
+    // What changed is estimated again before it can be confirmed
+    const confirm = `${review}.querySelector(".primary.button")`;
+    await tab.until(`${confirm}.disabled`, false);
+    await received(site, ({ name, body }) => name === "ai/v2/estimate" && body.attachmentSelection);
+    await tab.until(`${confirm}.disabled`, false);
+    await tap(tab, confirm);
+    const { body } = await received(site, ({ name }) => name === "ai/v2/jobs");
     assert.deepEqual(body.attachmentSelection, { digest: "review-1", publicFileIds: ["a"] });
-    await tab.until(`!!${dialog}`, false);
+    assert.equal(body.scopeDigest, "b".repeat(64));
+    await tab.until("location.pathname", "/ai/jobs/11111111-2222-4333-8444-555555555555");
     assert.deepEqual(await tab.evaluate("pageErrors"), []);
   });
 

@@ -10,6 +10,9 @@ import { defaultAiExecutionMode } from "../ai-execution-mode";
 import { promotionEnabled } from "../ai-promotion";
 import { providerBindingHash } from "../ai-responses";
 import { batchTaskContract } from "../ai-task-contract";
+import { exactCodeforcesRating } from "../codeforces-calibration";
+import { deterministicStatement } from "../ai-import-extraction";
+import { searchBinding } from "../ai-search-session";
 import { compileAiTask } from "../ai-task-definition";
 import type { AiJobEntity, AiAction } from "../ai.entity";
 import { AiError, type AiConfiguration } from "../ai.types";
@@ -20,7 +23,10 @@ import type { AiPolicy } from "../../settings/ai-policy.service";
 
 export function engineAtAdmission(action: AiAction, value = process.env.LLMOJ_AI_ENGINE) {
   if (value && value !== "graph" && value !== "legacy") throw new AiError("UNSUPPORTED_AI_ENGINE");
-  return value === "graph" && action === "testdata" ? "graph" : "legacy";
+  return value === "graph" &&
+    ["testdata", "import", "all", "metadata", "tags", "source", "difficulty", "translate", "tutorial"].includes(action)
+    ? "graph"
+    : "legacy";
 }
 
 const setting = (name: string, fallback: number, maximum: number) =>
@@ -36,56 +42,93 @@ export function modelSettings(config: AiConfiguration) {
     version: 1,
     binding: providerBindingHash(config.llm),
     llm: { model, type, reasoning, maxTokens, structuredOutput, responsesRecovery },
+    providerRetention: config.providerRetention,
     modelPolicies: config.modelPolicies,
-    sourcePolicy: config.sourcePolicy
+    sourcePolicy: config.sourcePolicy,
+    searchBinding: config.search?.apiKey ? searchBinding(config.search) : null
   };
 }
 
-function obligations(input: AiJobEntity["input"]): Task["obligations"] {
-  return [
-    "snapshot",
-    "plan",
-    "solution",
-    "oracle",
-    "generator",
-    "validator",
-    "checker",
-    "challenge",
-    "compile",
-    "samples",
-    "legality",
-    "differential",
-    "agreement",
-    "controls",
-    "coverage",
-    "performance",
-    "qualification",
-    "final",
-    "seal",
-    input.candidatePreview ? "review" : "publication"
-  ];
+export function workflowSettingsDigest(config: AiConfiguration) {
+  return aiContractDigest({
+    ...modelSettings(config),
+    searchBinding: config.search ? searchBinding(config.search) : null,
+    required: process.env.LLMOJ_AI_REQUIRE_VERIFIED_PROVENANCE === "1"
+  });
+}
+
+function obligations(input: AiJobEntity["input"], definition: ReturnType<typeof compileAiTask>): Task["obligations"] {
+  const names: Task["obligations"] = ["snapshot"];
+  for (const { name } of definition.actions) {
+    if (name === "solve" || name === "verify") throw new AiError("UNSUPPORTED_AI_TASK_CONTRACT");
+    if (name !== "testdata") {
+      names.push(name);
+      continue;
+    }
+    names.push(
+      "plan",
+      "solution",
+      "oracle",
+      "generator",
+      "validator",
+      "checker",
+      "challenge",
+      "compile",
+      "samples",
+      "legality",
+      "differential",
+      "agreement",
+      "controls",
+      "coverage",
+      "performance",
+      "qualification",
+      "final",
+      "seal",
+      input.candidatePreview ? "review" : "publication"
+    );
+  }
+  return names;
+}
+export function authoringGoal(action: AiAction, data: boolean): Task["goal"] {
+  if (action === "testdata") return "data";
+  if (action === "tutorial") return action;
+  if (data) return "complete";
+  return action === "import" ? "import" : "metadata";
 }
 
 export function dataPlan(
   input: AiJobEntity["input"],
   snapshot: AiProblemSnapshot,
   config: AiConfiguration,
-  policy: AiPolicy
+  policy: AiPolicy,
+  action: AiAction = "testdata"
 ) {
-  const definition = compileAiTask("testdata", input, config);
+  const definition = compileAiTask(action, input, config);
   if (
-    snapshot?.type !== "Traditional" ||
-    !definition.testdata ||
+    (definition.testdata && (snapshot?.type || input.problemType || "Traditional") !== "Traditional") ||
     input.features?.dispatch !== 1 ||
-    !snapshot.id ||
-    definition.required
+    (!snapshot?.id && action !== "import")
   )
     throw new AiError("UNSUPPORTED_AI_TASK_CONTRACT");
-  definition.checkConfiguration();
+  const local =
+    definition.actions.length === 1 &&
+    ((action === "import" && !!deterministicStatement(input)) ||
+      (action === "difficulty" &&
+        (snapshot?.difficulty != null || exactCodeforcesRating(snapshot?.originalProblem || "") != null)));
+  definition.checkConfiguration(!local);
   if (policy.paused) throw new AiError("AI_PAUSED");
   const settings = modelSettings(config);
   const contract = batchTaskContract();
-  const turns = Math.min(policy.jobRequests || Infinity, setting("LLMOJ_AI_AGENT_MAX_TURNS", 24, 100000));
+  const material = snapshot || {
+    version: 1,
+    markdown: input.markdown,
+    image: input.image,
+    nativeStatement: input.nativeStatement
+  };
+  const turns = Math.min(
+    policy.jobRequests || Infinity,
+    setting("LLMOJ_AI_AGENT_MAX_TURNS", ["all", "import"].includes(action) ? 32 : 24, 100000)
+  );
   const budget = {
     version: 1,
     wallMs: setting("LLMOJ_AI_MAX_JOB_SECONDS", 2700, 604800) * 1000,
@@ -106,14 +149,15 @@ export function dataPlan(
     costMicros: null
   };
   return {
+    material,
     settings,
     task: {
       version: 1,
-      problemId: snapshot.id,
-      goal: "data",
+      ...(snapshot ? { problemId: snapshot.id } : {}),
+      goal: authoringGoal(action, definition.testdata),
       contract,
-      snapshot: aiContractDigest(snapshot),
-      obligations: obligations(input),
+      snapshot: aiContractDigest(material),
+      obligations: obligations(input, definition),
       budget,
       policy: {
         version: 1,
@@ -123,7 +167,7 @@ export function dataPlan(
         capabilities: aiContractDigest(contract),
         capabilityExpiry: null,
         execution: defaultAiExecutionMode(),
-        profiles: aiContractDigest(snapshot.judgeInfo),
+        profiles: aiContractDigest(snapshot?.judgeInfo || {}),
         verifier: aiContractDigest([
           AI_EXECUTION_PROTOCOL_VERSION,
           AI_QUALITY_POLICY_VERSION,
@@ -147,10 +191,11 @@ export function captureTask(
   input: AiJobEntity["input"],
   snapshot: AiProblemSnapshot,
   config: AiConfiguration,
-  policy: AiPolicy
+  policy: AiPolicy,
+  action: AiAction = "testdata"
 ) {
-  const plan = dataPlan(input, snapshot, config, policy);
-  const source = artifacts.stageRoot(scope, "statement", snapshot);
+  const plan = dataPlan(input, snapshot, config, policy, action);
+  const source = artifacts.stageRoot(scope, "statement", plan.material);
   const selected = artifacts.stageRoot(scope, "settings", plan.settings);
   return task.parse({
     ...plan.task,
@@ -167,10 +212,10 @@ export async function admittedConfiguration(artifacts: AiArtifactStore, job: AiJ
   const scope = { jobId: job.id, ownerId: job.ownerId };
   const { policy } = saved;
   if (
-    job.action !== "testdata" ||
+    saved.goal !== authoringGoal(job.action, compileAiTask(job.action, input, config).testdata) ||
     saved.id !== job.id ||
     saved.ownerId !== job.ownerId ||
-    saved.problemId !== job.problemId ||
+    (job.action === "import" ? !!saved.problemId : saved.problemId !== job.problemId) ||
     policy.engine !== "graph" ||
     aiContractDigest(policy) !== aiContractDigest(input.policy) ||
     policy.features !== aiContractDigest(input.features) ||
@@ -178,7 +223,10 @@ export async function admittedConfiguration(artifacts: AiArtifactStore, job: AiJ
     policy.comparisons !== aiContractDigest(input.candidateSubmissionIds || []) ||
     policy.corpus !== aiContractDigest([input.corpusPolicy, input.allocationMode, input.count]) ||
     (!job.state?.testdataManifestId && policy.promotion !== promotionEnabled()) ||
-    compileAiTask(job.action, input, config).required
+    (input.authoring === 1 &&
+      aiContractDigest(obligations(input, compileAiTask(job.action, input, config))) !==
+        aiContractDigest(saved.obligations)) ||
+    (!input.authoring && compileAiTask(job.action, input, config).required && !saved.obligations.includes("source"))
   )
     throw new AiError("AI_TASK_NEEDS_CONFIGURATION");
   const settings = JSON.parse((await artifacts.read(scope, saved.settings, "verifier")).bytes.toString()) as ReturnType<
@@ -187,13 +235,17 @@ export async function admittedConfiguration(artifacts: AiArtifactStore, job: AiJ
   if (
     settings.version !== 1 ||
     settings.binding !== policy.modelBinding ||
-    (!job.state?.testdataManifestId && providerBindingHash(config.llm) !== policy.modelBinding)
+    (settings.searchBinding !== undefined &&
+      settings.searchBinding !== (config.search?.apiKey ? searchBinding(config.search) : null)) ||
+    ((saved.goal !== "data" || !job.state?.testdataManifestId) &&
+      providerBindingHash(config.llm) !== policy.modelBinding)
   )
     throw new AiError("RESPONSE_PROVIDER_BINDING_CHANGED");
   return {
     ...config,
     llm: { ...settings.llm, apiKey: config.llm.apiKey, baseUrl: config.llm.baseUrl },
     modelPolicies: settings.modelPolicies,
-    sourcePolicy: settings.sourcePolicy
+    sourcePolicy:
+      policy.provenance === aiContractDigest([settings.sourcePolicy, true]) ? "required" : settings.sourcePolicy
   };
 }

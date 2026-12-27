@@ -104,3 +104,16 @@ test('dated evaluation removes held-out rows and earlier duplicates and only sco
   assert.equal(estimates.shortlist.setterExactAgreement,0);
   assert.throws(()=>evaluate(mock.slice(1)),/Expected/);
 });
+
+test('translated topics recover corresponding terms and every dated band without inferred setter labels',()=>{
+  const {calibrationTerms}=require('./ai-difficulty.ts');
+  const {multilingual}=require('../../test/ai-calibration-evaluation.cjs');
+  assert(calibrationTerms('用二分查找、双指针和动态规划').has('binary'));
+  assert(calibrationTerms('用二分查找、双指针和动态规划').has('dp'));
+  for(const result of Object.values(multilingual())){
+    assert.equal(result.heldOut,28);
+    assert.equal(result.bandCoverage,1);
+    assert(result.recall>0 && result.meanAbsoluteError>0);
+    assert.equal(result.setterAgreement,null);
+  }
+});

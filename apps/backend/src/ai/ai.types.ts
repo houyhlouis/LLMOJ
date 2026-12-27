@@ -20,6 +20,7 @@ export interface AiConfiguration {
   llm: LlmConfiguration;
   search: SearchConfiguration;
   autoOnSave: boolean;
+  providerRetention?: import("./model/retention").Retention;
   modelPolicies?: import("./ai-model-policy").AiModelPolicies;
   sourcePolicy?: "optional" | "required" | "off";
   maxConcurrentJobs?: number;

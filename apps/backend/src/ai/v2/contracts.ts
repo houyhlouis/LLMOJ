@@ -73,6 +73,11 @@ export const obligation = choice(
   "publication",
   "tutorial",
   "metadata",
+  "translate",
+  "import",
+  "source",
+  "tags",
+  "difficulty",
   "repair"
 );
 export const limits = object({
@@ -163,7 +168,10 @@ export const task = refine(
     new Set(value.obligations).size === value.obligations.length &&
     (value.expectedRevision === undefined || !!value.problemId) &&
     (value.policy.engine !== "graph" ||
-      (value.goal === "data" && !!value.problemId && value.contract.mode === "batch")) &&
+      (value.contract.mode === "batch" &&
+        ["data", "import", "complete", "tutorial", "metadata"].includes(value.goal) &&
+        (!!value.problemId ||
+          (["import", "complete", "metadata"].includes(value.goal) && value.obligations.includes("import"))))) &&
     (value.policy.engine !== "hybrid" ||
       (["solve", "verify"].includes(value.goal) &&
         !!value.problemId &&

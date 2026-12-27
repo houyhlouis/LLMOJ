@@ -361,6 +361,19 @@
   margin: 8px 0 !important;
 }
 
+.assurance {
+  display: inline-block;
+  padding: 0 7px;
+  border: 1px solid currentColor;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 17px;
+
+  &[data-assurance="active"] {
+    font-weight: 700;
+  }
+}
+
 // Start options (review Part V, R3/R5)
 .startOptions {
   margin: 12px 0;
@@ -1133,4 +1146,79 @@
 .solutionReading {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+// Importing a problem: the material and the work on the left, what comes of it on the right, one below the other on a
+// narrow screen
+.importLayout:global(.ui.form) {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(280px, 2fr);
+  gap: 24px;
+  align-items: start;
+  margin-bottom: 24px;
+
+  @media (max-width: 720px) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+}
+
+.importGoals {
+  margin-top: 18px;
+
+  &:focus {
+    outline: none;
+  }
+}
+
+.authoringReview {
+  &[aria-busy="true"] > :not(p):not(div) {
+    opacity: 0.6;
+  }
+
+  > h2 {
+    margin: 4px 0;
+    font-size: 16px;
+
+    &:focus {
+      outline: none;
+    }
+  }
+}
+
+.authoringConfirm {
+  margin: 14px 0;
+
+  // The one action stays in reach while the review above it is read
+  @media (max-width: 720px) {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    margin: 14px -4px 0;
+    padding: 10px 4px calc(10px + env(safe-area-inset-bottom));
+    background: var(--theme-background);
+    border-top: 1px solid var(--theme-border);
+  }
+}
+
+.linkButton {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--theme-hyperlink);
+  font: inherit;
+  cursor: pointer;
+}
+
+// Work on an existing problem, reviewed below the buttons that ask for it
+.authoringPanel {
+  margin: 14px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--theme-border);
+  border-radius: 4px;
+
+  > h3 {
+    margin: 0 0 8px;
+    font-size: 16px;
+  }
 }

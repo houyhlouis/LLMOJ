@@ -17,8 +17,9 @@ import { reserveTools, settleTask, taskRequest } from "./model/budget";
 import { stricterRetention } from "./model/settings";
 import { accountRequests } from "./observability/accounting";
 
-import { retryTransaction, transactionWithRetry } from "../database/transaction-retry";
 import { afterPrimary } from "../database/primary-key";
+
+import { retryTransaction, transactionWithRetry } from "../database/transaction-retry";
 import { UserEntity } from "../user/user.entity";
 
 const aggregate = `COUNT(*) AS requests, SUM(success = 1) AS succeeded, SUM(success = 0) AS failed,
@@ -473,6 +474,7 @@ export class AiUsageService {
       // Whether the provider reported what this request used, so that its budget reservation can be released.
       const confirmed =
         completedResponse !== false &&
+        metadata.accounting?.terminal !== false &&
         !pendingResponseId &&
         metadata.usageReported &&
         (metadata.target === "search" || (metadata.inputTokens != null && metadata.outputTokens != null));

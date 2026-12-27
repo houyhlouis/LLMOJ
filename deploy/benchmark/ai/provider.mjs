@@ -102,8 +102,14 @@ export function answerFor(fixture, prompt) {
   }
   const locale = prompt.match(/^Translate the statement into (zh_CN|en_US)/)?.[1];
   if (locale) return { role: "translate", value: fixture.translation[locale] };
+  const language=prompt.match(/^Write a rigorous original tutorial in (en_US|zh_CN)/)?.[1];
+  const translated=prompt.match(/^Translate this accepted explanation from (?:en_US|zh_CN) to (en_US|zh_CN)/)?.[1];
+  if(language||translated){
+    const text=fixture.tutorial[language||translated].split("\n\n```cpp")[0]+"\n\n<!-- REFERENCE SOLUTION -->";
+    return {role:language?"tutorial":"tutorial.translate",value:language?{text,algorithm:fixture.qualityPlan.correctAlgorithms[0],complexity:fixture.tutorial[language].split("\n\n```cpp")[0].slice(-500)}:{text}};
+  }
   const actions = [
-    ["Extract this programming problem", "import", fixture.extraction],
+    ["Extract this programming problem", "import",prompt.includes("AMBIGUOUS_TYPE")?{...fixture.extraction,communicationMode:fixture.communicationMode??null,error:null}:fixture.extraction],
     ["Extract the exact PUBLIC task contract", "contract", fixture.contract],
     ["Classify the algorithms", "tags", { tags: fixture.tags }],
     ["Estimate Codeforces", "difficulty", { difficulty: fixture.difficulty === "difficult" ? 2200 : 1000 }],
@@ -122,6 +128,7 @@ export function answerFor(fixture, prompt) {
 // The subset of JSON Schema in the application's strict structured-output and function requests.
 function matches(value, schema) {
   if (!schema || typeof schema !== "object") return false;
+  if (Array.isArray(schema.anyOf)) return schema.anyOf.some(option=>matches(value,option));
   if (schema.enum && !schema.enum.includes(value)) return false;
   if (Object.hasOwn(schema, "const") && value !== schema.const) return false;
   switch (schema.type) {

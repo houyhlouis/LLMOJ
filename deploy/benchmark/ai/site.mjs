@@ -101,11 +101,11 @@ export async function createPrivate(api, fixture) {
 export function scopeOf(fixture, track) {
   if (track === "T2" && fixture.type !== "Traditional") throw new Error("NO_PROTOCOL_DIFFERENTIAL");
   // The legacy API accepts grader mode only at import time. Include the additional work in every arm.
-  if (track === "T8" || fixture.communicationMode === "grader") return "import";
+  if (track === "T1" || track === "T8" || fixture.communicationMode === "grader") return "import";
   return "testdata";
 }
 
-export async function prepareJob(api, fixture, { track = "T4", count = 10 } = {}) {
+export async function prepareJob(api, fixture, { track = "T4", count = 10,engine } = {}) {
   const action = scopeOf(fixture, track);
   if (action === "import") {
     const params = {
@@ -115,7 +115,13 @@ export async function prepareJob(api, fixture, { track = "T4", count = 10 } = {}
       markdown: fixture.markdown,
       ...(fixture.communicationMode ? { communicationMode: fixture.communicationMode } : {})
     };
-    await api("ai/importPreflight", params);
+    if(track==="T1")params.workflow="draft_only";
+    if(engine||track==="T1"){
+      const {materialHandle,scope}=await api("ai/importPreflight",{...params,stageMaterial:true});
+      if(!materialHandle||!scope||scope.unavailable.length)throw new Error("MATERIAL_UNAVAILABLE");
+      delete params.markdown;
+      params.materialHandle=materialHandle;
+    }else await api("ai/importPreflight", params);
     return params;
   }
   const problemId = await createPrivate(api, fixture);

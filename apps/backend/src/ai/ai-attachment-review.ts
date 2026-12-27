@@ -1,8 +1,9 @@
-import { createHash } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import { createReadStream, promises as fs } from "fs";
 import path from "path";
 
 import { pairTestcaseFiles } from "@libreoj/judge-protocol";
+import type { EntityManager } from "typeorm";
 
 import type { AiProblemSnapshot } from "./ai-artifact-publisher.service";
 import type { AiAttachment } from "./ai-attachment";
@@ -115,19 +116,42 @@ export function checkedSelection(review: Review, value?: AttachmentSelection): A
   return { digest: review.digest, publicFileIds: [...value.publicFileIds] };
 }
 
-type Material = {
+export type Material = {
   review: Review;
   files: ExtractedArchiveFile[];
   pairs: { inputFile: string; outputFile: string }[];
   original: { path: string; size: number; expectedSha256: string };
 };
 
+// The review digest still names the signed upload. Only the private storage location changes.
+export async function sealAttachment(files: FileService, original: Material["original"]) {
+  const uuid = randomUUID();
+  try {
+    await files.uploadFile(uuid, original.path);
+    const { sha256, size } = await files.hashStoredObject(uuid, original.size);
+    if (size !== original.size || sha256 !== original.expectedSha256) throw new AiError("ATTACHMENT_REVIEW_CHANGED");
+    return {
+      uuid,
+      async register(manager: EntityManager) {
+        if (
+          (await files.registerSealedUpload({ uuid, uploadUuid: null, sha256, size }, manager)) === "FILE_UUID_EXISTS"
+        )
+          throw new AiError("ATTACHMENT_REVIEW_CHANGED");
+      }
+    };
+  } catch (error) {
+    await files.discardSealedUpload({ uuid });
+    throw error;
+  }
+}
+
 /** Review and installation consume the same extraction and never reopen the mutable upload. */
 export async function withAttachment<T>(
-  storage: Pick<FileService, "downloadUploadToPath">,
+  storage: Pick<FileService, "downloadUploadToPath" | "downloadFileToPath">,
   attachment: AiAttachment,
   type: string,
-  consume: (material: Material) => Promise<T>
+  consume: (material: Material) => Promise<T>,
+  archive?: string
 ): Promise<T> {
   const root = process.env.HYHOJ_ARCHIVE_WORK_DIRECTORY || "/opt/LLMOJ/data/backend-archives";
   await fs.mkdir(root, { recursive: true, mode: 0o700 });
@@ -135,7 +159,11 @@ export async function withAttachment<T>(
   let extracted = false;
   try {
     const zip = path.join(dir, "original.zip");
-    const size = await storage.downloadUploadToPath(attachment.uuid, zip, attachment.size).catch(() => {
+    const size = await (
+      archive
+        ? storage.downloadFileToPath(archive, zip, attachment.size)
+        : storage.downloadUploadToPath(attachment.uuid, zip, attachment.size)
+    ).catch(() => {
       throw new AiError("ATTACHMENT_SIZE_MISMATCH");
     });
     if (size !== attachment.size || (await fs.stat(zip)).size !== size) throw new AiError("ATTACHMENT_SIZE_MISMATCH");

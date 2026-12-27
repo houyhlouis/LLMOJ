@@ -384,7 +384,7 @@ test("explicit selections force review and cannot reuse a job with a different s
   let saved;
   const jobs={findOneBy:async()=>saved,countBy:async()=>0,save:async job=>(saved=job)};
   const manager={findOne:async entity=>entity.name==="UserEntity"?user:problem,getRepository:()=>jobs};
-  const coordinator=new AiJobCoordinator({transaction:async(_,work)=>work(manager)},jobs,null,null,{userHasPermission:async()=>true});
+  const coordinator=new AiJobCoordinator({transaction:async(_,work)=>work(manager)},jobs,{userHasPrivilege:async()=>true,permissionDecision:async()=>true},null,{userHasPermission:async()=>true},{config:async()=>({llm:{},search:{}})});
   const input={action:"testdata",problemId:problem.id,candidatePreview:false,candidateSubmissionIds:[51,14]};
   const first=await coordinator.enqueue(user,input);
   assert.equal(first.input.candidatePreview,true);

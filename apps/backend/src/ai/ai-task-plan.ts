@@ -2,6 +2,7 @@ import type { AiJobEntity } from "./ai.entity";
 import { AiError, type AiConfiguration, type AiRetryFrom } from "./ai.types";
 import type { AiProblemSnapshot } from "./ai-artifact-publisher.service";
 import { TaskBranch, estimateBranches } from "./ai-generation-estimate";
+import { deterministicStatement } from "./ai-import-extraction";
 import { declaredAiProblemType, resolveAiImportType } from "./ai-import-type";
 import { compileAiTask, sourceDecision, type AiTask, type TaskInput, type TaskState } from "./ai-task-definition";
 import {
@@ -41,7 +42,10 @@ type Attempt = {
 function protocols({ action, input, job, snapshot }: Attempt, state: TaskState) {
   const draft = action === "import" && !job?.problemId;
   const fixed = snapshot?.type || (!draft && state.technical?.problemType);
-  const declared = input.problemType || declaredAiProblemType(input.markdown || "");
+  const declared =
+    input.problemType ||
+    declaredAiProblemType(input.markdown || "") ||
+    (draft && deterministicStatement(input)?.problemType);
   const type = fixed || resolveAiImportType(input.markdown || "", state.importStatement, input.problemType);
   const possible =
     draft && !declared && !state.importStatement ? ["Traditional", "Interaction", "Communication"] : [type];
@@ -150,6 +154,8 @@ function compileBranch(task: AiTask, attempt: Attempt, state: TaskState, type: s
       case "import": {
         const { extract, fileIo } = draftSteps(input, state, !!job?.problemId, traditional);
         branch.add(extract);
+        if (input.authoring === 1 && extract.generate && !input.image && input.markdown)
+          branch.add(generation("import.field-repair", 0, 1, true), "optional");
         if (!extract.generate) branch.local("import", "finish_publication");
         if (fileIo.generate) branch.add(fileIo, "optional");
         break;
@@ -183,6 +189,8 @@ function compileBranch(task: AiTask, attempt: Attempt, state: TaskState, type: s
       case "tutorial": {
         const { step } = tutorialStep(state, attempt.snapshotHash, attempt.factsDigest);
         branch.add(step);
+        if (input.authoring === 1 && step.generate && step.role === "tutorial")
+          branch.add(generation("tutorial.translate"));
         if (!step.generate) branch.local(name, "finish_publication");
         tutorialFirst = true;
         break;

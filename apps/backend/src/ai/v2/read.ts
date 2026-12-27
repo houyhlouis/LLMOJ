@@ -126,6 +126,7 @@ export class AiJobReader {
       .addSelect("LEFT(j.error,96)", "error")
       .addSelect("j.createdAt", "createdAt")
       .addSelect("j.updatedAt", "updatedAt")
+      .addSelect("JSON_VALUE(j.input,'$.task.goal')", "goal")
       .addSelect("JSON_VALUE(j.input,'$.engine')", "engine")
       .addSelect("JSON_VALUE(j.input,'$.task.budget.modelTurns')", "turns")
       .addSelect("JSON_VALUE(j.input,'$.task.budget.wallMs')", "wall")
@@ -228,13 +229,14 @@ export class AiJobReader {
       attempt: head.attempt,
       action: head.action,
       goal:
-        head.action === "testdata"
+        row.goal ??
+        (head.action === "testdata"
           ? "data"
           : head.action === "all"
             ? "complete"
             : ["import", "tutorial", "solve", "verify"].includes(head.action)
               ? head.action
-              : "metadata",
+              : "metadata"),
       engine: ["solve", "verify"].includes(head.action) ? "hybrid" : (row.engine ?? "legacy"),
       phase: current.phase,
       blocker: current.blocker ?? null,

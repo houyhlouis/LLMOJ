@@ -3,7 +3,7 @@ import { randomUUID } from "crypto";
 import type { EntityManager } from "typeorm";
 
 import type { AiAttachment } from "./ai-attachment";
-import { checkedSelection, selectedAttachments, withAttachment } from "./ai-attachment-review";
+import { checkedSelection, selectedAttachments, withAttachment, type Material } from "./ai-attachment-review";
 import { resolveAiImportType } from "./ai-import-type";
 import type { AiJobEntity } from "./ai.entity";
 import { AiError } from "./ai.types";
@@ -38,7 +38,7 @@ export async function installImportFiles(
   }
 ) {
   const type = resolveAiImportType(job.input.markdown || "", undefined, job.input.problemType);
-  await withAttachment(files, attachment, type, async material => {
+  const install = async (material: Material) => {
     const { review, pairs, original } = material;
     const selection = checkedSelection(review, job.input.attachmentSelection);
     if (
@@ -106,7 +106,8 @@ export async function installImportFiles(
       job.state.attachmentHiddenDone = true;
     }
     job.state.attachmentContext = { digest: review.digest, headers: released.headers };
-    job.state.attachmentInstalled = true;
+    if (job.input.attachmentArchive) await coordinator.finishAttachment(job);
+    else job.state.attachmentInstalled = true;
     await coordinator.checkpoint(job, "import", job.progress);
     await coordinator.recordAiAudit(user, "attachment.import", job, {
       fileCount: material.files.length,
@@ -114,5 +115,6 @@ export async function installImportFiles(
       publicFileCount: released.files.length
     });
     files.discardUploads([attachment.uuid]).catch(() => undefined);
-  });
+  };
+  await withAttachment(files, attachment, type, install, job.input.attachmentArchive);
 }

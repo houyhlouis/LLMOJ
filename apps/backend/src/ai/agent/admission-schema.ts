@@ -1,4 +1,5 @@
 import { developmentDataBytes } from "@libreoj/judge-protocol";
+import { isUUID } from "class-validator";
 
 import { limits, obligation, statementRevision } from "../v2/contracts";
 import {
@@ -17,7 +18,8 @@ import {
   string,
   uuid,
   version,
-  type Parsed
+  type Parsed,
+  type Schema
 } from "../v2/schema";
 import { retentionModes } from "../model/retention";
 
@@ -33,34 +35,45 @@ const options = object({
   costMicros: optional(integer(0, 1e15))
 });
 const goal = choice("solve", "verify", "data");
-const fields = {
-  goal,
+// A boolean enum becomes the string "true" in the generated client.
+const confirmed: Schema<true> = {
+  ...literal(true),
+  spec: { type: "boolean", not: { enum: [false] }, description: "Must be true." }
+};
+const problem = {
   problemId: positive,
   expectedOwnerId: positive,
-  expectedRevision: statementRevision,
+  expectedRevision: statementRevision
+};
+const solve = {
+  ...problem,
+  goal: choice("solve"),
   independent: optional(flag),
   reading: optional(refine(string(512), s => !!s.trim() && !s.includes("\0") && Buffer.from(s).toString() === s)),
-  source: optional(string(developmentDataBytes)),
-  limits: optional(options),
-  fromSolution: optional(object({ id: uuid, revision: positive, digest })),
-  count: optional(integer(5, 1000))
+  limits: optional(options)
 };
-const selection = object(fields);
-function valid(v: Parsed<typeof selection>) {
-  if (v.reading !== undefined && v.goal !== "solve") return false;
-  return v.goal === "data"
-    ? !!v.fromSolution && v.count !== undefined && v.source === undefined && v.independent === undefined && !v.limits
-    : !v.fromSolution &&
-        v.count === undefined &&
-        (v.goal === "solve" ? v.source === undefined : !!v.source && v.independent !== false);
-}
-export const estimateRequest = refine(selection, valid);
-export const startRequest = refine(
-  object({ ...fields, optIn: literal(true), clientOperationId: uuid, scopeDigest: digest }),
-  v => valid(v)
-);
-export type Selection = Parsed<typeof estimateRequest>;
-export type Confirmation = Parsed<typeof startRequest>;
+const verify = {
+  ...problem,
+  goal: choice("verify"),
+  independent: optional(confirmed),
+  source: string(developmentDataBytes),
+  limits: optional(options)
+};
+const data = {
+  ...problem,
+  goal: choice("data"),
+  fromSolution: object({ id: uuid, revision: positive, digest }),
+  count: integer(5, 1000)
+};
+const confirmation = { optIn: confirmed, clientOperationId: refine(uuid, value => isUUID(value)), scopeDigest: digest };
+export const solutionEstimates = { solve: object(solve), verify: object(verify), data: object(data) };
+export const solutionStarts = {
+  solve: object({ ...solve, ...confirmation }),
+  verify: object({ ...verify, ...confirmation }),
+  data: object({ ...data, ...confirmation })
+};
+export type Selection = Parsed<(typeof solutionEstimates)[keyof typeof solutionEstimates]>;
+export type Confirmation = Parsed<(typeof solutionStarts)[keyof typeof solutionStarts]>;
 const model = object({
   role: choice("solver", "verifier", "data"),
   model: string(512),
@@ -94,7 +107,5 @@ export const estimateView = object({
   price: nullable(object({ currency: string(3, /^[A-Z]{3}$/), date: string(10), maximumMicros: integer() }))
 });
 export const admittedView = object({ version, id: uuid, revision: positive });
-export const AiEstimateV2Dto = dto("AiEstimateV2Dto", estimateRequest);
-export const AiStartV2Dto = dto("AiStartV2Dto", startRequest);
 export const AiEstimateViewV2Dto = dto("AiEstimateViewV2Dto", estimateView);
 export const AiAdmittedV2Dto = dto("AiAdmittedV2Dto", admittedView);

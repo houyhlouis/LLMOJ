@@ -4,7 +4,9 @@ import { promises as dns } from "dns";
 import { isIP } from "net";
 
 import { currentModelDispatch, structuredOutputBody } from "./ai-model-dispatch";
-import { safeHttpError, safeMcpError } from "./ai-search-diagnostics";
+import { searchSessions } from "./ai-search-session";
+import { inspectProviderData, checkLiveBinding } from "./ai-source-safety";
+import { safeHttpError } from "./ai-search-diagnostics";
 
 import { AiError, LlmConfiguration, SearchConfiguration } from "./ai.types";
 
@@ -12,6 +14,7 @@ import {
   meterProviderRequest,
   AiRequestMetadata,
   currentAiRuntime,
+  withAiRuntime,
   awaitAiActive,
   aiCancellationError,
   isBillableRequest,
@@ -35,6 +38,7 @@ export interface ProviderStream {
 }
 
 interface ProviderTransport {
+  method?: "DELETE";
   validate?: (response: ProviderResponse) => void;
   stream?: ProviderStream;
   postStarted: boolean;
@@ -123,11 +127,10 @@ export function validateBaseUrl(value: string): URL {
   return url;
 }
 
-/** Both non-streaming blank-line keepalives and SSE comments are valid provider traffic. */
-export function parseProviderResponse(text: string, contentType: string): ProviderResponse | null {
-  if (!contentType.toLowerCase().includes("text/event-stream")) return text.trim() ? JSON.parse(text) : null;
-  const events = text
-    .split(/\r?\n\r?\n/)
+function decodedEvents(text: string) {
+  return text
+    .replace(/\r\n?/g, "\n")
+    .split(/\n\n/)
     .map(event => {
       const lines = event.split(/\r?\n/);
       const data = lines
@@ -146,6 +149,12 @@ export function parseProviderResponse(text: string, contentType: string): Provid
       return { type, value };
     })
     .filter(Boolean);
+}
+
+/** Both non-streaming blank-line keepalives and SSE comments are valid provider traffic. */
+export function parseProviderResponse(text: string, contentType: string): ProviderResponse | null {
+  if (!contentType.toLowerCase().includes("text/event-stream")) return text.trim() ? JSON.parse(text) : null;
+  const events = decodedEvents(text);
   const terminal = events
     .filter(event => ["response.completed", "response.incomplete", "response.failed"].includes(event.type))
     .pop();
@@ -189,8 +198,9 @@ async function rawProviderRequest(
   if (context?.checkEndpoint) await context.checkEndpoint(url, privateDestination);
   else if (privateDestination && !isAllowedPrivateHost(url) && !(await context?.allowPrivateNetwork?.()))
     throw new AiError("PRIVATE_ENDPOINT_BLOCKED");
+  if (billable) await context?.checkActive?.();
+  if (billable || context?.jobId) await checkLiveBinding();
   if (billable) {
-    await context?.checkActive?.();
     await transport?.beforeSend?.(body);
     await taskRequest.getStore()?.recheck?.();
   }
@@ -203,7 +213,7 @@ async function rawProviderRequest(
         signal,
         // A pooled connection can outlive the address set approved for this request.
         agent: false,
-        method: data === null ? "GET" : "POST",
+        method: transport?.method ?? (data === null ? "GET" : "POST"),
         headers: {
           Accept: "application/json",
           ...headers,
@@ -302,6 +312,9 @@ async function rawProviderRequest(
               : stream
                 ? stream.json(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)))
                 : parseProviderResponse(Buffer.concat(chunks).toString("utf8"), contentType);
+            const key = headers.Authorization?.replace(/^Bearer /i, "") || headers["x-api-key"];
+            if (!transport?.validate) rejectCredential(parsed, key);
+            inspectProviderData(parsed, key, headers["Mcp-Session-Id"]);
             transport?.validate?.(parsed);
             resolve({ data: parsed, headers: response.headers });
           } catch (error) {
@@ -583,6 +596,7 @@ export async function generateText(
   }
   if (typeof text !== "string" || !text.trim()) throw new AiError("EMPTY_MODEL_OUTPUT");
   rejectCredential(text, config.apiKey);
+  inspectProviderData(text, config.apiKey);
   return text;
 }
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Legacy model callers validate different JSON schemas after parsing; retain this compatibility boundary.
@@ -592,74 +606,86 @@ export function parseModelJson(text: string): any {
     .replace(/^```(?:json)?\s*/i, "")
     .replace(/\s*```$/, "");
   try {
-    return JSON.parse(cleaned);
-  } catch {
+    const value = JSON.parse(cleaned);
+    inspectProviderData(value);
+    return value;
+  } catch (error) {
+    if (error instanceof AiError) throw error;
     throw new AiError("INVALID_MODEL_JSON");
   }
 }
 export async function searchWeb(config: SearchConfiguration, query: string): Promise<string> {
   if (!config.apiKey) throw new AiError("SEARCH_NOT_CONFIGURED");
-  if (config.type === "tavily") {
-    const { data } = await providerRequest(
-      endpoint(config.baseUrl, "search"),
-      { Authorization: `Bearer ${config.apiKey}` },
-      {
-        query: query.slice(0, 400),
-        max_results: 5,
-        search_depth: "advanced",
-        include_answer: false,
-        include_usage: true
-      },
-      60000,
-      { target: "search", provider: "tavily", host: new URL(config.baseUrl).hostname, operation: "search" }
-    );
-    rejectCredential(data, config.apiKey);
-    if (!Array.isArray(data?.results)) throw new AiError("INVALID_SEARCH_RESPONSE");
-    return JSON.stringify(
-      data.results.map(x => ({ title: x.title, url: x.url, content: String(x.content).slice(0, 6000) }))
-    );
-  }
+  const context = currentAiRuntime();
   const url = validateBaseUrl(config.baseUrl);
+  const check = async () => {
+    await context?.checkActive?.();
+    await checkLiveBinding();
+    await context?.checkEndpoint?.(url, false);
+    if (context?.signal?.aborted) throw aiCancellationError(context.signal);
+  };
+  const owner = context?.ownerId;
+  const endpointCheck = context?.checkEndpoint;
+  const independent = !!taskRequest.getStore() || !context?.jobId;
+  if (config.type === "tavily")
+    return await searchSessions.query(owner, config, query, {
+      check,
+      independent,
+      direct: async () => {
+        const { data } = await providerRequest(
+          endpoint(config.baseUrl, "search"),
+          { Authorization: `Bearer ${config.apiKey}` },
+          {
+            query: query.slice(0, 400),
+            max_results: 5,
+            search_depth: "advanced",
+            include_answer: false,
+            include_usage: true
+          },
+          60000,
+          { target: "search", provider: "tavily", host: new URL(config.baseUrl).hostname, operation: "search" }
+        );
+        if (!Array.isArray(data?.results)) throw new AiError("INVALID_SEARCH_RESPONSE");
+        return JSON.stringify(
+          data.results.map(x => ({ title: x.title, url: x.url, content: String(x.content).slice(0, 6000) }))
+        );
+      }
+    });
   // Tavily's hosted MCP authenticates via its documented query parameter; never return it to clients.
   if (url.hostname === "mcp.tavily.com") url.searchParams.set("tavilyApiKey", config.apiKey);
   const headers: Record<string, string> = {
     Authorization: `Bearer ${config.apiKey}`,
     Accept: "application/json, text/event-stream"
   };
-  let nextId = 0;
-  const rpc = async (method: string, params: unknown, notification = false) => {
-    const response = await providerRequest(
-      url.toString(),
-      headers,
-      { jsonrpc: "2.0", ...(notification ? {} : { id: ++nextId }), method, params },
-      60000,
-      { target: "search", provider: "mcp", host: url.hostname, operation: method }
-    );
-    rejectCredential(response.data, config.apiKey);
-    if (response.headers["mcp-session-id"]) headers["Mcp-Session-Id"] = String(response.headers["mcp-session-id"]);
-    if (response.data?.error) throw safeMcpError(response.data.error);
-    return response.data?.result;
-  };
-  const initialized = await rpc("initialize", {
-    protocolVersion: "2025-03-26",
-    capabilities: {},
-    clientInfo: { name: "LLMOJ", version: "1.0" }
+
+  const sessionHeaders = (id?: string, version?: string) => ({
+    ...headers,
+    ...(id ? { "Mcp-Session-Id": id } : {}),
+    ...(version ? { "MCP-Protocol-Version": version } : {})
   });
-  headers["MCP-Protocol-Version"] = initialized?.protocolVersion || "2025-03-26";
-  await rpc("notifications/initialized", {}, true);
-  const available = await rpc("tools/list", {});
-  const tool = config.tool
-    ? available?.tools?.find(x => x.name === config.tool)
-    : available?.tools?.find(x => /search/i.test(x.name));
-  if (!tool) throw new AiError("MCP_SEARCH_TOOL_NOT_FOUND");
-  const properties = tool.inputSchema?.properties || {};
-  const queryKey =
-    "query" in properties ? "query" : "search_query" in properties ? "search_query" : "q" in properties ? "q" : "query";
-  const args: Record<string, unknown> = { [queryKey]: query.slice(0, 400) };
-  if ("max_results" in properties) args.max_results = 5;
-  const result = await rpc("tools/call", { name: tool.name, arguments: args });
-  if (result?.isError) throw new AiError("MCP_SEARCH_FAILED");
-  return JSON.stringify(result?.content || result).slice(0, 40000);
+  return await searchSessions.query(owner, config, query, {
+    check,
+    independent,
+    rpc: async (body, id, version) => {
+      const response = await providerRequest(url.toString(), sessionHeaders(id, version), body, 60000, {
+        target: "search",
+        provider: "mcp",
+        host: url.hostname,
+        operation: String(body.method)
+      });
+      const session = response.headers["mcp-session-id"];
+      if (session) inspectProviderData(session, config.apiKey);
+      return { data: response.data, session: session ? String(session) : undefined };
+    },
+    close: async (id, version) => {
+      await withAiRuntime({ ownerId: owner, checkEndpoint: endpointCheck, record: async () => undefined }, () =>
+        providerRequest(url.toString(), sessionHeaders(id, version), undefined, 3000, undefined, {
+          method: "DELETE",
+          postStarted: false
+        })
+      );
+    }
+  });
 }
 
 /** Only known background-cancellation capabilities are used; compatible APIs may not implement this operation. */

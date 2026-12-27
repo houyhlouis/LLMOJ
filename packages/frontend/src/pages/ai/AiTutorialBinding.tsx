@@ -2,10 +2,40 @@ import React, { useEffect, useState } from "react";
 import { Button, Message } from "semantic-ui-react";
 import { Link } from "@/utils/hooks";
 import formatDateTime from "@/utils/formatDateTime";
-import { aiCall, aiText, AiJob, AiTutorialView } from "./api";
+import { aiCall, aiText, AiJob, AiTutorialAssurance, AiTutorialView } from "./api";
 import style from "./Ai.module.less";
 
-type Status = AiTutorialView["status"];
+type Tested = Pick<AiTutorialView, "status" | "assurance">;
+
+/** How far the code was tested, of an older tutorial by what it passed. Null: it shows no code. */
+export function assuranceOf({ status, assurance }: Tested): AiTutorialAssurance {
+  if (status === "no-code") return null;
+  if (assurance) return assurance;
+  if (status === "qualified") return "active";
+  if (status === "passed-samples") return "sample-tested";
+  return status === "rejected" || status === "superseded" ? status : "untested";
+}
+
+const assuranceName = (assurance: AiTutorialAssurance) =>
+  ({
+    untested: aiText("代码未测试", "Code untested"),
+    "sample-tested": aiText("代码通过样例", "Code passed samples"),
+    "independently-verified": aiText("代码通过独立验证，尚未启用", "Code independently verified, awaiting activation"),
+    active: aiText("当前参考程序", "Active reference"),
+    superseded: aiText("已由其他版本替代", "Superseded"),
+    rejected: aiText("代码未通过验证", "Code rejected")
+  })[assurance as string] || aiText("未附代码", "No code");
+
+const notProof = () => aiText("代码测试不能证明题解正确。", "Code tests do not prove the explanation.");
+
+const assuranceLabel = (view: Tested) => {
+  const assurance = assuranceOf(view);
+  return (
+    <span className={style.assurance} data-assurance={assurance || "none"}>
+      {assuranceName(assurance)}
+    </span>
+  );
+};
 
 // What a tutorial's code passed, for the job's owner
 const ownerText = (view: AiTutorialView) => {
@@ -50,6 +80,7 @@ export default function AiTutorialBinding({
   busy: boolean;
   onCorrect: () => void;
 }) {
+  const [confirming, setConfirming] = useState(false);
   const tutorials = job.result.tutorials || [];
   if (!tutorials.length) return null;
   const correction = job.result.tutorialCorrection;
@@ -57,8 +88,9 @@ export default function AiTutorialBinding({
     <div className={style.tutorialBinding}>
       {tutorials.map(view => (
         <p className={style.jobDetail} key={view.discussionId}>
-          <Link href={`/d/${view.discussionId}`}>{view.locale === "zh_CN" ? "题解-AI" : "Tutorial-AI"}</Link>
-          {` · ${ownerText(view)}`}
+          <Link href={`/d/${view.discussionId}`}>{view.locale === "zh_CN" ? "题解-AI" : "Tutorial-AI"}</Link>{" "}
+          {assuranceLabel(view)}
+          {view.assurance === "independently-verified" ? "" : ` · ${ownerText(view)}`}
           {view.corrected &&
             aiText(
               ` · 代码已于 ${formatDateTime(view.corrected)[1]} 替换为标程`,
@@ -66,10 +98,36 @@ export default function AiTutorialBinding({
             )}
         </p>
       ))}
-      {correction === "available" && (
-        <Button size="mini" type="button" disabled={busy} onClick={onCorrect}>
+      <p className={style.notes}>{notProof()}</p>
+      {correction === "available" && !confirming && (
+        <Button size="mini" type="button" disabled={busy} onClick={() => setConfirming(true)}>
           {aiText("在题解中改用标程的代码", "Use the reference solution's code in the tutorials")}
         </Button>
+      )}
+      {correction === "available" && confirming && (
+        <div role="group" aria-label={aiText("确认修订题解", "Confirm the correction")}>
+          <p>
+            {aiText(
+              "替换代码并修订说明，保留原讨论和可见性。",
+              "Replace the code and revise the explanation, preserving each discussion and its visibility."
+            )}
+          </p>
+          <Button
+            size="mini"
+            type="button"
+            primary
+            disabled={busy}
+            onClick={() => {
+              setConfirming(false);
+              onCorrect();
+            }}
+          >
+            {aiText("确认修订", "Correct the tutorials")}
+          </Button>
+          <Button size="mini" type="button" onClick={() => setConfirming(false)}>
+            {aiText("取消", "Cancel")}
+          </Button>
+        </div>
       )}
       {correction === "pending" && (
         <p className={style.notes}>
@@ -88,49 +146,23 @@ export default function AiTutorialBinding({
   );
 }
 
-// What an AI tutorial's code passed, for its readers. The explanation and proof are never claimed verified.
-const readerText = (status: Status) =>
-  ({
-    qualified: aiText(
-      "这篇 AI 题解中的代码是本题的标程：它通过了官方样例和测试数据的全部检查。题解的思路与证明未经验证。",
-      "This AI-written tutorial's code is the problem's reference solution: it passed the official samples and every check of the test data. The explanation and proof aren't verified."
-    ),
-    "passed-samples": aiText(
-      "这篇 AI 题解中的代码通过了官方样例。题解的思路与证明未经验证。",
-      "This AI-written tutorial's code passed the official samples. The explanation and proof aren't verified."
-    ),
-    rejected: aiText(
-      "这篇 AI 题解中的代码未通过官方样例，因此不是本题的标程。",
-      "This AI-written tutorial's code failed an official sample check, so it isn't the problem's reference solution."
-    ),
-    superseded: aiText(
-      "这篇 AI 题解中的代码没有用于生成本题的测试数据，测试数据由另一份标程检验。",
-      "This AI-written tutorial's code wasn't used to make the problem's test data, which were checked with a different reference solution."
-    ),
-    unchecked: aiText("这篇 AI 题解中的代码尚未检查。", "This AI-written tutorial's code hasn't been checked.")
-  })[status as string] || null;
-
-/** Shown with a tutorial discussion an AI job published: what its code passed. Nothing for any other discussion. */
+/** Shown with a tutorial discussion an AI job published: how far its code is tested. Nothing for any other. */
 export function AiTutorialStatus({ discussionId }: { discussionId: number }) {
-  const [status, setStatus] = useState<Status>(null);
+  const [tutorial, setTutorial] = useState<Tested>(null);
   useEffect(() => {
     let mounted = true;
-    aiCall<{ tutorial?: { status: Status } }>("tutorialStatus", { discussionId })
-      .then(result => mounted && setStatus(result.tutorial?.status || null))
-      .catch(() => mounted && setStatus(null));
+    aiCall<{ tutorial?: Tested }>("tutorialStatus", { discussionId })
+      .then(result => mounted && setTutorial(result.tutorial || null))
+      .catch(() => mounted && setTutorial(null));
     return () => {
       mounted = false;
     };
   }, [discussionId]);
-  const text = status && readerText(status);
-  if (!text) return null;
+  if (!tutorial) return null;
+  const good = ["active", "independently-verified", "sample-tested"].includes(assuranceOf(tutorial));
   return (
-    <Message
-      size="small"
-      info={["qualified", "passed-samples"].includes(status)}
-      warning={!["qualified", "passed-samples"].includes(status)}
-      className={style.tutorialStatus}
-      content={text}
-    />
+    <Message size="small" info={good} warning={!good} className={style.tutorialStatus}>
+      {aiText("AI 题解", "AI-written tutorial")} {assuranceLabel(tutorial)} {notProof()}
+    </Message>
   );
 }

@@ -295,6 +295,14 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
           {summary.problem && <Header.Subheader>{problemLabel(summary.problem)}</Header.Subheader>}
         </Header>
       )}
+      {/* A problem that the job creates is there before the rest of the work, and stays when that fails */}
+      {summary?.action === "import" && summary.problem && summary.problem.displayId == null && !feed.denied && (
+        <p>
+          <Button as={Link} size="small" href={`/p/id/${summary.problem.id}`}>
+            {aiText("打开私有草稿", "Open private draft")}
+          </Button>
+        </p>
+      )}
       {error && <Message negative role="alert" content={error} />}
       {feed.denied && (
         <Message negative role="alert" content={aiText("无法查看此任务。", "This job is unavailable.")} />

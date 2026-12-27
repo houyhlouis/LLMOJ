@@ -13,8 +13,8 @@ const errors: Record<string, [string, string]> = {
     "Use a batch problem with uniform limits and a built-in comparator. Sample-only checks need a public sample."
   ],
   AI_SCOPE_CHANGED: [
-    "题目、解法或设置已变化，请重新确认。",
-    "The problem, solution or settings changed. Review again."
+    "题目、解法或设置在确认后发生了变化。请恢复原状后继续，或重新确认。",
+    "The problem, solution or settings changed after they were confirmed. Restore them to go on, or review again."
   ],
   AI_OPERATION_CONFLICT: [
     "本次操作已有其他内容，请先查看任务列表。",
@@ -1056,8 +1056,14 @@ export type AiScoringReason =
   | { code: "SUBTASK_ORDER" }
   | { code: "SUBTASK_LIMITS" | "CASE_LIMITS" | "CASE_POINTS"; subtask: number };
 
+/** How far the code of an AI tutorial is tested, up to being the reference program of the data in use */
+export type AiTutorialAssurance =
+  "untested" | "sample-tested" | "independently-verified" | "active" | "superseded" | "rejected";
+
 /** An AI tutorial the job published, and what its code passed (review Part III, H08). */
 export interface AiTutorialView {
+  // Jobs from before it was kept have only the status
+  assurance?: AiTutorialAssurance;
   discussionId: number;
   locale: "zh_CN" | "en_US";
   status: "no-code" | "unchecked" | "passed-samples" | "rejected" | "qualified" | "superseded";

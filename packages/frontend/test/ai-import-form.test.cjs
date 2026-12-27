@@ -1,5 +1,5 @@
 // Run with: node --test packages/frontend/test/ai-import-form.test.cjs
-// Roadmap 2026-12-01 F29: the import form's sources are explicit (a statement file, typed notes, a photo, an archive),
+// F29: the import form's sources are explicit (a statement file, typed notes, a photo, an archive),
 // a replacement that can't be used doesn't take away the last usable one, and the request has exactly what is shown.
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
@@ -31,17 +31,25 @@ function importForm({ uploads = [], started = [] } = {}) {
       },
       "./api": {
         aiText: (zh, en) => en,
-        aiCall: async (action, body) => {
-          started.push({ action, body });
-          return {};
-        },
         uploadAiAttachment: async file => {
           uploads.push(file.name);
           return `token-of-${file.name}`;
         }
       },
       "./AiJobs": { __esModule: true, default: { name: "AiJobs" } },
-      "@/utils/hooks": { Link: { name: "Link" } }
+      "./AiAuthoringFields": { __esModule: true, default: { name: "AiAuthoringFields" } },
+      "./AiAuthoringReview": { __esModule: true, default: { name: "AiAuthoringReview" } },
+      "./AiStartOptions": { defaultStartOptions: {}, labelledBy: id => ({ id }) },
+      // What becomes of the material has browser tests (ai-import-browser.test.cjs)
+      "./authoring": {
+        METADATA_STEPS: ["source", "translate", "tags", "difficulty"],
+        authoringFields: () => ({}),
+        useAuthoring: () => ({
+          ...{ view: null, phase: "", error: null, discard() {} },
+          preview: async body => started.push({ body })
+        })
+      },
+      "@/utils/hooks": { Link: { name: "Link" }, useNavigationChecked: () => ({ navigate() {} }) }
     }
   });
   const control = id => h.find("Form.Input", props => props.id === id);
@@ -51,7 +59,7 @@ function importForm({ uploads = [], started = [] } = {}) {
   };
   const textarea = () => h.find("Form.TextArea");
   const inputList = () => h.all(node => node.type?.name === "InputList")[0].props;
-  const error = () => h.all(node => node.type?.name === "Message" && node.props.negative)[0]?.props.children;
+  const error = () => h.all(node => node.type?.name === "Message" && node.props.negative)[0]?.props.content;
   const start = () => h.all(node => node.type?.name === "Button" && node.props.primary)[0];
   return { h, choose, textarea, inputList, error, start, readings, uploads, started };
 }
@@ -72,7 +80,7 @@ test("F29: a photo replaces the statement a text file gave, so its stale file-I/
   await form.start().props.onClick();
   await form.h.settle();
   const { body } = form.started[0];
-  assert.equal(body.markdown, "");
+  assert.equal(body.markdown, undefined);
   assert.equal(body.image, "data:image/jpeg;base64,AAAA");
 });
 

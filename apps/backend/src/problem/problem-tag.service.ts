@@ -149,6 +149,22 @@ export class ProblemTagService {
     };
   }
 
+  async tagCatalog(tags: ProblemTagEntity[], manager: EntityManager = this.connection.manager) {
+    const names = new Map<number, Partial<Record<Locale, string>>>();
+    if (tags.length) {
+      const rows = await manager.findBy(LocalizedContentEntity, {
+        objectId: In(tags.map(tag => tag.id)),
+        type: LocalizedContentType.ProblemTagName
+      });
+      for (const row of rows) {
+        const entry = names.get(row.objectId) ?? {};
+        entry[row.locale] = row.data;
+        names.set(row.objectId, entry);
+      }
+    }
+    return tags.map(({ id }) => ({ id, names: names.get(id) || {} }));
+  }
+
   async getProblemTagAllLocalizedNames(
     problemTag: ProblemTagEntity,
     manager?: EntityManager

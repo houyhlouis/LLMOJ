@@ -1072,3 +1072,25 @@ test("both engines use the same tree, paired delays, profile and provenance", as
   armRows[1].bytesPerStatusPoll = null;
   assert.equal(report(armRows).complete, false);
 });
+
+test("private draft and complete authoring use one upload, and the draft grade rejects loss of one sample byte",async()=>{
+  const {evaluateDraft}=await import("./evaluate.mjs");
+  const {statementOf}=await import("./site.mjs");
+  const fixture=problem("ledger");
+  for(const track of ["T1","T8"]){
+    const request=await prepareJob(async(route,body)=>{
+      assert.equal(route,"ai/importPreflight");assert.equal(body.markdown,fixture.markdown);
+      assert.equal(body.stageMaterial,true);
+      return {materialHandle:"fixture",scope:{unavailable:[]}};
+    },fixture,{engine:"graph",track});
+    assert.equal(request.action,"import");
+    assert.equal(request.materialHandle,"fixture");
+    assert.equal(request.markdown,undefined);
+    assert.equal(request.workflow,track==="T1"?"draft_only":undefined);
+  }
+  const current={meta:{isPublic:false},localizedContentsOfAllLocales:statementOf(fixture).localizedContents,samples:structuredClone(fixture.samples),judgeInfo:fixture.judgeInfo};
+  const grade=()=>evaluateDraft(async()=>current,fixture,{problemId:12});
+  assert.equal((await grade()).verified,true);
+  current.samples[0].outputData+=" ";
+  assert.equal((await grade()).verified,false);
+});

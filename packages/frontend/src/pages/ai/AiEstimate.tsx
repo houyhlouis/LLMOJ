@@ -24,6 +24,12 @@ const rangeText = ({ min, max }: Range) => (min === max ? String(min) : `${min}�
 /** Shown before anything is started, so that nobody pays for more than they expected */
 export const AiEstimateView: React.FC<{ estimate: AiEstimate }> = ({ estimate }) => {
   const { ordinary, contingent, contingencies = [], maximum } = estimate;
+  if (maximum === 0)
+    return (
+      <p>
+        <strong>{aiText("无需模型生成", "No model generation needed")}</strong>
+      </p>
+    );
   if (!ordinary || !contingent || maximum == null)
     return (
       <p>

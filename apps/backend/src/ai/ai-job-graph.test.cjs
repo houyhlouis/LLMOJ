@@ -20,7 +20,7 @@ test("admission freezes the engine and private settings, excluding secrets and u
   const { input, source, config, stored, scope, store, capture } = admission();
   assert.equal(engineAtAdmission("testdata", ""), "legacy");
   assert.equal(engineAtAdmission("testdata", "graph"), "graph");
-  assert.equal(engineAtAdmission("import", "graph"), "legacy");
+  assert.equal(engineAtAdmission("import", "graph"), "graph");
   assert.throws(() => engineAtAdmission("testdata", "unknown"), /UNSUPPORTED/);
   input.task = await capture();
   input.policy = input.task.policy;
@@ -642,8 +642,9 @@ test("admission under the owner and problem locks never reselects an existing jo
     inTransaction = true;
     try { return await work(manager); } finally { inTransaction = false; }
   } };
+  coordinator.configuration = { config: async () => config };
   coordinator.problemAccess = { userHasPermission: async () => true };
-  coordinator.privileges = { permissionDecision: async () => true };
+  coordinator.privileges = { userHasPrivilege: async () => true, permissionDecision: async () => true };
   coordinator.requirePrivilege = async () => {};
   coordinator.registerWorkflow({
     admission: async (m, problem, ownerId, jobId, input) => {
@@ -705,7 +706,10 @@ test("creation receipts bind active aliases and recover a completed import witho
   };
   const coordinator = Object.assign(Object.create(AiJobCoordinator.prototype), {
     db: { transaction: async (_level, work) => work(manager) },
-    problemAccess: { userHasPermission: async () => editable },
+    problemAccess: { userHasPermission: async () => editable, userHasCreateProblemPermission: async () => true },
+    privileges: { permissionDecision: async () => true, userHasPrivilege: async () => true },
+    configuration: { config: async () => ({ llm: {}, search: {} }) },
+    workflow: { canDiscuss: async () => true },
     canReadEvidence: async () => true,
     wake() {}
   });
@@ -738,7 +742,6 @@ test("creation receipts bind active aliases and recover a completed import witho
 test("a remote compiler admission reattaches to its task and acknowledges after the durable proof", async () => {
   const { AiExecutionService } = require("./ai-execution.service.ts");
   const { replayOperation } = require("./graph/execution-port.ts");
-  const service = Object.create(AiExecutionService.prototype);
   const job = {
     id: randomUUID(),
     runToken: randomUUID(),
@@ -769,8 +772,7 @@ test("a remote compiler admission reattaches to its task and acknowledges after 
       }
     }
   };
-  service.connection = db;
-  service.deferredChecks = new WeakMap();
+  const service = new AiExecutionService(db);
   service.mode = () => "judges";
   service.dispatch = async () => assert.fail("original task was lost");
   service.waitFor = async (id, _request, _signal, _check, _progress, finish) => {

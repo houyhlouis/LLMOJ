@@ -46,7 +46,7 @@ If someone else or an AI task saved the statement while you were editing, the pa
 
 ### Translation suggestions
 
-When an AI translation task runs in review mode (see [AI](AI.md#permissions-and-jobs)), it leaves existing text unchanged and shows a link on the job page to open the editor with those suggestions (`/p/.../edit?suggestions=<jobId>`). In either translation mode, if the model leaves out or leaves blank any part that was asked for, nothing is saved and the task fails with **The model did not complete the result. Please retry.** (`MODEL_OUTPUT_INCOMPLETE`). The editor checks suggestions against the saved revision (warning if the statement changed since, so you can rerun the translation) and opens **Translation suggestions for {language}**:
+When an AI translation task runs in review mode (**Review suggestions only: Chinese statement** / **Review suggestions only: English statement**; see [AI](AI.md#permissions-and-jobs)), it leaves existing text unchanged and shows a link on the job page to open the editor with those suggestions (`/p/.../edit?suggestions=<jobId>`). In either translation mode, if the model leaves out or leaves blank any part that was asked for, nothing is saved and the task fails with **The model did not complete the result. Please retry.** (`MODEL_OUTPUT_INCOMPLETE`). The editor checks suggestions against the saved revision (warning if the statement changed since, so you can rerun the translation) and opens **Translation suggestions for {language}**:
 
 - Each item shows **Now** beside **Suggestion** (and notes **You have changed this since** if you edited that field locally).
 - Nothing is selected by default; choose items with **Use the suggestion** (or **Select all** / **Select none**) and click **Take over {count}**.
@@ -57,7 +57,7 @@ When an AI translation task runs in review mode (see [AI](AI.md#permissions-and-
 **Files** has two lists:
 
 - **Test Data**: the files judging uses (inputs, outputs, checkers, interactors, graders, extra source files). For ordinary human-created public problems, users can read them unless denied; for private AI imports and AI-generated test data, viewing the problem alone isn't enough — users need an explicit **Read problem test data** grant or **Modify** (and no explicit deny; see [Permissions](Permissions.md)). When hidden, **Files** shows **You don't have permission to view this problem's test data.**
-- **Additional Files**: attachments users can download from the problem page. When importing a problem with AI, only files you explicitly select before starting become **Additional Files**; the original ZIP stays private in **Test Data** (see [AI](AI.md#importing-a-zip-archive)).
+- **Additional Files**: attachments users can download from the problem page. When importing a problem with AI, only files you explicitly select before starting become **Additional Files**; the original ZIP stays private in **Test Data** (see [AI](AI.md#importing-a-zip-archive)). When using a site problem package as an AI import source, only the statement, samples, type, named files and limits are taken; use **Import package** below for a full transfer.
 
 Name test cases `1.in` and `1.out` (or `1.ans`), `2.in` and `2.out`, and so on: without explicit subtasks (`subtasks: null`), automatic discovery and **Test Data** ZIP import (`importTestDataZip`) pair files by their full case-folded stem before `.in`, `.out` or `.ans`:
 

@@ -19,6 +19,7 @@ import {
   type Settings
 } from "./model/settings";
 
+import { stricterRetention } from "./model/retention";
 import { signAiAttachment, readAiAttachment } from "./ai-attachment";
 
 import { UserEntity } from "../user/user.entity";
@@ -94,8 +95,11 @@ export class AiConfigurationService implements OnModuleInit {
     );
   }
 
-  async config(userId: number, manager?: EntityManager): Promise<AiConfiguration> {
-    return (await this.modelSettings(userId, manager)).config;
+  async config(userId: number, manager?: EntityManager, workflow = false): Promise<AiConfiguration> {
+    const { config, settings } = await this.modelSettings(userId, manager);
+    return workflow
+      ? { ...config, providerRetention: stricterRetention(settings.preferences.retention ?? "background") }
+      : config;
   }
 
   async invalidateProof(userId: number, binding: string, proofId: string) {

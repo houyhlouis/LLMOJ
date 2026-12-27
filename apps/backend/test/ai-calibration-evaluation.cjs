@@ -1,11 +1,11 @@
 // Offline, dated leave-out evaluation. Optional JSON rows: {id, full, shortlist, setter?}.
 const fs = require('node:fs');
 const ts = require('typescript');
-require.extensions['.ts'] = (mod, file) => mod._compile(ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+require.extensions['.ts'] ||= (mod, file) => mod._compile(ts.transpileModule(fs.readFileSync(file, 'utf8'), {
   compilerOptions: {target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS, esModuleInterop:true}
 }).outputText, file);
 const {calibrationExamples} = require('../src/ai/codeforces-calibration.ts');
-const {shortlistCalibration} = require('../src/ai/ai-difficulty.ts');
+const {shortlistCalibration,topicNames,calibrationTerms} = require('../src/ai/ai-difficulty.ts');
 
 function titleKey(title) {
   return title.toLowerCase().normalize('NFKC').replace(/\b(?:easy|hard|medium|version|edition)\b/g, '').replace(/[^\p{L}\p{N}]+/gu,'');
@@ -65,10 +65,48 @@ function evaluate(records) {
   }
   return result;
 }
-module.exports = {cohorts,evaluate};
+// A lexical rating baseline. Translated topics are proxies, not translated statements.
+function multilingual(records){
+  const report={};
+  for(const locale of ["en","zh","mixed"]){
+    let retained=0,eligible=0,coverage=0,bands=0,exact=0,setters=0,agreed=0;
+    const errors=[];
+    for(const {target,full} of cohorts()){
+      const text=target.tags.map(tag=>locale==="en"?tag:topicNames[tag]||tag).join(" ");
+      const query=locale==="mixed"?target.title+" "+text:text;
+      const selected=shortlistCalibration(query,full);
+      const relevant=row=>row.rating===target.rating&&row.tags.some(tag=>target.tags.includes(tag));
+      retained+=selected.filter(relevant).length;
+      eligible+=full.filter(relevant).length;
+      coverage+=new Set(selected.map(row=>row.rating)).size;
+      bands+=new Set(full.map(row=>row.rating)).size;
+      const words=calibrationTerms(query);
+      const neighbors=selected.map(row=>{
+        const terms=calibrationTerms(row.tags.join(" "));
+        const shared=[...terms].filter(term=>words.has(term)).length;
+        return {row,score:shared/(terms.size+words.size-shared||1)};
+      }).sort((a,b)=>b.score-a.score||a.row.id.localeCompare(b.row.id,"en")).slice(0,5);
+      const ratings=neighbors.map(({row})=>row.rating).sort((a,b)=>a-b);
+      const estimate=ratings[ratings.length>>1];
+      errors.push(Math.abs(estimate-target.rating));
+      exact+=Number(estimate===target.rating);
+      if(records){
+        const setter=records.find(item=>item.id===target.id)?.setter;
+        if(!valid(setter))throw Error("Missing setter rating for "+target.id);
+        setters++;
+        agreed+=Number(estimate===setter);
+      }
+    }
+    report[locale]={heldOut:errors.length,recall:retained/eligible,bandCoverage:coverage/bands,meanAbsoluteError:mean(errors),exact:exact/errors.length,setters,setterAgreement:setters?agreed/setters:null};
+  }
+  return report;
+}
+module.exports = {cohorts,evaluate,multilingual};
 if (require.main === module) {
   const [arg] = process.argv.slice(2);
-  if (arg === '--cohorts') {
+  if(arg==="--multilingual"){
+    console.log(JSON.stringify(multilingual(process.argv[3]?JSON.parse(fs.readFileSync(process.argv[3],"utf8")):undefined)));
+  }else if (arg === '--cohorts') {
     console.log(JSON.stringify(cohorts().map(({target,full,shortlist})=>({id:target.id,date:target.contestDateUTC,
       full:full.map(row=>row.id),shortlist:shortlist.map(row=>row.id)}))));
   } else {

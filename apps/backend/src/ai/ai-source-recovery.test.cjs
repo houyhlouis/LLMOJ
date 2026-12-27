@@ -134,6 +134,8 @@ test("a newly verified source removes stale not-found warnings without removing 
 test("import admission checkpoints explicit source candidates before the model can strip metadata", async () => {
   const service = bareAiServices();let stored;
   service.requirePrivilege = async () => {};
+  service.privileges={userHasPrivilege:async()=>true,permissionDecision:async()=>true};
+  service.canDiscuss=async()=>true;
   service.problems = { userHasCreateProblemPermission: async () => true };
   service.config = async () => ({ llm: { apiKey: "synthetic-not-used", model: "fixture" } });
   const repository = { countBy: async () => 0, save: async row => { stored = row; return row; } };

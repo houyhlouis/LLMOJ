@@ -24,6 +24,7 @@ export class ReadyQueue {
   private readonly local = new Set<string>();
   private readonly worker = randomUUID();
   private polling = false;
+  private notified = false;
 
   constructor(
     private readonly db: DataSource,
@@ -52,7 +53,12 @@ export class ReadyQueue {
   }
 
   private wake() {
-    if (this.polling || !this.waiting.size) return;
+    if (!this.waiting.size) return;
+    if (this.polling) {
+      this.notified = true;
+      return;
+    }
+    this.notified = false;
     this.polling = true;
     this.drain()
       .catch(error => {
@@ -61,7 +67,9 @@ export class ReadyQueue {
       })
       .finally(() => {
         this.polling = false;
-        if (this.waiting.size) setTimeout(() => this.wake(), 120);
+        // A ticket can arrive between the last drain check and this continuation.
+        if (this.notified) this.wake();
+        else if (this.waiting.size) setTimeout(() => this.wake(), 120);
       });
   }
 

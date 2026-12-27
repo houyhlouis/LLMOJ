@@ -51,8 +51,10 @@ export async function estimateSolution(
   policy: AdmissionPolicy,
   manager: EntityManager
 ) {
-  const { goal, expectedOwnerId, expectedRevision, problemId, source } = choice;
-  if (goal === "data") throw new AiError("INVALID_AI_CONTRACT");
+  if (choice.goal === "data") throw new AiError("INVALID_AI_CONTRACT");
+  const { goal, expectedOwnerId, expectedRevision, problemId } = choice;
+  const source = choice.goal === "verify" ? choice.source : undefined;
+  const reading = choice.goal === "solve" ? choice.reading : undefined;
   checkSource(goal, source);
   const independent = choice.independent !== false;
   const verification = process.env.LLMOJ_AI_VERIFICATION_POLICY || "default";
@@ -66,10 +68,10 @@ export async function estimateSolution(
     snapshot,
     configuration,
     policy.site,
-    { goal, independent, limits, reading: choice.reading },
+    { goal, independent, limits, reading },
     (model, role) => {
       authorizeEndpoint(model, policy);
-      rejectCredential(choice.reading, model.apiKey);
+      rejectCredential(reading, model.apiKey);
       selected.set(role, model);
     },
     manager

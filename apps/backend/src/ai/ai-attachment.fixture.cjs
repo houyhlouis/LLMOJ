@@ -98,7 +98,23 @@ function fixture(t, type = "Traditional", ownerId = 42) {
       return job;
     }
   };
+  const sealed = new Set();
+  state.archives = new Map();
+  state.cleanup = [];
+  let locked = false;
   const tx = {
+    async delete(entity, {uuid}) {
+      assert.equal(entity.name, "FileEntity");
+      assert(locked);
+      return { affected: Number(sealed.delete(uuid)) };
+    },
+    createQueryBuilder() {
+      return {
+        insert() { return this; }, into() { return this; }, orIgnore() { return this; },
+        values(rows) { state.cleanup.push(...rows); return this; },
+        execute: async () => {}
+      };
+    },
     getRepository(entity) { assert.equal(entity, AiJobEntity); return jobs; },
     async findOneBy(entity, { id }) {
       assert.equal(entity, require("../problem/problem.entity.ts").ProblemEntity);
@@ -120,7 +136,14 @@ function fixture(t, type = "Traditional", ownerId = 42) {
     }
   };
   const admission = Object.create(svc.services.coordinator);
-  admission.db = { transaction: async (_level, work) => work(tx) };
+  svc.db = { transaction: async (_level, work) => {
+    assert(!locked);
+    locked = true;
+    try { return await work(tx); } finally { locked = false; }
+  } };
+  admission.db = svc.db;
+  admission.canReadEvidence = async () => true;
+  admission.workflow = { canDiscuss: async () => true };
   svc.enqueue = admission.enqueue.bind(admission);
   svc.existingImport = admission.existingImport.bind(admission);
   svc.aiAudit = {
@@ -128,6 +151,31 @@ function fixture(t, type = "Traditional", ownerId = 42) {
     logInTransaction: async (_tx, ...entry) => state.audit.push(entry)
   };
   svc.files = {
+    uploadFile: async (uuid, path) => {
+      assert(!locked);
+      state.archives.set(uuid, fs.readFileSync(path));
+    },
+    hashStoredObject: async uuid => {
+      assert(!locked);
+      const bytes = state.archives.get(uuid);
+      return { size: bytes.length, sha256: require("node:crypto").createHash("sha256").update(bytes).digest("hex") };
+    },
+    registerSealedUpload: async ({ uuid }, m) => {
+      assert.equal(tx, m);
+      assert(locked);
+      sealed.add(uuid);
+    },
+    discardSealedUpload: async ({ uuid }) => {
+      assert(!locked);
+      if (!sealed.has(uuid)) state.archives.delete(uuid);
+    },
+    downloadFileToPath: async (uuid, target) => {
+      assert(!locked);
+      assert(sealed.has(uuid));
+      const data = state.archives.get(uuid);
+      fs.writeFileSync(target, data);
+      return data.length;
+    },
     downloadUploadToPath: async (id, target) => {
       assert.equal(id, attachment.uuid);
       state.copies++;

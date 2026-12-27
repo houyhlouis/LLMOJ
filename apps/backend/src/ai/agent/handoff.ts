@@ -9,13 +9,13 @@ import { aiJobFeatures } from "../ai-job-options";
 import { planAttempt } from "../ai-task-plan";
 import { AiError, type AiConfiguration } from "../ai.types";
 import { AiJobEntity } from "../ai.entity";
-import { dataPlan } from "../graph/admission";
+import { dataPlan, workflowSettingsDigest } from "../graph/admission";
 import { stableSnapshot } from "../graph/state";
 import { EMPTY_HEAD } from "../operation/job-lock";
 
 /** This is a new data candidate. A previous solution check never qualifies an official case. */
 export function estimateData(
-  choice: Selection,
+  choice: Extract<Selection, { goal: "data" }>,
   snapshot: AiProblemSnapshot,
   config: AiConfiguration,
   policy: AdmissionPolicy,
@@ -25,6 +25,7 @@ export function estimateData(
   if (process.env.LLMOJ_AI_TESTDATA_MANIFEST === "0") throw new AiError("AI_MANIFEST_DISABLED");
   const input: AiJobEntity["input"] = {
     engine: "graph",
+    confirmedSettings: workflowSettingsDigest(config),
     count,
     features: aiJobFeatures(),
     workflow: "default",
@@ -77,7 +78,7 @@ export function estimateData(
           model: config.llm.model,
           mode: "graph",
           reasoning: config.llm.reasoning || null,
-          retention: null,
+          retention: config.providerRetention ?? null,
           outputTokens: config.llm.maxTokens ?? 16384
         }
       ],

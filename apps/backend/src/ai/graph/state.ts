@@ -81,6 +81,9 @@ export function compactState(job: AiJobEntity, state = job.state): AiJobEntity["
         return result;
       })
     };
+  if (next.graphLinks.extraction) delete next.importStatement;
+  if (next.graphLinks.explanations) delete next.tutorialContents;
+  if (next.graphLinks.provenance) delete next.sourceSearchTrace;
   if (state.workflow) next.workflow = { ...state.workflow, stages: [] };
   return next;
 }
@@ -94,10 +97,24 @@ export async function hydrateGraph(job: AiJobEntity, db: DataSource, files: File
     check(info.role === role);
     return bytes.toString();
   };
+  if (job.action === "import" && !job.state.completed?.includes("import")) {
+    const material = JSON.parse(await read(job.input.task.source, "statement"));
+    check(material.version === 1);
+    Object.assign(job.input, {
+      markdown: material.markdown,
+      image: material.image,
+      nativeStatement: material.nativeStatement
+    });
+  }
   const links = graphLinks(job);
   await Promise.all(
     Object.entries(links).map(async ([name, input]) => {
-      if (name.startsWith("src.")) {
+      if (name === "extraction" && !job.state.completed?.includes("import"))
+        job.state.importStatement = JSON.parse(await read(input.ref, "statement"));
+      else if (name === "explanations" && !job.state.completed?.includes("tutorial"))
+        job.state.tutorialContents = JSON.parse(await read(input.ref, "tutorial"));
+      else if (name === "provenance") job.state.sourceSearchTrace = JSON.parse(await read(input.ref, "evidence"));
+      else if (name.startsWith("src.")) {
         const role = name.slice(4);
         const code = await read(input.ref, sourceRole(role));
         setJobProgram(job.state, role, code);

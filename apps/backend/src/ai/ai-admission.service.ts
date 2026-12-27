@@ -5,6 +5,7 @@ import { InjectDataSource } from "@nestjs/typeorm";
 
 import { DataSource, EntityManager, LessThan } from "typeorm";
 
+import { lockLease } from "./operation/lease";
 import { currentNode } from "./graph/context";
 import { dispatchIntent } from "./graph/transport";
 import { AiReservationEntity } from "./ai-reservation.entity";
@@ -19,9 +20,10 @@ import {
 } from "./ai-runtime";
 import { AiError } from "./ai.types";
 
+import { afterPrimary } from "../database/primary-key";
+
 import { AiPolicy, AiPolicyService } from "../settings/ai-policy.service";
 import { transactionWithRetry } from "../database/transaction-retry";
-import { afterPrimary } from "../database/primary-key";
 import { UserEntity } from "../user/user.entity";
 
 export const AI_BUDGET_WINDOW_MS = 24 * 3600 * 1000;
@@ -165,16 +167,20 @@ export class AiAdmissionService {
   private async reserve(ownerId: number, jobId: string | undefined, metadata: AiRequestMetadata, policy: AiPolicy) {
     const tokens = metadata.reserveTokens || 0;
     const task = taskRequest.getStore();
-    const graph = currentNode()?.operation.kind === "model" ? currentNode() : undefined;
+    const graph = ["model", "search"].includes(currentNode()?.operation.kind) ? currentNode() : undefined;
     if (!task && !graph && !policy.userDailyTokens && !policy.userDailyRequests) return undefined;
     if (policy.userDailyTokens && tokens > policy.userDailyTokens) throw new AiError("AI_REQUEST_EXCEEDS_BUDGET");
     return await transactionWithRetry(this.db, graph ? "READ COMMITTED" : undefined, async manager => {
       // Acquire the job and lease before the owner, as in publication. The intent rolls back
       // with a refused reservation. The transport cannot start until this transaction commits.
-      if (graph) await dispatchIntent(manager, metadata);
-      // Usage recording takes the same lock, so simultaneous requests can't all pass the check.
+      if (graph?.operation.kind === "model") await dispatchIntent(manager, metadata);
+      if (graph?.operation.kind === "search") await lockLease(manager, graph.lease);
+      // Under REPEATABLE READ even the policy lookup would pin a usage snapshot from
+      // before competing reservations committed. Lock the owner before any consistent read.
       if (!(await manager.findOne(UserEntity, { where: { id: ownerId }, lock: { mode: "pessimistic_write" } })))
         throw new AiError("PERMISSION_DENIED");
+      policy = await this.policies.get(manager);
+      if (policy.paused) throw new AiError("AI_PAUSED");
       if (graph) {
         const [counts] = await manager.query(
           `SELECT (SELECT COUNT(*) FROM ai_usage WHERE ownerId = ? AND jobId = ? AND ${BILLABLE_USAGE_SQL}) +

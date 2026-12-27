@@ -1,7 +1,7 @@
 // Run with: node --test packages/frontend/test/ai-review.test.cjs
 // What an author decides about an AI job before it goes on: which files of an archive become public, how much work it
 // may take, and whether generated test data replaces the present data. Real component code; widgets and the API are
-// mocked.
+// mocked. The import page itself has browser tests (ai-import-browser.test.cjs).
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { componentHarness } = require("./helpers/component-harness.cjs");
@@ -62,58 +62,6 @@ const estimate = {
     { step: "source", max: 4 }
   ]
 };
-const plan = attachmentReview => ({
-  phases: [],
-  sources: { kind: "markdown", attachment: !!attachmentReview },
-  searchPolicy: "off",
-  expectedCases: 20,
-  estimatedGenerations: estimate,
-  ...(attachmentReview ? { attachmentReview } : {})
-});
-
-function preflight(props = {}) {
-  const confirmed = [];
-  const h = componentHarness("pages/ai/AiImportPreflight.tsx", {
-    component: "AiImportPreflight",
-    deps: apiDeps(),
-    props: {
-      plan: plan(review()),
-      pending: false,
-      onConfirm: selection => confirmed.push(selection && plain(selection)),
-      onCancel() {},
-      ...props
-    }
-  });
-  return {
-    h,
-    confirmed,
-    list: () => h.all(named("AiAttachmentReviewList"))[0],
-    text: () => text(h.all(named("Modal.Content"))[0]),
-    start: () => h.find("Button", ({ primary }) => primary).props.onClick()
-  };
-}
-
-test("nothing of an archive is public unless its author selects it, file by file", async () => {
-  const page = preflight();
-  assert.equal(page.list().props.selected.size, 0);
-  assert.match(page.text(), /The original ZIP stays private/);
-  assert.match(page.text(), /All files will stay private\./);
-  page.start();
-  assert.deepEqual(page.confirmed.pop(), { digest: "review-1", publicFileIds: [] });
-
-  page.list().props.onSelect(new Set(["b", "a"]));
-  await page.h.settle();
-  assert.match(page.text(), /To be made public \(2\): guide\.pdf, grader\.h/);
-  page.start();
-  assert.deepEqual(page.confirmed.pop(), { digest: "review-1", publicFileIds: ["a", "b"] });
-
-  // Whatever was selected, only a file that may be public is sent
-  page.list().props.onSelect(new Set(["a", "c", "e", "f", "g"]));
-  await page.h.settle();
-  page.start();
-  assert.deepEqual(page.confirmed.pop(), { digest: "review-1", publicFileIds: ["a"] });
-});
-
 test("private files are listed without a box to tick, and pairs stay together", () => {
   const selections = [];
   const h = componentHarness("pages/ai/AiAttachmentReview.tsx", {
@@ -147,24 +95,26 @@ test("private files are listed without a box to tick, and pairs stay together", 
   );
 });
 
-test("an import without an archive, or from an older server, confirms without a selection", () => {
-  const page = preflight({ plan: plan() });
-  assert.equal(page.list(), undefined);
-  page.start();
-  assert.deepEqual(page.confirmed, [undefined]);
-});
-
 test("the estimate shows routine work, what may be added, and the most an attempt can take", () => {
-  const shown = preflight().text();
+  const view = value =>
+    text(
+      componentHarness("pages/ai/AiEstimate.tsx", {
+        component: "AiEstimateView",
+        deps: apiDeps(),
+        props: { estimate: value }
+      }).all(() => true)[0]
+    );
+  const shown = view(estimate);
   assert.match(shown, /Routine steps ?13/);
   assert.match(shown, /Added if needed ?0–5/);
   assert.match(shown, /Test data · Generate SPJ, up to 1/);
   assert.match(shown, /Find original problem, up to 4/);
   assert.match(shown, /At most, this attempt ?18/);
   // An older server tells only the range. The page doesn't make up the rest.
-  const old = preflight({ plan: { ...plan(), estimatedGenerations: { min: 3, max: 5 } } }).text();
+  const old = view({ min: 3, max: 5 });
   assert.match(old, /Estimated model generations: 3–5/);
   assert.doesNotMatch(old, /Routine|At most/);
+  assert.match(view({ ...estimate, maximum: 0 }), /No model generation needed/);
 });
 
 test("every step that an estimate or a retry names is readable in both languages", () => {
@@ -189,129 +139,6 @@ test("every step that an estimate or a retry names is readable in both languages
     // An identifier that has no name is shown as it is: in lower case, or with a hyphen
     for (const name of names) assert.doesNotMatch(name, /^[a-z]|· [a-z]|[a-z]-(plan|io|fix|make|repair)\b/);
   }
-});
-
-// The import page
-
-function importPage(answers) {
-  const requests = [];
-  let uploads = 0;
-  const h = componentHarness("pages/ai/AiImportPage.tsx", {
-    component: "AiImportPage",
-    window: { addEventListener() {}, removeEventListener() {} },
-    globals: {
-      AbortController,
-      File: class {
-        constructor(parts, name) {
-          Object.assign(this, { name, size: 100, type: "application/zip" });
-        }
-      }
-    },
-    deps: {
-      ...apiDeps(answers, requests),
-      "@/utils/callApiWithFileUpload": {
-        async callApiWithFileUpload({ api }) {
-          uploads++;
-          await api({});
-          return api({ uploadInfo: { uuid: "u" } });
-        }
-      },
-      "@/utils/readBrowserFile": { readBrowserFile: async () => new ArrayBuffer(3) },
-      "./AiJobs": { __esModule: true, default: { name: "AiJobs" } }
-    }
-  });
-  const settle = async () => {
-    for (let round = 0; round < 6; round++) await h.settle();
-  };
-  return {
-    h,
-    requests,
-    settle,
-    uploads: () => uploads,
-    starts: () => requests.filter(({ method }) => method === "start").map(({ body }) => body),
-    dialog: () => h.all(named("AiImportPreflight"))[0],
-    error: () => h.all(node => named("Message")(node) && node.props.negative).map(text)[0],
-    async prepare() {
-      await h.settle();
-      h.find("Form.TextArea").props.onChange(null, { value: "Add two numbers." });
-      h.find("Form.Input", ({ id }) => id === "ai-import-attachment").props.onChange({
-        currentTarget: { files: [{ name: "task.zip", size: 100, type: "application/zip" }], value: "x" }
-      });
-      await settle();
-    },
-    async press() {
-      h.all(node => named("Button")(node) && node.props.primary)[0].props.onClick();
-      await settle();
-    }
-  };
-}
-const upload = {
-  prepareAttachment: () => ({ signedUploadRequest: {}, attachmentToken: `token-${Math.random()}` })
-};
-
-test("the selection goes with the start of the import, for exactly the archive that was shown", async () => {
-  const page = importPage({ ...upload, importPreflight: plan(review()), start: { job: {} } });
-  await page.prepare();
-  await page.press();
-  const selection = { digest: "review-1", publicFileIds: ["a"] };
-  page.dialog().props.onConfirm(selection);
-  await page.settle();
-  const [preview] = page.requests.filter(({ method }) => method === "importPreflight");
-  assert.equal(preview.body.attachmentSelection, undefined);
-  assert.deepEqual(page.starts(), [{ ...preview.body, attachmentSelection: selection }]);
-  assert.equal(page.dialog(), undefined);
-});
-
-test("an archive that isn't the one shown any more is reviewed again, with nothing selected", async () => {
-  let previews = 0;
-  const page = importPage({
-    ...upload,
-    importPreflight: () => plan({ ...review(), digest: `review-${++previews}` }),
-    start: ({ attachmentSelection }) =>
-      attachmentSelection.digest === "review-3" ? { job: {} } : { error: "ATTACHMENT_REVIEW_CHANGED" }
-  });
-  await page.prepare();
-  await page.press();
-  const keys = [];
-  for (const digest of ["review-1", "review-2"]) {
-    const dialog = page.dialog();
-    keys.push(dialog.props.key);
-    assert.equal(dialog.props.plan.attachmentReview.digest, digest);
-    assert.equal(dialog.props.changed, digest !== "review-1");
-    dialog.props.onConfirm({ digest, publicFileIds: ["a"] });
-    await page.settle();
-  }
-  keys.push(page.dialog().props.key);
-  // A new dialog each time, so what was selected in the last one is gone
-  assert.equal(new Set(keys).size, 3);
-  page.dialog().props.onConfirm({ digest: "review-3", publicFileIds: [] });
-  await page.settle();
-  assert.equal(page.starts().length, 3);
-  assert.equal(page.dialog(), undefined);
-  assert.equal(page.uploads(), 1);
-});
-
-test("an expired upload is made again. Other refusals are shown in the dialog that they are about.", async () => {
-  let refusal = "INVALID_ATTACHMENT_TOKEN";
-  const page = importPage({ ...upload, importPreflight: plan(review()), start: () => ({ error: refusal }) });
-  await page.prepare();
-  await page.press();
-  page.dialog().props.onConfirm({ digest: "review-1", publicFileIds: [] });
-  await page.settle();
-  assert.equal(page.dialog(), undefined);
-  assert.match(page.error(), /upload token is invalid or expired/);
-  await page.press();
-  assert.equal(page.uploads(), 2);
-
-  refusal = "TOO_MANY_ACTIVE_JOBS";
-  page.dialog().props.onConfirm({ digest: "review-1", publicFileIds: [] });
-  await page.settle();
-  assert.ok(page.dialog().props.error);
-  assert.equal(page.error(), undefined);
-  page.dialog().props.onCancel();
-  await page.settle();
-  assert.equal(page.dialog(), undefined);
-  assert.equal(page.error(), undefined);
 });
 
 // Generated test data that waits for a decision

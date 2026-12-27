@@ -344,15 +344,16 @@ test("F39: the registration error wraps inside its field, and the email field as
 test("F40: every visible AI import caption names its control", async () => {
   const start = read("pages/ai/AiStartOptions.tsx");
   assert.ok(start.includes("aria-labelledby"), "the list boxes refer to their captions");
-  const page = read("pages/ai/AiImportPage.tsx");
-  const ids = [...page.matchAll(/labelledBy\(\s*"([\w-]+)"/g)].map(match => match[1]);
-  assert.deepEqual(ids, [
-    "ai-import-type",
-    "ai-import-communication",
-    "ai-import-statement",
-    "ai-import-markdown",
+  const page = read("pages/ai/AiImportPage.tsx") + read("pages/ai/AiAuthoringFields.tsx");
+  const ids = [...page.matchAll(/(?:labelledBy|zipInput)\(\s*"([\w-]+)"/g)].map(match => match[1]);
+  assert.deepEqual(ids.sort(), [
     "ai-import-attachment",
-    "ai-import-count"
+    "ai-import-communication",
+    "ai-import-count",
+    "ai-import-markdown",
+    "ai-import-package",
+    "ai-import-statement",
+    "ai-import-type"
   ]);
   assert.equal(new Set(ids).size, ids.length, "no two controls share an id");
   assert.ok(start.includes("${idPrefix}-workflow") && start.includes("${idPrefix}-corpus"));

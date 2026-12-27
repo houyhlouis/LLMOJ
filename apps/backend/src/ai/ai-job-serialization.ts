@@ -159,7 +159,7 @@ export function serializeAiJob(
       scoringReview: job.status === "failed" ? job.state.scoringReview : undefined,
       // The job's tutorials and what their code passed (review Part III, H08), and whether their code can be
       // replaced by the reference solution now (correctTutorial)
-      tutorials: tutorialViews(job.state, evidence, codes),
+      tutorials: tutorialViews(job.state, evidence.tutorial ?? evidence, codes),
       tutorialCorrection: matches ? tutorialCorrection(job, evidence) : undefined,
       // The programs the job replaced, and why it stopped for its owner (review Part III, W04)
       repair: repairView(job),

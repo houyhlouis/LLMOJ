@@ -97,8 +97,19 @@ export class StartAiJobDto extends CreateRequestDto {
   @Min(1, { each: true })
   candidateSubmissionIds?: number[];
 
-  @IsOptional() @IsIn(["default", "qualify_first", "metadata_only"]) workflow?:
-    "default" | "qualify_first" | "metadata_only";
+  @IsOptional() @IsString() @Length(1, 128) expectedRevision?: string;
+  @IsOptional() @IsString() @Matches(/^[a-f0-9]{64}$/) scopeDigest?: string;
+  @IsOptional() @IsBoolean() stageMaterial?: boolean;
+  @IsOptional() @IsString() @Length(1, 1024) materialHandle?: string;
+  @IsOptional()
+  @IsArray()
+  @ArrayUnique()
+  @IsIn(["tags", "difficulty", "translate", "source"], { each: true })
+  metadataSteps?: ("tags" | "difficulty" | "translate" | "source")[];
+  @IsOptional() @IsBoolean() skipTutorial?: boolean;
+
+  @IsOptional() @IsIn(["default", "qualify_first", "metadata_only", "draft_only"]) workflow?:
+    "default" | "qualify_first" | "metadata_only" | "draft_only";
   @IsOptional() @IsIn(["private", "summaries", "model_visible"]) corpusPolicy?:
     "private" | "summaries" | "model_visible";
 

@@ -198,9 +198,33 @@ test("a same-size substitution between review, start and execution cannot releas
   selection.publicFileIds.length = 0;
   assert.equal(state.enqueued[0].attachmentSelection.publicFileIds.length, 2);
   state.bytes = changed;
+  // Replace the bytes that installation actually opens, including the private sealed copy.
+  state.archives.set(state.enqueued[0].attachmentArchive, changed);
   await assert.rejects(install(), /ATTACHMENT_REVIEW_CHANGED/);
   assert.deepEqual(state.registered, []);
   assert(!state.discarded);
+});
+
+test("the reviewed copy outlives staging cleanup and restart and retires with the installation", async t => {
+  const { svc, user, input, job, state, select, install } = fixture(t);
+  const selection = await select(["guide.pdf"]);
+  await svc.start(user, { ...input, attachmentSelection: selection });
+  const uuid = job.input.attachmentArchive;
+  const reviewed = Buffer.from(state.bytes);
+  assert.deepEqual(state.archives.get(uuid), reviewed);
+  const copies = state.copies;
+  state.bytes = Buffer.alloc(0);
+  job.input = structuredClone(state.enqueued[0]);
+  job.createdAt = new Date(Date.now() - 12 * 3600000);
+  state.lose = "TestData";
+  await assert.rejects(install(), /lost reply/);
+  assert.deepEqual(state.cleanup, []);
+  job.state = structuredClone(state.saved);
+  await install();
+  assert.equal(state.copies, copies);
+  assert.deepEqual(state.registered[0].data, reviewed);
+  assert.equal(state.saved.attachmentInstalled, true);
+  assert.deepEqual(state.cleanup.map(r => [r.kind, r.uuid]), [["file", uuid]]);
 });
 
 test("lost registration reply resumes once, while unreviewed and protocol imports retain a private original", async t => {

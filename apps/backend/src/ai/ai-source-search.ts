@@ -68,6 +68,7 @@ export interface SourceSearchDependencies {
 }
 export interface SourceSearchOptions {
   sourceHints?: string[];
+  concurrent?: boolean;
   maxSearches?: number;
   maxModelCalls?: number;
   initialTrace?: SourceSearchTrace;
@@ -534,7 +535,8 @@ export async function discoverProblemSource(
   const check = async () => {
     await dependencies.checkActive?.();
   };
-  const progress = async (phase: SourceSearchProgress["phase"]) => {
+  let checkpoints = Promise.resolve();
+  const persist = async (phase: SourceSearchProgress["phase"]) => {
     await check();
     await dependencies.onProgress?.({
       phase,
@@ -543,6 +545,7 @@ export async function discoverProblemSource(
       trace: JSON.parse(JSON.stringify(trace))
     });
   };
+  const progress = (phase: SourceSearchProgress["phase"]) => (checkpoints = checkpoints.then(() => persist(phase)));
   // The discovery projection is disposable. Verification reads each distinct original
   // excerpt for this canonical page, including conflicting results from other queries.
   const candidateEvidence = (url: string) => {
@@ -732,14 +735,26 @@ export async function discoverProblemSource(
     // Search results saved just before interruption have not yet had a model review.
     if (trace.searchCount <= (trace.reviewedSearchCount || 0)) {
       const desired = firstRound ? 2 : 3;
-      while (added < desired && trace.searchCount < maxSearches) {
+      const batch: SourceSearchQuery[] = [];
+      while (batch.length < desired && trace.searchCount + batch.length < maxSearches) {
         const next =
           fallback.find(item => identityQuery(item) && !searched.has(queryKey(item.query))) ||
           trace.pendingQueries.shift() ||
           fallback.find(item => !searched.has(queryKey(item.query)));
         if (!next) break;
-        // eslint-disable-next-line no-await-in-loop -- Each step depends on prior results, cancellation checks, or retry state.
-        if (await search(next)) added++;
+        const key = queryKey(next.query);
+        if (searched.has(key)) continue;
+        searched.add(key);
+        batch.push(next);
+      }
+      const width = options.concurrent ? 2 : 1;
+      for (let offset = 0; offset < batch.length; offset += width) {
+        // eslint-disable-next-line no-await-in-loop -- Drain both siblings before failing or taking the next pair.
+        const results = await Promise.allSettled(batch.slice(offset, offset + width).map(search));
+        for (const result of results) {
+          if (result.status === "rejected") throw result.reason;
+          if (result.value) added++;
+        }
       }
     }
     firstRound = false;
