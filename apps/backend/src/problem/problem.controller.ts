@@ -486,15 +486,6 @@ export class ProblemController {
 
     const promises: Promise<unknown>[] = [];
 
-    if (request.owner) {
-      promises.push(
-        this.userService
-          .findUserById(problem.ownerId)
-          .then(owner => this.userService.getUserMeta(owner, currentUser))
-          .then(owner => (result.owner = owner))
-      );
-    }
-
     if (!editor && request.localizedContentsOfLocale != null) {
       const resultLocale = problem.locales.includes(request.localizedContentsOfLocale)
         ? request.localizedContentsOfLocale
@@ -592,47 +583,6 @@ export class ProblemController {
       );
     }
 
-    if (request.discussionCount)
-      promises.push(
-        this.discussionService
-          .getDiscussionCountOfProblem(currentUser, problem, DiscussionType.Discussion)
-          .then(discussionCount => (result.discussionCount = discussionCount)),
-        this.discussionService
-          .getDiscussionCountOfProblem(currentUser, problem, DiscussionType.Solution)
-          .then(solutionCount => (result.solutionCount = solutionCount))
-      );
-
-    if (request.permissionOfCurrentUser) {
-      promises.push(
-        this.problemAccess
-          .getUserPermissions(currentUser, problem)
-          .then(permissions => (result.permissionOfCurrentUser = permissions))
-      );
-    }
-
-    if (request.permissions) {
-      promises.push(
-        (async () => {
-          const [userPermissions, groupPermissions] = await this.problemService.getProblemPermissions(problem);
-
-          result.permissions = {
-            userPermissions: await Promise.all(
-              userPermissions.map(async ([user, permissionLevel]) => ({
-                user: await this.userService.getUserMeta(user, currentUser),
-                permissionLevel
-              }))
-            ),
-            groupPermissions: await Promise.all(
-              groupPermissions.map(async ([group, permissionLevel]) => ({
-                group: await this.groupService.getGroupMeta(group),
-                permissionLevel
-              }))
-            )
-          };
-        })()
-      );
-    }
-
     if (request.lastSubmissionAndLastAcceptedSubmission) {
       promises.push(
         (async () => {
@@ -659,11 +609,29 @@ export class ProblemController {
       );
     }
 
-    await Promise.all(promises);
+    const [owner, permissions] = await Promise.all([
+      request.owner ? this.userService.findUserById(problem.ownerId) : null,
+      request.permissions ? this.problemService.getProblemPermissions(problem) : null,
+      Promise.all(promises)
+    ]);
     if (
-      (request.judgeInfo || request.testData) &&
-      !(await this.problemAccess.canReadTestData(currentUser, problem, true))
-    ) {
+      !(await this.problemAccess.userHasPermission(
+        currentUser,
+        problem,
+        ProblemPermissionType.View,
+        undefined,
+        "response"
+      )) ||
+      (request.additionalFiles &&
+        !(await this.userPrivilegeService.userHasPrivilege(currentUser, UserPrivilegeType.DownloadProblemAttachments)))
+    )
+      return { error: GetProblemResponseError.PERMISSION_DENIED };
+    if (
+      request.lastSubmissionAndLastAcceptedSubmission &&
+      !(await this.userPrivilegeService.userHasPrivilege(currentUser, UserPrivilegeType.ViewSubmission))
+    )
+      result.lastSubmission = {};
+    if ((request.judgeInfo || request.testData) && !(await this.problemAccess.canReadTestData(currentUser, problem))) {
       if (request.testData) return { error: GetProblemResponseError.PERMISSION_DENIED };
       const headers =
         result.meta.type === ProblemType.Communication &&
@@ -676,6 +644,52 @@ export class ProblemController {
       delete result.judgeInfoRevision;
     }
 
+    // These projections use the same renewed role, rules and membership as the data decision.
+    const projections: Promise<unknown>[] = [];
+    if (owner) projections.push(this.userService.getUserMeta(owner, currentUser).then(meta => (result.owner = meta)));
+
+    if (request.discussionCount)
+      projections.push(
+        this.discussionService
+          .getDiscussionCountOfProblem(currentUser, problem, DiscussionType.Discussion)
+          .then(discussionCount => (result.discussionCount = discussionCount)),
+        this.discussionService
+          .getDiscussionCountOfProblem(currentUser, problem, DiscussionType.Solution)
+          .then(solutionCount => (result.solutionCount = solutionCount))
+      );
+
+    if (request.permissionOfCurrentUser) {
+      projections.push(
+        this.problemAccess
+          .getUserPermissions(currentUser, problem)
+          .then(rights => (result.permissionOfCurrentUser = rights))
+      );
+    }
+
+    if (permissions) {
+      projections.push(
+        (async () => {
+          const [userPermissions, groupPermissions] = permissions;
+
+          result.permissions = {
+            userPermissions: await Promise.all(
+              userPermissions.map(async ([user, permissionLevel]) => ({
+                user: await this.userService.getUserMeta(user, currentUser),
+                permissionLevel
+              }))
+            ),
+            groupPermissions: await Promise.all(
+              groupPermissions.map(async ([group, permissionLevel]) => ({
+                group: await this.groupService.getGroupMeta(group),
+                permissionLevel
+              }))
+            )
+          };
+        })()
+      );
+    }
+
+    await Promise.all(projections);
     return result;
   }
 
@@ -1032,9 +1046,19 @@ export class ProblemController {
       };
 
     const problemFiles = await this.problemFiles.listProblemFiles(problem, request.type);
+    if (
+      !(await this.problemAccess.userHasPermission(
+        currentUser,
+        problem,
+        ProblemPermissionType.View,
+        undefined,
+        "response"
+      ))
+    )
+      return { error: DownloadProblemFilesResponseError.PERMISSION_DENIED };
     const allowed =
       request.type === ProblemFileType.TestData
-        ? await this.problemAccess.canReadTestData(currentUser, problem, true)
+        ? await this.problemAccess.canReadTestData(currentUser, problem)
         : request.type === ProblemFileType.AdditionalFile &&
           (await this.userPrivilegeService.userHasPrivilege(currentUser, UserPrivilegeType.DownloadProblemAttachments));
     if (!allowed) return { error: DownloadProblemFilesResponseError.PERMISSION_DENIED };
@@ -1085,6 +1109,20 @@ export class ProblemController {
       this.problemService.getProblemSamples(problem),
       this.problemService.getProblemPreprocessedJudgeInfo(problem)
     ]);
+    if (
+      !(await this.problemAccess.userHasPermission(
+        currentUser,
+        problem,
+        ProblemPermissionType.View,
+        undefined,
+        "response"
+      ))
+    )
+      return { error: DownloadProblemStatementResponseError.PERMISSION_DENIED };
+    const attachmentsAllowed = await this.userPrivilegeService.userHasPrivilege(
+      currentUser,
+      UserPrivilegeType.DownloadProblemAttachments
+    );
     const statement = buildStatement({
       locale: request.locale,
       contentLocale: locale,
@@ -1095,7 +1133,7 @@ export class ProblemController {
       source: problem.originalProblem,
       sections,
       samples,
-      files
+      files: attachmentsAllowed ? files : []
     });
     return {
       filename: `${safeFileName(statement.title, statementLabels(request.locale).untitled)}.md`,

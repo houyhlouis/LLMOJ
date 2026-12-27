@@ -5,11 +5,16 @@ import { DataSource, EntityManager, In } from "typeorm";
 import { TeamEntity, TeamMemberEntity, TeamPermission, TeamResourceEntity, TeamResourceKind } from "./team.entity";
 
 import { isTransactionConflict } from "../database/transaction-retry";
-import { AccessTransaction, accessLock } from "../access/access-transaction";
+import {
+  AccessSnapshot,
+  AccessTransaction,
+  accessLock,
+  answeringRequest,
+  readOnce
+} from "../access/access-transaction";
+import { cachedCapabilities } from "../access/capability-records";
 import { UserPrivilegeEntity, UserPrivilegeType } from "../user/user-privilege.entity";
 import { UserPermissionRuleEntity } from "../access/user-permission-rule.entity";
-
-import { requestContext } from "../common/request-context";
 
 import type { UserEntity } from "../user/user.entity";
 
@@ -37,6 +42,11 @@ export function teamCapabilitySql(userId: number, permission: "ViewTeam" | "Mana
     ELSE ${fallback ? 1 : 0} END = 1)`;
 }
 
+function readScope(source: DataSource | AccessTransaction) {
+  if ("snapshot" in source) return source;
+  return source instanceof EntityManager ? undefined : answeringRequest();
+}
+
 async function teamCapability(
   source: DataSource | AccessTransaction,
   user: UserEntity,
@@ -46,6 +56,11 @@ async function teamCapability(
   if (user?.isAdmin) return true;
   if (!user) return fallback;
   const db = "snapshot" in source ? source.snapshot : source;
+  const scope = readScope(source);
+  if (scope) {
+    const { rules, privileges } = await cachedCapabilities(scope, db, user.id);
+    return rules.get(permission) ?? (privileges.has(permission) || fallback);
+  }
   const lock = source instanceof EntityManager ? accessLock(source) : {};
   const rule = await db
     .getRepository(UserPermissionRuleEntity)
@@ -58,36 +73,50 @@ async function teamCapability(
   );
 }
 
-const REQUEST_TEAM_RESOURCES = Symbol("request team resources");
-
-interface RequestWithTeamResources {
-  // By kind: the IDs looked up, and which of them are team resources
-  [REQUEST_TEAM_RESOURCES]?: Map<TeamResourceKind, { checked: Set<number>; owned: Set<number> }>;
-  res?: { writableEnded?: boolean };
+interface TeamReads {
+  resources: Map<string, Promise<TeamResourceEntity | null>>;
+  teams: Map<number, Promise<TeamEntity | null>>;
+  members: Map<string, Promise<TeamMemberEntity | null>>;
 }
 
-/** The request being answered; work it started that runs on after the response reads the database again. */
-function answeringRequest(): RequestWithTeamResources {
-  const request = requestContext.getStore() as RequestWithTeamResources;
-  return request && !request.res?.writableEnded ? request : null;
+const reads = new WeakMap<object, TeamReads>();
+
+function teamReads(scope: object): TeamReads {
+  if (!scope) return undefined;
+  let cache = reads.get(scope);
+  if (!cache) {
+    cache = { resources: new Map(), teams: new Map(), members: new Map() };
+    reads.set(scope, cache);
+  }
+  return cache;
 }
 
-/**
- * Reads, in one query, which of the resources belong to a team, so that access checks of the others in the same
- * request need no query of their own. Checks in a transaction always read the database.
- */
+/** A left join in the same snapshot can supply the resource, including a miss. */
+export function rememberTeamResource(
+  view: AccessSnapshot,
+  kind: TeamResourceKind,
+  id: number,
+  row: TeamResourceEntity | null
+) {
+  teamReads(view).resources.set(`${kind}:${id}`, Promise.resolve(row));
+}
+
+/** Store the rows, including misses, so list and individual checks can share their reads. */
 export async function prefetchTeamResources(db: DataSource, kind: TeamResourceKind, resourceIds: number[]) {
-  const request = answeringRequest();
-  if (!request || !resourceIds.length) return;
-  const ids = [...new Set(resourceIds)];
-  const rows = await db
+  const cache = teamReads(answeringRequest());
+  if (!cache) return;
+  const ids = [...new Set(resourceIds)].filter(id => !cache.resources.has(`${kind}:${id}`));
+  if (!ids.length) return;
+  const rows = db
     .getRepository(TeamResourceEntity)
-    .find({ select: ["resourceId"], where: { kind, resourceId: In(ids) } });
-  if (!request[REQUEST_TEAM_RESOURCES]) request[REQUEST_TEAM_RESOURCES] = new Map();
-  const known = request[REQUEST_TEAM_RESOURCES].get(kind) ?? { checked: new Set<number>(), owned: new Set<number>() };
-  for (const id of ids) known.checked.add(id);
-  for (const row of rows) known.owned.add(row.resourceId);
-  request[REQUEST_TEAM_RESOURCES].set(kind, known);
+    .find({
+      select: ["resourceId", "teamId", "visibility", "invitedUserIds", "archived"],
+      where: { kind, resourceId: In(ids) }
+    })
+    .then(resources => new Map(resources.map(resource => [resource.resourceId, resource])));
+  await Promise.all(
+    ids.map(id => readOnce(cache.resources, `${kind}:${id}`, async () => (await rows).get(id) ?? null))
+  );
 }
 
 /** A team ACL takes precedence over the resource's old public/owner/ACL fields. null identifies ordinary resources. */
@@ -100,15 +129,14 @@ async function evaluateTeamResourceAccess(
 ): Promise<boolean | null> {
   const db = "snapshot" in source ? source.snapshot : source;
   const lock = source instanceof EntityManager ? accessLock(source) : {};
-  if (!(db instanceof EntityManager) && !("snapshot" in source)) {
-    const known = answeringRequest()?.[REQUEST_TEAM_RESOURCES]?.get(kind);
-    if (known?.checked.has(resourceId) && !known.owned.has(resourceId)) return null;
-  }
-  let resource = await db.getRepository(TeamResourceEntity).findOne({ where: { kind, resourceId } });
+  const cache = teamReads(readScope(source));
+  const loadResource = () => db.getRepository(TeamResourceEntity).findOne({ where: { kind, resourceId } });
+  let resource = await (cache ? readOnce(cache.resources, `${kind}:${resourceId}`, loadResource) : loadResource());
   if (!resource) return null;
   if (!(await teamCapability(source, user, UserPrivilegeType.ViewTeam, true))) return false;
   const globalManager = await teamCapability(source, user, UserPrivilegeType.ManageTeams, false);
-  const team = await db.getRepository(TeamEntity).findOne({ where: { id: resource.teamId }, ...lock });
+  const loadTeam = () => db.getRepository(TeamEntity).findOne({ where: { id: resource.teamId }, ...lock });
+  const team = await (cache ? readOnce(cache.teams, resource.teamId, loadTeam) : loadTeam());
   if (!team) return false;
   // Mutations consistently lock team -> resource -> member, matching TeamService.
   // Locating the team without a lock is safe because resource ownership is immutable.
@@ -117,8 +145,10 @@ async function evaluateTeamResourceAccess(
     if (!current || current.teamId !== team.id) return false;
     resource = current;
   }
+  const loadMember = () =>
+    db.getRepository(TeamMemberEntity).findOne({ where: { teamId: team.id, userId: user.id }, ...lock });
   const member = user
-    ? await db.getRepository(TeamMemberEntity).findOne({ where: { teamId: team.id, userId: user.id }, ...lock })
+    ? await (cache ? readOnce(cache.members, `${team.id}:${user.id}`, loadMember) : loadMember())
     : null;
   const manager = hasTeamPermission(
     team,

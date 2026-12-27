@@ -110,7 +110,24 @@ test('active judging data has exact additive DDL and only the expected invalidat
   for (const name of names) old.removeColumn(old.findColumnByName(name));
   runner.enableSqlMemory();
   for (const name of names) await runner.addColumn(old,current.findColumnByName(name));
+  const jobs = Table.create(ds.getMetadata('judge_job'),ds.driver);
+  const { JUDGE_JOB_CREATE_SQL } = await import('../judge-queue-schema.mjs');
+  assert.equal(runner.createTableSql(jobs,false).query,JUDGE_JOB_CREATE_SQL);
+  const legacy = jobs.clone();
+  const requirements = jobs.findColumnByName('requirements');
+  assert.ok(requirements);
+  legacy.removeColumn(legacy.findColumnByName('requirements'));
+  await runner.addColumn(legacy,requirements);
   ddl.push(...runner.getMemorySql().upQueries);
+  const add = 'ALTER TABLE `judge_job` ADD `requirements` varchar(255) NULL';
+  assert.equal(ddl.at(-1).query,add);
+  const { classifySchemaQueries } = backend('./dist/database/schema-compatibility.js');
+  assert.deepEqual(classifySchemaQueries(['ALTER TABLE `judge_job` DROP COLUMN `requirements`']),
+    {missing:[], changed:[], extra:['column judge_job.requirements']});
+  assert.deepEqual(classifySchemaQueries([add]), {missing:['column judge_job.requirements'], changed:[], extra:[]});
+  assert.deepEqual(validateQueries([add]),[add + ', ALGORITHM=INSTANT']);
+  for(const sql of [add.replace('255','128'),add.replace('NULL','NOT NULL'),add + ', ALGORITHM=COPY'])
+    assert.throws(()=>validateQueries([sql]));
   assert.deepEqual(validateQueries(ddl),JUDGING_SQL);
   assert.deepEqual(validateQueries(JUDGING_TRIGGERS),JUDGING_TRIGGERS);
   for(const sql of [JUDGING_SQL[0].replace('bigint','int'),JUDGING_SQL[1].replace('CASCADE','RESTRICT'),
@@ -128,9 +145,19 @@ test('active judging data has exact additive DDL and only the expected invalidat
   await validateJudgingSchema(empty,[...JUDGING_SQL,...JUDGING_TRIGGERS]);
   await assert.rejects(validateJudgingSchema(empty,JUDGING_SQL),/addition/);
   const column={name:'judgePriority',type:'double',nullable:'YES',initial:'NULL',extra:'',collation:null,idx:'',comment:''};
-  const partial=field=>({query:async sql=>sql.includes('information_schema.COLUMNS')?[field]:empty.query(sql)});
+  const partial=(field,job)=>({query:async sql=>sql.includes("TABLE_NAME='judge_job'")?(job?[job]:[]):
+    sql.includes('information_schema.COLUMNS')?[field]:empty.query(sql)});
   const plan=[JUDGING_SQL[0],JUDGING_SQL[1],JUDGING_SQL[3],...JUDGING_TRIGGERS];
+  const job={...column,name:'requirements',type:'varchar(255)',collation:'utf8mb4_unicode_ci'};
+  await validateJudgingSchema(partial(column,job),plan);
+  await validateJudgingSchema(partial(column),[...plan,JUDGE_JOB_CREATE_SQL]);
+  await assert.rejects(validateJudgingSchema(partial(column),plan),/addition/);
+  await assert.rejects(validateJudgingSchema(partial(column,job),[...plan,JUDGING_SQL.at(-1)]),/addition/);
+  plan.push(JUDGING_SQL.at(-1));
   await validateJudgingSchema(partial(column),plan);
+  await assert.rejects(validateJudgingSchema(partial(column),[...plan,JUDGING_SQL.at(-1)]),/addition/);
+  for(const drift of [{type:'varchar(32)'},{nullable:'NO'},{idx:'MUL'},{initial:'0'},{collation:'utf8mb4_bin'},{comment:'custom'}])
+    await assert.rejects(validateJudgingSchema(partial(column,{...job,...drift}),plan),/Unsupported/);
   for(const drift of [{type:'float'},{nullable:'NO'},{idx:'MUL'},{initial:'0'},{name:'judgePriorityTaskId'}])
     await assert.rejects(validateJudgingSchema(partial({...column,...drift}),plan),/Unsupported/);
 });

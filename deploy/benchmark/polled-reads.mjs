@@ -117,7 +117,7 @@ async function measure(workload, before, maria, directory = repository, seed = 0
     const actor = workload.startsWith('own') ? { id: 42 } : null;
     const access = {
       get: async () => ({ contest, manager: false, now: +timestamp(3500) }),
-      board: async actor => ({ actor, contest, manager: false, now: +timestamp(3500), wallNow: +timestamp(3500) }),
+      board: async (actor, _id, snapshot) => ({ actor, view: { snapshot }, contest, manager: false, now: +timestamp(3500), wallNow: +timestamp(3500) }),
       canSeeOwnResults: async user => !!user, scoreboard: async () => 'hidden',
       virtualStartReason: async () => 'NOT_ENDED', canSubmit: async () => false
     };

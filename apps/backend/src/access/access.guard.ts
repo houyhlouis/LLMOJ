@@ -7,6 +7,8 @@ import {
   Injectable
 } from "@nestjs/common";
 
+import { defaultUserPermissions } from "./permission-catalog";
+
 import { operationOwnerChanged } from "../common/operation-owner";
 import { UserPrivilegeService, UserPrivilegeType as P } from "../user/user-privilege.service";
 
@@ -42,7 +44,14 @@ export class AccessGuard implements CanActivate {
       throw new HttpException({ error: "OPERATION_OWNER_CHANGED" }, HttpStatus.OK);
     // Health checks answer monitors on private sites too.
     if (/^(auth|proofofwork|captcha|judge|health)\//.test(path)) return true;
-    if (!(await this.privileges.userHasPrivilege(user, P.ViewSite))) throw new ForbiddenException();
+    const board = ["contest/detail", "contest/ranklist", "contest/export"].includes(path);
+    // With ViewSite enabled by default only an explicit deny can restrict
+    // a signed-in user. The board checks again after refreshing the viewer.
+    const siteAccess =
+      board && user && typeof req.session.siteDenied === "boolean" && defaultUserPermissions.has(P.ViewSite)
+        ? user.isAdmin || !req.session.siteDenied
+        : await this.privileges.userHasPrivilege(user, P.ViewSite);
+    if (!siteAccess) throw new ForbiddenException();
     const [area, action] = path.split("/");
     const map: Record<string, P> = {
       "problem/createproblem": P.CreateProblem,

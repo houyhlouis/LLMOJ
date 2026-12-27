@@ -25,6 +25,7 @@ import {
   UpdateUserSelfEmailResponseError
 } from "./dto";
 
+import { UserPermissionRuleEntity } from "../access/user-permission-rule.entity";
 import { escapeLike } from "../database/database.utils";
 import { ConfigService } from "../config/config.service";
 import {
@@ -64,6 +65,24 @@ export class UserService {
     return await this.userRepository.findOneBy({
       id
     });
+  }
+
+  /** The site guard is the board's only permission check outside its own snapshot. */
+  async findBoardViewer(id: number) {
+    const { entities, raw } = await this.userRepository
+      .createQueryBuilder("viewer")
+      .leftJoin(
+        UserPermissionRuleEntity,
+        "site",
+        "site.userId=viewer.id AND site.permission=:permission AND site.allowed=0",
+        {
+          permission: UserPrivilegeType.ViewSite
+        }
+      )
+      .addSelect("site.userId", "deniedUser")
+      .where("viewer.id=:id", { id })
+      .getRawAndEntities<{ deniedUser: number | null }>();
+    return { user: entities[0], siteDenied: raw[0]?.deniedUser != null };
   }
 
   async findUserInformationByUserId(id: number): Promise<UserInformationDto> {

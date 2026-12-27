@@ -73,8 +73,12 @@ function fixture(t, rule = "ioi") {
   };
   const db = { getRepository: repo, transaction: (_isolation, callback) => callback(transaction) };
   const privileges = { userHasPrivilege: async (user, permission) =>
-    user ? user.isAdmin || user.permissions.includes(permission) : permission === P.ViewContest };
+    permission === P.ViewSite || (user ? user.isAdmin || user.permissions.includes(permission) : permission === P.ViewContest) };
   const access = new ContestAccessService(db, privileges);
+  access.boardRows = async (tx, who, id) => ({
+    actor: who && await tx.findOne(require("../user/user.entity.ts").UserEntity, { where: { id: who.id } }),
+    contest: findBy([contest], { id })
+  });
   const own = { userId: me.id, problems: { [slot.id]: { submissionId: 12, status: "Accepted", score: 100, accepted: true } } };
   const scores = {
     contestScores: async () => [],

@@ -79,9 +79,8 @@ export interface JudgeClaimOptions {
   excludeBackground?: boolean;
   // Every AGED_TURN-th task goes to the job waiting longest, once it has waited this long (0: never)
   agingSeconds?: number;
-  // C and C++ architectures the judge client doesn't build programs for, while another one does: tasks that need them
-  // are left to those (see judge-architecture.ts)
-  skipArchitectures?: string[];
+  // Optional requirements this judge leaves to others in the fleet.
+  skipRequirements?: string[];
 }
 
 // eslint-disable-next-line @typescript-eslint/no-empty-interface
@@ -156,9 +155,9 @@ const RECOVERY_EVERY_RECONCILES = 4;
 const FINISHED_JOB_RETENTION_DAYS = 30;
 
 // Waiting consumers are woken up by notifications, and look for jobs this often in case one is missed.
-const POLL_INTERVAL = 5 * 1000;
-const CLAIM_CANDIDATES = 8;
-const MAX_CLAIM_ROUNDS = 10;
+export function nextJudgePoll(): number {
+  return Date.now() + 5000 * (0.75 + Math.random() / 2);
+}
 
 // One task in this many goes to a job that has waited longer than the aging time, so no class waits forever while
 // new submissions still get most of the judging
@@ -166,10 +165,6 @@ const AGED_TURN = 5;
 
 // Whether a contest is running is read this often
 const LIVE_CONTEST_CACHE = 10 * 1000;
-
-// Queued tasks known to need an architecture other than "64" (see taskArchitectures), so that judge clients without
-// it don't lease them again. Only the most recent ones are kept.
-const MAX_REMEMBERED_ARCHITECTURES = 10000;
 
 // A task whose preparation fails (e.g. the database is briefly unavailable) is retried with a growing delay, up to
 // MAX_PREPARATION_FAILURES times (about 15 minutes).
@@ -194,14 +189,34 @@ export function isFinalProgress(progress: unknown): boolean {
 
 interface JudgeJobRow {
   taskId: string;
-  type: string;
+  type: JudgeTaskType;
+  requirements: string;
   priority: number;
   fence: number;
   availableAt: Date;
 }
 
+export interface JudgeJobLease {
+  job: JudgeJobRow;
+  fence: number;
+  owner: JudgeJobOwner;
+  skip: string[];
+}
+
+function jobRequirements(names: string[]): string {
+  const requirements = [...new Set(names)].filter(name => name !== "64").sort();
+  const value = requirements.join(",");
+  if (requirements.some(name => !name || name.includes(",")) || value.length > 255)
+    throw new Error("Invalid judge job requirements");
+  return value || null;
+}
+
 type ReleaseOutcome =
-  JudgeJobAttemptOutcome.Disconnected | JudgeJobAttemptOutcome.Expired | JudgeJobAttemptOutcome.Abandoned;
+  | JudgeJobAttemptOutcome.NotPrepared
+  | JudgeJobAttemptOutcome.Incompatible
+  | JudgeJobAttemptOutcome.Disconnected
+  | JudgeJobAttemptOutcome.Expired
+  | JudgeJobAttemptOutcome.Abandoned;
 
 /**
  * The judge queue, stored in the database (table `judge_job`). A job is added in the same transaction as its task's
@@ -220,6 +235,8 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
 
   private readonly jobsAvailable = new EventEmitter();
 
+  availabilityVersion = 0;
+
   private reconcileTimer: ReturnType<typeof setInterval>;
 
   private reconcileRuns = 0;
@@ -231,10 +248,6 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
   private readonly agingTurns = new Map<string, number>();
 
   private liveContest: { running: Promise<boolean>; until: number } = null;
-
-  // The architectures other than "64" of the tasks queued again for judge clients that build them (until one of those
-  // is sent the task), by task ID, oldest first
-  private readonly taskArchitectures = new Map<string, string[]>();
 
   @Optional() @Inject(FileService) private readonly fileService: FileService;
 
@@ -315,7 +328,7 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
   );
 
   async onModuleInit(): Promise<void> {
-    this.redisForSubscribe.on("message", () => this.jobsAvailable.emit("available"));
+    this.redisForSubscribe.on("message", () => this.signalJobs());
     await this.redisForSubscribe.subscribe(REDIS_CHANNEL_JOBS_AVAILABLE);
     await this.migrateLegacyQueue();
     this.reconcileTimer = setInterval(() => {
@@ -340,8 +353,15 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
   /**
    * Adds the job of a new task; adding an existing job does nothing. Pass the transaction that saves the task's
    * resource so that both are committed together, then call `notifyJobsAvailable` once it has committed.
+   * A producer may include known optional requirements, one name per entry.
    */
-  async enqueue(taskId: string, type: JudgeTaskType, priority: number, manager?: EntityManager): Promise<void> {
+  async enqueue(
+    taskId: string,
+    type: JudgeTaskType,
+    priority: number,
+    manager?: EntityManager,
+    requirements: string[] = []
+  ): Promise<void> {
     assertLockLeasesHeld();
     logger.verbose(`New judge task: { taskId: ${taskId}, type: ${type}, priority: ${priority} }`);
     await (manager ?? this.connection.manager)
@@ -352,6 +372,7 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
         taskId,
         type,
         priority,
+        requirements: jobRequirements(requirements),
         state: JudgeJobState.Queued,
         createdAt: () => "NOW(3)",
         availableAt: () => "NOW(3)",
@@ -383,25 +404,33 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
     if (change.affected !== 1) throw new Error("Rejudge job is no longer failed");
   }
 
+  private signalJobs(): void {
+    this.availabilityVersion++;
+    this.jobsAvailable.emit("available");
+  }
+
   /** Wakes up consumers waiting for jobs, in every backend process. */
   notifyJobsAvailable(): void {
-    this.jobsAvailable.emit("available");
+    this.signalJobs();
     this.redis
       .publish(REDIS_CHANNEL_JOBS_AVAILABLE, "1")
       .catch(e => logger.warn(`Failed to notify other backend processes of judge jobs: ${e}`));
   }
 
-  /** Resolves when jobs may be available: on a notification, or after the polling interval. */
-  async waitForJobs(): Promise<void> {
+  /** A notification between the candidate read and registering the waiter also counts. */
+  async waitForJobs(since = this.availabilityVersion, signal?: AbortSignal, until = nextJudgePoll()): Promise<void> {
+    if (since !== this.availabilityVersion || signal?.aborted) return;
     await new Promise<void>(resolve => {
-      let timer: ReturnType<typeof setTimeout> = null;
+      let timer: ReturnType<typeof setTimeout>;
       const done = () => {
         clearTimeout(timer);
         this.jobsAvailable.off("available", done);
+        signal?.removeEventListener("abort", done);
         resolve();
       };
-      timer = setTimeout(done, POLL_INTERVAL * (0.75 + Math.random() / 2));
+      timer = setTimeout(done, until - Date.now());
       this.jobsAvailable.once("available", done);
+      signal?.addEventListener("abort", done, { once: true });
     });
   }
 
@@ -419,84 +448,73 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
     return await this.liveContest.running;
   }
 
-  /**
-   * Leases the next available job of one of `taskTypes` to a judge client connection and prepares its task.
-   * Returns `null` if there's no job to judge now.
-   */
+  /** Callers without connection capacity to share can select and prepare together. */
   async claim(
     owner: JudgeJobOwner,
-    taskTypes: JudgeTaskType[] = Object.values(JudgeTaskType),
-    options: JudgeClaimOptions = {}
+    taskTypes?: JudgeTaskType[],
+    options?: JudgeClaimOptions
   ): Promise<LeasedJudgeTask> {
+    /* eslint-disable no-await-in-loop */
+    for (;;) {
+      const lease = await this.select(owner, taskTypes, options);
+      if (!lease) return null;
+      const ready = await this.prepare(lease);
+      if (ready) return ready;
+    }
+    /* eslint-enable no-await-in-loop */
+  }
+
+  /** Lease from the front. Only a lost compare-and-swap requires another search. */
+  async select(
+    owner: JudgeJobOwner,
+    taskTypes: JudgeTaskType[] = Object.values(JudgeTaskType),
+    options: JudgeClaimOptions = {},
+    onLeaseError?: (taskId: string, fence: number) => void
+  ): Promise<JudgeJobLease> {
     if (taskTypes.length === 0) return null;
-    const skip = options.skipArchitectures ?? [];
-    const priorityLimit = options.liveContestOnly
+    const skip = options.skipRequirements ?? [];
+    const limit = options.liveContestOnly
       ? LIVE_CONTEST_PRIORITY_LIMIT
       : options.excludeBackground
         ? JudgeTaskPriorityType.Lowest - 0.5
         : undefined;
-    const priorityFilter = priorityLimit === undefined ? "" : " AND priority < ?";
-    const claimParams = [JudgeJobState.Queued, taskTypes, ...(priorityLimit === undefined ? [] : [priorityLimit])];
-    const capacity =
-      options.agingSeconds > 0 && !options.liveContestOnly
-        ? JSON.stringify([[...taskTypes].sort(), [...skip].sort(), !!options.excludeBackground])
-        : null;
-    let agedTurn = false;
-    /* eslint-disable no-await-in-loop */
-    for (let round = 0; round < MAX_CLAIM_ROUNDS; round++) {
-      // Jobs known to need an architecture the judge client doesn't build are never candidates, so that it isn't
-      // kept from the jobs behind them
-      const excluded = skip.length ? this.tasksNeeding(skip) : [];
-      const exclusion = excluded.length ? " AND taskId NOT IN (?)" : "";
-      let candidates: JudgeJobRow[] = await this.connection.query(
-        `SELECT taskId, type, priority, fence, availableAt FROM judge_job
-         WHERE state = ? AND availableAt <= NOW(3) AND type IN (?)${priorityFilter}${exclusion}
-         ORDER BY priority, createdAt LIMIT ${CLAIM_CANDIDATES}`,
-        [...claimParams, ...(excluded.length ? [excluded] : [])]
+    const allowed = skip.map(() => "NOT FIND_IN_SET(?, requirements)").join(" AND ");
+    const filter =
+      (limit === undefined ? "" : " AND priority < ?") + (allowed ? ` AND (requirements IS NULL OR (${allowed}))` : "");
+    const params = [JudgeJobState.Queued, taskTypes, ...(limit === undefined ? [] : [limit]), ...skip];
+    const first = async (aged: boolean): Promise<JudgeJobRow> => {
+      const age = aged ? " AND createdAt <= NOW(3) - INTERVAL ? SECOND" : "";
+      const [job] = await this.connection.query(
+        `SELECT taskId, type, priority, fence, requirements, availableAt FROM judge_job
+         WHERE state = ? AND availableAt <= NOW(3) AND type IN (?)${filter}${age}
+         ORDER BY ${aged ? "" : "priority, "}createdAt, taskId LIMIT 1`,
+        aged ? [...params, options.agingSeconds] : params
       );
-      // Reserve the opportunity before awaiting a lease, even under concurrent claims.
-      // An empty poll spends no turn. Contention retries keep the original turn.
-      if (capacity && round === 0 && candidates.length) {
-        const turn = (this.agingTurns.get(capacity) ?? 0) + 1;
+      return job;
+    };
+    let agedTurn: boolean;
+    /* eslint-disable no-await-in-loop */
+    for (;;) {
+      let job = await first(false);
+      if (!job) return null;
+      // Empty polls spend no turn. Contention retries keep the original one.
+      if (agedTurn === undefined && options.agingSeconds > 0 && !options.liveContestOnly) {
+        const key = JSON.stringify([[...taskTypes].sort(), [...skip].sort(), !!options.excludeBackground]);
+        const turn = (this.agingTurns.get(key) ?? 0) + 1;
         agedTurn = turn === AGED_TURN;
-        this.agingTurns.set(capacity, agedTurn ? 0 : turn);
+        this.agingTurns.set(key, agedTurn ? 0 : turn);
       }
-      if (agedTurn && candidates.length) {
-        const aged: JudgeJobRow[] = await this.connection.query(
-          `SELECT taskId, type, priority, fence, availableAt FROM judge_job
-           WHERE state = ? AND availableAt <= NOW(3) AND type IN (?)${priorityFilter} AND createdAt <= NOW(3) - INTERVAL ? SECOND${exclusion}
-           ORDER BY createdAt LIMIT ${CLAIM_CANDIDATES}`,
-          [...claimParams, options.agingSeconds, ...(excluded.length ? [excluded] : [])]
-        );
-        const agedIds = new Set(aged.map(job => job.taskId));
-        candidates = [...aged, ...candidates.filter(job => !agedIds.has(job.taskId))];
+      if (agedTurn) job = (await first(true)) ?? job;
+      const fence = Number(job.fence) + 1;
+      try {
+        if (await this.lease(job, fence, owner)) return { job, fence, owner, skip };
+      } catch (error) {
+        // COMMIT can succeed even when its reply never reaches us.
+        onLeaseError?.(job.taskId, fence);
+        throw error;
       }
-      let contended = false;
-      for (const job of candidates) {
-        const fence = Number(job.fence) + 1;
-        if (await this.lease(job, fence, owner)) {
-          // createdAt determines scheduling age. Only availableAt is reset by every requeue.
-          const available = job.availableAt == null ? null : new Date(job.availableAt);
-          const queuedAt = available && Number.isFinite(+available) ? available : null;
-          const observation = job.type === JudgeTaskType.AiExecution ? { fence, queuedAt } : undefined;
-          const task = await this.prepare(job, fence, owner, skip, observation);
-          if (task) {
-            const wait = queuedAt && Date.now() - +queuedAt;
-            if (wait != null && wait >= 0)
-              this.metricJudgeTaskQueueTime.observe({ type: task.type, priority_type: task.priorityType }, wait / 1000);
-            return { task, fence, ...(observation ? { observation } : {}) };
-          }
-          // Queued again for the judge clients that build its programs: the next round leaves it out
-          if (this.taskArchitectures.get(job.taskId)?.some(architecture => skip.includes(architecture)))
-            contended = true;
-        } else contended = true;
-      }
-      // Every candidate was tried; if other consumers took some (or some were left to others), there may be more jobs
-      // behind them
-      if (!contended) return null;
     }
     /* eslint-enable no-await-in-loop */
-    return null;
   }
 
   // Compare and swap: another consumer may have leased the job since it was read
@@ -536,32 +554,15 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  // The remembered tasks that need one of `architectures`
-  private tasksNeeding(architectures: string[]): string[] {
-    return [...this.taskArchitectures]
-      .filter(([, needed]) => needed.some(architecture => architectures.includes(architecture)))
-      .map(([taskId]) => taskId);
-  }
-
-  private rememberArchitectures(taskId: string, architectures: string[]) {
-    this.taskArchitectures.delete(taskId);
-    this.taskArchitectures.set(taskId, architectures);
-    if (this.taskArchitectures.size > MAX_REMEMBERED_ARCHITECTURES)
-      this.taskArchitectures.delete(this.taskArchitectures.keys().next().value);
-  }
-
-  /** The task to send for a leased job, or null if there's none to send now (its lease is ended). */
-  private async prepare(
-    job: JudgeJobRow,
-    fence: number,
-    owner: JudgeJobOwner,
-    skipArchitectures: string[] = [],
-    observation?: JudgeTaskObservation
-  ): Promise<JudgeTask<JudgeTaskExtraInfo>> {
+  /** Null means preparation already ended this lease. */
+  async prepare({ job, fence, owner, skip }: JudgeJobLease): Promise<LeasedJudgeTask> {
+    const available = job.availableAt == null ? null : new Date(job.availableAt);
+    const queuedAt = available && Number.isFinite(+available) ? available : null;
+    const observation: JudgeTaskObservation = job.type === JudgeTaskType.AiExecution ? { fence, queuedAt } : undefined;
     const taskInfo = `{ taskId: ${job.taskId}, type: ${job.type} }`;
     let task: JudgeTask<JudgeTaskExtraInfo>;
     try {
-      const taskService = this.taskServices.get(job.type as JudgeTaskType);
+      const taskService = this.taskServices.get(job.type);
       if (!taskService) throw new Error(`Unknown judge task type ${job.type}`);
       task = await taskService.getTaskToBeSentToJudgeByTaskId(job.taskId, Number(job.priority), observation);
       if (task) await this.attachFileHashes(task);
@@ -583,10 +584,9 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
     }
 
     // Only judge clients that leave some architectures to others look into the task
-    const architectures = skipArchitectures.length ? taskArchitectures(task.extraInfo) : [];
-    const unbuildable = architectures.filter(architecture => skipArchitectures.includes(architecture));
+    const architectures = skip.length ? taskArchitectures(task.extraInfo) : [];
+    const unbuildable = architectures.filter(architecture => skip.includes(architecture));
     if (unbuildable.length) {
-      this.rememberArchitectures(job.taskId, architectures);
       logger.verbose(
         `Leased judge task ${taskInfo}, but it needs ${unbuildable.join(", ")}-bit programs, which other judge ` +
           `clients build; queued again for them`
@@ -598,20 +598,23 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
         owner.connectionId,
         JudgeJobState.Queued,
         JudgeJobAttemptOutcome.Incompatible,
-        { availableAt: () => "NOW(3)" }
+        {
+          availableAt: () => "NOW(3)",
+          requirements: jobRequirements([...(job.requirements?.split(",") ?? []), ...architectures])
+        }
       );
       if (queued) this.notifyJobsAvailable();
       return null;
     }
-    // Sent to a judge client that builds its programs: a judge client that doesn't learns it again if it's queued again
-    this.taskArchitectures.delete(job.taskId);
-
     logger.verbose(
       `Leased judge task ${taskInfo} with fence ${fence}, priority ${task.priority} (${
         JudgeTaskPriorityType[task.priorityType]
       })`
     );
-    return task;
+    const wait = queuedAt && Date.now() - +queuedAt;
+    if (wait != null && wait >= 0)
+      this.metricJudgeTaskQueueTime.observe({ type: task.type, priority_type: task.priorityType }, wait / 1000);
+    return { task, fence, ...(observation ? { observation } : {}) };
   }
 
   // No task source may override a registry hash.
@@ -711,12 +714,22 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
    * more, e.g. because the job has finished.
    */
   async release(taskId: string, fence: number, connectionId: string, outcome: ReleaseOutcome): Promise<void> {
+    if (outcome === JudgeJobAttemptOutcome.NotPrepared) {
+      // A conditional write waits for an uncertain COMMIT. A plain read could see the old queued row.
+      const returned = await this.connection.transaction("READ COMMITTED", manager =>
+        this.endLease(manager, taskId, fence, connectionId, JudgeJobState.Queued, outcome, {
+          availableAt: () => "NOW(3)"
+        })
+      );
+      if (returned) this.notifyJobsAvailable();
+      return;
+    }
     const [job]: { unfinishedLeases: number }[] = await this.connection.query(
       "SELECT unfinishedLeases FROM judge_job WHERE taskId = ? AND fence = ? AND state = ? AND leaseOwner = ?",
       [taskId, fence, JudgeJobState.Leased, connectionId]
     );
     if (!job) return;
-    const unfinishedLeases = Number(job.unfinishedLeases) + 1;
+    const unfinishedLeases = Number(job.unfinishedLeases) + (outcome === JudgeJobAttemptOutcome.Incompatible ? 0 : 1);
     if (unfinishedLeases >= MAX_UNFINISHED_LEASES) {
       logger.error(`Judging task ${taskId} was interrupted ${unfinishedLeases} times, giving up`);
       await this.fail(taskId, `Judging was interrupted ${unfinishedLeases} times`, { fence, connectionId, outcome });
@@ -924,21 +937,32 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
     else await this.connection.transaction("READ COMMITTED", cancel);
   }
 
-  /**
-   * Extends the leases of tasks sent to judge client connections of this backend process. A lease granted for a task
-   * that never reached its judge client isn't listed, so it expires.
-   */
-  async renewLeases(leases: { taskId: string; connectionId: string }[]): Promise<void> {
+  /** Check the precise lease after preparation. Include time spent waiting for the database reply. */
+  async ownsLease({ job, fence, owner }: JudgeJobLease): Promise<boolean> {
+    const started = performance.now();
+    const [row] = await this.connection.query(
+      `SELECT TIMESTAMPDIFF(MICROSECOND, NOW(6), leaseUntil) AS remainingUs FROM judge_job
+       WHERE taskId = ? AND fence = ? AND state = ? AND leaseOwner = ?`,
+      [job.taskId, fence, JudgeJobState.Leased, owner.connectionId]
+    );
+    return Number(row?.remainingUs) > (performance.now() - started) * 1000;
+  }
+
+  /** Only renew the exact preparations and assignments still held by this process. */
+  async renewLeases(leases: { taskId: string; connectionId: string; fence: number }[]): Promise<void> {
     if (leases.length === 0) return;
     await this.connection
       .createQueryBuilder()
       .update(JudgeJobEntity)
       .set({ leaseUntil: () => `NOW(3) + INTERVAL ${LEASE_SECONDS} SECOND` })
-      .where("state = :leased AND taskId IN (:...taskIds) AND leaseOwner IN (:...connectionIds)", {
-        leased: JudgeJobState.Leased,
-        taskIds: leases.map(lease => lease.taskId),
-        connectionIds: [...new Set(leases.map(lease => lease.connectionId))]
-      })
+      .where(
+        leases.map(({ taskId, connectionId, fence }) => ({
+          taskId,
+          leaseOwner: connectionId,
+          fence,
+          state: JudgeJobState.Leased
+        }))
+      )
       .execute();
   }
 

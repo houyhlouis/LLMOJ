@@ -133,7 +133,7 @@ sudo bash /opt/LLMOJ/deploy/doctor.sh
 | `libreoj_judge_expired_leases` | 评测机不再响应、尚未重新排队的任务 | 超过一分钟仍大于 0 |
 | `libreoj_judge_failed_jobs_last_day` | 过去 24 小时内失败的任务 | 大于 0：查看 **评测机状态** 页面的 **评测队列** |
 | `libreoj_judge_queued_jobs_by_class{class}` | 按[类别](Distributed-Judging.zh-CN.md#下一个任务是哪个)统计的等待中任务：`live_contest`、`practice`、`rejudge`、`hack_and_self_evaluation`、`ai` | `live_contest` 持续大于 0 |
-| `libreoj_judge_task_queue_time_seconds{type,priority_type}` | 任务从 `availableAt` 到成功领取并准备完成的等待耗时（`priority_type`：`0` 进行中比赛、`1` 练习、`2` 重测/自测准备、`3` Hack/自测/候选、`4` 后台） | 正常负载下尾延迟增长 |
+| `libreoj_judge_task_queue_time_seconds{type,priority_type}` | 任务从 `availableAt` 到成功领取并准备完成的等待耗时（`priority_type`：`0` 进行中比赛、`1` 练习、`2` 重测/自测准备、`3` Hack/自测/候选、`4` 后台）。与配对对比的队列等待不同，后者使用单个后端进程的单调时钟测量从入队到首次领取尝试（准备之前；见[容量](Capacity.zh-CN.md#如何解读判定结果)） | 正常负载下尾延迟增长 |
 | `libreoj_judge_assigned_tasks{judge,class}` | 按数字评测机 ID 与工作类别（`live_contest`、`ordinary`、`verification`、`background`）统计的网关当前分配任务数 | |
 | `libreoj_submission_admission_pool_wait_seconds` | 提交或直接重测获取数据库连接池连接的等待时间（含失败；20 个从 `0.0001` 秒起倍增的指数桶） | 突发流量时等待时间上升 |
 | `libreoj_submission_admission_transaction_seconds` | 入队事务从获取连接至最终提交或回滚的耗时（含重试；同上指数桶） | 事务耗时增长 |

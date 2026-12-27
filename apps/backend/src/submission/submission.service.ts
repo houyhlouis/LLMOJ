@@ -34,6 +34,7 @@ import {
 import { logger } from "../logger";
 import { UserEntity } from "../user/user.entity";
 import { ProblemEntity } from "../problem/problem.entity";
+import { readWithViewer } from "../problem/problem-access-read";
 import { JudgeQueueService } from "../judge/judge-queue.service";
 import { ProblemDataVersionService } from "../problem/problem-data-version.service";
 import { TestDataRetentionService } from "../problem/test-data-retention.service";
@@ -116,6 +117,16 @@ export class SubmissionService {
     return await this.submissionRepository.findOneBy({
       id: submissionId
     });
+  }
+
+  /** Reread publicness and the current viewer without replacing a contest grade snapshot. */
+  async readForResponse(id: number, user: UserEntity) {
+    const query = this.submissionRepository
+      .createQueryBuilder("submission")
+      .innerJoinAndSelect("submission.problem", "problem")
+      .where("submission.id = :id", { id });
+    const submission = await readWithViewer(query, user, ["submission", "problem"]);
+    return submission ? { submission, problem: await submission.problem } : null;
   }
 
   async findSubmissionByTaskId(taskId: string): Promise<SubmissionEntity> {
@@ -304,7 +315,9 @@ export class SubmissionService {
           const countAdmission = await this.submissionJudgingService.queueJudgeTask(
             submission,
             false,
-            transactionalEntityManager
+            transactionalEntityManager,
+            undefined,
+            content
           );
           const changes = await this.statisticsOutboxService.record(transactionalEntityManager, null, submission);
           afterCommit(() => {

@@ -19,7 +19,7 @@ import {
 import { contestEnded, contestStarted } from "./contest-policy";
 import { ContestProblemEntity } from "./contest-problem.entity";
 
-import { AccessTransaction } from "../access/access-transaction";
+import { AccessSnapshot, AccessTransaction } from "../access/access-transaction";
 import { AuditLogEntity } from "../audit/audit-log.entity";
 import { getCurrentRequest } from "../auth/auth.middleware";
 import { Locale } from "../common/locale.type";
@@ -159,11 +159,8 @@ export class ContestClarificationService {
     return { total: Number(row.total), unread: Number(row.unread) };
   }
 
-  async detail(user: UserEntity, access: Access, canSubmit: boolean, snapshot?: EntityManager) {
-    return await this.counts(
-      snapshot ?? this.db.manager,
-      await this.audience(user, access, canSubmit, snapshot && { snapshot })
-    );
+  async detail(user: UserEntity, access: Access, canSubmit: boolean, view?: AccessSnapshot) {
+    return await this.counts(view?.snapshot ?? this.db.manager, await this.audience(user, access, canSubmit, view));
   }
 
   private async viewerLocale(tx: EntityManager, userId: number, selected?: Locale) {

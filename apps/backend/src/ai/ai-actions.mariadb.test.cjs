@@ -471,6 +471,7 @@ test(
           await db.getRepository(ProblemEntity).update({id:f.problem.id},{ownerId:200});
           await db.getRepository(PermissionForUserEntity).save({userId:99,objectId:f.problem.id,objectType:PermissionObjectType.Problem,permissionLevel:2});
           Object.assign(f.snapshot,await f.service.snapshot(f.problem));
+          await f.service.assertSnapshot(f.job, f.snapshot);
         }
         async function mutate(){
           if(scenario.mode==='cancel') {
@@ -493,7 +494,8 @@ test(
             timeline.push('actual updateProblemStatement human edit committed');
           }
           if(scenario.mode!=='success') {
-            await assert.rejects(f.service.assertSnapshot(f.job,f.snapshot));
+            await assert.rejects(f.service.assertSnapshot(f.job,f.snapshot),
+              scenario.mode === 'object-ACL' ? /PERMISSION_DENIED/ : undefined);
             timeline.push('actual fresh assertSnapshot rejects before translation write');
           }
         }

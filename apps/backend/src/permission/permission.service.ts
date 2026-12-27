@@ -1,7 +1,7 @@
 import { Injectable } from "@nestjs/common";
 import { InjectRepository, InjectDataSource } from "@nestjs/typeorm";
 
-import { Repository, EntityManager, DataSource, FindOptionsWhere } from "typeorm";
+import { Repository, EntityManager, EntityTarget, DataSource, FindOptionsWhere } from "typeorm";
 
 import { PermissionForUserEntity } from "./permission-for-user.entity";
 
@@ -214,22 +214,22 @@ export class PermissionService {
       }
       return false;
     }
-    if ((await this.getPermissionLevel(user, objectId, objectType)) >= permissionLevelRequired) return true;
-
-    const groupIdsOfUser = await this.groupService.getGroupIdsByUserId(user.id);
-    const queryResult =
-      groupIdsOfUser.length > 0 &&
-      (await this.permissionForGroupRepository
-        .createQueryBuilder()
-        .select("MAX(permissionLevel)", "maxPermissionLevel")
-        .where("objectId = :objectId AND objectType = :objectType AND groupId IN (:...groupIds)", {
-          objectId,
-          objectType,
-          groupIds: groupIdsOfUser
-        })
-        .getRawOne());
-
-    return queryResult && queryResult.maxPermissionLevel >= permissionLevelRequired;
+    // Verify both ACL paths against the same committed membership. Response-time
+    // rechecks still read current grants, even if the page checked them earlier.
+    const match = [objectId, objectType, user.id, permissionLevelRequired];
+    const table = (entity: EntityTarget<unknown>) =>
+      this.connection.driver.escape(this.connection.getMetadata(entity).tableName);
+    const [row]: { permitted: number }[] = await this.connection.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM ${table(PermissionForUserEntity)}
+         WHERE objectId=? AND objectType=? AND userId=? AND permissionLevel>=?
+       ) OR EXISTS (
+         SELECT 1 FROM ${table(PermissionForGroupEntity)} p JOIN ${table(GroupMembershipEntity)} m ON m.groupId=p.groupId
+         WHERE p.objectId=? AND p.objectType=? AND m.userId=? AND p.permissionLevel>=?
+       ) AS permitted`,
+      [...match, ...match]
+    );
+    return Number(row.permitted) === 1;
   }
 
   async getUserOrItsGroupsMaxPermissionLevel<PermissionLevel extends number>(

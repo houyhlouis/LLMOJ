@@ -60,6 +60,7 @@ export const DEFAULT_ADMIN_SESSION_MAX_AGE_DAYS = 30;
 export const REAUTHENTICATION_REQUIRED = "REAUTHENTICATION_REQUIRED";
 
 export interface ResolvedSession {
+  siteDenied?: boolean;
   sessionId?: number;
   user?: UserEntity;
   /** The key can never be used again: invalid, revoked, expired, or its account may no longer sign in. */
@@ -260,7 +261,7 @@ export class AuthSessionService {
   }
 
   /** Invalidated credentials end the session. A storage failure must also stop the authenticated request. */
-  async resolveSession(sessionKey: string): Promise<ResolvedSession> {
+  async resolveSession(sessionKey: string, board = false): Promise<ResolvedSession> {
     let ids: [userId: number, sessionId: number];
     try {
       ids = this.decodeSessionKey(sessionKey);
@@ -269,8 +270,7 @@ export class AuthSessionService {
     }
     const [userId, sessionId] = ids;
     try {
-      const user = await this.accessSessionById(userId, sessionId);
-      return user ? { sessionId, user } : { ended: true };
+      return await this.readSession(userId, sessionId, board);
     } catch {
       throw new ServiceUnavailableException({ error: "SESSION_STORE_UNAVAILABLE" });
     }
@@ -286,12 +286,19 @@ export class AuthSessionService {
    * Subscription credentials carry the issuing session's IDs, never its login token.
    */
   async accessSessionById(userId: number, sessionId: number): Promise<UserEntity> {
-    if (await this.pending.existsBy({ userId, sessionId })) return null;
+    return (await this.readSession(userId, sessionId, false)).user ?? null;
+  }
+
+  private async readSession(userId: number, sessionId: number, board: boolean): Promise<ResolvedSession> {
+    if (await this.pending.existsBy({ userId, sessionId })) return { ended: true };
     // The user decides the session's limits: administrators' sessions end sooner.
-    const user = await this.userService.findUserById(userId);
+    const account = board
+      ? await this.userService.findBoardViewer(userId)
+      : { user: await this.userService.findUserById(userId) };
+    const { user } = account;
     if (!user) {
       await this.revokeSession(userId, sessionId);
-      return null;
+      return { ended: true };
     }
     const success = await this.redis.callSessionManager(
       "access",
@@ -300,13 +307,13 @@ export class AuthSessionService {
       sessionId,
       ...this.sessionLimits(user)
     );
-    if (!success) return null;
+    if (!success) return { ended: true };
     try {
       await this.registrationReviews.requireApproved(user);
-      return user;
+      return { sessionId, ...account };
     } catch (error) {
       // A pending or rejected registration may not use its sessions; storage errors propagate.
-      if (error instanceof ForbiddenException) return null;
+      if (error instanceof ForbiddenException) return { ended: true };
       throw error;
     }
   }

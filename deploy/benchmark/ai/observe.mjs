@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { channel } from "node:diagnostics_channel";
+import { queueClock } from "../queue-clock.mjs";
 import { draftPolicy, draftSetup } from "./fixtures/draft.mjs";
 
 const uuid = v => typeof v === "string" && /^[a-f0-9-]{36}$/.test(v);
@@ -132,6 +133,7 @@ function install() {
     const source = await initialize.apply(this, args);
     if (source.options.database === "llmoj_dev") {
       if (process.env.LLMOJ_AI_BENCHMARK_DRAFT === draftPolicy) source.subscribers.push(draftSetup());
+      if (process.env.LLMOJ_AI_BENCHMARK_QUEUE === "1") source.subscribers.push(queueClock(record));
       source.subscribers.push(subscriber(record, stop));
       record({ observer: 1 });
     }

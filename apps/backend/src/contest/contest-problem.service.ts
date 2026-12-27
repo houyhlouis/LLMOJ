@@ -19,6 +19,8 @@ import { filename, text } from "./contest-input";
 
 import type { ContestRequestData } from "./contest-request.dto";
 
+import { AccessTransaction, accessManager } from "../access/access-transaction";
+import { slotsWithRevision } from "../submission/contest-score-revision.service";
 import { UserEntity } from "../user/user.entity";
 import { ProblemService } from "../problem/problem.service";
 import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-access.service";
@@ -66,10 +68,21 @@ export class ContestProblemService {
     };
   }
 
-  async problemList(contestId: number, snapshot?: EntityManager) {
-    const rows = await (snapshot ?? this.db)
-      .getRepository(ContestProblemEntity)
-      .find({ where: { contestId }, order: { position: "ASC", id: "ASC" } });
+  async problemList(contestId: number, view?: AccessTransaction) {
+    const snapshot = accessManager(view);
+    const repository = (snapshot ?? this.db).getRepository(ContestProblemEntity);
+    const rows =
+      view && "snapshot" in view
+        ? await slotsWithRevision(
+            view,
+            contestId,
+            repository
+              .createQueryBuilder("slot")
+              .where("slot.contestId = :contestId")
+              .orderBy("slot.position", "ASC")
+              .addOrderBy("slot.id", "ASC")
+          )
+        : await repository.find({ where: { contestId }, order: { position: "ASC", id: "ASC" } });
     return await Promise.all(
       rows.map(async p => {
         const meta = this.problemMeta(p);

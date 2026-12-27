@@ -6,12 +6,14 @@ import {
   EntityManager,
   EntitySubscriberInterface,
   In,
+  SelectQueryBuilder,
   TransactionCommitEvent,
   TransactionRollbackEvent
 } from "typeorm";
 
 import { ContestScoreChangeEntity, ContestScoreRevisionEntity } from "./contest-score-revision.entity";
 
+import type { AccessSnapshot } from "../access/access-transaction";
 import { logger } from "../logger";
 import { RedisService } from "../redis/redis.service";
 
@@ -35,17 +37,38 @@ function tableName(
 
 // Read the checkpoint and all remaining increments in one statement, even at READ COMMITTED.
 // IDs can commit out of order. Only the number of visible increments identifies the revision.
-export async function contestScoreRevision(db: EntityManager | DataSource, contestId: number) {
+function revisionSql(db: EntityManager | DataSource, parameter: "?" | ":contestId") {
   const checkpoint = tableName(db, ContestScoreRevisionEntity);
   const changes = tableName(db, ContestScoreChangeEntity);
-  const [row]: { official: string; virtual: string }[] = await db.query(
-    `SELECT CAST(COALESCE((SELECT officialRevision FROM ${checkpoint} WHERE contestId=?),0)
+  return `SELECT CAST(COALESCE((SELECT officialRevision FROM ${checkpoint} WHERE contestId=${parameter}),0)
               + COUNT(CASE WHEN isVirtual=0 THEN 1 END) AS CHAR) official,
-            CAST(COALESCE((SELECT virtualRevision FROM ${checkpoint} WHERE contestId=?),0)
+            CAST(COALESCE((SELECT virtualRevision FROM ${checkpoint} WHERE contestId=${parameter}),0)
               + COUNT(CASE WHEN isVirtual=1 THEN 1 END) AS CHAR) \`virtual\`
-       FROM ${changes} WHERE contestId=?`,
-    [contestId, contestId, contestId]
-  );
+       FROM ${changes} WHERE contestId=${parameter}`;
+}
+
+interface ScoreRevision {
+  official: string;
+  virtual: string;
+}
+
+const boardRevisions = new WeakMap<AccessSnapshot, ScoreRevision & { contestId: number }>();
+
+/** The aggregate contributes exactly one row regardless of the number of slots.
+ * Keep both revisions as decimal strings, scoped to this read-only view. */
+export async function slotsWithRevision<T>(view: AccessSnapshot, contestId: number, slots: SelectQueryBuilder<T>) {
+  const { raw, entities } = await slots
+    .innerJoin(`(${revisionSql(view.snapshot, ":contestId")})`, "rev", "1=1")
+    .addSelect("rev.official", "official")
+    .addSelect("rev.virtual", "virtual")
+    .setParameter("contestId", contestId)
+    .getRawAndEntities<ScoreRevision>();
+  if (raw.length) boardRevisions.set(view, { contestId, official: raw[0].official, virtual: raw[0].virtual });
+  return entities;
+}
+
+export async function contestScoreRevision(db: EntityManager | DataSource, contestId: number) {
+  const [row]: ScoreRevision[] = await db.query(revisionSql(db, "?"), [contestId, contestId, contestId]);
   return row.official === "0" && row.virtual === "0" ? null : row;
 }
 
@@ -143,9 +166,13 @@ export class ContestScoreRevisionService implements EntitySubscriberInterface, O
   async revision(
     contestId: number,
     virtual = false,
-    db: EntityManager | DataSource = this.connection
+    db: EntityManager | DataSource | AccessSnapshot = this.connection
   ): Promise<string> {
-    const row = await contestScoreRevision(db, contestId);
+    const known = "snapshot" in db ? boardRevisions.get(db) : undefined;
+    const row =
+      known?.contestId === contestId
+        ? known
+        : await contestScoreRevision("snapshot" in db ? db.snapshot : db, contestId);
     const official = row?.official ?? "0";
     return virtual ? `${official}:${row?.virtual ?? "0"}` : official;
   }

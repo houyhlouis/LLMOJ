@@ -32,6 +32,7 @@ const BACKEND_SUITES = [
   'apps/backend/src/group/group-discussion-counts.mariadb.test.cjs', 'apps/backend/src/problem-type/common/checker.test.cjs',
   'apps/backend/src/problem-type/judge-info-defaults.test.cjs',
   'apps/backend/src/access/capability-cache.test.cjs', 'apps/backend/src/access/route-access.test.cjs',
+  'apps/backend/src/access/page-reads.test.cjs',
   'apps/backend/src/access/permission-matrix.mariadb.test.cjs', 'apps/backend/src/discussion/*.test.cjs',
   'apps/backend/src/team/*.test.cjs', 'apps/backend/src/hack/*.test.cjs', 'apps/backend/src/self-eval/*.test.cjs',
   'apps/backend/src/submission/submission-progress.test.cjs', 'apps/backend/src/submission/submission-fake.mariadb.test.cjs',

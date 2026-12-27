@@ -1,4 +1,10 @@
+import { JUDGE_JOB_CREATE_SQL } from './judge-queue-schema.mjs';
 import { validateProblemTable } from './problem-authoring-schema.mjs';
+
+// Require an instant add on existing queues. An unsupported engine must refuse
+// the change instead of rebuilding the table during the upgrade.
+export const REQUIREMENTS_ADD = 'ALTER TABLE `judge_job` ADD `requirements` varchar(255) NULL';
+export const REQUIREMENTS_SQL = REQUIREMENTS_ADD + ', ALGORITHM=INSTANT';
 
 export const JUDGING_SQL = Object.freeze([
   'CREATE TABLE `problem_active_data` (`problemId` int NOT NULL, `versionId` int NOT NULL, ' +
@@ -7,7 +13,8 @@ export const JUDGING_SQL = Object.freeze([
   'ALTER TABLE `problem_active_data` ADD CONSTRAINT `FK_problem_active_data_problem` ' +
     'FOREIGN KEY (`problemId`) REFERENCES `problem`(`id`) ON DELETE CASCADE ON UPDATE NO ACTION',
   'ALTER TABLE `submission` ADD `judgePriority` double NULL',
-  'ALTER TABLE `submission` ADD `judgePriorityTaskId` varchar(36) NULL'
+  'ALTER TABLE `submission` ADD `judgePriorityTaskId` varchar(36) NULL',
+  REQUIREMENTS_SQL
 ]);
 
 // A writer that does not publish a replacement must still invalidate the old
@@ -110,16 +117,18 @@ export async function validateJudgingSchema(db, queries, ErrorType = Error, plan
     ['revision', 'char(64)'],
     ['generation', 'bigint']
   ]);
-  const fields = await db.query(
+  const columns =
     'SELECT COLUMN_NAME AS name, COLUMN_TYPE AS type, IS_NULLABLE AS nullable, ' +
       'COLUMN_DEFAULT AS initial, EXTRA AS extra, COLLATION_NAME AS collation, COLUMN_KEY AS idx, COLUMN_COMMENT AS comment ' +
-      "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='submission' " +
-      "AND COLUMN_NAME IN ('judgePriority','judgePriorityTaskId')"
-  );
+      'FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND ';
+  const fields = await db.query(columns + "TABLE_NAME='submission' AND COLUMN_NAME IN ('judgePriority','judgePriorityTaskId')");
+  const requirements = await db.query(columns + "TABLE_NAME='judge_job' AND COLUMN_NAME='requirements'");
   const expected = [
     ['judgePriority', 'double', null],
-    ['judgePriorityTaskId', 'varchar(36)', 'utf8mb4_unicode_ci']
+    ['judgePriorityTaskId', 'varchar(36)', 'utf8mb4_unicode_ci'],
+    ['requirements', 'varchar(255)', 'utf8mb4_unicode_ci']
   ];
+  fields.push(...requirements);
   if (
     fields.some(
       c =>
@@ -137,8 +146,11 @@ export async function validateJudgingSchema(db, queries, ErrorType = Error, plan
     ) ||
     new Set(fields.map(c => c.name)).size !== fields.length
   )
-    throw new ErrorType('Unsupported existing submission priority schema');
-  expected.forEach(([name], i) => expect(JUDGING_SQL[i + 2], !fields.some(c => c.name === name)));
+    throw new ErrorType('Unsupported existing judging column');
+  expected.forEach(([name], i) => {
+    const created = name === 'requirements' && statements.includes(JUDGE_JOB_CREATE_SQL);
+    expect(JUDGING_SQL[i + 2], !created && !fields.some(c => c.name === name));
+  });
   const { create } = plan ?? (await judgingGuardPlan(db, ErrorType));
   for (const sql of JUDGING_TRIGGERS) expect(sql, create.includes(sql));
 }

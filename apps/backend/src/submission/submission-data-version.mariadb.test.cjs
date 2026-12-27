@@ -191,7 +191,8 @@ test("a dangling explicit pin fails its leased task and records the missing vers
       return true;
     }
   });
-  assert.equal(await queue.prepare(job, 5, { connectionId: "operator-test" }), null);
+  const lease = { job, fence: 5, owner: { connectionId: "operator-test", judgeClientId: 1 }, skip: [] };
+  assert.equal(await queue.prepare(lease), null);
   assert.equal(f.committed.submission.taskId, null);
   assert.equal(f.committed.submission.status, "SystemError");
   assert.match(f.committed.detail.result.systemMessage, /Pinned data version 9 is missing for problem 1/);

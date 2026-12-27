@@ -10,7 +10,7 @@ export function observationStart(dir) {
   return fs.statSync(observationFile(dir), { throwIfNoEntry: false })?.size || 0;
 }
 
-function readObservations(dir, offset) {
+export function readObservations(dir, offset) {
   if (!observationStart(dir)) return [];
   const records = fs.readFileSync(observationFile(dir)).subarray(offset).toString("utf8").trim();
   return records ? records.split("\n").map(line => JSON.parse(line)) : [];

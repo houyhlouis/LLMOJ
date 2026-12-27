@@ -27,6 +27,7 @@ import { SubmissionDetailEntity } from "./submission-detail.entity";
 import { SubmissionResultHistoryEntity } from "./submission-result-history.entity";
 import { StatisticsOutboxService } from "./statistics-outbox.service";
 
+import { taskArchitectures } from "../judge/judge-architecture";
 import { judgeTaskFiles } from "../judge/judge-task-files";
 
 import type { ProblemJudgeInfoTraditional } from "../problem-type/types/traditional/problem-judge-info.interface";
@@ -196,9 +197,14 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
   ): Promise<() => Promise<void>> {
     const oldSubmission = { ...submission };
     submission.problemDataVersionId = dataVersionId;
+    // Reuse the detail needed for result history. A retry keeps the original job and its requirements.
+    const detail =
+      isRejudge && !retryTaskId
+        ? await manager.findOneBy(SubmissionDetailEntity, { submissionId: submission.id })
+        : null;
     // On explicit retry the original operation already kept the old result. Reuse its durable job and fence sequence.
-    const countAdmission = await this.queueJudgeTask(submission, isRejudge, manager, retryTaskId);
-    if (isRejudge && !retryTaskId) await this.retainResult(manager, oldSubmission, actingUserId);
+    const countAdmission = await this.queueJudgeTask(submission, isRejudge, manager, retryTaskId, detail?.content);
+    if (isRejudge && !retryTaskId) await this.retainResult(manager, oldSubmission, actingUserId, detail);
     if (retryTaskId) await manager.update(SubmissionDetailEntity, { submissionId: submission.id }, { result: null });
     const countChanges = await this.statisticsOutboxService.record(manager, oldSubmission, submission);
     return async () => {
@@ -294,9 +300,11 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
   private async retainResult(
     manager: EntityManager,
     submission: SubmissionEntity,
-    actingUserId?: number
+    actingUserId?: number,
+    submissionDetail?: SubmissionDetailEntity
   ): Promise<void> {
-    const submissionDetail = await manager.findOneBy(SubmissionDetailEntity, { submissionId: submission.id });
+    if (submissionDetail === undefined)
+      submissionDetail = await manager.findOneBy(SubmissionDetailEntity, { submissionId: submission.id });
     if (submission.status !== SubmissionStatus.Pending) {
       await manager.insert(SubmissionResultHistoryEntity, {
         submissionId: submission.id,
@@ -339,7 +347,8 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
     submission: SubmissionEntity,
     isRejudge: boolean,
     transactionalEntityManager: EntityManager,
-    retryTaskId?: string
+    retryTaskId?: string,
+    content?: unknown
   ): Promise<(() => void) | undefined> {
     if (submission.taskId && submission.taskId !== retryTaskId)
       await this.judgeQueueService.cancel(submission.taskId, transactionalEntityManager, JudgeTaskType.Submission);
@@ -385,7 +394,8 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
       submission.taskId,
       JudgeTaskType.Submission,
       priority,
-      transactionalEntityManager
+      transactionalEntityManager,
+      taskArchitectures(content)
     );
     const source = recent ? "snapshot" : dynamic ? "fallback" : "static";
     return () => this.admissionMetrics?.priorities.inc({ source });

@@ -5,6 +5,10 @@ import { isDeepStrictEqual } from "node:util";
 export const kinds = ["live", "contest", "practice"];
 const sampleMetrics = ["submitMs", "queueMs", "verdictMs", "pageMs", "gradingMs"];
 const histogramMetrics = ["sqlQueries", "sqlMs", "poolMs", "transactionMs"];
+// Without concurrent jobs the observed 3–5 ms queue p95s differed by up to
+// two 1 ms clock ticks. Require the whole paired interval strictly inside
+// that noise band for absolute equivalence. Other metrics keep their 5% gate.
+const queueToleranceMs = 2;
 const valid = n => Number.isFinite(n) && n >= 0;
 
 export function admissionReading(text, contest) {
@@ -42,7 +46,7 @@ export function verdict(lo, hi, observed, stable = true) {
   return stable && lo >= -5 && hi <= 5 && Math.abs(observed) <= 5 ? "within 5%" : "undecided";
 }
 
-function estimator(windows, mean) {
+function estimator(windows, mean, tolerance) {
   // Sort once. Each bootstrap draw assigns integer multiplicities to whole
   // windows, so the same ordered observations give an exact pooled rank.
   const rows = windows.flatMap((values, i) => values.map(value => ({ i, value }))).sort((a, b) => b.value - a.value);
@@ -61,20 +65,26 @@ function estimator(windows, mean) {
   // at the cutoff are interchangeable, including a completely flat sample.
   const stable = value => {
     const rank = rows.length - Math.ceil(rows.length * 0.95);
-    if (rank < 5 || rows[rank - 1].value > value * 1.05 || rows[rank + 1].value < value * 0.95) return false;
+    const jump = adjacent => {
+      const difference = Math.abs(adjacent - value);
+      return difference >= tolerance && difference * 20 > value;
+    };
+    if (rank < 5 || jump(rows[rank - 1].value) || jump(rows[rank + 1].value)) return false;
     return new Set(rows.filter(row => row.value >= value).map(row => row.i)).size >= 4;
   };
   return { n: rows.length, estimate, stable };
 }
 
-export function bootstrap(pairs, mean = false) {
+function estimatePairs(pairs, mean, toleranceUs) {
   const left = estimator(
     pairs.map(pair => pair[0]),
-    mean
+    mean,
+    toleranceUs
   );
   const right = estimator(
     pairs.map(pair => pair[1]),
-    mean
+    mean,
+    toleranceUs
   );
   const weights = new Uint32Array(pairs.length).fill(1);
   const baseline = left.estimate(weights),
@@ -87,6 +97,9 @@ export function bootstrap(pairs, mean = false) {
     baseline,
     current,
     relativePercent: change(baseline, current),
+    absoluteDifference: valid(baseline) && valid(current) ? current - baseline : null,
+    absoluteInterval95: null,
+    ...(toleranceUs ? { absoluteToleranceMs: toleranceUs / 1000 } : {}),
     stablePercentile: mean ? null : left.stable(baseline) && right.stable(current),
     interval95: null,
     verdict: "undecided"
@@ -98,7 +111,8 @@ export function bootstrap(pairs, mean = false) {
     pairs.some(pair => pair.some(values => !values.length || !values.every(valid)))
   )
     return result;
-  const draws = [];
+  const draws = [],
+    absolute = [];
   let state = 0x1274f1;
   for (let d = 0; d < 4000; d++) {
     weights.fill(0);
@@ -106,14 +120,56 @@ export function bootstrap(pairs, mean = false) {
       state = (Math.imul(1664525, state) + 1013904223) >>> 0;
       weights[Math.floor((state / 4294967296) * pairs.length)]++;
     }
-    const delta = change(left.estimate(weights), right.estimate(weights));
+    const a = left.estimate(weights),
+      b = right.estimate(weights);
+    const delta = change(a, b);
     if (!Number.isFinite(delta)) return result;
     draws.push(delta);
+    absolute.push(b - a);
   }
   draws.sort((a, b) => a - b);
+  absolute.sort((a, b) => a - b);
   result.interval95 = [draws[99], draws[3899]];
+  result.absoluteInterval95 = [absolute[99], absolute[3899]];
   result.verdict = verdict(...result.interval95, result.relativePercent, mean || result.stablePercentile);
+  if (toleranceUs) {
+    const range = [result.absoluteDifference, ...result.absoluteInterval95];
+    if (result.stablePercentile && result.verdict !== "within 5%" && range.every(n => Math.abs(n) < toleranceUs))
+      result.verdict = "within " + result.absoluteToleranceMs + " ms";
+    else if (
+      (result.verdict === "worse" && Math.min(...range) < toleranceUs) ||
+      (result.verdict === "better" && Math.max(...range) > -toleranceUs)
+    )
+      result.verdict = "undecided";
+  }
   return result;
+}
+
+function withinTarget(metric, toleranceUs) {
+  if (!metric.interval95) return null;
+  if (metric.verdict === "worse") return false;
+  const relative = Math.max(metric.relativePercent, metric.interval95[1]) <= 5;
+  const absolute = toleranceUs > 0 && Math.max(metric.absoluteDifference, metric.absoluteInterval95[1]) < toleranceUs;
+  return metric.stablePercentile && (relative || absolute) ? true : null;
+}
+
+// Queue samples are serialized in ms. Recover the clock's integer units before
+// ranking or subtraction, and convert back only after both decisions are made.
+function analyze(pairs, mean, toleranceMs) {
+  const toleranceUs = Math.round(toleranceMs * 1000);
+  const microseconds = ms => (valid(ms) && Number.isSafeInteger(Math.round(ms * 1000)) ? Math.round(ms * 1000) : null);
+  const samples = toleranceUs ? pairs.map(pair => pair.map(row => row.map(microseconds))) : pairs;
+  const metric = estimatePairs(samples, mean, toleranceUs);
+  const target = withinTarget(metric, toleranceUs);
+  if (toleranceUs) {
+    for (const key of ["baseline", "current", "absoluteDifference"]) if (metric[key] != null) metric[key] /= 1000;
+    if (metric.absoluteInterval95) metric.absoluteInterval95 = metric.absoluteInterval95.map(us => us / 1000);
+  }
+  return { metric, target };
+}
+
+export function bootstrap(pairs, mean = false, tolerance = 0) {
+  return analyze(pairs, mean, tolerance).metric;
 }
 
 export function schedule(pairs, seed) {
@@ -153,11 +209,12 @@ export function comparison(reports) {
       const windows = runs.flatMap(run => run.windows.filter(row => row.ai === ai && row.kind === kind));
       const reasons = new Set(windows.flatMap(row => [...row.baseline.errors, ...row.current.errors]));
       const metrics = {};
+      const targets = {};
       for (const name of [...sampleMetrics, ...histogramMetrics]) {
         const mean = histogramMetrics.includes(name);
         const values = arm => (mean ? (valid(arm.admission[name]) ? [arm.admission[name]] : []) : arm.samples[name]);
         const data = windows.map(row => [values(row.baseline), values(row.current)]);
-        const metric = bootstrap(data, mean);
+        const { metric, target } = analyze(data, mean, name === "queueMs" ? queueToleranceMs : 0);
         if (
           reasons.size ||
           data.some(pair =>
@@ -169,19 +226,16 @@ export function comparison(reports) {
         ) {
           metric.verdict = "undecided";
           metric.interval95 = null;
+          metric.absoluteInterval95 = null;
         }
         metrics[name] = metric;
+        targets[name] = metric.interval95 ? target : null;
       }
-      const atMostFive = metric => {
-        if (!metric.interval95) return null;
-        if (metric.relativePercent > 5 && metric.interval95[0] > 5) return false;
-        return metric.stablePercentile && metric.relativePercent <= 5 && metric.interval95[1] <= 5 ? true : null;
-      };
       summary[kind + (ai ? "WithAi" : "WithoutAi")] = {
         errors: [...reasons],
         metrics,
-        submitWithinTarget: atMostFive(metrics.submitMs),
-        queueWithinTarget: atMostFive(metrics.queueMs)
+        submitWithinTarget: targets.submitMs,
+        queueWithinTarget: targets.queueMs
       };
     }
   return { version: 2, profile, runs, summary };

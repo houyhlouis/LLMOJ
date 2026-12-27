@@ -26,7 +26,7 @@ import { CONTEST_REJUDGE_SQL, validateContestRejudgeSchema } from './contest-rej
 import { PROBLEM_ARCHIVE_PLAN_SQL, validateProblemArchivePlanSchema } from './problem-archive-plan-schema.mjs';
 import { AI_MEASUREMENTS_SQL, validateAiMeasurementsSchema } from './ai-measurements-schema.mjs';
 import { SUBMISSION_INTEGRITY_SQL, validateSubmissionIntegritySchema } from './submission-integrity-schema.mjs';
-import { JUDGING_SQL, JUDGING_TRIGGERS, judgingGuardPlan, validateJudgingSchema } from './judging-schema.mjs';
+import { JUDGING_SQL, JUDGING_TRIGGERS, REQUIREMENTS_ADD, REQUIREMENTS_SQL, judgingGuardPlan, validateJudgingSchema } from './judging-schema.mjs';
 import { PROBLEM_AUTHORING_SQL, validateProblemAuthoringSchema, backfillPrivateTestData, backfillGeneratedFiles } from './problem-authoring-schema.mjs';
 import { PROBLEM_ARCHIVE_UPLOAD_SQL, validateProblemArchiveUploadSchema } from './problem-archive-upload-schema.mjs';
 export { AI_LIFECYCLE_SQL, AI_LIFECYCLE_COLUMNS } from './ai-lifecycle-schema.mjs';
@@ -201,8 +201,10 @@ export async function validatePrivilegeSchema(connection, queries) {
 }
 
 export function validateQueries(queries) {
+  const statements = [];
   for (const query of queries) {
-    const sql = typeof query === 'string' ? query : query.query;
+    const sql = sqlOf(query) === REQUIREMENTS_ADD ? REQUIREMENTS_SQL : sqlOf(query);
+    statements.push(sql);
     if (typeof sql !== 'string' || (!JUDGING_TRIGGERS.includes(sql) && /;|--|\/\*|\b(DROP|TRUNCATE|INSERT|DELETE FROM|RENAME)\b/i.test(sql)) ||
         (query.parameters != null && (!Array.isArray(query.parameters) || query.parameters.length))) {
       throw new SchemaCompatibilityError('Unsupported schema change');
@@ -231,7 +233,7 @@ export function validateQueries(queries) {
       throw new SchemaCompatibilityError('Existing schema is outside this upgrader compatibility contract');
     }
   }
-  return queries.map(q => typeof q === 'string' ? q : q.query);
+  return statements;
 }
 
 export async function validateContestSchema(connection, queries) {

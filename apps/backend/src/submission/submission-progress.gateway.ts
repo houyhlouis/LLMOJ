@@ -10,7 +10,7 @@ import SocketIOParser from "socket.io-msgpack-parser";
 import { SubmissionStatus } from "@libreoj/judge-protocol";
 
 import { SubmissionProgress, SubmissionProgressType } from "./submission-progress.interface";
-import { withoutTestData } from "./submission-redaction";
+import { canViewSubmissionEvidence, withoutTestData } from "./submission-redaction";
 import { submissionDisplayProgress } from "./submission-display-progress";
 import { SubmissionService } from "./submission.service";
 import { SubmissionAccessService, SubmissionPermissionType } from "./submission-access.service";
@@ -189,7 +189,7 @@ export class SubmissionProgressGateway implements OnGatewayConnection, OnGateway
         subscription.type === SubmissionProgressSubscriptionType.Detail ? await submission.problem : undefined;
       if (
         subscription.type === SubmissionProgressSubscriptionType.Detail &&
-        !(await this.problemAccess.canReadTestData(user, problem))
+        !(await canViewSubmissionEvidence(this.problemAccess, user, problem))
       )
         return false;
 

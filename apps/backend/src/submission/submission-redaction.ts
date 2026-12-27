@@ -1,5 +1,22 @@
 import { SubmissionProgress } from "./submission-progress.interface";
 
+import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-access.service";
+import type { ProblemEntity } from "../problem/problem.entity";
+import type { UserEntity } from "../user/user.entity";
+
+/** A submitter can still see their code after losing access to the problem.
+ * HTTP and detailed subscriptions must withhold the same judge evidence. */
+export async function canViewSubmissionEvidence(
+  access: ProblemAccessService,
+  user: UserEntity,
+  problem: ProblemEntity
+): Promise<boolean> {
+  return (
+    (await access.userHasPermission(user, problem, ProblemPermissionType.View)) &&
+    (await access.canReadTestData(user, problem))
+  );
+}
+
 /** Retain verdict/progress structure without testcase contents, checker output or private filenames. */
 export function withoutTestData(progress: SubmissionProgress): SubmissionProgress {
   if (!progress) return progress;

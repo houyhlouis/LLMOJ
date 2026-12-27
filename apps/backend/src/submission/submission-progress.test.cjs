@@ -17,7 +17,7 @@ function load(file, overrides) {
   vm.runInNewContext(`(function(require,module,exports){${source}\n})`) (name => overrides[name] || generic, module, module.exports);
   return module.exports;
 }
-const {withoutTestData} = load('submission-redaction.ts', {});
+const redaction = load('submission-redaction.ts', {'../problem/problem-access.service':{ProblemPermissionType:{View:'View'}}});
 const {submissionDisplayProgress} = load('submission-display-progress.ts', {
   '@libreoj/judge-protocol':{SubmissionStatus:{Fake:'Fake'}},
   './submission-progress.interface':{SubmissionProgressType:{Finished:'Finished'}}
@@ -25,7 +25,7 @@ const {submissionDisplayProgress} = load('submission-display-progress.ts', {
 const {SubmissionProgressGateway:Gateway, SubmissionProgressSubscriptionType:T} = load('submission-progress.gateway.ts', {
   '@nestjs/common':{Inject:decorator,forwardRef:x=>x},
   '@nestjs/websockets':{WebSocketGateway:decorator,WebSocketServer:decorator},
-  'jsonwebtoken':jwt, 'jsondiffpatch/with-text-diffs':{diff}, './submission-redaction':{withoutTestData},
+  'jsonwebtoken':jwt, 'jsondiffpatch/with-text-diffs':{diff}, './submission-redaction':redaction,
   './submission-display-progress':{submissionDisplayProgress},
   './submission-access.service':{SubmissionPermissionType:{View:'View'}},
   './submission-progress.interface':{SubmissionProgressType:{Finished:'Finished'}},
@@ -91,6 +91,25 @@ test('revoked ViewSubmission denies both reconnect and future active-stream mess
   const {g,key,socket,state,messages}=fixture();const token=key();const active=socket(token);await g.handleConnection(active);state.view=false;
   await g.onSubmissionEvent(74,0,progress);assert.equal(active.connected,false);assert.equal(messages.length,0);
   const replay=socket(token);await g.handleConnection(replay);assert.equal(replay.connected,false);assert.equal(g.rooms.size,0);
+});
+test('losing problem visibility disconnects a detailed stream and refuses replay even with public test data', async () => {
+  const {g,key,socket,state,messages}=fixture();
+  const token=key(), active=socket(token);
+  await g.handleConnection(active);
+  await g.onSubmissionEvent(74,0,progress);
+  assert.match(JSON.stringify(messages),/private input/);
+  messages.length=0;
+  state.problem=false;
+  await g.onSubmissionEvent(74,0,{...progress,score:50});
+  const replay=socket(token,"replay");
+  await g.handleConnection(replay);
+  assert.deepEqual([active.connected,replay.connected,messages.length],[false,false,0]);
+  const redacted=socket(key(T.DetailWithoutTestData),"safe");
+  await g.handleConnection(redacted);
+  await g.onSubmissionEvent(74,0,progress);
+  assert.equal(redacted.connected,true);
+  assert.equal(messages.length,1);
+  assert.doesNotMatch(JSON.stringify(messages),/private input|private answer/);
 });
 test('revoked test data rejects an old detailed key without leaking deletion deltas',async()=>{
   const {g,key,socket,state,messages}=fixture();const token=key();const active=socket(token);await g.handleConnection(active);await g.onSubmissionEvent(74,0,progress);messages.length=0;state.data=false;
@@ -188,7 +207,7 @@ test('private data never appears in a redacted reference, a patch, or a renewed 
   const protectedProgress={...progress,samples:[{testcaseHash:marker,details:marker}],
     subtasks:[{testcases:[{testcaseHash:marker}],details:marker}],
     compile:{success:true,message:marker},testcaseResult:{[marker]:{status:'Accepted',input:marker,checkerMessage:marker}}};
-  const view = withoutTestData(protectedProgress);
+  const view = redaction.withoutTestData(protectedProgress);
   assert.equal(view.testcaseResult[view.samples[0].testcaseHash].status,'Accepted');
   assert.equal(view.subtasks[0].testcases[0].testcaseHash,view.samples[0].testcaseHash);
   assert(!JSON.stringify(view).includes(marker));

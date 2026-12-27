@@ -203,6 +203,10 @@ export async function rehearseAuditedUpgrade({ clone, caseRun, mysql }) {
       await caseRun(name + '-clone-audit-apply-repeat', () => clone(async ds => {
         assert.notEqual(source.options.database, ds.options.database);
         for (const sql of initial) await ds.query(sql);
+        const job = '00000000-0000-4000-8000-000000000032';
+        const enqueue = "INSERT INTO judge_job(taskId,type,priority,state,createdAt,availableAt,fence,unfinishedLeases,preparationFailures) " +
+          "VALUES (?,'Submission',1,'Queued',NOW(3),NOW(3),0,0,0)";
+        await ds.query(enqueue, [job]);
         const expected = required.filter(sql => !initial.includes(sql)).sort();
         const plan = await auditSchema(ds);
         assert.deepEqual([...plan.queries].sort(), expected);
@@ -211,6 +215,17 @@ export async function rehearseAuditedUpgrade({ clone, caseRun, mysql }) {
         assert.deepEqual([...applied.queries].sort(), expected);
         assert.deepEqual((await applySchema(ds)).queries, []);
         assert.deepEqual((await auditSchema(ds)).queries, []);
+        assert(plan.queries.includes('ALTER TABLE `judge_job` ADD `requirements` varchar(255) NULL, ALGORITHM=INSTANT'));
+        assert.deepEqual(await ds.query('SELECT state,requirements FROM judge_job WHERE taskId=?', [job]),
+          [{state:'Queued', requirements:null}]);
+        await ds.query("UPDATE judge_job SET requirements='32' WHERE taskId=?", [job]);
+        // The previous backend supplies explicit column lists on both insert and update.
+        const other = '00000000-0000-4000-8000-000000000064';
+        await ds.query(enqueue, [other]);
+        await ds.query("UPDATE judge_job SET fence=fence+1 WHERE taskId=?", [job]);
+        assert.deepEqual(await ds.query('SELECT requirements FROM judge_job WHERE taskId IN (?,?) ORDER BY taskId', [job,other]),
+          [{requirements:'32'}, {requirements:null}]);
+        await ds.query('DELETE FROM judge_job WHERE taskId IN (?,?)', [job,other]);
         assert.deepEqual(await ds.query('SELECT * FROM problem_active_data'), []);
         assert.deepEqual(await ds.query('SELECT judgePriority,judgePriorityTaskId FROM submission'),
           [{judgePriority:null,judgePriorityTaskId:null}]);

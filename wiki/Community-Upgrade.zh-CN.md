@@ -62,6 +62,7 @@ LLMOJ 在原版 LibreOJ 之外增加的功能，例如团队、题解、Fake 处
 **普通评测活动指针、入队优先级与失效触发器（`deploy/judging-schema.mjs`）：** 均为增量变更，无破坏性 DDL——
 - InnoDB 表 `problem_active_data`（`problemId int NOT NULL` 主键、`versionId int NOT NULL`、`digest char(64) NOT NULL`、`revision char(64) NOT NULL`、`generation bigint NOT NULL`，外键 `FK_problem_active_data_problem` 关联 `problem(id)` 且 `ON DELETE CASCADE`）；
 - `submission` 表新增两个可空列：`judgePriority double NULL` 和 `judgePriorityTaskId varchar(36) NULL`（保存入队时的精确优先级并绑定到当前任务 ID，使队列恢复时即使比赛已结束也能保留原优先级；未标记的旧操作沿用历史中等优先级回退）；
+- `judge_job` 表新增一个可空列：`requirements varchar(255) NULL`（按排序以逗号分隔保存任务所需的额外能力，如 32 位 C/C++ 编译；已有队列上使用 `ALGORITHM=INSTANT` 就地添加，不支持即时加列的引擎会拒绝而不是重建表）；
 - 十个 MariaDB `AFTER` 触发器：`problem_judge_info`、`problem_sample` 和 `problem_file`（仅 `TestData` 行）上的九个 `AFTER INSERT/UPDATE/DELETE` 触发器，以及 `problem_data_version` 上的一个 `AFTER UPDATE` 触发器（`invalidate_problem_data_version_update`）。当写入方未发布新指针或外部修改了保留版本时，它们会清空受影响题目（移动时含原、新两侧题目）的 `problem_active_data.revision`。
 
 创建触发器需要 `TRIGGER` 权限。若开启了二进制日志（`log_bin=1`）且 `log_bin_trust_function_creators=0` 同时没有 `SUPER` 权限，创建触发器可能触发 MariaDB `1419` 错误；初始化与结构规划会发出警告并跳过新触发器，不会改动全局日志策略。没有触发器（或在启动/每 30 秒刷新时发现定义、数量或创建时间缺失、被改动或已过期）时，后端会在每次提交入队时完整重建评测数据，而不是使用活动指针。
@@ -120,6 +121,6 @@ LLMOJ 在原版 LibreOJ 之外增加的功能，例如团队、题解、Fake 处
 - 尚未排空的 `session_revocation` 会话撤销记录、未过期的 `ai_job_action` 任务操作预留、正在运行的比赛重测批次或已派发的重测项、待处理或尚未完成的待确认比赛重测候选、进行中的测试数据 ZIP 或题目包断点续传上传、未过期且尚未应用的归档或题目包检查计划，或者暂存/待确认的 AI 测试数据清单、待完成的评测设置缓存失效及进行中的候选影子分数对比（请先完成、取消或丢弃这些工作，并等待待处理的会话撤销与租约排空）；
 - 已归档题目（`problem.isArchived = 1`）、仍在等待的 `problem_cleanup` 清理记录、未满 30 天保留期的 `submission_operation` 回执（含提交、Hack、单次自测及带幂等键的 `problem-create` 建题请求）、带上传附件且附件尚未安装、状态为排队中/运行中/失败的 AI 导入任务（失败的任务同样阻止回滚，因为其所有者可以重试；上传令牌过期也不能解除此限制；请先在当前版本上让任务完成、重试完成或取消），或使用 v2 计分修订格式（`v2:...`）的待处理/已发布候选重测，而目标后端不支持对应功能（`contestCandidateRejudge` 低于版本 2）。不要让旧版后端写入进程与新版混跑，也不要让旧版附件工作进程处理这些导入任务（旧版写入进程可能误批准未完成对比的候选数据）。
 
-回滚时在保持 `LIBREOJ_SCHEMA_SYNC=0` 的前提下，可保留 `problem_active_data`、`submission.judgePriority`、`submission.judgePriorityTaskId` 和十个失效触发器：旧写入方会忽略新表和新列，但其写入仍会使旧指针失效。不要删除触发器或重新开启旧版自动结构同步；再次升级时请使用新版本的升级器（旧版升级器会把这些触发器视为自定义结构而拒绝）。
+回滚时在保持 `LIBREOJ_SCHEMA_SYNC=0` 的前提下，可保留 `problem_active_data`、`submission.judgePriority`、`submission.judgePriorityTaskId`、`judge_job.requirements` 和十个失效触发器：旧写入方会忽略新表和新列（插入 `NULL`，按列名更新时保留既有 `requirements` 值），但其写入仍会使旧指针失效。不要删除触发器或重新开启旧版自动结构同步；再次升级时请使用新版本的升级器（旧版升级器会把这些触发器视为自定义结构而拒绝）。
 
 请修复新版本。旧的数据库备份不会被导入覆盖当前数据，阻止后端修改数据库的设置也会保留。

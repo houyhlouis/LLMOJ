@@ -1164,6 +1164,7 @@ test("two delivered leases count late work without accepting stale results or du
     hasMetadata: () => true,
     getRepository: () => ({ findOneBy: async () => execution }),
     query: async sql => {
+      if (sql.startsWith("SELECT TIMESTAMPDIFF")) return [{ remainingUs: 90000000 }];
       if (sql.includes("WHERE state = ?")) assert.match(sql, /^SELECT .*\bavailableAt\b FROM judge_job/);
       return [{ ...record }];
     },
@@ -1184,7 +1185,6 @@ test("two delivered leases count late work without accepting stale results or du
     connection: db,
     agingTurns: new Map(),
     taskServices: new Map([["AiExecution", service]]),
-    taskArchitectures: new Map(),
     metricJudgeTaskQueueTime: { observe: (_, seconds) => queueSeconds.push(seconds) },
     lease: async (_, fence, owner) => {
       Object.assign(record, { fence, state: "Leased", leaseOwner: owner.connectionId, unfinishedLeases: fence - 1 });
@@ -1201,8 +1201,7 @@ test("two delivered leases count late work without accepting stale results or du
     judgeQueueService: queue,
     mapSessionIdToJudgeClient: clients,
     mapTaskIdToSocket: new Map(),
-    checkConnection: async () => true,
-    claimOptions: async () => ({})
+    checkConnection: async client => client.connected
   });
   const deliver = async id => {
     const client = {
@@ -1216,6 +1215,9 @@ test("two delivered leases count late work without accepting stale results or du
       judgeClient: { id, name: "fixture" },
       judgeRuntimeId: Promise.resolve(id),
       assignedTasks: new Map(),
+      claimFinished: Promise.resolve(),
+      preparing: new Map(),
+      empty: new Map(),
       pendingReleases: new Map(),
       capabilities: {
         taskTypes: ["AiExecution"],
@@ -1229,7 +1231,9 @@ test("two delivered leases count late work without accepting stale results or du
       }
     };
     clients.set(client.id, state);
-    assert.equal(await gateway.tryAssign(client, state, 0), true);
+    await gateway.onConsumeTask(client, 0);
+    assert.equal(state.preparing.size, 0);
+    assert.equal(state.assignedTasks.get(taskId)?.fence, id);
     return progress => gateway.onProgress(client, { taskMeta, progress });
   };
   const report = count => {

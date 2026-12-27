@@ -9,6 +9,7 @@ import { scoreContest, ScoringSubmission } from "./contest-scoring";
 import { ContestVirtualParticipationEntity } from "./contest-virtual-participation.entity";
 import { virtualSubmissionJoin } from "./contest-virtual-timeline";
 
+import { AccessTransaction, accessManager } from "../access/access-transaction";
 import { SubmissionEntity } from "../submission/submission.entity";
 import { SubmissionDetailEntity } from "../submission/submission-detail.entity";
 import { ContestScoreRevisionService } from "../submission/contest-score-revision.service";
@@ -63,11 +64,11 @@ export class ContestScoreService {
     contest: ContestEntity,
     problems: ScoreProblems,
     userId?: number,
-    snapshot?: EntityManager
+    snapshot?: AccessTransaction
   ): Promise<ContestScores> {
     this.scoreCache ??= new Map();
-    return await this.scoreSnapshot(snapshot, db =>
-      this.cached(db, this.scoreCache, contest, problems, false, userId, async () => {
+    return await this.scoreSnapshot(accessManager(snapshot), db =>
+      this.cached(snapshot ?? db, this.scoreCache, contest, problems, false, userId, async () => {
         const query = db
           .getRepository(SubmissionEntity)
           .createQueryBuilder("s")
@@ -195,11 +196,13 @@ export class ContestScoreService {
     elapsedMs = Infinity,
     includeVirtual = true,
     userId?: number,
-    snapshot?: EntityManager
+    snapshot?: AccessTransaction
   ): Promise<VirtualScores> {
     this.virtualCache ??= new Map();
-    const timeline = await this.scoreSnapshot(snapshot, db =>
-      this.cached(db, this.virtualCache, contest, problems, true, userId, () => this.loadTimeline(db, contest, userId))
+    const timeline = await this.scoreSnapshot(accessManager(snapshot), db =>
+      this.cached(snapshot ?? db, this.virtualCache, contest, problems, true, userId, () =>
+        this.loadTimeline(db, contest, userId)
+      )
     );
 
     // A prefix changes only when another submission is reached. Users with different start times can share it,
@@ -291,7 +294,7 @@ export class ContestScoreService {
   }
 
   private async cached<T>(
-    db: EntityManager | DataSource,
+    db: AccessTransaction | DataSource,
     cache: ScoreCache<T>,
     contest: ContestEntity,
     problems: ScoreProblems,

@@ -68,6 +68,10 @@ export class JudgeJobEntity {
 
   @Column({ type: "datetime", precision: 3, nullable: true })
   finishedAt: Date;
+
+  // Sorted comma-separated optional capabilities, shared by all queue consumers.
+  @Column({ type: "varchar", length: 255, nullable: true })
+  requirements: string;
 }
 
 export enum JudgeJobAttemptOutcome {

@@ -18,7 +18,7 @@ import { JOB_SESSION_STATE_SQL } from '../job-session-state-schema.mjs';
 import { CONTEST_REJUDGE_SQL } from '../contest-rejudge-schema.mjs';
 import { PROBLEM_ARCHIVE_PLAN_SQL } from '../problem-archive-plan-schema.mjs';
 import { AI_MEASUREMENTS_SQL } from '../ai-measurements-schema.mjs';
-import { JUDGING_SQL, JUDGING_TRIGGERS } from '../judging-schema.mjs';
+import { JUDGING_SQL, JUDGING_TRIGGERS, REQUIREMENTS_ADD, REQUIREMENTS_SQL } from '../judging-schema.mjs';
 import { PROBLEM_AUTHORING_SQL } from '../problem-authoring-schema.mjs';
 import { PROBLEM_ARCHIVE_UPLOAD_SQL } from '../problem-archive-upload-schema.mjs';
 import { REVIEW_PUBLICATION_SQL, REVIEW_TABLES } from '../review-publication-schema.mjs';
@@ -37,6 +37,7 @@ async function prepareLegacySchema(ds) {
   assert.deepEqual((await ds.driver.createSchemaBuilder().log()).upQueries, []);
   await ds.query('DROP TABLE `problem_active_data`, `problem_statement_revision`, `ai_generated_file`');
   await ds.query('ALTER TABLE `problem` DROP COLUMN `privateTestData`');
+  await ds.query('ALTER TABLE `judge_job` DROP COLUMN `requirements`');
   await ds.query('ALTER TABLE `submission` DROP COLUMN `judgePriority`, DROP COLUMN `judgePriorityTaskId`');
   await ds.query('DROP TABLE `contest_score_revision`, `contest_score_change`, `problem_cleanup`, `submission_operation`');
   await ds.query('ALTER TABLE `problem` DROP COLUMN `isArchived`');
@@ -136,13 +137,15 @@ for (const external of [false, true]) {
 
       const proposed = (await ds.driver.createSchemaBuilder().log()).upQueries;
       assert.equal(proposed.length, expectedPlan.length - JUDGING_TRIGGERS.length);
-      // Compare every SQL byte, including default quoting; only statement order is immaterial.
-      assert.deepEqual([...proposed.map(query => query.query), ...JUDGING_TRIGGERS].sort(), [...expectedPlan].sort());
+      // Only the exact queue addition is promoted to an instant ALTER.
+      assert.equal(proposed.filter(q => q.query === REQUIREMENTS_ADD).length, 1);
+      const planned = proposed.map(q => q.query === REQUIREMENTS_ADD ? REQUIREMENTS_SQL : q.query);
+      assert.deepEqual([...planned, ...JUDGING_TRIGGERS].sort(), [...expectedPlan].sort());
       assert(proposed.every(query => !query.parameters?.length));
       const audit = await auditSchema(ds);
       assert.equal(audit.compatible, true);
       assert.equal(audit.queries.length, expectedPlan.length);
-      assert.deepEqual(audit.queries, [...proposed.map(query => query.query), ...JUDGING_TRIGGERS]);
+      assert.deepEqual(audit.queries, [...planned, ...JUDGING_TRIGGERS]);
       await validateAiLifecycleSchema(ds, proposed);
 
       const applied = await applySchema(ds);

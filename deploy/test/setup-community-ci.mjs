@@ -30,6 +30,7 @@ const fixtures = [
   ['session_revocation', 'llmoj_test_session_revocation', { LLMOJ_SESSION_REVOCATION_TEST_DB_CONFIG: ['backend'] }],
   ['ai_job_action', 'llmoj_test_ai_job_action', { LLMOJ_AI_JOB_ACTION_TEST_DB_CONFIG: ['ai'] }],
   ['ai_budget', 'llmoj_test_ai_budget', { LLMOJ_AI_BUDGET_TEST_DB_CONFIG: ['ai'] }],
+  ['page_reads', 'llmoj_test_page_reads', { LLMOJ_PAGE_READS_TEST_DB_CONFIG: ['backend'] }],
   ['access_matrix', 'llmoj_test_access_matrix', { LLMOJ_ACCESS_MATRIX_TEST_DB_CONFIG: ['backend'] }],
   ['operations', 'llmoj_test_operations', { LLMOJ_OPERATIONS_TEST_DB_CONFIG: ['ai', 'backend'] }],
   ['narrow_writes', 'llmoj_test_narrow_writes', { LLMOJ_NARROW_WRITES_TEST_DB_CONFIG: ['backend'] }],

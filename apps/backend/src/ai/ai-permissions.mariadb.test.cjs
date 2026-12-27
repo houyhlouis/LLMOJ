@@ -627,6 +627,7 @@ test(
                 .getRepository(PermissionForGroupEntity)
                 .delete({ groupId: 7, objectId: f.problem.id, objectType: PermissionObjectType.Problem });
             else await db.getRepository(GroupMembershipEntity).delete({ id: membership.id });
+            await assert.rejects(f.service.assertSnapshot(f.job, f.snapshot), /PERMISSION_DENIED/);
           });
           await assert.rejects(f.publish(), /PERMISSION_DENIED/);
           assert.deepEqual(await f.read(), original());

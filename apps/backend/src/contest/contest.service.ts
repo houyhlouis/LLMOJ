@@ -66,21 +66,20 @@ export class ContestService {
 
   async detail(user: UserEntity, id: number) {
     return await this.db.transaction("REPEATABLE READ", async snapshot => {
-      const view = { snapshot };
       const access = await this.access.board(user, id, snapshot, "overview");
-      const { actor, contest, manager, now, wallNow, virtualRun, participation } = access;
+      const { actor, contest, manager, now, wallNow, virtualRun, participation, view } = access;
       const started = contestStarted(contest, now);
       const ended = contestEnded(contest, now);
       const showOwn = (started || manager) && actor && (await this.access.canSeeOwnResults(actor, view));
       const elapsed = virtualRun ? now - +contest.startTime : undefined;
       const separateRun = participation && !virtualRun;
-      const problems = started || manager ? await this.contestProblems.problemList(contest.id, snapshot) : [];
+      const problems = started || manager ? await this.contestProblems.problemList(contest.id, view) : [];
       const showStatistics = problems.length > 0 && contestStatisticsVisible(contest, manager, now);
       const scores = !showStatistics
         ? []
         : virtualRun
-          ? await this.scores.virtualScores(contest, problems, elapsed, true, undefined, snapshot)
-          : await this.scores.contestScores(contest, problems, undefined, snapshot);
+          ? await this.scores.virtualScores(contest, problems, elapsed, true, undefined, view)
+          : await this.scores.contestScores(contest, problems, undefined, view);
       let own: (typeof scores)[number];
       if (showOwn && problems.length) {
         if (showStatistics && !separateRun) {
@@ -88,8 +87,8 @@ export class ContestService {
         } else {
           const personal =
             participation || virtualRun
-              ? await this.scores.virtualScores(contest, problems, elapsed, true, actor.id, snapshot)
-              : await this.scores.contestScores(contest, problems, actor.id, snapshot);
+              ? await this.scores.virtualScores(contest, problems, elapsed, true, actor.id, view)
+              : await this.scores.contestScores(contest, problems, actor.id, view);
           [own] = personal;
         }
       }
@@ -125,7 +124,7 @@ export class ContestService {
         ended,
         serverTime: new Date(wallNow),
         ...(clarificationsEnabled()
-          ? { clarifications: await this.clarificationService.detail(actor, access, canSubmit, snapshot) }
+          ? { clarifications: await this.clarificationService.detail(actor, access, canSubmit, view) }
           : {}),
         problemStats,
         ownResults,
@@ -247,16 +246,16 @@ export class ContestService {
 
   private async readRanklist(user: UserEntity, id: number, mode: "default" | "virtual" | "export") {
     return await this.db.transaction("REPEATABLE READ", async snapshot => {
-      const { actor, contest, manager, now, virtualRun } = await this.access.board(
+      const { actor, contest, manager, now, virtualRun, view } = await this.access.board(
         user,
         id,
         snapshot,
         mode === "export" ? "export" : "ranklist"
       );
-      const scoreboard = await this.access.scoreboard(actor, contest, manager, now, virtualRun, { snapshot });
+      const scoreboard = await this.access.scoreboard(actor, contest, manager, now, virtualRun, view);
       if (scoreboard === "denied") throw new ForbiddenException();
       if (scoreboard === "hidden") throw new ForbiddenException("Ranklist is hidden during this contest");
-      const problems = await this.contestProblems.problemList(id, snapshot);
+      const problems = await this.contestProblems.problemList(id, view);
       const rows =
         virtualRun || (mode === "virtual" && contestEnded(contest, now))
           ? await this.scores.virtualScores(
@@ -265,17 +264,19 @@ export class ContestService {
               virtualRun ? now - +contest.startTime : undefined,
               mode !== "export",
               undefined,
-              snapshot
+              view
             )
-          : await this.scores.contestScores(contest, problems, undefined, snapshot);
+          : await this.scores.contestScores(contest, problems, undefined, view);
+      const otherUserIds = rows.map(row => row.userId).filter(userId => actor?.username == null || userId !== actor.id);
       const users = new Map(
-        (rows.length
+        (otherUserIds.length
           ? await snapshot
               .getRepository(UserEntity)
-              .find({ where: { id: In(rows.map(r => r.userId)) }, select: { id: true, username: true } })
+              .find({ where: { id: In(otherUserIds) }, select: { id: true, username: true } })
           : []
         ).map(u => [u.id, u.username])
       );
+      if (actor?.username != null) users.set(actor.id, actor.username);
       return {
         problems,
         rows: rows.map(row => ({ ...row, username: users.get(row.userId) ?? String(row.userId) }))

@@ -336,6 +336,7 @@ test(
             objectType: PermissionObjectType.Problem, permissionLevel: 2});
         }
         f.snapshot = await f.service.snapshot(f.problem);
+        if (mode === 'object-ACL') await f.service.assertSnapshot(f.job, f.snapshot);
         return f;
       }
       async function invalidate(f, mode, timeline) {

@@ -1,6 +1,8 @@
 // Two matched page and compiled-submission workloads against one fresh, warmed stack.
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
+import { observationStart, readObservations } from "./ai/collect.mjs";
+import { applyQueueClock } from "./queue-clock.mjs";
 import { admissionReading, admissionDelta, comparison, schedule, kinds } from "./judge-comparison.mjs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -214,6 +216,7 @@ export async function measureWindow(
   label,
   { load = runLoad, fetchImpl = peerHttp.fetch, sample = sampleJudge, submit = submitWork } = {}
 ) {
+  const offset = options.paired ? observationStart(stack.dir) : null;
   const [{ marker }] = await stack.query("SELECT COALESCE(MAX(id),0) AS marker FROM judge_job_attempt");
   const initial = { ...stack.ownership };
   const readings = [];
@@ -268,13 +271,14 @@ export async function measureWindow(
   }
   // Only this driver's ordinary submissions enter the otherwise private stack.
   const leases = await stack.query(
-    `SELECT COUNT(*) AS attempts,
+    `SELECT j.taskId, MIN(a.fence) AS fence, COUNT(*) AS attempts,
       TIMESTAMPDIFF(MICROSECOND,j.createdAt,MIN(a.startedAt))/1000 AS queueMs,
       TIMESTAMPDIFF(MICROSECOND,MIN(a.startedAt),j.finishedAt)/1000 AS gradingMs
       FROM judge_job j JOIN judge_job_attempt a ON a.taskId=j.taskId
       WHERE j.type='Submission' AND a.id>? GROUP BY j.taskId,j.createdAt,j.finishedAt`,
     [marker]
   );
+  if (options.paired) applyQueueClock(leases, readObservations(stack.dir, offset));
   const measured = key =>
     latency(
       Array.from({ length: Math.max(leases.length, options.submissions) }, (_, i) =>
@@ -356,7 +360,10 @@ export function capacityStack(options, provider) {
     ...options,
     tree: options.build,
     verifyBuild,
-    env: armEnvironment(options, settings, provider),
+    env: {
+      ...armEnvironment(options, settings, provider),
+      ...(options.paired ? { LLMOJ_AI_BENCHMARK_QUEUE: "1" } : {})
+    },
     identity: {
       ...identity,
       arm: options.arm,
@@ -740,6 +747,7 @@ async function pairedRun(values, begin) {
         if (!left.runner.sandboxImage || left.runner.sandboxImage !== right.runner.sandboxImage)
           throw new Error("IMAGE_MISMATCH");
         const profile = {
+          queueClock: "backend-monotonic-us-v1",
           rate,
           seconds,
           submissions,

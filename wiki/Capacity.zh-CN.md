@@ -205,13 +205,16 @@ node deploy/benchmark/judge-load.mjs \
 
 ### 如何解读判定结果
 
-每次运行以交替的 `AB`/`BA` 窗口评估 6 个分层（`live`、`contest`、`practice`，各分 `WithoutAi` 与 `WithAi`；默认每层每臂 104 份提交）。使用合并后的最近秩 p95 与 4,000 次确定性整窗口配对自助法重采样，给出 `100 × (current / baseline − 1)` 的 95% 置信区间：
+每次运行以交替的 `AB`/`BA` 窗口评估 6 个分层（`live`、`contest`、`practice`，各分 `WithoutAi` 与 `WithAi`；默认每层每臂 104 份提交）。在配对运行中，队列等待使用单个后端进程的单调时钟以整数微秒测量从任务入队到首次已提交租约尝试（准备之前）的耗时（`queueClock: "backend-monotonic-us-v1"`）。这与 Prometheus 的 `libreoj_judge_task_queue_time_seconds` 直方图（包含准备阶段）以及评测机本地调度等待均不相同。使用不同 `queueClock` 配置的报告（例如旧版 SQL 时钟与 `backend-monotonic-us-v1`）不能合并。
+
+合并后的最近秩 p95 与 4,000 次确定性整窗口配对自助法重采样会同时给出相对变化的 95% 置信区间（`interval95`，对应 `100 × (current / baseline − 1)`）和带符号绝对差值（`absoluteDifference` = `current − baseline`）及其配对 95% 置信区间（`absoluteInterval95`）。队列等待样本在排序、相减与重采样时保留整数微秒，仅在输出报告时换算为毫秒：
 
 | 判定 | 条件 |
 | --- | --- |
-| `better` | 观测变化与整个 95% 置信区间均低于 `−5%`。 |
-| `worse` | 观测变化与整个 95% 置信区间均高于 `+5%`。 |
+| `better` | 观测变化与整个 95% 置信区间均低于 `−5%`（队列等待 p95 还要求绝对差值及 `absoluteInterval95` 均不高于 `−2 ms`，否则为 `undecided`）。 |
+| `worse` | 观测变化与整个 95% 置信区间均高于 `+5%`（队列等待 p95 还要求绝对差值及 `absoluteInterval95` 均不低于 `+2 ms`，否则为 `undecided`）。 |
 | `within 5%` | 观测变化与整个 95% 置信区间均位于 `[−5%, +5%]` 内，且双方都满足 `stablePercentile`（截断点上方至少有 5 个秩、至少 4 个窗口出现不低于截断点的值，且相邻两个秩均在该臂 p95 的 ±5% 以内）。 |
+| `within 2 ms` | 仅限队列等待 p95：满足 `stablePercentile`（相邻秩同时在 5% 和 `2 ms` 以内），且 `absoluteDifference` 与 `absoluteInterval95` **严格落在** `(−2 ms, +2 ms)` 内；恰好等于 `2 ms` 不符合。 |
 | `undecided` | 其余情况——包括配对数少于 8、延迟样本少于 100、基线非正、测量不完整、存在错误或尾部不稳定。 |
 
-当观测变化与区间上限均不超过 `+5%` 且满足 `stablePercentile` 时，`submitWithinTarget` 与 `queueWithinTarget` 为 `true`；当估计值与区间下限均高于 `+5%` 时为 `false`；其余情况为 `null`。入队路由同时报告 `libreoj_request_sql_queries`、`libreoj_request_sql_seconds`（仅统计超过 1 ms 的查询）、`libreoj_submission_admission_pool_wait_seconds` 与 `libreoj_submission_admission_transaction_seconds` 的窗口均值差；缺少基线指标时相对判定为 `undecided`。解读结论前请先核查 `runs[].complete` 和 `summary.*.errors`。
+当满足 `stablePercentile` 且观测变化与相对区间上限均不超过 `+5%` 时，`submitWithinTarget` 为 `true`；当 `verdict` 为 `worse` 时为 `false`；其余为 `null`。2 ms 容差**仅适用于队列等待 p95**：满足 `stablePercentile` 且相对上限不超过 `+5%` 或绝对上限严格低于 `2 ms` 时，`queueWithinTarget` 为 `true`；当 `verdict` 为 `worse` 时为 `false`；其余为 `null`。入队路由同时报告 `libreoj_request_sql_queries`、`libreoj_request_sql_seconds`（仅统计超过 1 ms 的查询）、`libreoj_submission_admission_pool_wait_seconds` 与 `libreoj_submission_admission_transaction_seconds` 的窗口均值差；缺少基线指标时相对判定为 `undecided`。解读结论前请先核查 `runs[].complete` 和 `summary.*.errors`。

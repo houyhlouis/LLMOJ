@@ -7,6 +7,7 @@ import {
   comparison,
   schedule
 } from "../benchmark/judge-comparison.mjs";
+import { queueClock, applyQueueClock } from "../benchmark/queue-clock.mjs";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -324,6 +325,142 @@ test("standalone capacity remains unbound and a verified plan accepts only known
   assert.equal(stackOptions(["seed"]).tree, undefined);
   assert.equal(stackOptions(["seed", "--tree", frozen.build]).tree, "/snapshot");
   assert.throws(() => stackOptions(["reset", "--tree", "/snapshot"]));
+});
+
+test("paired windows use only the matching fenced observation from this window", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "judge-load-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const record = event => fs.appendFileSync(path.join(dir, "observations.ndjson"), JSON.stringify(event) + "\n");
+  record({ taskId: "job", fence: 1, queueUs: 4000 });
+  const stack = {
+    dir,
+    query: async sql =>
+      sql.includes("MAX(id)") ? [{ marker: 1 }] : [{ taskId: "job", fence: 1, attempts: 1, queueMs: 5, gradingMs: 70 }]
+  };
+  const measure = events =>
+    measureWindow(stack, {}, { submissions: 1, paired: true, samples: {} }, "live", {
+      load: async () => {
+        events.forEach(record);
+        return {};
+      }
+    });
+  const result = await measure([{ taskId: "job", fence: 1, queueUs: 5031 }]);
+  assert.equal(result.submissions.queueWait.p95Ms, 5.031);
+  assert.deepEqual(result.samples.queueMs, [5.031]);
+  const missing = await measure([]);
+  assert.deepEqual(missing.samples.queueMs, []);
+  assert.ok(missing.unknown.includes("incomplete ordinary leases"));
+});
+
+test("the backend clock records only the first committed attempt for an ordinary job", () => {
+  const events = [],
+    queryRunner = { isTransactionActive: true };
+  let now = 1700000000000000000n;
+  const clock = queueClock(
+    row => events.push(row),
+    () => now
+  );
+  const insert = (tableName, taskId, extra) =>
+    clock.beforeInsert({ metadata: { tableName }, entity: { taskId, ...extra }, queryRunner });
+  const commit = () => {
+    queryRunner.isTransactionActive = false;
+    clock.afterTransactionCommit({ queryRunner });
+    queryRunner.isTransactionActive = true;
+  };
+  insert("judge_job", "rolled-back", { type: "Submission" });
+  clock.afterTransactionRollback({ queryRunner });
+  insert("judge_job", "job", { type: "Submission" });
+  insert("judge_job", "duplicate", { type: "Submission" });
+  commit();
+  insert("judge_job", "duplicate", { type: "Submission" });
+  commit();
+  insert("judge_job", "other", { type: "AiExecution" });
+  commit();
+  now += 2000100n;
+  insert("judge_job_attempt", "job", { fence: 1 });
+  clock.afterTransactionRollback({ queryRunner });
+  now += 1031701n;
+  insert("judge_job_attempt", "job", { fence: 1 });
+  commit();
+  insert("judge_job_attempt", "job", { fence: 2 });
+  insert("judge_job_attempt", "other", { fence: 1 });
+  insert("judge_job_attempt", "rolled-back", { fence: 1 });
+  insert("judge_job_attempt", "duplicate", { fence: 1 });
+  commit();
+  assert.deepEqual(events, [{ taskId: "job", fence: 1, queueUs: 3031 }]);
+  const leases = ["other", "job", "job"].map((taskId, i) => ({ taskId, fence: i === 2 ? 2 : 1, queueMs: 3 }));
+  applyQueueClock(leases, events);
+  assert.deepEqual(
+    leases.map(row => row.queueMs),
+    [null, 3.031, null]
+  );
+  applyQueueClock(leases, events.concat(events));
+  assert.equal(leases[1].queueMs, null);
+});
+
+test("queue p95 requires the estimate and interval within the absolute allowance or the relative target", () => {
+  const arm = n => ({
+    samples: Object.fromEntries(
+      ["pageMs", "queueMs", "submitMs", "verdictMs", "gradingMs"].map(key => [key, Array(13).fill(n)])
+    ),
+    admission: {},
+    errors: []
+  });
+  const compare = (value, baseline = 4) => {
+    const windows = schedule(8, 1).map(meta => ({ ...meta, baseline: arm(baseline), current: arm(value(meta.index)) }));
+    return comparison([
+      {
+        version: 2,
+        profile: { submissions: 13, rate: 13, seconds: 1 },
+        runs: [{ id: "r", seed: 1, pairs: 8, windows }]
+      }
+    ]).summary.liveWithoutAi;
+  };
+  const close = compare(() => 5.5);
+  assert.equal(close.metrics.queueMs.relativePercent, 37.5);
+  assert.equal(close.metrics.queueMs.absoluteDifference, 1.5);
+  assert.deepEqual(close.metrics.queueMs.absoluteInterval95, [1.5, 1.5]);
+  assert.equal(close.metrics.queueMs.verdict, "within 2 ms");
+  assert.equal(close.queueWithinTarget, true);
+  assert.equal(close.submitWithinTarget, false);
+  assert.equal(compare(() => 6).queueWithinTarget, false);
+  assert.equal(compare(() => 18).metrics.queueMs.verdict, "worse");
+  assert.equal(compare(() => 3).metrics.queueMs.verdict, "within 2 ms");
+  const noisy = compare(index => (index ? 5 : 7));
+  assert.deepEqual(noisy.metrics.queueMs.absoluteInterval95, [1, 3]);
+  assert.equal(noisy.metrics.queueMs.verdict, "undecided");
+  assert.equal(noisy.queueWithinTarget, null);
+  for (const [value, delta, inside] of [
+    [5.1, 2, false],
+    [5.099, 1.999, true],
+    [5.101, 2.001, false]
+  ]) {
+    const result = compare(() => value, 3.1);
+    assert.equal(result.queueWithinTarget, inside);
+    assert.equal(result.metrics.queueMs.verdict, inside ? "within 2 ms" : "worse");
+    assert.equal(result.metrics.queueMs.absoluteDifference, delta);
+    assert.deepEqual(result.metrics.queueMs.absoluteInterval95, [delta, delta]);
+    const reverse = compare(() => 3.1, value);
+    assert.equal(reverse.metrics.queueMs.verdict, inside ? "within 2 ms" : "better");
+    assert.deepEqual(reverse.metrics.queueMs.absoluteInterval95, [-delta, -delta]);
+  }
+});
+
+test("queue rank stability uses the strict microsecond boundary for both adjacent ranks", () => {
+  for (const [high, stable] of [
+    [5.1, false],
+    [5.099, true],
+    [5.101, false]
+  ]) {
+    for (const above of [5, 6]) {
+      const pairs = Array.from({ length: 8 }, (_, i) => {
+        const row = Array(13).fill(3.1);
+        if (i < above) row[0] = high;
+        return [row, row];
+      });
+      assert.equal(bootstrap(pairs, false, 2).stablePercentile, stable);
+    }
+  }
 });
 
 test("paired bootstrap uses pooled nearest ranks and the same window draws on both sides", () => {

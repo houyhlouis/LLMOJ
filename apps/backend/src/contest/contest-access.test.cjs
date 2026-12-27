@@ -17,7 +17,7 @@ const { ForbiddenException } = require("@nestjs/common");
 function fixture(rule = "strictioi") {
   const now = Date.now();
   const contest = { id: 1, rule, ruleOptions: {}, startTime: new Date(now - 60000), endTime: new Date(now + 60000), hideStatistics: false };
-  const user = { id: 7, allowed: [P.ViewContestScoreboard, P.ViewSubmission, P.ParticipateContest] };
+  const user = { id: 7, allowed: [P.ViewSite, P.ViewContestScoreboard, P.ViewSubmission, P.ParticipateContest] };
   const runs = [
     { id: 1, contestId: 1, contestProblemId: 2, submitterId: 7, submitTime: new Date(now - 30000), status: "PartiallyCorrect", score: 40, codeLanguage: "cpp", timeUsed: 55, memoryUsed: 64 },
     { id: 2, contestId: 1, contestProblemId: 2, submitterId: 7, submitTime: new Date(now - 20000), status: "PartiallyCorrect", score: 60, codeLanguage: "cpp", timeUsed: 55, memoryUsed: 64 }
@@ -43,7 +43,8 @@ function fixture(rule = "strictioi") {
     return read(db);
   };
   const access = Object.assign(Object.create(ContestAccessService.prototype), { db, privileges });
-  access.get = async who => ({ contest, manager: !!who?.manager });
+  access.get = access.open = async who => ({ contest, manager: !!who?.manager });
+  access.boardRows = async (snapshot, who) => ({ actor: who && await snapshot.findOne(require("../user/user.entity.ts").UserEntity, { where: { id: who.id } }), contest });
   const scores = Object.assign(Object.create(ContestScoreService.prototype), { db });
   const contestProblems = { problemList: async () => [{ id: 2, weight: 1, title: "Merged subtasks" }] };
   const service = Object.assign(Object.create(ContestService.prototype), { db, access, scores, contestProblems });
@@ -146,7 +147,7 @@ test("a slow viewer lookup cannot open a private board across the old deadline",
   const f = fixture("noi");
   f.contest.isPublic = true;
   f.contest.adminIds = [];
-  const actor = { id: 7, isAdmin: false, allowed: [P.ViewContest, P.ViewContestScoreboard] };
+  const actor = { id: 7, isAdmin: false, allowed: [P.ViewSite, P.ViewContest, P.ViewContestScoreboard] };
   const staleSession = { ...actor, isAdmin: true };
   let clock = +f.contest.endTime - 1;
   t.mock.method(Date, "now", () => clock);
@@ -173,6 +174,7 @@ test("a slow viewer lookup cannot open a private board across the old deadline",
     return read(snapshot);
   };
   delete f.access.get;
+  delete f.access.open;
   f.access.privileges.userHasPrivilege = async (user, privilege, view) => {
     assert.equal(user, actor);
     assert.equal(view.snapshot, snapshot);

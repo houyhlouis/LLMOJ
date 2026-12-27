@@ -4,6 +4,7 @@ import { InjectDataSource } from "@nestjs/typeorm";
 import { DataSource, EntityManager } from "typeorm";
 
 import { ProblemEntity } from "./problem.entity";
+import { readProblemForAccess } from "./problem-access-read";
 import { lockProblemRow } from "./problem-row-lock";
 
 import { UserEntity } from "../user/user.entity";
@@ -40,23 +41,20 @@ export class ProblemAccessService {
     private readonly configService: ConfigService
   ) {}
 
-  /** Check the problem after loading data for a response. Progress delivery already joins the current
-   * problem in its authorization read. An unclassified or superseded data set never grants public access. */
+  /** Progress delivery already joins the current problem in its authorization read.
+   * An unclassified or superseded data set never grants public access. */
   async canReadTestData(user: UserEntity, problem: ProblemEntity, refresh = false): Promise<boolean> {
     if (
       !problem ||
+      (refresh && !(await this.userHasPermission(user, problem, ProblemPermissionType.View, undefined, "response"))) ||
       !(await this.userPrivilegeService.permissionDecision(user, UserPrivilegeType.ReadProblemData, true))
     )
       return false;
-    const current = refresh
-      ? await this.connection.getRepository(ProblemEntity).findOneBy({ id: problem.id })
-      : problem;
-    if (!current) return false;
-    if (current.privateTestData === false) return true;
+    if (problem.privateTestData === false) return true;
     return (
       !!user &&
       ((await this.userPrivilegeService.permissionDecision(user, UserPrivilegeType.ReadProblemData, false)) ||
-        (await this.userHasPermission(user, current, ProblemPermissionType.Modify)))
+        (await this.userHasPermission(user, problem, ProblemPermissionType.Modify)))
     );
   }
 
@@ -65,9 +63,19 @@ export class ProblemAccessService {
     problem: ProblemEntity,
     type: ProblemPermissionType,
     hasPrivilege?: boolean,
-    manager?: EntityManager
+    context?: EntityManager | "response"
   ): Promise<boolean> {
     if (!problem) return false;
+    if (context === "response") {
+      const current = await readProblemForAccess(this.connection.getRepository(ProblemEntity), problem.id, user);
+      if (!current) return false;
+      // Subsequent checks, including the public/private classification, must
+      // use the refreshed row and cannot reuse a previously computed grant.
+      Object.assign(problem, current);
+      if (!(await this.userPrivilegeService.userHasPrivilege(user, UserPrivilegeType.ViewSite))) return false;
+      return await this.userHasPermission(user, problem, type);
+    }
+    const manager = context;
     if (!(await this.userPrivilegeService.userHasPrivilege(user, UserPrivilegeType.ViewProblem, manager))) return false;
     const teamAccess = await teamResourceAccess(
       manager ?? this.connection,

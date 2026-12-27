@@ -42,7 +42,8 @@ function storage() {
       return privileges.has(userId + ":" + privilegeType) ? 1 : 0;
     }
   };
-  const service = new UserPrivilegeService({ getRepository: () => ruleRepository }, privilegeRepository, {});
+  const db = { getRepository: entity => entity.name === "UserPrivilegeEntity" ? privilegeRepository : ruleRepository };
+  const service = new UserPrivilegeService(db, privilegeRepository, {});
   return { rules, privileges, reads, service };
 }
 
@@ -110,11 +111,12 @@ test("transactions, work outside requests and work after the response read the c
     };
     assert.equal(await service.permissionDecision(user, "EditProblemData", true, manager), false);
     const snapshot = {
-      async findOne(entity, {where, lock}) {
-        assert.equal(lock, undefined, "a locking read could see grants newer than the grades");
-        assert.equal(where.permission, "EditProblemData");
-        return { allowed: false };
-      }
+      getRepository: entity => ({
+        async findBy(where) {
+          assert.deepEqual(where, { userId: 2 }, "a plain read of the user's own rows");
+          return entity.name === "UserPrivilegeEntity" ? [] : [{ permission: "EditProblemData", allowed: false }];
+        }
+      })
     };
     assert.equal(await service.permissionDecision(user, "EditProblemData", true, {snapshot}), false);
     // An AI job started by this request keeps its context after the response is sent.
@@ -138,4 +140,41 @@ test("a failed read is not kept for the rest of the request", async () => {
     fail = false;
     assert.equal(await service.userHasPrivilege(user, "ViewProblem"), true);
   });
+});
+
+test("a request, two views over a reused manager and locking checks are independent", async () => {
+  const { rules, privileges, reads, service } = storage();
+  privileges.add("2:ManageContest");
+  const snapshot = service.connection;
+  const check = (view, who = user) => service.permissionDecision(who, "ManageContest", false, view);
+  const locks = [];
+  const manager = {
+    async findOne(entity, { where, lock }) {
+      locks.push([entity.name, lock.mode]);
+      if (entity.name === "UserPrivilegeEntity") return privileges.has(where.userId + ":" + where.privilegeType) ? {} : null;
+      const key = where.userId + ":" + where.permission;
+      return rules.has(key) ? { allowed: rules.get(key) } : null;
+    }
+  };
+  await requestContext.run(request(), async () => {
+    const first = { snapshot };
+    assert.equal(await check(), true);
+    assert.deepEqual(await Promise.all([check(first), check(first), check(first)]), [true, true, true]);
+    assert.equal(await check(manager), true);
+    rules.set("2:ManageContest", false);
+    assert.equal(await check(manager), false);
+    assert.equal(await check(first), true);
+    assert.equal(await check({ snapshot }), false);
+    assert.equal(await check(first, { id: 3 }), false);
+    assert.equal(await check(first, { ...user, isAdmin: true }), true);
+    assert.equal(await check(first, null), false);
+    assert.deepEqual(reads, { batch: 8, single: 0 });
+    assert.deepEqual(locks, [
+      ["UserPermissionRuleEntity", "pessimistic_read"],
+      ["UserPrivilegeEntity", "pessimistic_read"],
+      ["UserPermissionRuleEntity", "pessimistic_read"]
+    ]);
+  });
+  assert.equal(await requestContext.run(request(), () => check()), false);
+  assert.deepEqual(reads, { batch: 10, single: 0 });
 });

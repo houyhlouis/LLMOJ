@@ -257,7 +257,7 @@ test("a finished virtual participant's overview reads the public and personal bo
   const { scores, runner } = await fixture(t);
   const strict = { ...contest, rule: "strictioi" };
   const access = {
-    board: async actor => ({ actor, contest: strict, manager: false, now: +virtualB, wallNow: +virtualB, participation: {
+    board: async (actor, _id, snapshot) => ({ actor, view: { snapshot }, contest: strict, manager: false, now: +virtualB, wallNow: +virtualB, participation: {
       startTime: virtualA, endTime: at(virtualA, 240)
     } }),
     canSeeOwnResults: async () => true,
@@ -272,8 +272,8 @@ test("a finished virtual participant's overview reads the public and personal bo
     return read(runner.manager);
   } };
   scores.db.transaction = () => assert.fail("opened a second scoring snapshot");
-  const service = new ContestService(db, access, scores, { problemList: async (_id, snapshot) => {
-    assert.equal(snapshot, runner.manager);
+  const service = new ContestService(db, access, scores, { problemList: async (_id, view) => {
+    assert.equal(view.snapshot, runner.manager);
     return problems;
   } });
   const page = await service.detail({ id: 7 }, contest.id);
@@ -318,7 +318,8 @@ test("ranklist defaults are byte-stable; presence, opt-in, active clocks, CSV, a
   const viewer = { id: 7 };
   const c = { ...contest };
   const ctx = { contest: c, manager: false, now: +virtualB, virtualRun: null };
-  access.get = async () => ctx;
+  access.boardRows = async (tx, user) => ({ actor: await tx.findOne(require("../user/user.entity.ts").UserEntity, { where: { id: user.id }, select: { id: true, isAdmin: true } }), contest: c });
+  access.open = async () => ctx;
   const service = Object.assign(Object.create(ContestService.prototype), {
     access, scores, contestProblems: { problemList: async () => problems },
     db: scores.db

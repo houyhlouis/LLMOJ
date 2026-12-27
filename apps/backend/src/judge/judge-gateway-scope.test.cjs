@@ -60,7 +60,7 @@ const { JudgeGateway, aiExecutionLimit } = load("judge.gateway.ts", {
   "socket.io-msgpack-parser": {},
   "proxy-addr": () => "127.0.0.1",
   "@libreoj/judge-protocol": protocol,
-  "./judge-queue.service": { isFinalProgress: progress => progress?.finished === true || progress?.progressType === "Finished", LEASE_RENEW_INTERVAL: 30000, JudgeTaskPriorityType: { LiveContest: 0 } },
+  "./judge-queue.service": { isFinalProgress: progress => progress?.finished === true || progress?.progressType === "Finished", LEASE_RENEW_INTERVAL: 30000, judgeTaskPriorityTypeOf: Math.round, nextJudgePoll: () => Date.now() + 5000 },
   "../settings/judge-policy.service": { JudgePolicyService: class JudgePolicyService {} },
   "./judge-client.service": { REDIS_CHANNEL_JUDGE_CLIENT_CHANGED: "judge-client-changed" },
   "../redis/lock-lease": require("../redis/lock-lease.ts"),
@@ -118,13 +118,15 @@ function fixture() {
       isJudgeClientOnline: async () => true
     },
     {
-      claim: async (owner, taskTypes, options) => {
+      prepare: async ({ job, fence }) => ({ task: job, fence }),
+      ownsLease: async () => true,
+      select: async (owner, taskTypes, options) => {
         claims.push([owner.connectionId, taskTypes]);
         claimOptions.push(options);
         owners.push(owner);
         const next = queue.shift();
         if (next instanceof Error) throw next;
-        return next ? { task: next, fence: ++fence } : null;
+        return next ? { job: next, owner, fence: ++fence } : null;
       },
       liveContestRunning: async () => contest.running,
       waitForJobs: async () => {
@@ -335,9 +337,9 @@ test("a disconnected client's leases are released, and only connected tasks are 
   await gateway.onConsumeTask(b.client, 0);
   await gateway.renewLeases();
   assert.deepEqual(renewed.at(-1), [
-    { taskId: "task-a", connectionId: "socket-1" },
-    { taskId: "task-b", connectionId: "socket-1" },
-    { taskId: "task-c", connectionId: "socket-2" }
+    { taskId: "task-a", connectionId: "socket-1", fence: 1 },
+    { taskId: "task-b", connectionId: "socket-1", fence: 2 },
+    { taskId: "task-c", connectionId: "socket-2", fence: 3 }
   ]);
   a.client.connected = false;
   await gateway.handleDisconnect(a.client);
@@ -346,7 +348,7 @@ test("a disconnected client's leases are released, and only connected tasks are 
     ["task-b", 2, "socket-1", "Disconnected"]
   ]);
   await gateway.renewLeases();
-  assert.deepEqual(renewed.at(-1), [{ taskId: "task-c", connectionId: "socket-2" }]);
+  assert.deepEqual(renewed.at(-1), [{ taskId: "task-c", connectionId: "socket-2", fence: 3 }]);
 });
 
 test("canceling a task also cancels its job", async () => {
@@ -496,6 +498,61 @@ test("judge clients are sent only the task types they announce; ones that announ
   ])
     await gateway.onCapabilities(a.client, invalid);
   assert.equal(stored.length, 2, "invalid announcements are ignored");
+});
+
+test("a worker without advertised capacity still finishes preparation before selecting again", async () => {
+  const { gateway, queue, connect, claims } = fixture();
+  const { client, emitted } = await connect(1);
+  queue.push(submissionTask("first", []), submissionTask("second", []));
+  const finish = Promise.withResolvers();
+  const prepare = gateway.judgeQueueService.prepare;
+  gateway.judgeQueueService.prepare = async lease => {
+    if (lease.job.taskId === "first") await finish.promise;
+    return prepare(lease);
+  };
+  const consumers = [0, 1].map(id => gateway.onConsumeTask(client, id));
+  try {
+    await new Promise(setImmediate);
+    assert.equal(claims.length, 1);
+    assert.equal(emitted.some(([name]) => name === "task"), false);
+  } finally {
+    finish.resolve();
+    await Promise.all(consumers);
+  }
+  assert.deepEqual(emitted.filter(([event]) => event === "task").map(([, , task]) => task.taskId), ["first", "second"]);
+});
+
+test("a draining client gives its preparing lease back and resumes with a free slot", async () => {
+  const f = fixture();
+  const { client, emitted } = await f.connect(1);
+  await f.gateway.onCapabilities(client, capabilities({ consumerThreads: 1 }));
+  const queue = f.gateway.judgeQueueService;
+  const prepare = queue.prepare;
+  const finish = Promise.withResolvers();
+  queue.prepare = async lease => {
+    await finish.promise;
+    return prepare(lease);
+  };
+  f.queue.push(submissionTask("first", []), submissionTask("next", []));
+  const pending = f.gateway.onConsumeTask(client, 0);
+  await new Promise(setImmediate);
+  f.clients.get(1).draining = true;
+  await f.gateway.onJudgeClientChanged(JSON.stringify({ id: 1 }));
+  finish.resolve();
+  await new Promise(setImmediate);
+  const state = f.gateway.mapSessionIdToJudgeClient.get(client.id);
+  try {
+    assert.deepEqual(f.released, [["first", 1, client.id, "Disconnected"]]);
+    assert.equal(state.preparing.size, 0);
+    assert.equal(state.pendingReleases.size, 0);
+    assert.equal(state.assignedTasks.size, 0);
+    assert.equal(emitted.some(([name]) => name === "task"), false);
+  } finally {
+    f.clients.get(1).draining = false;
+    await f.gateway.onJudgeClientChanged(JSON.stringify({ id: 1 }));
+    await pending;
+  }
+  assert.deepEqual([...state.assignedTasks.keys()], ["next"]);
 });
 
 test("a draining judge client gets no new task until it is resumed, in every backend process", async () => {
@@ -726,14 +783,14 @@ test("while a contest runs, judge machines keep the policy's task threads for it
 async function consumeThreeThreads({ gateway, queue }, { client, emitted }, nextArrival) {
   const leases = [];
   const gate = Promise.withResolvers();
-  gateway.judgeQueueService.claim = async (_owner, types, { liveContestOnly, excludeBackground }) => {
+  gateway.judgeQueueService.select = async (owner, types, { liveContestOnly, excludeBackground }) => {
     await gate.promise;
     const index = queue.findIndex(task => types.includes(task.type) && (!liveContestOnly || task.priorityType === 0)
       && (!excludeBackground || task.priorityType < 4));
     if (index < 0) return null;
     const [task] = queue.splice(index, 1);
     leases.push(task.taskId);
-    return { task, fence: 1 };
+    return { job: task, owner, fence: 1 };
   };
   // A reserved thread with no eligible job can finish when new work arrives.
   let arrivals = 0;
@@ -764,6 +821,178 @@ test("concurrent consumers leave one thread for a live contest and can take its 
     ...submissionTask(`contest-${i}`, []), priorityType: 0, priority: -1e-7
   }));
   assert.deepEqual(leases, ["contest-1", "practice-1", "practice-2"]);
+});
+
+test("two overlapping requests share the empty search and cannot miss an ordinary arrival", { timeout: 5000 }, async () => {
+  const f = fixture();
+  const { client, emitted } = await f.connect(1);
+  const gateway = f.gateway;
+  await gateway.onCapabilities(client, capabilities({ consumerThreads: 2 }));
+  gateway.judgePolicyService = { current: async () => ({ contestReservedThreads: 1, agingMinutes: 30 }) };
+  f.contest.running = true;
+  const queue = gateway.judgeQueueService;
+  queue.availabilityVersion = 0;
+  const waiters = new Set();
+  queue.waitForJobs = async (since, signal) => {
+    if (since !== queue.availabilityVersion || signal?.aborted) return;
+    await new Promise(resolve => {
+      const wake = () => {
+        waiters.delete(wake);
+        signal?.removeEventListener("abort", wake);
+        resolve();
+      };
+      waiters.add(wake);
+      signal?.addEventListener("abort", wake, { once: true });
+    });
+  };
+  const polls = [], gates = Array.from({ length: 2 }, () => Promise.withResolvers());
+  let ordinary = false;
+  queue.select = async (owner, _types, { liveContestOnly }) => {
+    const index = polls.push(liveContestOnly) - 1;
+    if (gates[index]) await gates[index].promise;
+    if (!liveContestOnly && ordinary) {
+      ordinary = false;
+      return { job: submissionTask("practice", []), owner, fence: 1 };
+    }
+    return null;
+  };
+  const turn = () => new Promise(setImmediate);
+  const consumers = [0, 1].map(thread => gateway.onConsumeTask(client, thread));
+  try {
+    await turn();
+    assert.deepEqual(polls, [false], "a second poll cannot reserve capacity or duplicate the first");
+    gates[0].resolve();
+    await turn();
+    assert.equal(waiters.size, 1);
+    assert.equal(polls.length, 1);
+    ordinary = true;
+    queue.availabilityVersion++;
+    for (const wake of waiters) wake();
+    await turn();
+    assert.deepEqual(polls, [false, false], "the new version gets a full search");
+    gates[1].resolve();
+    await turn();
+    assert.deepEqual(emitted.filter(([event]) => event === "task").map(([, , task]) => task.taskId), ["practice"]);
+    assert.deepEqual(polls, [false, false, true], "only an assigned task reserves ordinary capacity");
+    assert.equal(waiters.size, 1);
+  } finally {
+    client.connected = false;
+    for (const gate of gates) gate.resolve();
+    for (const wake of waiters) wake();
+    await Promise.all(consumers);
+  }
+});
+
+test("an ordinary lease in preparation leaves the background slot immediately available", { timeout: 5000 }, async () => {
+  const f = fixture();
+  const judge = await f.connect(1);
+  await f.gateway.onCapabilities(judge.client, capabilities({
+    protocolVersion: protocol.AI_EXECUTION_PROTOCOL_VERSION,
+    aiCapabilities: protocol.AI_RUNNER_CAPABILITIES,
+    taskTypes: ["Submission", "AiExecution"],
+    consumerThreads: 2, aiExecutionSlots: 1
+  }));
+  const first = Promise.withResolvers(), release = Promise.withResolvers();
+  const options = [];
+  f.gateway.judgeQueueService.select = async (owner, types, { excludeBackground }) => {
+    options.push([types.includes("AiExecution"), !!excludeBackground]);
+    const job = options.length === 1 ? submissionTask("practice", []) : aiTask("next");
+    return excludeBackground ? null : { job, owner, fence: 1 };
+  };
+  f.gateway.judgeQueueService.prepare = async ({ job, fence }) => {
+    if (job.taskId === "practice") {
+      first.resolve();
+      await release.promise;
+    }
+    return { task: job, fence };
+  };
+  const pending = f.gateway.onConsumeTask(judge.client, 0);
+  await first.promise;
+  const assigned = f.gateway.mapSessionIdToJudgeClient.get(judge.client.id).assignedTasks;
+  try {
+    await f.gateway.onConsumeTask(judge.client, 1);
+    assert.deepEqual(options, [[true, false], [true, false]]);
+    assert.deepEqual([...assigned.keys()], ["next"]);
+  } finally {
+    release.resolve();
+    await pending;
+  }
+  assert.deepEqual([...assigned.keys()], ["next", "practice"]);
+});
+
+test("the search covers arrivals during policy lookup without repeating the same empty version", async () => {
+  const { gateway, connect, claims } = fixture();
+  const { client } = await connect(1);
+  const queue = gateway.judgeQueueService;
+  queue.availabilityVersion = 0;
+  const started = Promise.withResolvers(), ready = Promise.withResolvers(), stop = Promise.withResolvers();
+  gateway.judgePolicyService = {
+    current: async () => {
+      started.resolve();
+      await ready.promise;
+      return { contestReservedThreads: 0, agingMinutes: 0 };
+    }
+  };
+  queue.waitForJobs = async since => {
+    if (since === queue.availabilityVersion) await stop.promise;
+  };
+  const waiting = gateway.onConsumeTask(client, 0);
+  try {
+    await started.promise;
+    queue.availabilityVersion++;
+    ready.resolve();
+    await new Promise(setImmediate);
+    assert.equal(claims.length, 1);
+  } finally {
+    client.connected = false;
+    stop.resolve();
+    await waiting;
+  }
+});
+
+test("a lease changing from preparation to assignment occupies only one slot", { timeout: 5000 }, async () => {
+  const { gateway, connect } = fixture();
+  const { client, emitted } = await connect(1);
+  await gateway.onCapabilities(client, capabilities({ consumerThreads: 2 }));
+  const queue = gateway.judgeQueueService;
+  const tasks = ["first", "second"].map(id => submissionTask(id, []));
+  queue.select = async owner => ({ job: tasks.shift(), owner, fence: 1 });
+  const first = gateway.onConsumeTask(client, 0);
+  await new Promise(setImmediate);
+  const second = gateway.onConsumeTask(client, 1);
+  try {
+    await new Promise(setImmediate);
+    assert.deepEqual(emitted.filter(([event]) => event === "task").map(([, , task]) => task.taskId), ["first", "second"]);
+  } finally {
+    client.connected = false;
+    await Promise.all([first, second]);
+  }
+});
+
+test("one restricted search wakes on a real ordinary slot release without another arrival", { timeout: 5000 }, async () => {
+  const f = fixture();
+  const { client, emitted } = await f.connect(1);
+  await f.gateway.onCapabilities(client, capabilities({ consumerThreads: 2 }));
+  f.gateway.judgePolicyService = { current: async () => ({ contestReservedThreads: 1, agingMinutes: 0 }) };
+  f.contest.running = true;
+  const polls = [];
+  f.gateway.judgeQueueService.select = async (owner, _types, { liveContestOnly }) => {
+    polls.push(liveContestOnly);
+    return liveContestOnly ? null : { job: submissionTask(polls.length === 1 ? "first" : "ready", []), owner, fence: 1 };
+  };
+  f.gateway.judgeQueueService.waitForJobs = async (_version, signal) => {
+    if (!signal.aborted) await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+  };
+  await f.gateway.onConsumeTask(client, 0);
+  const waiting = f.gateway.onConsumeTask(client, 1);
+  await new Promise(setImmediate);
+  assert.deepEqual(polls, [false, true]);
+  await f.gateway.onProgress(client, {
+    taskMeta: { taskId: "first", type: "Submission" }, progress: { progressType: "Finished" }
+  });
+  await waiting;
+  assert.deepEqual(polls, [false, true, false]);
+  assert.deepEqual(emitted.filter(([event]) => event === "task").map(([, , task]) => task.taskId), ["first", "ready"]);
 });
 
 test("three concurrent consumers admit one AI lease and two ordinary leases", async () => {
@@ -798,7 +1027,12 @@ test("judge clients that build no 32-bit programs leave those tasks to ones that
   const arm = await connect(1);
   await gateway.onCapabilities(arm.client, capabilities({ protocolVersion: 5, architectures: ["64", "x32", 64] }));
   assert.deepEqual(stored.at(-1), [1, capabilities({ protocolVersion: 5, architectures: ["64"] })]);
-  assert.deepEqual(await consume(arm, "task-1"), { skipArchitectures: ["32"] });
+  gateway.judgeQueueService.waitForJobs = async () => {
+    assert.deepEqual(claimOptions, [{ skipRequirements: ["32"] }]);
+    queue.push(submissionTask("task-1", []));
+  };
+  await gateway.onConsumeTask(arm.client, 0);
+  assert.deepEqual(claimOptions.at(-1), { skipRequirements: ["32"] });
   // With no judge client that builds them, it's sent them too
   fleet = ["64"];
   assert.deepEqual(await consume(arm, "task-2"), {});
@@ -819,11 +1053,11 @@ test("judge clients that build no 32-bit programs leave those tasks to ones that
   const oldArm = await connect(4);
   await gateway.onCapabilities(oldArm.client, capabilities({ protocolVersion: 4, runtime: runtime({ arch: "arm64" }), architectures: "64" }));
   assert.deepEqual(stored.at(-1), [4, capabilities({ protocolVersion: 4, runtime: runtime({ arch: "arm64" }) })]);
-  assert.deepEqual(await consume(oldArm, "task-5"), { skipArchitectures: ["32"] });
+  assert.deepEqual(await consume(oldArm, "task-5"), { skipRequirements: ["32"] });
 
   // Together with the live contest policy
   gateway.judgePolicyService = { current: async () => ({ contestReservedThreads: 0, agingMinutes: 30 }) };
-  assert.deepEqual(await consume(arm, "task-6"), { skipArchitectures: ["32"], liveContestOnly: false, agingSeconds: 1800 });
+  assert.deepEqual(await consume(arm, "task-6"), { skipRequirements: ["32"], liveContestOnly: false, agingSeconds: 1800 });
   assert.deepEqual(await consume(x86, "task-7"), { liveContestOnly: false, agingSeconds: 1800 });
 });
 
@@ -861,24 +1095,39 @@ test("a stale acknowledgement cannot release or unroute a re-leased assignment o
   assert.deepEqual(f.released, []);
 });
 
-for (const failure of ["connection recheck", "socket emit"]) {
+for (const failure of ["preparation", "connection recheck", "ownership check", "socket emit"]) {
   test(`a post-claim ${failure} failure keeps its SQL slot until the fenced release succeeds`, { timeout: 5000 }, async () => {
     const f = fixture(), judge = await f.connect(1);
     await f.gateway.onCapabilities(judge.client, capabilities({ consumerThreads: 1 }));
     const live = new Set(), claimed = [];
     const retryRelease = Promise.withResolvers(), allowRelease = Promise.withResolvers(), delivered = Promise.withResolvers();
     let peak = 0, inject = true, releaseAttempts = 0;
-    f.gateway.judgeQueueService.claim = async () => {
+    f.gateway.judgeQueueService.select = async owner => {
       const task = submissionTask("lease-" + (claimed.length + 1), []);
       claimed.push(task.taskId);
       live.add(task.taskId);
       peak = Math.max(peak, live.size);
-      return { task, fence: claimed.length };
+      return { job: task, owner, fence: claimed.length };
+    };
+    const prepare = f.gateway.judgeQueueService.prepare;
+    f.gateway.judgeQueueService.prepare = async lease => {
+      if (failure === "preparation" && inject) {
+        inject = false;
+        throw new Error("failed to persist a preparation retry");
+      }
+      return prepare(lease);
     };
     f.gateway.judgeClientService.checkJudgeClientSession = async () => {
       if (failure === "connection recheck" && live.has("lease-1") && inject) {
         inject = false;
         throw new Error("Redis GET unavailable after claim");
+      }
+      return true;
+    };
+    f.gateway.judgeQueueService.ownsLease = async () => {
+      if (failure === "ownership check" && inject) {
+        inject = false;
+        throw new Error("database unavailable before delivery");
       }
       return true;
     };
@@ -910,6 +1159,10 @@ for (const failure of ["connection recheck", "socket emit"]) {
     await Promise.all(requests);
     assert.deepEqual(claimed, ["lease-1", "lease-2"]);
     assert.deepEqual([...live], ["lease-2"]);
+    const state = f.gateway.mapSessionIdToJudgeClient.get(judge.client.id);
+    assert.equal(state.pendingReleases.size, 0);
+    assert.equal(state.preparing.size, 0);
+    assert.deepEqual([...state.assignedTasks.keys()], ["lease-2"]);
     assert.equal(peak, 1);
   });
 }

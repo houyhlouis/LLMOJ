@@ -19,9 +19,11 @@ import { isContestManager } from "./contest-manager";
 
 import { lockProblemRow } from "../problem/problem-row-lock";
 import { AccessTransaction, accessLock, accessManager } from "../access/access-transaction";
+import { rememberDefaultCapabilities } from "../access/capability-records";
 import { UserEntity } from "../user/user.entity";
 import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
-import { teamResourceAccess, teamResourceVisibilitySql } from "../team/team-access";
+import { TeamResourceEntity } from "../team/team.entity";
+import { rememberTeamResource, teamResourceAccess, teamResourceVisibilitySql } from "../team/team-access";
 import { SubmissionEntity } from "../submission/submission.entity";
 import type { SubmissionContent } from "../submission/submission-content.interface";
 
@@ -54,20 +56,59 @@ export class ContestAccessService {
     return await isContestManager(this.db, this.privileges, user, contest, transaction);
   }
 
+  private async boardRows(snapshot: EntityManager, user: UserEntity, id: number) {
+    // Both joins are unique. Read the viewer name here too, so an own rank needs no second user lookup.
+    const { entities, raw } = await snapshot
+      .createQueryBuilder(ContestEntity, "c")
+      .leftJoinAndMapOne("c.viewer", UserEntity, "viewer", "viewer.id = :viewer", { viewer: user?.id ?? null })
+      .leftJoinAndMapOne(
+        "c.resource",
+        TeamResourceEntity,
+        "resource",
+        "resource.kind = 'contest' AND resource.resourceId = c.id"
+      )
+      .select([
+        "c",
+        "viewer.id",
+        "viewer.isAdmin",
+        "viewer.username",
+        "resource.teamId",
+        "resource.visibility",
+        "resource.invitedUserIds",
+        "resource.archived"
+      ])
+      .addSelect(
+        `NOT EXISTS (SELECT 1 FROM user_permission_rule r WHERE r.userId=viewer.id)
+         AND NOT EXISTS (SELECT 1 FROM user_privilege p WHERE p.userId=viewer.id)`,
+        "defaultsOnly"
+      )
+      .where("c.id = :id", { id })
+      .getRawAndEntities<{ defaultsOnly: number | string }>();
+    const row = entities[0] as ContestEntity & { viewer: UserEntity; resource: TeamResourceEntity };
+    if (!row) {
+      // Check export permission before disclosing whether the contest exists.
+      const actor =
+        user && (await snapshot.findOne(UserEntity, { where: { id: user.id }, select: { id: true, isAdmin: true } }));
+      return { actor, contest: null, resource: null };
+    }
+    const { viewer, resource, ...contest } = row;
+    return { actor: viewer, contest, resource, defaultsOnly: Number(raw[0]?.defaultsOnly) === 1 };
+  }
+
   /** Refresh admin status along with the contest and its grants in the board's snapshot. */
   async board(user: UserEntity, id: number, snapshot: EntityManager, mode: "overview" | "ranklist" | "export") {
     // A slow read must not cross a disclosure deadline using a now superseded end time.
     const wallNow = Date.now();
-    const actor =
-      user &&
-      (await snapshot.findOne(UserEntity, {
-        where: { id: user.id },
-        select: { id: true, isAdmin: true }
-      }));
+    if (!Number.isSafeInteger(id) || id < 1) throw new BadRequestException();
+    const { actor, contest, resource, defaultsOnly } = await this.boardRows(snapshot, user, id);
     if (user && !actor) throw new ForbiddenException();
     const view = { snapshot };
+    if (actor && defaultsOnly) rememberDefaultCapabilities(view, actor.id);
+    if (!(await this.privileges.userHasPrivilege(actor, UserPrivilegeType.ViewSite, view)))
+      throw new ForbiddenException();
     if (mode === "export") await this.requirePrivilege(actor, UserPrivilegeType.ExportContest, view);
-    return { actor, wallNow, ...(await this.get(actor, id, mode !== "overview", view, wallNow)) };
+    rememberTeamResource(view, "contest", id, resource);
+    return { actor, wallNow, view, ...(await this.open(actor, contest, mode !== "overview", view, wallNow)) };
   }
 
   /**
@@ -79,7 +120,18 @@ export class ContestAccessService {
     const contest = transaction
       ? await accessManager(transaction).findOne(ContestEntity, { where: { id }, ...accessLock(transaction) })
       : await this.db.getRepository(ContestEntity).findOneBy({ id });
+    return await this.open(user, contest, problemAccess, transaction, at);
+  }
+
+  private async open(
+    user: UserEntity,
+    contest: ContestEntity,
+    problemAccess: boolean,
+    transaction?: AccessTransaction,
+    at?: number
+  ) {
     if (!contest) throw new NotFoundException();
+    const { id } = contest;
     const access = await this.viewAccess(user, contest, transaction);
     if (!access) throw new ForbiddenException();
     // Read a run that started during upload sealing, even when evaluating the earlier upload time.
