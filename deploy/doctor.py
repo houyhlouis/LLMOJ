@@ -468,6 +468,16 @@ class Doctor:
         share = int(connected) / max(1, int(maximum))
         if share >= 0.8:
             r.add(WARN, 'connections', say(f'MariaDB has {connected} of {maximum} connections in use', f'MariaDB 已使用 {connected}/{maximum} 个连接'))
+        zones = self.host.run(['mariadb', '--protocol=socket', f'--socket={socket}', '--user=root', '--batch',
+                               '--skip-column-names', '-e', "SELECT CONVERT_TZ('2025-01-01 00:00:00','UTC','Asia/Shanghai')"])
+        if not zones.returncode and zones.stdout.strip() == '2025-01-01 08:00:00':
+            r.add(OK, 'time zones', say('MariaDB named time zones are available', 'MariaDB 支持命名时区'))
+        elif not zones.returncode and zones.stdout.strip() == 'NULL':
+            r.add(INFO, 'time zones', say('MariaDB named time zones are unavailable. Profile activity uses application time zones',
+                                          'MariaDB 不支持命名时区。个人主页的提交统计使用应用内时区'))
+        else:
+            r.add(INFO, 'time zones', say('Could not check MariaDB named time zones. Profile activity uses application time zones',
+                                          '无法检查 MariaDB 的命名时区。个人主页的提交统计使用应用内时区'))
         # Judges check test data against these hashes; files from before them are hashed in the background
         result = self.host.run(['mariadb', '--protocol=socket', f'--socket={socket}', '--user=root', '--batch',
                                 '--skip-column-names', '-e', f'SELECT COUNT(*), COALESCE(SUM(sha256 IS NULL), 0) FROM `{name}`.`file`'])

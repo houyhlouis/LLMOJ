@@ -209,6 +209,7 @@ async function workflow(api, options, prepare) {
   svc.execution = {
     mode: () => "local",
     availableCapabilities: async () => [api.AI_RUNNER_CAPABILITIES],
+    deferForCompletedRun: async () => false,
     release: empty,
     replay: async (_job, request) => {
       assert.equal(request.replay.check, "compile");

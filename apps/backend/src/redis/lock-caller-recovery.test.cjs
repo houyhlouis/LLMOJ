@@ -489,11 +489,18 @@ test(
     await locks.lock("judge-connect", () =>
       locks.lockReadWrite("judge-config", "Read", async () => {
         await judges.setJudgeClientOnlineSessionId(judge, "current");
-        await judges.updateJudgeClientCapabilities(judge, { protocolVersion: 7 });
+        await judges.updateJudgeClientCapabilities(judge, { protocolVersion: 7 }, "current");
       })
     );
     assert.equal(await redis.get(key), "current");
     assert.equal(await redis.get("judge-client-capabilities:19"), '{"protocolVersion":7}');
+    const [active, never] = await judges.diagnosticStates([19, 20]);
+    assert.deepEqual([active.online, active.capabilities.protocolVersion, never.online, never.revoked], [true, 7, false, null]);
+    await judges.updateJudgeClientCapabilities(judge, { protocolVersion: 8 }, "obsolete");
+    await judges.noteConnected([{ id: 19, sessionId: "obsolete" }]);
+    assert.deepEqual((await judges.diagnosticStates([19]))[0], active);
+    await judges.noteConnected([{ id: 19, sessionId: "current" }]);
+    assert.ok((await judges.diagnosticStates([19]))[0].seenAt >= active.seenAt);
     let dispatched;
     await assert.rejects(
       locks.lockReadWrite("judge-config", "Read", async () => {

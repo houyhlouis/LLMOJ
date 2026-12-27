@@ -27,7 +27,9 @@ function fixture(rule = "strictioi") {
   const privileges = { userHasPrivilege: async (who, privilege) => !!who?.allowed.includes(privilege) };
   const db = { getRepository: entity => {
     if (entity.name === "SubmissionEntity") return {
-      createQueryBuilder: () => { const q = { select: () => q, where: () => q, andWhere: () => q, getMany: async () => runs }; return q; },
+      createQueryBuilder: () => { const q = { select: () => q, where: () => q, andWhere: () => q,
+        leftJoin: () => q, addSelect: () => q, orderBy: () => q, limit: () => q, setParameter: () => q,
+        getRawMany: async () => runs.map(row => Object.fromEntries(Object.entries(row).map(([key,value])=>["s_"+key,value]))) }; return q; },
       findOneBy: async query => runs.find(run => run.id === query.id && run.contestId === query.contestId)
     };
     if (entity.name === "SubmissionDetailEntity") return {
@@ -37,6 +39,10 @@ function fixture(rule = "strictioi") {
     if (entity.name === "UserEntity") return { find: async () => [{ id: 7, username: "owner" }] };
     throw new Error("Unexpected repository: " + entity.name);
   } };
+  db.query = async (sql,ids) => {
+    assert.match(sql,/^SELECT id,username FROM user WHERE id IN/);
+    return ids.map(id=>({id,username:"owner"}));
+  };
   db.findOne = async (entity, { where }) => { assert.equal(entity.name, "UserEntity"); return where.id === user.id ? user : null; };
   db.transaction = (isolation, read) => {
     assert.equal(isolation, "REPEATABLE READ");

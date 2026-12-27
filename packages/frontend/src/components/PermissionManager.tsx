@@ -79,12 +79,13 @@ let PermissionManager: React.FC<PermissionManagerProps> = props => {
 
   const isMobile = useScreenWidthWithin(0, 768);
 
-  async function onSearchUser(input: string) {
-    const { requestError, response } = await api.user.searchUser({
-      query: input,
-      wildcard: "End"
-    });
+  async function onSearchUser(input: string, signal: AbortSignal) {
+    const { requestCancelled, requestError, response } = await api.user.searchUser(
+      { query: input, wildcard: "End" },
+      { signal }
+    );
 
+    if (requestCancelled) return [];
     if (requestError) toast.error(requestError(_));
     else
       return response.userMetas.map(user => ({
@@ -167,12 +168,13 @@ let PermissionManager: React.FC<PermissionManagerProps> = props => {
     );
   }
 
-  async function onSearchGroup(input: string) {
-    const { requestError, response } = await api.group.searchGroup({
-      query: input,
-      wildcard: "End"
-    });
+  async function onSearchGroup(input: string, signal: AbortSignal) {
+    const { requestCancelled, requestError, response } = await api.group.searchGroup(
+      { query: input, wildcard: "End" },
+      { signal }
+    );
 
+    if (requestCancelled) return [];
     if (requestError) toast.error(requestError(_));
     else
       return response.groupMetas.map(group => ({

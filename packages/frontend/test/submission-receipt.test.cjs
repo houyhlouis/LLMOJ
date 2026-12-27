@@ -8,6 +8,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { test } = require("node:test");
 const ts = require("typescript");
+const { transportModules } = require("./helpers/transport.cjs");
 const { componentHarness } = require("./helpers/component-harness.cjs");
 
 const PREFIX = "llmoj.submissionOperation.v1:";
@@ -589,7 +590,18 @@ function loadUpload(uploads) {
     ts.transpileModule(fs.readFileSync(path.join(__dirname, "../src/utils/callApiWithFileUpload.ts"), "utf8"), {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true }
     }).outputText,
-    { module, exports: module.exports, require: () => ({ __esModule: true, default: Axios }), FormData, setTimeout }
+    {
+      module,
+      exports: module.exports,
+      require: name =>
+        ({
+          axios: { __esModule: true, default: Axios },
+          "@/utils/transport": transportModules({ axios: Axios, appState: { locale: "en_US" } }).modules["@/utils/transport"]
+        })[name],
+      AbortController,
+      FormData,
+      setTimeout
+    }
   );
   return module.exports;
 }

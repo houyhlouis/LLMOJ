@@ -302,8 +302,17 @@ return {
       ip: "IP 地址",
       first_object_id: "主对象",
       second_object_id: "次对象",
-      filter: "筛选"
+      filter: "筛选",
+      from: "开始日期",
+      until: "结束日期",
+      wrong_dates: "结束日期不能早于开始日期。"
     },
+    view_details: "查看变更",
+    close_details: "收起",
+    loading_details: "正在加载…",
+    no_details: "没有可查看的详细内容。",
+    before: "更改前",
+    after: "更改后",
     no_audit_log: "暂无日志",
     no_matched_audit_log: "找不到符合条件的日志",
     copy_details: "复制详细信息",

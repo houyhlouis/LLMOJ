@@ -60,10 +60,12 @@ const { ContestRejudgeBatchEntity, ContestRejudgeItemEntity } = require("../cont
 const { ContestRejudgeCandidateEntity, ContestRejudgeCandidateResultEntity } = require("../contest/contest-rejudge-candidate.entity.ts");
 const { ContestEntity } = require("../contest/contest.entity.ts");
 const { HackEntity } = require("../hack/hack.entity.ts");
-const { SelfEvalEntity, SelfEvalSetEntity } = require("../self-eval/self-eval.entity.ts");
+const { SelfEvalEntity, SelfEvalSetEntity, SelfEvalQuotaEntity } = require("../self-eval/self-eval.entity.ts");
 const { SettingsEntity } = require("../settings/settings.entity.ts");
 const { TestDataRetentionPolicyService } = require("../settings/test-data-retention-policy.service.ts");
 const { ProblemDataVersionKeepEntity } = require("../problem/problem-data-version-keep.entity.ts");
+const {ActiveTaskFileEntity}=require("../problem/active-task-file.entity.ts");
+const {restoreSnapshotPins}=require("../problem/active-task-file.ts");
 const { TestDataRetentionService } = require("../problem/test-data-retention.service.ts");
 
 const configPath = process.env.LLMOJ_DATA_VERSION_TEST_DB_CONFIG;
@@ -305,15 +307,17 @@ test(
         SubmissionResultHistoryEntity,
         JudgeJobEntity,
         ProblemDataVersionEntity, Active,
-        DeferredFileDeletionEntity,
+        DeferredFileDeletionEntity, ActiveTaskFileEntity,
         StatisticsOutboxEntity,
         ContestScoreRevisionEntity, ContestScoreChangeEntity,
+        ...Object.values(require("./contest-score-projection.entity.ts")),
+        ...Object.values(require("../contest/contest-publication.entity.ts")),
         ContestVirtualParticipationEntity,
         ContestEntity, ContestRejudgeBatchEntity, ContestRejudgeItemEntity, ContestRejudgeCandidateEntity, ContestRejudgeCandidateResultEntity,
         ProblemDataVersionKeepEntity,
         HackEntity,
         SelfEvalEntity,
-        SelfEvalSetEntity,
+        SelfEvalSetEntity, SelfEvalQuotaEntity,
         SettingsEntity
       ],
       dropSchema: true,
@@ -1087,6 +1091,12 @@ test(
         assert.equal(await exists(priorFile),true);
         assert.equal(await exists(judgedFile),true);
       }
+      await ds.manager.update(ContestRejudgeCandidateEntity,batch.id,{phase:"reverted"});
+      await ds.manager.insert(require("../contest/contest-publication.entity.ts").ContestGradeReleaseEntity,
+        {contestId:contest.id,batchId:batch.id,actorId:owner.id,activatedAt:new Date(),action:"revert",lastId:0});
+      assert.equal(await retention.sweepDeferredFiles(later),0);
+      assert.equal(await exists(priorFile),true);
+      assert.equal(await exists(judgedFile),true);
       await ds.manager.delete(ContestEntity,contest.id);
       assert.equal(await retention.sweepDeferredFiles(later),2);
       assert.deepEqual(new Set(removedObjects.splice(0)),new Set([priorFile,judgedFile]));
@@ -1129,6 +1139,9 @@ test(
         snapshot: { testData: { "3.in": forSet } },
         createdAt: new Date()
       });
+      await restoreSnapshotPins(ds.manager);
+      await restoreSnapshotPins(ds.manager);
+      assert.equal(await ds.manager.countBy(ActiveTaskFileEntity,{}),3);
       await removeTestData(p, ["1.in", "2.in", "3.in"]);
       const later = Date.now() + 20 * 60 * 1000;
       // Until this release, all three were deleted here while their tasks waited
@@ -1307,6 +1320,96 @@ test(
       await noneLeft();
     });
 
+    for (const kind of ["Hack","SelfEval","SelfEvalPrepare","Rejudge"]) {
+      await t.test(`file settlement races ${kind} admission in both lock orders`, {timeout:15000}, async () => {
+        const {HackService}=require("../hack/hack.service.ts");
+        const {SelfEvalService}=require("../self-eval/self-eval.service.ts");
+        for(const first of ["admit","delete"]) {
+          await noneLeft();
+          const p=await problem(), uuid=await file(p.id,"1.in"), testData={"1.in":uuid,"again":uuid};
+          const pin=await versions.current(p);
+          const s=await submit(owner,p);
+          await finish(s.id,"Accepted");
+          await removeTestData(p,["1.in"]);
+          const now=Date.now()+DAY;
+          assert.equal((await decision(uuid,now)).action,"Delete");
+          const gate=Promise.withResolvers(), locked=Promise.withResolvers();
+          const pause=async()=>{locked.resolve();await gate.promise;};
+          const queue={enqueue:pause,notifyJobsAvailable(){}};
+          const ctx={problem:p,scope:`contest:7:problem:${p.id}`,quotaScope:`contest:${p.id}`,limit:1,
+            recipeHash:"r",configHash:"c",testData,languages:["cpp:c++17"],judgeInfo:{selfEval:{subtaskIds:[1]}}};
+          const self=Object.assign(Object.create(SelfEvalService.prototype),{db:ds,locks,problemLocks:problemService,queue,context:async()=>ctx});
+          const hack=Object.assign(Object.create(HackService.prototype),{db:ds,locks,queue,files:{fileExistsInMinio:async()=>true}});
+          if(kind==="SelfEval") await ds.manager.insert(SelfEvalSetEntity,{scope:ctx.scope,problemId:p.id,
+            status:"Ready",recipeHash:"r",configHash:"c",snapshot:{},createdAt:new Date()});
+          // Freeze the version selection just before removal, as on a retry with an immutable pin.
+          const runner=Object.assign(Object.create(judging),{judgeQueueService:queue,
+            problemDataVersionService:Object.assign(Object.create(versions),{check:async()=>({pin})})});
+          const admit=async()=>{
+            if(kind==="Hack") return hack.admit(ds.manager.create(HackEntity,{submissionId:s.id,problemId:p.id,
+              submitterId:owner.id,hackerId:owner.id,createTime:new Date(),inputData:"x",targetFingerprint:"f",snapshot:{testData}}));
+            if(kind==="SelfEvalPrepare") return self.prepareContext(ctx,owner,true);
+            if(kind==="SelfEval") return self.create(owner,{problemId:p.id,contestId:7,
+              content:{language:"cpp",code:"int main(){}",compileAndRunOptions:{compiler:"g++",std:"c++17",O:"2",m:"64"}}});
+            return runner.rejudgeSubmission(await load(s.id),admin);
+          };
+          const cleanup=Object.create(retention);
+          cleanup.evaluate=async(rows,at,manager)=>{
+            const result=await retention.evaluate(rows,at,manager);
+            if(manager && first==="delete") await pause();
+            return result;
+          };
+          const sweep=()=>cleanup.sweepDeferredFiles(now);
+          const one=first==="admit"?admit():sweep();
+          const secondStarted=Promise.withResolvers();
+          let two;
+          try {
+            await Promise.race([one.then(()=>assert.fail("first transaction did not pause")),locked.promise]);
+            // Observe the second connection issue the competing lock, not just a pending JS promise.
+            const create=ds.createQueryRunner;
+            ds.createQueryRunner=function(...args){
+              const runner=create.apply(this,args), query=runner.query;
+              runner.query=function(sql,...params){
+                const result=query.call(this,sql,...params);
+                if(/deferred_file_deletion/i.test(sql)&&/FOR UPDATE|LOCK IN SHARE MODE/i.test(sql)) secondStarted.resolve();
+                return result;
+              };
+              return runner;
+            };
+            try {
+              two=first==="admit"?sweep():admit();
+              await Promise.race([secondStarted.promise,two.then(()=>assert.fail("missing competing lock"))]);
+              const blocked=await Promise.race([two.then(()=>false),new Promise(resolve=>setTimeout(()=>resolve(true),80))]);
+              assert.equal(blocked,true);
+            } finally {ds.createQueryRunner=create;}
+          } finally {gate.resolve();}
+          const result=await one;
+          if(first==="delete"){
+            assert.equal(result,1);
+            await assert.rejects(two,e=>e.getResponse()?.error===(kind==="Hack"?"HACK_TARGET_DATA_UNAVAILABLE":"DATA_VERSION_UNAVAILABLE"));
+            assert.equal(await exists(uuid),false);
+            assert.equal(await ds.manager.countBy(ActiveTaskFileEntity,{uuid}),0);
+            assert.equal(await ds.manager.countBy(SelfEvalQuotaEntity,{scope:ctx.quotaScope}),0);
+            assert.equal((await load(s.id)).status,"Accepted");
+          } else {
+            assert.equal(await two,0);
+            assert.equal(await exists(uuid),true);
+            const expected=kind==="Rejudge"?"WaitingSubmission":kind==="Hack"?"WaitingHack":"WaitingSelfEval";
+            assert.ok((await decision(uuid,now)).reasons.some(r=>r.kind===expected));
+            if(kind==="Rejudge") await finish(s.id,"Accepted");
+            else {
+              const pin=await ds.manager.findOneByOrFail(ActiveTaskFileEntity,{uuid});
+              assert.equal(await ds.manager.countBy(ActiveTaskFileEntity,{uuid}),1);
+              await (kind==="Hack"?hack:self).onTaskFailed(pin.taskId,"finished");
+              assert.equal(await ds.manager.countBy(ActiveTaskFileEntity,{uuid}),0);
+            }
+            assert.equal(await retention.sweepDeferredFiles(now),1);
+          }
+        }
+        await noneLeft();
+      });
+    }
+
     await t.test("files the policy keeps don't hold up the cleanup of later ones", async () => {
       await setPolicy({ contestDays: 0, resultDays: 0 });
       const p = await problem();
@@ -1328,6 +1431,23 @@ test(
         targetFingerprint: "f",
         createTime: new Date()
       });
+      await restoreSnapshotPins(ds.manager);
+      const probe=ds.createQueryRunner();
+      try {
+        const {stream}=await probe.connect();
+        assert.ok(Number.isSafeInteger(stream?.bytesRead));
+        const start=stream.bytesRead;
+        const previous=await probe.query("SELECT id,snapshot FROM hack WHERE taskId IS NOT NULL");
+        const before=stream.bytesRead-start;
+        assert.ok(previous.some(row=>row.id===hack.id));
+        const initial=stream.bytesRead;
+        const refs=await retention.waitingTaskFiles(probe.manager,[held[0]]);
+        const after=stream.bytesRead-initial;
+        assert.deepEqual([...refs.get(held[0])],["WaitingHack"]);
+        assert.ok(after>0 && after<before/4);
+        const plan=await probe.query("EXPLAIN SELECT DISTINCT p.uuid FROM active_task_file p JOIN hack h ON h.taskId=CAST(p.taskId AS BINARY) WHERE p.uuid IN (?)",[[held[0]]]);
+        t.diagnostic(JSON.stringify({files:held.length,before,after,plan:plan.map(({table,type,key,rows})=>({table,type,key,rows}))}));
+      } finally {await probe.release();}
       const free = crypto.randomUUID();
       await ds.getRepository(FileEntity).insert({ uuid: free, size: 1, uploadTime: new Date() });
       await ds.getRepository(DeferredFileDeletionEntity).insert({ uuid: free, requestedAt: new Date(Date.now() - DAY) });

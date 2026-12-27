@@ -1,9 +1,17 @@
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException
+} from "@nestjs/common";
 import { InjectDataSource } from "@nestjs/typeorm";
 
 import { DataSource, In } from "typeorm";
 
 import { ContestEntity } from "./contest.entity";
+import { ContestGradeReleaseEntity } from "./contest-publication.entity";
+import { invalidateGrades } from "./contest-grade-generation";
 import { ContestProblemEntity } from "./contest-problem.entity";
 import { ContestSummaryEntity } from "./contest-summary.entity";
 import { ContestVirtualParticipationEntity } from "./contest-virtual-participation.entity";
@@ -22,6 +30,8 @@ import type { ContestRequestData } from "./contest-request.dto";
 
 import { csvDocument } from "../common/csv";
 
+import { beginCreate } from "../common/create-operation";
+import { listPage } from "../user/list-page";
 import { UserEntity } from "../user/user.entity";
 import { UserPrivilegeType } from "../user/user-privilege.service";
 import { SubmissionService } from "../submission/submission.service";
@@ -50,14 +60,18 @@ export class ContestService {
     private readonly clarificationService: ContestClarificationService
   ) {}
 
-  async list(user: UserEntity, page = 1) {
+  async list(user: UserEntity, page = 1, cursor?: string) {
     const query = await this.access.listingQuery(user);
-    const [contests, total] = await query
-      .orderBy("c.startTime", "DESC")
-      .skip((page - 1) * 30)
-      .take(30)
-      .getManyAndCount();
+    const [contests, total, nextCursor, previousCursor] = await listPage(
+      query,
+      "startTime",
+      (page - 1) * 30,
+      30,
+      cursor
+    );
     return {
+      nextCursor,
+      previousCursor,
       contests,
       total,
       canCreate: await this.access.canCreate(user)
@@ -143,6 +157,7 @@ export class ContestService {
   async startVirtual(user: UserEntity, id: number) {
     return await this.db.transaction("READ COMMITTED", async transaction => {
       const contest = await this.access.requireVirtualStart(user, id, transaction);
+      await invalidateGrades(transaction, id, true);
       // Submission and contest DATETIMEs have second precision. Persist and return the identical window.
       const startTime = new Date(Math.floor(Date.now() / 1000) * 1000);
       const endTime = new Date(+startTime + (+contest.endTime - +contest.startTime));
@@ -167,6 +182,7 @@ export class ContestService {
   async save(user: UserEntity, id: number, data: ContestRequestData) {
     let contest: ContestEntity;
     if (id) {
+      if (data.operationId != null || data.expectedOwnerId != null) throw new BadRequestException();
       const access = await this.access.get(user, id);
       if (!access.manager) throw new ForbiddenException();
       contest = access.contest;
@@ -234,17 +250,40 @@ export class ContestService {
             error: "VIRTUAL_RUNS_EXIST",
             message: "Virtual runs have started for this contest, so its start and end can't change."
           });
+        // Team contests can store empty options as NULL. Preserve the reviewed
+        // representation across edits that leave those options empty.
+        if (stored.ruleOptions === null && !Object.keys(ruleOptions).length) contest.ruleOptions = null;
+        await invalidateGrades(transaction, id, true);
         await transaction.save(contest);
+      });
+    } else if (data.operationId != null || data.expectedOwnerId != null) {
+      await this.db.transaction("READ COMMITTED", async manager => {
+        const operation = await beginCreate(manager, user, "contest", data);
+        await this.access.requirePrivilege(operation?.actor ?? user, UserPrivilegeType.CreateContest, manager);
+        if (operation?.recordId) {
+          const access = await this.access.get(operation.actor, Number(operation.recordId), false, manager);
+          if (!access.manager) throw new ForbiddenException();
+          contest = access.contest;
+          return;
+        }
+        await manager.save(contest);
+        await operation?.save(contest.id);
       });
     } else await this.db.getRepository(ContestEntity).save(contest);
     return { id: contest.id };
   }
 
-  async ranklist(user: UserEntity, id: number, includeVirtual = false) {
-    return await this.readRanklist(user, id, includeVirtual ? "virtual" : "default");
+  async ranklist(user: UserEntity, id: number, includeVirtual = false, page?: number, pageSize?: number) {
+    const paging = pageSize == null ? undefined : { page: page ?? 1, pageSize };
+    return await this.readRanklist(user, id, includeVirtual ? "virtual" : "default", paging);
   }
 
-  private async readRanklist(user: UserEntity, id: number, mode: "default" | "virtual" | "export") {
+  private async readRanklist(
+    user: UserEntity,
+    id: number,
+    mode: "default" | "virtual" | "export",
+    paging?: { page: number; pageSize: number }
+  ) {
     return await this.db.transaction("REPEATABLE READ", async snapshot => {
       const { actor, contest, manager, now, virtualRun, view } = await this.access.board(
         user,
@@ -256,7 +295,7 @@ export class ContestService {
       if (scoreboard === "denied") throw new ForbiddenException();
       if (scoreboard === "hidden") throw new ForbiddenException("Ranklist is hidden during this contest");
       const problems = await this.contestProblems.problemList(id, view);
-      const rows =
+      const all =
         virtualRun || (mode === "virtual" && contestEnded(contest, now))
           ? await this.scores.virtualScores(
               contest,
@@ -267,18 +306,22 @@ export class ContestService {
               view
             )
           : await this.scores.contestScores(contest, problems, undefined, view);
+      const rows = paging ? all.slice((paging.page - 1) * paging.pageSize, paging.page * paging.pageSize) : all;
       const otherUserIds = rows.map(row => row.userId).filter(userId => actor?.username == null || userId !== actor.id);
-      const users = new Map(
-        (otherUserIds.length
-          ? await snapshot
-              .getRepository(UserEntity)
-              .find({ where: { id: In(otherUserIds) }, select: { id: true, username: true } })
-          : []
-        ).map(u => [u.id, u.username])
-      );
+      const users = new Map<number, string>();
+      for (let i = 0; i < otherUserIds.length; i += 512) {
+        const group = otherUserIds.slice(i, i + 512);
+        // eslint-disable-next-line no-await-in-loop -- Bound parameters on full exports and legacy unpaged ranks.
+        const names: Pick<UserEntity, "id" | "username">[] = await snapshot.query(
+          `SELECT id,username FROM user WHERE id IN (${group.map(() => "?").join(",")})`,
+          group
+        );
+        for (const u of names) users.set(u.id, u.username);
+      }
       if (actor?.username != null) users.set(actor.id, actor.username);
       return {
         problems,
+        ...(paging && { ...paging, total: all.length }),
         rows: rows.map(row => ({ ...row, username: users.get(row.userId) ?? String(row.userId) }))
       };
     });
@@ -367,6 +410,8 @@ export class ContestService {
           lock: { mode: "pessimistic_write" }
         });
         if (!contest) return { remove: null };
+        if (await transaction.existsBy(ContestGradeReleaseEntity, { contestId: id }))
+          throw new ConflictException("Contest results are being published. Retry this change.");
         const submissions = await transaction.find(SubmissionEntity, {
           where: { contestId: id },
           order: { id: "ASC" },

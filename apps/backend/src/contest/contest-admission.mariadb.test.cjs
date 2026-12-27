@@ -50,6 +50,7 @@ const { isVirtualContestSubmission } = require("./contest-virtual-timeline.ts");
 
 const configPath = process.env.LLMOJ_CONTEST_ADMISSION_TEST_DB_CONFIG;
 const entities = [UserEntity, UserAuthEntity, UserPermissionRuleEntity, UserPrivilegeEntity, TeamResourceEntity,
+  require("./contest-publication.entity.ts").ContestGradeGenerationEntity,
   AuditLogEntity, ProblemEntity, ProblemSampleEntity, ProblemJudgeInfoEntity, FileEntity, SubmissionEntity,
   SubmissionDetailEntity, JudgeJobEntity, StatisticsOutboxEntity, ContestEntity, ContestProblemEntity, Run, ContestScoreRevisionEntity, ContestScoreChangeEntity];
 const original = { inputFilename: "first.in", outputFilename: "first.out", subtaskAllOrNothing: false };

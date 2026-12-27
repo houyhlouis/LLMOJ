@@ -5,6 +5,7 @@ import { HackEntity, HackProblemEntity } from "./hack.entity";
 import { HackService } from "./hack.service";
 import { HackController } from "./hack.controller";
 
+import { ConfigModule } from "../config/config.module";
 import { UserModule } from "../user/user.module";
 import { ProblemModule } from "../problem/problem.module";
 import { SubmissionModule } from "../submission/submission.module";
@@ -16,6 +17,7 @@ import { RedisModule } from "../redis/redis.module";
 
 @Module({
   imports: [
+    ConfigModule,
     TypeOrmModule.forFeature([HackEntity, HackProblemEntity]),
     forwardRef(() => UserModule),
     forwardRef(() => ProblemModule),

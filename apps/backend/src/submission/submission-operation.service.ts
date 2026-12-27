@@ -30,6 +30,7 @@ import { logger } from "../logger";
 import { ProofOfWorkAction } from "../proof-of-work/proof-of-work-action.enum";
 import { ProofOfWorkGuard } from "../proof-of-work/proof-of-work.guard";
 import { LockService } from "../redis/lock.service";
+import { CREATE_RECEIPT_AGE } from "../common/create-operation";
 import { UserEntity } from "../user/user.entity";
 import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
 
@@ -79,6 +80,9 @@ export class SubmissionOperationService implements OnModuleInit, OnModuleDestroy
 
   async expire() {
     await expireOperations(this.db);
+    await this.db.query("DELETE FROM site_operation WHERE acceptedAt<=? ORDER BY acceptedAt LIMIT 5000", [
+      new Date(Date.now() - CREATE_RECEIPT_AGE)
+    ]);
   }
 
   async lookup(user: UserEntity, request: GetSubmissionReceiptRequestDto): Promise<SubmitResponseDto> {

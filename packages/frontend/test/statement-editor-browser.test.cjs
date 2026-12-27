@@ -243,7 +243,7 @@ test("creating a problem again after its reply was lost finds the one that exist
   await page.fill(page.title(EN), "Only once");
   server.lose = "answer";
   await page.submit();
-  await page.dismiss(/Network Error/i);
+  await page.dismiss(/The connection was lost\. Please try again\./);
   assert.equal(await page.value(page.title(EN)), "Only once");
   server.lose = null;
   await page.submit();
@@ -266,7 +266,7 @@ for (const [name, later] of [
     await page.fill(page.title(EN), "Only once");
     server.lose = "answer";
     await page.submit();
-    await page.dismiss(/Network Error/i);
+    await page.dismiss(/The connection was lost\. Please try again/);
     await page.shows(/The answer to your last attempt was lost/);
     fits(await page.tab.settled(), "the warning");
     if (later !== "Only once") await page.fill(page.title(EN), later);
@@ -299,6 +299,59 @@ for (const [name, later] of [
     assert.doesNotMatch(await next.tab.evaluate("document.body.innerText"), /answer to your last attempt/);
     await page.errors();
   });
+
+test("an attempt from weeks ago isn't sent again unasked, and the next one is a new problem", options, async t => {
+  const { server, site, open } = await fixture(t, empty);
+  const page = await open("/p/new", EN, DESKTOP);
+  await page.fill(page.title(EN), "Twice");
+  server.lose = "answer";
+  await page.submit();
+  await page.dismiss(/The connection was lost\. Please try again/);
+  server.lose = null;
+  const attempts = () => site.requests.filter(({ name }) => name === "problem/createProblem");
+  const before = attempts().length;
+  // The server has forgotten by now what that request made
+  await page.tab.evaluate("{ const { now } = Date; Date.now = () => now() + 30 * 24 * 60 * 60 * 1000; }");
+  await page.submit();
+  await page.dismiss(/Check whether it was created then/);
+  assert.equal(attempts().length, before);
+  assert.doesNotMatch(await page.tab.evaluate("document.body.innerText"), /answer to your last attempt/);
+  assert.equal(await page.value(page.title(EN)), "Twice");
+  // Somebody has looked and wants it created
+  await page.submit();
+  await page.shows(/Edit Problem/);
+  assert.equal(server.created.size, 2);
+  assert.notEqual(attempts().at(-1).body.operationId, attempts()[0].body.operationId);
+  await page.errors();
+});
+
+test("an attempt that doesn't tell its age isn't sent again unasked either", options, async t => {
+  const { server, site, open } = await fixture(t, empty);
+  const page = await open("/p/new", EN, DESKTOP);
+  await page.fill(page.title(EN), "From before");
+  server.lose = "answer";
+  await page.submit();
+  await page.dismiss(/The connection was lost\. Please try again/);
+  server.lose = null;
+  const attempts = () => site.requests.filter(({ name }) => name === "problem/createProblem");
+  const before = attempts().length;
+  // As an earlier version of the page kept it: a random key
+  await page.shows(/The answer to your last attempt was lost/);
+  await page.tab.evaluate(`{
+    const old = ${JSON.stringify(attempts()[0].body.operationId)}, random = "1add38ca-2c36-46fc-b2ee-02ec46435d41";
+    for (const key of Object.keys(localStorage))
+      localStorage[key] = localStorage[key].replaceAll(old, random);
+  }`);
+  await page.tab.reload();
+  await page.shows(/The answer to your last attempt was lost/);
+  await page.submit();
+  await page.dismiss(/Check whether it was created then/);
+  assert.equal(attempts().length, before);
+  await page.submit();
+  await page.shows(/Edit Problem/);
+  assert.equal(server.created.size, 2);
+  await page.errors();
+});
 
 /** The editor of a new problem whose creation is refused while there is a `refusal` */
 async function refusing(t) {
@@ -341,7 +394,7 @@ for (const [refusal, message] of REFUSALS.slice(0, 3))
     await page.fill(page.title(EN), "Only once");
     site.server.lose = "answer";
     await page.submit();
-    await page.dismiss(/Network Error/i);
+    await page.dismiss(/The connection was lost\. Please try again/);
     site.server.lose = null;
     // The right to create problems is gone for a while
     site.refusal = refusal;
@@ -366,7 +419,7 @@ test("an attempt that can't be settled can be given up, after a warning", option
   await page.fill(page.title(EN), "Too much for the server");
   site.server.lose = "request";
   await page.submit();
-  await page.dismiss(/Network Error/i);
+  await page.dismiss(/The connection was lost\. Please try again/);
   site.server.lose = null;
   site.refusal = refused(400);
   await page.submit();
@@ -397,7 +450,7 @@ test("what was entered after a creation nobody knew of doesn't overwrite what ot
   await page.fill(page.title(EN), "Created");
   server.lose = "answer";
   await page.submit();
-  await page.dismiss(/Network Error/i);
+  await page.dismiss(/The connection was lost\. Please try again/);
   await page.fill(page.text(HEADINGS[EN][0]), "Mine, entered later");
   server.lose = null;
   // Someone else finds the problem first
@@ -438,7 +491,7 @@ test("a save that fails keeps everything, whether the request or its reply was l
     const before = saves().length;
     server.lose = lose;
     await page.submit();
-    await page.dismiss(/Network Error/i);
+    await page.dismiss(/The connection was lost\. Please try again\./);
     assert.ok(saves().length > before);
     assert.equal(server.statement.localizedContents[1].title === title, lose === "answer");
     assert.equal(await page.value(page.title(EN)), title);

@@ -4,7 +4,9 @@ import { IsEnum, IsInt, IsOptional, IsString, Length } from "class-validator";
 
 import { DiscussionType } from "../discussion-type.enum";
 
-export class CreateDiscussionRequestDto {
+import { CreateRequestDto } from "../../common/create-request.dto";
+
+export class CreateDiscussionRequestDto extends CreateRequestDto {
   @IsEnum(DiscussionType)
   @IsOptional()
   @ApiProperty({ enum: DiscussionType, required: false })

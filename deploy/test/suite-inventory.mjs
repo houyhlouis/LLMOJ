@@ -110,6 +110,7 @@ export const SUITE_EXCLUSIONS = {
   'packages/frontend/test/helpers/statement-modules.cjs': "The statement editor's modules without their page, loaded for the suites of their rules.",
   'packages/frontend/test/helpers/statement-server.cjs': 'Model of the statement routes used by the statement editor browser suite.',
   'packages/frontend/test/helpers/component-harness.cjs': 'Component loader shared by the frontend suites.',
+  'packages/frontend/test/helpers/transport.cjs': 'The API clients over a mocked HTTP client, shared by the frontend suites.',
   'packages/simple-sandbox/demo/demo.js': 'The Native CI job runs the sandbox demo as root with delegated cgroups.',
   'packages/simple-sandbox/demo/fixture.c': 'Helper executable compiled by the sandbox demo.',
   'packages/simple-sandbox/test/cgroup-events.cc': 'C++ probe compiled and run by cgroup-events.test.mjs.',

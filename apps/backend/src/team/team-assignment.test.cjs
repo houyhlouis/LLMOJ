@@ -123,7 +123,7 @@ function previous(rows) {
   return { results, copied };
 }
 
-test("assignment rows equal the previous scores, with one pass over eligible submissions", async t => {
+test("assignment rows equal the previous scores, with one returned submission per graded pair", async t => {
   const source = new DataSource({
     type: "mariadb",
     database: "team_fixture",
@@ -145,29 +145,16 @@ test("assignment rows equal the previous scores, with one pass over eligible sub
     return { records: sql.prepare(query).all(...parameters.map(value => (value instanceof Date ? +value : value))) };
   };
   const repo = runner.manager.getRepository(SubmissionEntity);
-  let visited = 0,
-    eligible = 0,
-    canView = true;
-  const submissionRepository = {
-    createQueryBuilder(alias) {
-      const qb = repo.createQueryBuilder(alias);
-      const getMany = qb.getMany.bind(qb);
-      qb.getMany = async () => {
-        const rows = await getMany();
-        eligible += rows.length;
-        for (const row of rows) {
-          const problemId = row.problemId;
-          Object.defineProperty(row, "problemId", {
-            get() {
-              visited++;
-              return problemId;
-            }
-          });
-        }
-        return rows;
-      };
-      return qb;
-    }
+  let eligible = 0, canView = true;
+  const createQueryBuilder = () => {
+    const qb = runner.manager.createQueryBuilder();
+    const getRawMany = qb.getRawMany.bind(qb);
+    qb.getRawMany = async () => {
+      const rows = await getRawMany();
+      eligible += rows.length;
+      return rows;
+    };
+    return qb;
   };
   const assignment = {
     id: 1,
@@ -180,17 +167,25 @@ test("assignment rows equal the previous scores, with one pass over eligible sub
     requireMember: async () => ({ team: { id: 1, ownerId: 10 }, member: members[0] }),
     users: { findUsersByExistingIds: async ids => ids.map(id => ({ username: String(id) })) },
     problems: {
-      findProblemById: async id => ({ id, locales: ["en_US"] }),
-      getProblemLocalizedTitle: async p => String(p.id)
+      findProblemsByExistingIds: async (ids, {visibleTo}) => {
+        assert.equal(visibleTo.id,10);
+        return ids.map(id => id === hidden ? null : ({id,locales:["en_US"]}));
+      },
+      getProblemLocalizedTitles: async rows => rows.map(p => String(p.id))
     },
     problemAccess: { userHasPermission: async (_user, p) => p.id !== hidden },
     privileges: { userHasPrivilege: async () => canView },
     db: {
+      createQueryBuilder,
       getRepository(entity) {
         if (entity === TeamAssignmentEntity) return { findOneBy: async () => assignment };
-        if (entity === TeamMemberEntity) return { findBy: async () => members };
+        if (entity === TeamMemberEntity) return { createQueryBuilder: () => {
+          const chain = { getManyAndCount: async () => [members, members.length] };
+          for(const name of ["select","where","orderBy","addSelect","skip","take"]) chain[name] = () => chain;
+          return chain;
+        }};
         assert.equal(entity, SubmissionEntity);
-        return submissionRepository;
+        return repo;
       }
     }
   });
@@ -212,7 +207,7 @@ test("assignment rows equal the previous scores, with one pass over eligible sub
     for (const { id, submitterId, problemId, status, score, submitTime, contestId } of rows)
       insert.run(id, submitterId, problemId, status, score, submitTime, contestId);
     const old = previous(rows);
-    visited = eligible = 0;
+    eligible = 0;
     queries.length = 0;
     const { rows: current, details } = await read();
     assert.deepEqual(
@@ -223,19 +218,14 @@ test("assignment rows equal the previous scores, with one pass over eligible sub
     assert.equal(current[0].problems[1].submissionId, count + 2);
     assert.deepEqual(current[1].problems[2], { score: 0, status: "Hacked", submissionId: count + 4, accepted: false });
     assert.equal(queries.length, 1);
-    const selected = queries[0].split(" FROM ")[0];
-    assert.deepEqual(Array.from(selected.matchAll(/`s`\.`(\w+)`/g), match => match[1]).sort(), [
-      "id",
-      "problemId",
-      "score",
-      "status",
-      "submitterId"
+    assert.match(queries[0], /ROW_NUMBER\(\) OVER/);
+    assert.deepEqual([...new Set(Array.from(queries[0].split(" FROM `submission`")[0].matchAll(/`s`\.`(\w+)`/g), match => match[1]))].sort(), [
+      "id", "problemId", "score", "status", "submitterId"
     ]);
-    assert.equal(eligible, count + 5);
-    assert.equal(visited, eligible);
+    assert.equal(eligible, 5);
     assert.ok(old.copied >= (count * (count - 1)) / 2);
     t.diagnostic(
-      `${count} repeated submissions: ${old.copied} earlier array entries copied, ${visited} new problem-ID reads`
+      `${count} repeated submissions: ${old.copied} earlier array entries copied, ${eligible} winner rows`
     );
   }
   canView = false;

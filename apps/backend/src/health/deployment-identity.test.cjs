@@ -43,7 +43,8 @@ test("the process verifies its loaded bytes once; only the matching judge and fr
   const capabilities = [ { runtime: { judgeProgram: release.artifacts.judgeProgram } },
     { runtime: { judgeProgram: "c".repeat(64) } }, null ];
   const judges = Object.assign(Object.create(JudgeClientService.prototype), {
-    listJudgeClients: async () => machines, isJudgeClientOnline: async () => true,
+    listJudgeClients: async () => machines,
+    diagnosticStates: async ([id]) => [{ online: true, revoked: false, capabilities: capabilities[id - 1] }],
     getJudgeClientSystemInfo: async () => null, judgeJobRepository: { countBy: async () => 0 },
     getJudgeClientCapabilities: async client => capabilities[client.id - 1]
   });

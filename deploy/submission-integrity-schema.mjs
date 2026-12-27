@@ -1,10 +1,12 @@
+import { SCORE_OWNER_SQL } from "./contest-score-schema.mjs";
+
 // Each addition commits independently. A partially applied plan can resume with the remaining statements.
 export const SUBMISSION_INTEGRITY_SQL = Object.freeze([
   "CREATE TABLE `contest_score_revision` (`contestId` int NOT NULL, " +
     "`officialRevision` bigint UNSIGNED NOT NULL DEFAULT '0', `virtualRevision` bigint UNSIGNED NOT NULL DEFAULT '0', " +
     "PRIMARY KEY (`contestId`)) ENGINE=InnoDB",
   'CREATE TABLE `contest_score_change` (`id` bigint UNSIGNED NOT NULL AUTO_INCREMENT, ' +
-    '`contestId` int NOT NULL, `isVirtual` tinyint NOT NULL, ' +
+    '`contestId` int NOT NULL, `isVirtual` tinyint NOT NULL, `submitterId` int NULL, ' +
     'INDEX `IDX_contest_score_change_scope` (`contestId`, `isVirtual`), PRIMARY KEY (`id`)) ENGINE=InnoDB',
   "ALTER TABLE `problem` ADD `isArchived` tinyint NOT NULL DEFAULT 0",
   'CREATE TABLE `problem_cleanup` (`kind` varchar(8) NOT NULL, `uuid` char(36) NOT NULL, ' +
@@ -40,6 +42,15 @@ export async function validateSubmissionIntegritySchema(connection, queries, Err
       'EXTRA AS extra, COLLATION_NAME AS collation, COLUMN_COMMENT AS comment FROM information_schema.COLUMNS ' +
       'WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?' + (indexes ? '' : " AND COLUMN_NAME='isArchived'"), [table]) : [];
     check(sql.filter(q => q === SUBMISSION_INTEGRITY_SQL[i]).length === Number(indexes ? !found.length : !fields.length));
+    if (table === 'contest_score_change') {
+      const owner = fields.find(f => f.name === 'submitterId');
+      check(sql.filter(q => q === SCORE_OWNER_SQL).length === Number(!!found.length && !owner));
+      if (owner) {
+        check(owner.type.replace(/^int\(\d+\)/, 'int') === 'int' && owner.nullable === 'YES' &&
+          [null, 'NULL'].includes(owner.initial) && owner.extra === '' && owner.comment === '' && owner.collation === null);
+        fields.splice(fields.indexOf(owner), 1);
+      }
+    }
     if (indexes && !found.length) continue;
     check(found.length === 1 && found[0].type === 'BASE TABLE' && found[0].engine === 'InnoDB' &&
       found[0].collation === 'utf8mb4_unicode_ci');

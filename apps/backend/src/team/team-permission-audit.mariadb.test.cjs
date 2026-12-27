@@ -33,9 +33,9 @@ test("team direct links, list counts, archival, disqualified work and removal re
     [UserPermissionRuleEntity, "permission_rule", { userId: { ...n, primary: true }, permission: { ...str, primary: true }, allowed: flag }],
     [UserPrivilegeEntity, "privilege", { userId: { ...n, primary: true }, privilegeType: { ...str, primary: true } }],
     [TeamEntity, "team", { id: { ...n, primary: true }, ownerId: n, archived: flag, permissionGroupId: n }],
-    [TeamMemberEntity, "member", { id: { ...n, primary: true }, teamId: n, userId: n, status: str, permissions: json, groupId: { ...n, nullable: true } }],
+    [TeamMemberEntity, "member", { id: { ...n, primary: true }, teamId: n, userId: n, status: str, note:{...str,default:""}, permissions: json, groupId: { ...n, nullable: true } }],
     [TeamResourceEntity, "resource", { id: { ...n, primary: true }, teamId: n, resourceId: n, kind: str, visibility: str, invitedUserIds: json, archived: flag }],
-    [ProblemEntity, "problem", { id: { ...n, primary: true }, ownerId: n, isPublic: flag, isArchived: { ...flag, default: false }, displayId: { ...n, nullable: true }, difficulty: n, locales: json, type: str }],
+    [ProblemEntity, "problem", { id: { ...n, primary: true }, ownerId: n, isPublic: flag, isArchived: { ...flag, default: false }, displayId: { ...n, nullable: true }, difficulty: n, locales: json, type: str, publicTime: {type:Date, nullable:true}, originalProblem:{...str,nullable:true},originalProblemTitle:{...str,nullable:true}, submissionCount:{...n,default:0},acceptedSubmissionCount:{...n,default:0} }],
     [ProblemStatementRevisionEntity,"revision",{problemId:{...n,primary:true},revision:{type:"bigint"},digest:str,updatedAt:{type:Date}}],
     [ProblemSampleEntity,"sample",{problemId:{...n,primary:true},data:json}],
     [LocalizedContentEntity,"content",{objectId:{...n,primary:true},type:{...str,primary:true},locale:{...str,primary:true},data:{type:"text"}}],
@@ -46,7 +46,7 @@ test("team direct links, list counts, archival, disqualified work and removal re
     [DiscussionContentEntity, "discussion_content", { discussionId: { ...n, primary: true }, content: str }],
     [DiscussionReplyEntity, "reply", { id: { ...n, primary: true, generated: true }, discussionId: n, publisherId: n, content: str, isPublic: flag, publishTime: { type: Date }, editTime: { type: Date, nullable: true } }],
     [ContestEntity, "contest", { id: { ...n, primary: true }, ownerId: n, adminIds: json, isPublic: flag, startTime: { type: Date }, endTime: { type: Date } }],
-    [SubmissionEntity, "submission", { id: { ...n, primary: true }, problemId: n, submitterId: n, contestId: { ...n, nullable: true }, isPublic: flag, status: str, codeLanguage: str, score: n, submitTime: { type: Date } }],
+    [SubmissionEntity, "submission", { id: { ...n, primary: true }, problemId: n, submitterId: n, contestId: { ...n, nullable: true }, isPublic: flag, status: str, codeLanguage: str, score: n, taskId:{...str,nullable:true},timeUsed:{...n,nullable:true},memoryUsed:{...n,nullable:true},answerSize:{...n,nullable:true}, submitTime: { type: Date } }],
     [TeamAssignmentEntity, "assignment", { id: { ...n, primary: true }, teamId: n, archived: flag, assignedUserIds: json, assignedGroupIds: json, items: json, deadline: { type: Date } }],
     [TeamFileEntity, "file", { id: { ...n, primary: true }, teamId: n, archived: flag, uuid: str, name: str }],
     [GroupEntity, "group", { id: { ...n, primary: true }, name: str, memberCount: n }]
@@ -81,7 +81,13 @@ test("team direct links, list counts, archival, disqualified work and removal re
       }
       return true;
     }, permissionDecision: async (_u, p, fallback) => !denied.has(p) && fallback };
-    const problems = bareProblemServices(); Object.assign(problems, { connection: db, problemRepository: db.getRepository(ProblemEntity), userPrivilegeService: privileges, permissionService: { userOrItsGroupsHavePermission: async () => true }, getProblemLocalizedTitle: async p => "Problem " + p.id });
+    const problems = bareProblemServices(); Object.assign(problems, { connection: db, problemRepository: db.getRepository(ProblemEntity), userPrivilegeService: privileges, permissionService: { userOrItsGroupsHavePermission: async () => true }, getProblemLocalizedTitles: async rows => rows.map(p => "Problem " + p.id), getProblemLocalizedTitle: async p => "Problem " + p.id });
+    const originalProblemBuilder = problems.problemRepository.createQueryBuilder.bind(problems.problemRepository);
+    problems.problemRepository.createQueryBuilder = (...args) => {
+      const query = originalProblemBuilder(...args), andWhere = query.andWhere.bind(query);
+      query.andWhere = (sql,...params) => andWhere(typeof sql === "string" ? sql.replace(/\bteam_resource\b/g, "`"+prefix+"resource`") : sql,...params);
+      return query;
+    };
     const discussionRepository = db.getRepository(DiscussionEntity);
     const originalDiscussionBuilder = discussionRepository.createQueryBuilder.bind(discussionRepository);
     discussionRepository.createQueryBuilder = (...args) => {

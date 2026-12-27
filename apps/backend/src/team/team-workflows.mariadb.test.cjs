@@ -91,6 +91,7 @@ test('team creation, membership, private resources, assignments and files (real 
     files.signUploadRequest = async (min, max, objectUuid = crypto.randomUUID()) => { signedSizes.set(objectUuid, [min, max]); return { uuid: objectUuid, method: 'POST', url: 'https://storage.example.invalid/upload', extraFormData: {}, fileFieldName: 'file' }; };
     const localizedRepo = db.getRepository(LocalizedContentEntity);
     const localized = {
+      getMany: async items => Promise.all(items.map(({objectId,type,locale}) => localized.get(objectId,type,locale))),
       get: async (objectId, type, locale) => (await localizedRepo.findOneBy({ objectId, type, locale }))?.data,
       getOfAllLocales: async (objectId, type) => Object.fromEntries((await localizedRepo.findBy({ objectId, type })).map(row => [row.locale, row.data])),
       createOrUpdate: async (objectId, type, locale, data, manager) => manager.save(LocalizedContentEntity, { objectId, type, locale, data })
@@ -128,7 +129,13 @@ test('team creation, membership, private resources, assignments and files (real 
     }
     const savedSettings = async extras => { const team = await teamRepo.findOneBy({ id: teamId }); return teams.save(owner, { teamId, name: team.name, description: team.description, announcement: team.announcement, joinPolicy: team.joinPolicy, groupChangeLocked: team.groupChangeLocked, ...extras }); };
     await run('create a team and atomically hide its permission group from generic group management', async () => {
-      teamId = (await teams.create(owner, { name: 'Workflow Team', description: 'Private description', joinPolicy: 'approval' })).teamId;
+      const request={name:'Workflow Team',description:'Private description',joinPolicy:'approval',operationId:crypto.randomUUID(),expectedOwnerId:owner.id};
+      const creates=await Promise.all([teams.create(owner,request),teams.create(owner,request)]);
+      assert.deepEqual(creates[0],creates[1]);
+      teamId=creates[0].teamId;
+      assert.equal(committed.filter(entry=>entry.action==='team.create').length,1);
+      await assert.rejects(teams.create(owner,{...request,name:'Another'}),e=>e.getResponse()?.error==='OPERATION_CONFLICT');
+      await assert.rejects(teams.create(owner,{...request,expectedOwnerId:applicant.id}),e=>e.getResponse()?.error==='OPERATION_OWNER_CHANGED');
       const team = await teamRepo.findOneBy({ id: teamId });
       assert.equal(team.memberCount, 1);
       assert.equal(await groups.findGroupById(team.permissionGroupId), null);

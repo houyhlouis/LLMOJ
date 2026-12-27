@@ -3,7 +3,14 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
+import {
+  BadRequestException,
+  ForbiddenException,
+  HttpException,
+  Injectable,
+  NotFoundException,
+  ServiceUnavailableException
+} from "@nestjs/common";
 import { InjectDataSource } from "@nestjs/typeorm";
 
 import { DataSource, EntityManager } from "typeorm";
@@ -22,8 +29,9 @@ import { ProblemService } from "../problem/problem.service";
 import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-access.service";
 import { ProblemFileService } from "../problem/problem-file.service";
 import { ProblemLockService } from "../problem/problem-lock.service";
+import { pinSnapshot, releaseSnapshot } from "../problem/active-task-file";
 import { lockProblemRow } from "../problem/problem-row-lock";
-import { ProblemType } from "../problem/problem.entity";
+import { ProblemEntity, ProblemType } from "../problem/problem.entity";
 import { ProblemFileType } from "../problem/problem-file.entity";
 import { ProblemJudgeInfoTraditional } from "../problem-type/types/traditional/problem-judge-info.interface";
 import {
@@ -360,7 +368,11 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
       await this.db.transaction("READ COMMITTED", async manager => {
         if (!(await lockProblemRow(manager, ctx.problem.id))) throw new NotFoundException();
         if (!pending) {
-          if (previous?.taskId) await this.queue.cancel(previous.taskId, manager, JudgeTaskType.SelfEvalPrepare);
+          if (previous?.taskId) {
+            await this.queue.cancel(previous.taskId, manager, JudgeTaskType.SelfEvalPrepare);
+            await releaseSnapshot(manager, previous.taskId);
+          }
+          await pinSnapshot(manager, taskId, ctx.testData);
           await manager.save(SelfEvalSetEntity, {
             scope: ctx.scope,
             problemId: ctx.problem.id,
@@ -503,6 +515,7 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
           snapshot: { judgeInfo: ctx.judgeInfo, testData: ctx.testData, scope: ctx.scope },
           createTime: new Date()
         });
+        await pinSnapshot(manager, saved.taskId, ctx.testData);
         await saveOperation(manager, operation, saved.id, saved.createTime);
         // Committed together with the record and its quota use
         await this.queue.enqueue(
@@ -543,6 +556,15 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
   }
 
   async list(user: UserEntity, request: SelfEvalRequestDto) {
+    try {
+      return await this.history(user, request);
+    } catch (error) {
+      if (error instanceof HttpException && error.getStatus() < 500) throw error;
+      throw new ServiceUnavailableException({ error: "SELF_EVAL_HISTORY_UNAVAILABLE" });
+    }
+  }
+
+  private async history(user: UserEntity, request: SelfEvalRequestDto) {
     if (
       !user ||
       !(await this.privileges.userHasPrivilege(user, UserPrivilegeType.ViewSite)) ||
@@ -554,45 +576,45 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
       if (request[key] != null && (!Number.isSafeInteger(request[key]) || request[key] < 1))
         throw new BadRequestException("A valid filter ID is required");
     if (!request.contestId) throw new BadRequestException("Self evaluation is available only in enabled NOI contests");
-    const { contest, virtualRun } = await this.contestAccess.get(user, request.contestId);
+    const page = request.page ?? 1;
+    if (!Number.isSafeInteger(page) || page < 1 || page > 1000000) throw new BadRequestException("Invalid page");
+    const { contest, virtualRun, manager } = await this.contestAccess.get(user, request.contestId);
     if (virtualRun) throw new ForbiddenException("Self Eval is unavailable during virtual participation");
     if (contest.rule !== "noi" || contest.ruleOptions?.selfEvalEnabled !== true)
       throw new BadRequestException("Self evaluation is available only in enabled NOI contests");
-    const page = request.page ?? 1;
-    if (!Number.isSafeInteger(page) || page < 1 || page > 1000000) throw new BadRequestException("Invalid page");
+    if (
+      !manager &&
+      (!contestStarted(contest) ||
+        !(await this.privileges.userHasPrivilege(user, UserPrivilegeType.ParticipateContest)))
+    )
+      return { records: [], total: 0, pageSize: 30 };
+
+    // One contest per request. The remaining context checks are the slot,
+    // the problem type and the exact scope. Judging inputs are never needed.
     const query = this.db
       .getRepository(SelfEvalEntity)
       .createQueryBuilder("e")
-      .where("e.submitterId = :id", { id: user.id });
-    if (request.problemId) query.andWhere("e.problemId = :problem", { problem: request.problemId });
-    if (request.contestId) {
-      query.andWhere("e.contestId = :contest", { contest: request.contestId });
-    }
-    query.andWhere("e.contestId IS NOT NULL");
-    // Check each distinct resource context before counting or paginating. This
-    // reads only identifiers; code, recipe snapshots and hidden test data remain
-    // in storage until the authorized page is selected.
-    const contexts = await query
-      .clone()
-      .select(["e.scope AS scope", "e.problemId AS problemId", "e.contestId AS contestId"])
-      .distinct(true)
-      .getRawMany<Pick<SelfEvalEntity, "scope" | "problemId" | "contestId">>();
-    const visibleScopes = new Set<string>();
-    for (const record of contexts) {
-      try {
-        // eslint-disable-next-line no-await-in-loop -- Each distinct context can have a different membership/contest ACL.
-        const ctx = await this.context(user, record);
-        if (record.scope === ctx.scope) visibleScopes.add(record.scope);
-      } catch {
-        /* Revoked access hides both records and their contribution to total. */
-      }
-    }
-    if (!visibleScopes.size) return { records: [], total: 0, pageSize: 30 };
-    query.andWhere("e.scope IN (:...visibleScopes)", { visibleScopes: [...visibleScopes] });
+      .select([
+        "e.id",
+        "e.problemId",
+        "e.contestId",
+        "e.status",
+        "e.score",
+        "e.timeUsed",
+        "e.memoryUsed",
+        "e.feedback",
+        "e.createTime",
+        "e.finishTime"
+      ])
+      .innerJoin(ContestProblemEntity, "cp", "cp.contestId = e.contestId AND cp.problemId = e.problemId")
+      .innerJoin(ProblemEntity, "p", "p.id = e.problemId AND p.type = :type", { type: ProblemType.Traditional })
+      .where("e.submitterId = :id AND e.contestId = :contest", { id: user.id, contest: request.contestId })
+      .andWhere("HEX(e.scope) = HEX(CONCAT('contest:', e.contestId, ':problem:', e.problemId))");
+    if (request.problemId) query.andWhere("e.problemId = :filterProblemId", { filterProblemId: request.problemId });
     const [records, total] = await query
       .orderBy("e.id", "DESC")
-      .skip((page - 1) * 30)
-      .take(30)
+      .offset((page - 1) * 30)
+      .limit(30)
       .getManyAndCount();
     return { records: records.map(record => this.publicRecord(record)), total, pageSize: 30 };
   }
@@ -600,6 +622,7 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
   private async cancelEvaluation(id: number, taskId: string) {
     await this.db.transaction("READ COMMITTED", async manager => {
       await this.queue.cancel(taskId, manager, JudgeTaskType.SelfEval);
+      await releaseSnapshot(manager, taskId);
       await manager.update(
         SelfEvalEntity,
         { id, taskId },
@@ -620,6 +643,7 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
       ) {
         await this.db.transaction("READ COMMITTED", async manager => {
           await this.queue.cancel(taskId, manager, JudgeTaskType.SelfEvalPrepare);
+          await releaseSnapshot(manager, taskId);
           await manager.update(
             SelfEvalSetEntity,
             { scope: set.scope, taskId },
@@ -685,34 +709,37 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
     const set = await this.db.getRepository(SelfEvalSetEntity).findOneBy({ taskId });
     if (set) {
       await this.locks.lock(`SelfEvalSet_${set.scope}`, async () => {
-        await this.db.transaction("READ COMMITTED", manager =>
-          manager.update(
+        await this.db.transaction("READ COMMITTED", async manager => {
+          await manager.update(
             SelfEvalSetEntity,
             { scope: set.scope, taskId },
             { taskId: null, status: "SystemError", cases: null, message }
-          )
-        );
+          );
+          await releaseSnapshot(manager, taskId);
+        });
       });
       return;
     }
     const record = await this.db.getRepository(SelfEvalEntity).findOneBy({ taskId });
     if (!record) return;
     await this.locks.lock(`SelfEval_${record.id}`, async () => {
-      await this.db.transaction("READ COMMITTED", manager =>
-        manager.update(
+      await this.db.transaction("READ COMMITTED", async manager => {
+        await manager.update(
           SelfEvalEntity,
           { id: record.id, taskId },
           { taskId: null, status: "SystemError", finishTime: new Date() }
-        )
-      );
+        );
+        await releaseSnapshot(manager, taskId);
+      });
     });
   }
 
   // Stores a result together with finishing its judge task's job; `false` if the reporting lease is obsolete.
-  private async saveResult<T>(entity: T, completion: JudgeTaskCompletion) {
+  private async saveResult<T>(entity: T, completion: JudgeTaskCompletion, taskId: string) {
     return await this.db.transaction("READ COMMITTED", async (manager: EntityManager) => {
       if (completion && !(await completion.confirm(manager))) return false;
       await manager.save(entity);
+      await releaseSnapshot(manager, taskId);
       return true;
     });
   }
@@ -746,7 +773,7 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
         current.message = valid
           ? null
           : "Prediction set preparation failed; a manager must inspect the configured programs";
-        return await this.saveResult(current, completion);
+        return await this.saveResult(current, completion, taskId);
       });
     const record = await this.db.getRepository(SelfEvalEntity).findOneBy({ taskId });
     if (!record) return false;
@@ -788,7 +815,7 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
           fullScore: Math.max(0, Math.min(100, Number(value.fullScore) || 0))
         }))
       };
-      return await this.saveResult(current, completion);
+      return await this.saveResult(current, completion, taskId);
     });
   }
 }

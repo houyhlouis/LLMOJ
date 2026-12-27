@@ -3,6 +3,7 @@ import { InjectDataSource } from "@nestjs/typeorm";
 
 import { DataSource } from "typeorm";
 
+import { publishedGrades } from "./contest-publication";
 import { ContestEntity } from "./contest.entity";
 import { ContestProblemEntity } from "./contest-problem.entity";
 import { ContestAccessService } from "./contest-access.service";
@@ -93,28 +94,31 @@ export class ContestSubmissionService {
 
   async submissionList(user: UserEntity, id: number, page = 1, data: ContestRequestData = {}) {
     const { contest, manager, virtualRun, now } = await this.access.get(user, id, true);
-    const query = this.db.getRepository(SubmissionEntity).createQueryBuilder("s").where("s.contestId = :id", { id });
-    if (virtualRun) applyContestElapsedCutoff(query, contest, now - +contest.startTime);
-    if (!contestSubmissionsPublic(contest, manager, now))
-      query.andWhere("s.submitterId = :userId", { userId: user?.id ?? -1 });
-    if (data.userId && Number.isSafeInteger(data.userId))
-      query.andWhere("s.submitterId = :filterUser", { filterUser: data.userId });
-    if (data.problemId && Number.isSafeInteger(data.problemId))
-      query.andWhere("s.contestProblemId = :filterProblem", { filterProblem: data.problemId });
-    const [rows, total] = await query
-      .orderBy("s.id", "DESC")
-      .skip((page - 1) * 50)
-      .take(50)
-      .getManyAndCount();
-    return {
-      total,
-      submissions: await Promise.all(
-        rows.map(async s => {
-          const submitter = await s.submitter;
-          return { ...this.safeSubmission(s, contest, manager, now), username: submitter.username };
-        })
-      )
-    };
+    return await this.db.transaction("REPEATABLE READ", async snapshot => {
+      const query = snapshot.getRepository(SubmissionEntity).createQueryBuilder("s").where("s.contestId = :id", { id });
+      if (virtualRun) applyContestElapsedCutoff(query, contest, now - +contest.startTime);
+      if (!contestSubmissionsPublic(contest, manager, now))
+        query.andWhere("s.submitterId = :userId", { userId: user?.id ?? -1 });
+      if (data.userId && Number.isSafeInteger(data.userId))
+        query.andWhere("s.submitterId = :filterUser", { filterUser: data.userId });
+      if (data.problemId && Number.isSafeInteger(data.problemId))
+        query.andWhere("s.contestProblemId = :filterProblem", { filterProblem: data.problemId });
+      const [rows, total] = await query
+        .orderBy("s.id", "DESC")
+        .skip((page - 1) * 50)
+        .take(50)
+        .getManyAndCount();
+      await publishedGrades(snapshot, rows);
+      return {
+        total,
+        submissions: await Promise.all(
+          rows.map(async s => {
+            const submitter = await s.submitter;
+            return { ...this.safeSubmission(s, contest, manager, now), username: submitter.username };
+          })
+        )
+      };
+    });
   }
 
   private safeSubmission(s: SubmissionEntity, contest: ContestEntity, manager: boolean, now: number) {
@@ -139,7 +143,8 @@ export class ContestSubmissionService {
       const see = contestSubmissionVisibility(contest, s, { manager, userId: user?.id }, now);
       if (!see.visible) throw new ForbiddenException();
       const detail = await this.submissions.getSubmissionDetail(s, snapshot);
-      return { s, detail, see };
+      await publishedGrades(snapshot, [s], detail);
+      return { s, detail, see: contestSubmissionVisibility(contest, s, { manager, userId: user?.id }, now) };
     });
     const { s, detail, see } = grade;
     // Full judge results contain filenames and checker output, which are never public contest metadata.

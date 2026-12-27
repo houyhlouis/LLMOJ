@@ -436,13 +436,13 @@ export class AiService {
     // Old browser tabs must not re-enable the removed automatic-on-save workflow.
     if (input.automatic) return { skipped: true };
     await this.validateStart(user, input);
-    if (input.action === "import" && input.attachmentToken)
-      input = {
-        ...input,
-        attachmentSelection: checkedSelection(await this.reviewAttachment(user, input), input.attachmentSelection)
-      };
-    const job = await this.coordinator.enqueue(user, input);
-    await this.coordinator.recordAiAudit(user, "job.queue", job);
+    const job = await this.coordinator.enqueue(
+      user,
+      input,
+      input.action === "import" && input.attachmentToken
+        ? async () => checkedSelection(await this.reviewAttachment(user, input), input.attachmentSelection)
+        : undefined
+    );
     this.coordinator.wake();
     // An idempotent start may have found an already running job with completed data panels.
     const panel = serializeAiJob(job, this.workflow);

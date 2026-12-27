@@ -228,22 +228,17 @@ export class ProblemController {
       }
     }
 
-    const [acceptedSubmissions, nonAcceptedSubmissions] = await Promise.all([
-      !request.titleOnly &&
-        currentUser &&
-        this.submissionService.getUserLatestSubmissionByProblems(currentUser, problems, true),
-      !request.titleOnly &&
-        currentUser &&
-        this.submissionService.getUserLatestSubmissionByProblems(currentUser, problems)
-    ]);
+    const includeSubmissions = !request.titleOnly && currentUser;
 
     // Titles, tags and their names are read for the whole page at once
     const titleLocales = problems.map(problem =>
       problem.locales.includes(request.locale) ? request.locale : problem.locales[0]
     );
-    const [titles, problemTags] = await Promise.all([
+    const [titles, problemTags, latest] = await Promise.all([
       this.problemService.getProblemLocalizedTitles(problems, titleLocales),
-      !request.titleOnly && this.problemTags.getProblemTagsByProblems(problems)
+      !request.titleOnly && this.problemTags.getProblemTagsByProblems(problems),
+      includeSubmissions &&
+        this.submissionService.getUserLatestSubmissionByProblems(currentUser, problems, "preferAccepted")
     ]);
     const tagList = problemTags
       ? [...new Map([...problemTags.values()].flat().map(tag => [tag.id, tag])).values()]
@@ -261,9 +256,9 @@ export class ProblemController {
           tags: !request.titleOnly && problemTags.get(problem.id).map(tag => localizedTags.get(tag.id)),
           resultLocale: titleLocales[index],
           submission:
-            !request.titleOnly &&
-            currentUser &&
-            (acceptedSubmissions.get(problem.id) || nonAcceptedSubmissions.get(problem.id))
+            includeSubmissions &&
+            latest.get(problem.id) &&
+            (await this.submissionService.getSubmissionBasicMeta(latest.get(problem.id)))
         }))
       ),
       permissions: !request.titleOnly && {

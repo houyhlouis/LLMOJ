@@ -43,7 +43,7 @@ function metadata(absent = [], drift = () => {}) {
     let rows;
     if (sql.includes('.TABLES ')) rows = [{ type: 'BASE TABLE', engine: 'InnoDB', collation: 'utf8mb4_unicode_ci' }];
     else if (sql.includes('.COLUMNS ')) rows = table.columns.filter(c => name !== 'problem' || c.name === 'isArchived').map(c => ({
-      name: c.name, nullable: 'NO', initial: c.default ?? null, extra: c.isGenerated ? 'auto_increment' : '', comment: '',
+      name: c.name, nullable: c.isNullable ? 'YES' : 'NO', initial: c.default ?? null, extra: c.isGenerated ? 'auto_increment' : '', comment: '',
       collation: c.type.includes('char') ? 'utf8mb4_unicode_ci' : null,
       type: c.type + (c.length ? '(' + c.length + ')' : c.precision ? '(' + c.precision + ')' : '') + (c.unsigned ? ' unsigned' : '')
     }));
@@ -80,4 +80,14 @@ test('all partial upgrades resume with exactly the missing statements, drift fai
       }), []), /Unsupported/);
     }
   }
+});
+
+test('an existing contest change log adds only the optional owner', async () => {
+  const { SCORE_OWNER_SQL } = await import('../contest-score-schema.mjs');
+  const before = metadata([], (name, sql, rows) => {
+    if (name === 'contest_score_change' && sql.includes('.COLUMNS ')) rows.splice(rows.findIndex(f => f.name === 'submitterId'), 1);
+  });
+  await validate(before, [SCORE_OWNER_SQL]);
+  await assert.rejects(validate(before, []), /Unsupported/);
+  assert.deepEqual(validateQueries([SCORE_OWNER_SQL]), [SCORE_OWNER_SQL]);
 });

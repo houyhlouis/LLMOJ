@@ -1,9 +1,17 @@
 import { Injectable } from "@nestjs/common";
+import { InjectDataSource } from "@nestjs/typeorm";
 
 import { Redis } from "ioredis";
+import { DataSource } from "typeorm";
 
 import { SubmissionProgress, SubmissionProgressType } from "./submission-progress.interface";
-
+import {
+  parsePacket,
+  pendingKey,
+  pendingSnapshots,
+  PENDING_SECONDS,
+  ProgressAttempt
+} from "./submission-progress-snapshot";
 import { SubmissionProgressGateway } from "./submission-progress.gateway";
 
 import { logger } from "../logger";
@@ -16,16 +24,8 @@ export enum SubmissionEventType {
   Deleted
 }
 
-const REDIS_KEY_SUBMISSION_PROGRESS = "submission-progress:%d";
 const REDIS_CHANNEL_SUBMISSION_EVENT = "submission-event";
 
-// The process for after a progress received:
-// 1. If its type is "Finished", it's converted to a "result" and stored to the database,
-//    anything related to the submission will be updated, its previous progress will be removed from Redis.
-//    Otherwise (non-finished) the progress is stored to Redis.
-// 2. A message is published to other all nodes to tell all nodes about the progress.
-// 3. Once a cluster recived the Redis message of progress, it will lookup for its clients who has subscribed
-//    the submission's progress and send them the progress via WebSocket.
 @Injectable()
 export class SubmissionProgressService {
   private readonly redisForSubscribe: Redis;
@@ -34,61 +34,75 @@ export class SubmissionProgressService {
 
   constructor(
     private readonly redisService: RedisService,
-    private readonly submissionProgressGateway: SubmissionProgressGateway
+    private readonly submissionProgressGateway: SubmissionProgressGateway,
+    @InjectDataSource() private readonly db: DataSource
   ) {
     this.redis = this.redisService.getClient();
     this.redisForSubscribe = this.redisService.getClient();
 
-    this.redisForSubscribe.on("message", (channel: string, message: string) => {
-      const { submissionId, type, progress } = JSON.parse(message);
-      this.onSubmissionEvent(submissionId, type, progress);
+    this.redisForSubscribe.on("message", (_channel: string, message: string) => {
+      const packet = parsePacket(message);
+      if (packet)
+        this.submissionProgressGateway
+          .onSubmissionEvent(packet.submissionId, packet.type, packet.progress, packet.attempt)
+          .catch(() => logger.warn("Progress event deferred"));
     });
     this.redisForSubscribe.subscribe(REDIS_CHANNEL_SUBMISSION_EVENT);
   }
 
-  private async onSubmissionEvent(submissionId: number, type: SubmissionEventType, progress?: SubmissionProgress) {
-    logger.log(`Consume event for submission ${submissionId}`);
-    this.submissionProgressGateway.onSubmissionEvent(submissionId, type, progress);
-  }
-
-  // If the progress type is "Finished", this method is called after the progress
-  // result is stored in the database.
   async emitSubmissionEvent(
     submissionId: number,
     type: SubmissionEventType,
-    progress?: SubmissionProgress
+    progress?: SubmissionProgress,
+    attempt?: ProgressAttempt
   ): Promise<void> {
-    logger.log(`Progress for submission ${submissionId} received, pushing to Redis`);
-    if (type === SubmissionEventType.Progress && progress.progressType !== SubmissionProgressType.Finished) {
+    if (type === SubmissionEventType.Progress && progress?.progressType !== SubmissionProgressType.Finished) {
+      if (!attempt) return;
+      const packet = JSON.stringify({
+        submissionId,
+        type,
+        progress,
+        attempt,
+        expiresAt: Date.now() + 1000 * PENDING_SECONDS
+      });
       await writeWithLockLeases(
         this.redis,
-        "set",
-        REDIS_KEY_SUBMISSION_PROGRESS.format(submissionId),
-        JSON.stringify(progress)
+        "progress",
+        pendingKey(submissionId),
+        packet,
+        REDIS_CHANNEL_SUBMISSION_EVENT,
+        String(PENDING_SECONDS)
       );
-    } else {
-      await writeWithLockLeases(this.redis, "del", REDIS_KEY_SUBMISSION_PROGRESS.format(submissionId));
+      return;
     }
 
-    // This will call this.onSubmissionEvent
+    // SQL is already committed. A terminal notification is just a wakeup. Do not
+    // republish judge output or lose the notification if cache cleanup fails.
+    try {
+      await writeWithLockLeases(this.redis, "del", pendingKey(submissionId), `submission-progress:${submissionId}`);
+    } catch {
+      logger.warn("Failed to remove pending submission progress");
+    }
     await writeWithLockLeases(
       this.redis,
       "publish",
       REDIS_CHANNEL_SUBMISSION_EVENT,
-      JSON.stringify({
-        submissionId,
-        type,
-        progress
-      })
+      JSON.stringify({ submissionId, type })
     );
   }
 
+  async getPendingSubmissionProgressTypes(submissions: { id: number; taskId: string }[]) {
+    const types = new Map<number, SubmissionProgressType>();
+    for (const [id, progress] of await this.getPendingSubmissionProgresses(submissions.map(row => row.id)))
+      types.set(id, progress.progressType);
+    return types;
+  }
+
+  async getPendingSubmissionProgresses(ids: number[]) {
+    return await pendingSnapshots(this.redis, this.db, ids);
+  }
+
   async getPendingSubmissionProgress(submissionId: number): Promise<SubmissionProgress> {
-    const str = await this.redis.get(REDIS_KEY_SUBMISSION_PROGRESS.format(submissionId));
-    try {
-      return JSON.parse(str);
-    } catch (e) {
-      return null;
-    }
+    return (await this.getPendingSubmissionProgresses([submissionId])).get(submissionId) ?? null;
   }
 }

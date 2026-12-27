@@ -5,6 +5,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { componentHarness } = require("./helpers/component-harness.cjs");
+const { aiModules } = require("./helpers/transport.cjs");
 
 const JOB = "11111111-2222-4333-8444-555555555555";
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -20,21 +21,12 @@ const text = node => {
 const named = name => node => node.type?.name === name;
 
 /** The real module `./api` with these answers. A function gets the request, and may throw a refusal. */
-function apiDeps(answers = {}, requests = []) {
-  return {
-    axios: {
-      post: async (url, body) => {
-        const method = url.replace(/^.*api\/ai\//, "");
-        requests.push({ method, body: plain(body) });
-        const answer = answers[method];
-        return { status: 200, data: (typeof answer === "function" ? await answer(body) : answer) ?? {}, headers: {} };
-      },
-      isCancel: () => false
-    },
-    "@/utils/callApiWithFileUpload": { callApiWithFileUpload: async () => ({}) },
-    "@/utils/session": { noteSessionEnded() {}, responseRequestId() {}, sessionHeaders: () => ({}) }
-  };
-}
+const apiDeps = (answers = {}, requests = []) =>
+  aiModules(async (method, body) => {
+    requests.push({ method, body: plain(body) });
+    const answer = answers[method];
+    return (typeof answer === "function" ? await answer(body) : answer) ?? {};
+  });
 
 const entry = (id, kind, archivePath, extra = {}) => ({
   id,

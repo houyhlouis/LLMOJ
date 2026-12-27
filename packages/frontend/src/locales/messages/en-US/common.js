@@ -37,7 +37,8 @@ return {
   skip_to_content: "Skip to main content",
   pagination: {
     previous: "Previous page",
-    next: "Next page"
+    next: "Next page",
+    top: "To the top of the list"
   },
   controls: {
     remove: "Remove",
@@ -69,6 +70,9 @@ return {
     400: "Invalid request.",
     401: "Verification failed. Please refresh and try again.",
     403: "Request denied. Check your permissions or retry verification.",
+    404: "Not found or unavailable.",
+    409: "The content has changed. Reload the page and try again.",
+    413: "The request is too large.",
     429: "Too many requests. Please try again later.",
     500: "Server error. Please try again later.",
     502: "Couldn't connect to the server. Please try again later.",

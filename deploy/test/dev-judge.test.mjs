@@ -51,6 +51,7 @@ import {
 } from "../dev/judge-account.mjs";
 import { assertConnected, assertListener, peerHttp, processStamp } from "../dev/ownership.mjs";
 import { client } from "../benchmark/ai/site.mjs";
+import { readConnectedJudge, verifyJudgeSession } from "../bootstrap-services.mjs";
 
 const dir = "/var/tmp/fixture",
   tree = "/home/contributor/code";
@@ -62,6 +63,35 @@ function temporary(t) {
   t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
   return folder;
 }
+
+test("judge startup requires fresh presence and an announcement from the registered session", async () => {
+  const values = new Map([["judge-client-session-id:4", "current"]]);
+  const redis = { get: key => values.get(key), mget: (...keys) => keys.map(key => values.get(key) ?? null) };
+  const account = randomUUID();
+  const check = () => verifyJudgeSession({ query: async () => [{ id: 4 }] }, redis, account);
+  await assert.rejects(check(), /not connected/);
+  const heartbeat = (sessionId, seenAt = Date.now()) =>
+    values.set("judge-client-last-seen:4", JSON.stringify({ sessionId, seenAt }));
+  const announce = (sessionId, capabilities) =>
+    values.set("judge-client-live-capabilities:4", JSON.stringify({ sessionId, capabilities }));
+  values.set("judge-client-session-revoked:4", "0");
+  heartbeat("old");
+  announce("current", null);
+  await assert.rejects(check(), /not connected/);
+  heartbeat("current", Date.now() - 61000);
+  await assert.rejects(check(), /not connected/);
+  heartbeat("current");
+  assert.equal(await check(), 4);
+  announce("old", { executionSlots: 3 });
+  await assert.rejects(check(), /not connected/);
+  announce("current", { executionSlots: 2 });
+  assert.equal(await check(), 4);
+  values.set("judge-client-capabilities:4", JSON.stringify({ executionSlots: 3 }));
+  assert.deepEqual(await readConnectedJudge({ query: async () => [{ id: 4 }] }, redis, account),
+    { id: 4, capabilities: { executionSlots: 2 } });
+  values.set("judge-client-session-revoked:4", "1");
+  await assert.rejects(check(), /not connected/);
+});
 
 test("transient unit isolates the checkout, slots, image, data and private local exchange", () => {
   const args = unitArguments(state, options, caller);

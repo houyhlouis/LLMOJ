@@ -1,4 +1,5 @@
 import { createPostApi } from "@/api";
+import type { RequestOptions } from "@/utils/transport";
 import { appState } from "@/appState";
 import { RouteError } from "@/AppRouter";
 import { CodeLanguage, normalizeContestLanguages } from "@/interfaces/CodeLanguage";
@@ -29,8 +30,19 @@ const virtualRunMessages: Record<string, () => string> = {
     )
 };
 
-export async function callContest(action: string, request: any = {}) {
-  const result = await contestRequest(action)(request);
+/** What went wrong with a contest request, when its error code says nothing about it */
+export const contestFailure = (result: { requestFailure?: string }) =>
+  result.requestFailure ?? tr("请求失败，请稍后重试。", "Request failed. Please try again later.");
+
+/** Whether the account may not see something (any more), so that what it saw before has to go */
+export const isDenied = (result: { requestErrorStatus?: number; requestErrorCode?: string; response?: any }) =>
+  [401, 403, 404].includes(result.requestErrorStatus) ||
+  ["LOGIN_REQUIRED", "PERMISSION_DENIED"].includes(result.requestErrorCode ?? result.response?.error);
+
+/** Aborting `signal` rejects with an `AbortError`. Other errors say whether the access is `denied`. */
+export async function callContest(action: string, request: any = {}, options?: RequestOptions) {
+  const result = await contestRequest(action)(request, options);
+  if (result.requestCancelled) throw new DOMException("Request cancelled.", "AbortError");
   if (result.requestError || result.response?.error) {
     const code = result.requestErrorCode ?? result.response?.error;
     const message = Object.prototype.hasOwnProperty.call(virtualRunMessages, code)
@@ -57,8 +69,8 @@ export async function callContest(action: string, request: any = {}) {
                     ? tr("内容不存在或无权访问。", "Not found or unavailable.")
                     : result.requestErrorStatus === 400
                       ? tr("输入不合法，请检查内容后重试。", "Invalid input. Check the form and try again.")
-                      : tr("请求失败，请稍后重试。", "Request failed. Please try again later.");
-    throw new RouteError(message, { showRefresh: true, showBack: true });
+                      : contestFailure(result);
+    throw Object.assign(new RouteError(message, { showRefresh: true, showBack: true }), { denied: isDenied(result) });
   }
   return result.response;
 }

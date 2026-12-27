@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import { registerJudge, verifyJudgeSession } from "../bootstrap-services.mjs";
+import { readConnectedJudge, registerJudge } from "../bootstrap-services.mjs";
 import {
   backendConfig,
   loadBackendConfig,
@@ -508,10 +508,10 @@ async function start(state, options) {
         if (!current) break;
         const { group } = verifyInvocation(launch, current);
         assertListener(backend, ports.backend);
-        const connected = await verifyJudgeSession(db, redis, key).catch(() => false);
-        const caps = JSON.parse((await redis.get("judge-client-capabilities:" + client.id)) || "null");
+        const connected = await readConnectedJudge(db, redis, key).catch(() => null);
+        const caps = connected?.capabilities;
         if (
-          connected &&
+          connected?.id === client.id &&
           caps?.executionSlots === options.slots &&
           caps?.aiExecutionSlots === options.aiSlots &&
           caps?.memoryBudget === options.memoryMiB &&

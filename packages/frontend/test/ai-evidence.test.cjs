@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { test } = require("node:test");
 const { componentHarness } = require("./helpers/component-harness.cjs");
+const { aiModules } = require("./helpers/transport.cjs");
 
 const text = node =>
   node == null || typeof node === "boolean"
@@ -17,20 +18,12 @@ const text = node =>
         : text(node.props?.children);
 
 function aiApi(answers, calls) {
-  return {
-    axios: {
-      post: async (url, body) => {
-        const method = url.replace(/^.*api\/ai\//, "");
-        calls.push({ method, body });
-        const answer = answers[method];
-        if (!answer) return { status: 200, data: { error: "NO_SUCH_REPAIR" }, headers: {} };
-        return { status: 200, data: answer, headers: {} };
-      },
-      isCancel: () => false
-    },
-    "@/utils/callApiWithFileUpload": { callApiWithFileUpload: async () => ({}) },
-    "@/utils/session": { noteSessionEnded() {}, responseRequestId() {}, sessionHeaders: () => ({}) }
-  };
+  return aiModules((method, body) => {
+    calls.push({ method, body });
+    const answer = answers[method];
+    if (!answer) return { error: "NO_SUCH_REPAIR" };
+    return answer;
+  });
 }
 
 const spending = (requests, inputTokens, outputTokens, extra = {}) => ({

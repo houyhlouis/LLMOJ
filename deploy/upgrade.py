@@ -1029,6 +1029,11 @@ class Upgrade:
         tooling = {name for name in changed if TOOLING_CONFIGURATION.search(name)}
         changed -= tooling
         changed -= {name for name in changed if name.startswith(FRONTEND_BUILD_INPUTS)}
+        # The reviewed response-only transition. Keep every other bootstrap input frozen.
+        handler = 'packages/bootstrap-core/src/index.ts'
+        if (old_map.get(handler) == 'a68ac615d90b4b0696464d3556b20cdc0c1d2a1f4747c6881536942b6fb57b73' and
+                source_map.get(handler) == '078a0482f57b920590be2c30d20e3c16a61c8bb7f7b95871148e46b0e51eced8'):
+            changed.discard(handler)
         self.rootfs_recipe_changes = sorted(name for name in changed if name.startswith(ROOTFS_RECIPES))
         if self.rootfs_recipe_changes:
             self.check_rootfs_recipe(source)
@@ -1691,6 +1696,10 @@ class Upgrade:
             fail('Rollback refused: archived problems require a backend that enforces their submission and visibility rules')
         if not supports('dist/problem/problem-cleanup.service.js') and requires('problem_cleanup'):
             fail('Rollback refused: wait for problem cleanup to finish')
+        if not supports('dist/common/create-operation.js') and requires(
+            'site_operation', 'acceptedAt > CURRENT_TIMESTAMP(3) - INTERVAL 30 DAY'
+        ):
+            fail('Rollback refused: active creation receipts require a backend that can recover these operations.')
         if not supports('dist/submission/operation-receipt.js') and requires(
             'submission_operation', 'acceptedAt > CURRENT_TIMESTAMP(3) - INTERVAL 30 DAY'
         ):
@@ -1718,6 +1727,8 @@ class Upgrade:
             requires('ai_candidate_score', 'active=1')
         ):
             fail('Rollback refused: finish or discard AI data manifests, drain comparisons and finish cache invalidation')
+        if not supports('dist/contest/contest-publication.js') and requires('contest_grade_release'):
+            fail('Rollback refused: wait for contest grade publication to finish copying reviewed results')
         if not features.get('contestCandidateRejudge') and requires(
             'contest_rejudge_candidate', "phase='pending' OR EXISTS (SELECT 1 FROM contest_rejudge_item i "
             "WHERE i.batchId=contest_rejudge_candidate.batchId AND i.status IN ('queued','failed','dispatched'))"

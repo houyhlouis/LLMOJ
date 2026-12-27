@@ -12,6 +12,7 @@ import { defineRoute, RouteError } from "@/AppRouter";
 import { onEnterPress } from "@/utils/onEnterPress";
 import { EmojiRenderer } from "@/components/EmojiRenderer";
 
+import JudgeCapacityPanel from "./JudgeCapacityPanel";
 import JudgeQueuePanel from "./JudgeQueuePanel";
 import { actsAsButton } from "@/utils/keyboard";
 
@@ -485,6 +486,7 @@ let JudgeMachinePage: React.FC<JudgeMachinePageProps> = props => {
         </div>
       )}
       {props.hasManagePermission && <JudgeQueuePanel judgeClients={props.judgeClients} />}
+      {appState.currentUser?.isAdmin && <JudgeCapacityPanel />}
     </>
   );
 };

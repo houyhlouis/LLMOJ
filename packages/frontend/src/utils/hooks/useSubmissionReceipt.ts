@@ -12,11 +12,12 @@ import {
   SubmissionResource
 } from "../submissionOperation";
 import { submissionReplyUnknown } from "../submissionReply";
+import type { TransferError } from "../transport";
 import type { OperationIdentity } from "./useOperation";
 
 export type SubmissionReply = ApiResponse<Partial<ApiTypes.SubmitResponseDto>> & {
   uploadCancelled?: boolean;
-  uploadError?: unknown;
+  uploadError?: TransferError;
 };
 
 /**

@@ -295,9 +295,11 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
       this.renewLeases().catch(e => logger.error(`Failed to renew judge task leases: ${e}`));
       const connected = [...this.mapSessionIdToJudgeClient.values()].filter(state => state.socket.connected);
       // Diagnostics are best effort; a Redis outage must not hold up the database lease renewal.
-      this.judgeClientService.noteConnected(connected.map(state => state.judgeClient.id)).catch(() => {
-        // Leave the last known time available. The next sampling tick retries.
-      });
+      this.judgeClientService
+        .noteConnected(connected.map(state => ({ id: state.judgeClient.id, sessionId: state.socket.id })))
+        .catch(() => {
+          // Leave the last known time available. The next sampling tick retries.
+        });
     }, LEASE_RENEW_INTERVAL);
     this.leaseRenewalTimer.unref();
   }
@@ -316,15 +318,16 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
   }
 
   async availableAiCapabilities(): Promise<AiRunnerCapabilities[]> {
-    const clients = await this.judgeClientService.listJudgeClients();
-    const announced = await Promise.all(
-      clients
-        .filter(client => !client.draining)
-        .map(client => this.judgeClientService.getJudgeClientCapabilities(client))
-    );
-    return announced
-      .filter(capabilities => aiExecutionLimit(capabilities) > 0)
-      .map(capabilities => capabilities.aiCapabilities);
+    const states = await this.judgeClientService.fleetStates();
+    return states
+      .filter(
+        s =>
+          s.online &&
+          s.revoked === false &&
+          s.capabilities?.taskTypes.includes(JudgeTaskType.AiExecution) &&
+          aiExecutionLimit(s.capabilities) > 0
+      )
+      .map(s => s.capabilities.aiCapabilities);
   }
 
   // The resource transaction has already ended the lease. Notify connected workers after commit.
@@ -416,11 +419,9 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
         await this.judgeClientService.setJudgeClientOnlineSessionId(judgeClient, client.id);
         // What it leased through an earlier connection ended with it (e.g. this backend restarted meanwhile)
         await this.judgeQueueService.releaseEarlierLeases(judgeClient.id, client.id);
-        // Until it announces them again
-        await this.judgeClientService.updateJudgeClientCapabilities(judgeClient, null);
-
         if (!client.connected) {
           await this.judgeClientService.disconnectJudgeClient(judgeClient);
+          return;
         }
 
         assertLockLeasesHeld();
@@ -591,7 +592,7 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
         capabilities.protocolVersion
       })`
     );
-    await this.judgeClientService.updateJudgeClientCapabilities(state.judgeClient, capabilities);
+    await this.judgeClientService.updateJudgeClientCapabilities(state.judgeClient, capabilities, client.id);
     await state.judgeRuntimeId;
   }
 

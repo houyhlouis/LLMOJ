@@ -971,6 +971,34 @@ declare namespace ApiTypes {
   export interface CancelSubmissionResponseDto {
     error?: "NO_SUCH_SUBMISSION" | "PERMISSION_DENIED";
   }
+  export interface CapacityHint {
+    state: "unknown" | "unavailable" | "waiting" | "available";
+    queued?: number;
+    message?: string;
+  }
+  export interface CapacityHintRequest {
+    role: "Submission" | "Hack" | "SelfEvalPrepare" | "SelfEval" | "AiExecution";
+    architecture?: "32" | "64";
+    locale?: "en_US" | "zh_CN";
+  }
+  export interface CapacityRow {
+    role: "Submission" | "Hack" | "SelfEvalPrepare" | "SelfEval" | "AiExecution";
+    architecture: "32" | "64";
+    requiredProtocol: number;
+    compatibleJudges: number;
+    slots: number;
+    protocols: number[];
+    hosts: string[];
+    queued: number;
+    oldestEligibleAt: string | null; // date-time
+    ageSeconds: number | null;
+  }
+  export interface CapacityStatus {
+    status: "ok" | "unknown";
+    checkedAt?: string; // date-time
+    onlineJudges?: number;
+    rows?: ApiTypes.CapacityRow[];
+  }
   export interface ChangeProblemTypeRequestDto {
     problemId: number;
     type: "Traditional" | "Interaction" | "SubmitAnswer" | "Communication";
@@ -1017,14 +1045,41 @@ declare namespace ApiTypes {
     id?: number;
     problemId?: number;
     submissionId?: number;
+    /**
+     * Ranklist uses this page only with pageSize. The first page is 1.
+     */
     page?: number;
+    cursor?: string;
+    /**
+     * Enables ranklist paging. Omit for the complete board.
+     */
+    pageSize?: number;
     data?: {};
+  }
+  export interface ContestSaveRequestDto {
+    id?: number;
+    problemId?: number;
+    submissionId?: number;
+    /**
+     * Ranklist uses this page only with pageSize. The first page is 1.
+     */
+    page?: number;
+    cursor?: string;
+    /**
+     * Enables ranklist paging. Omit for the complete board.
+     */
+    pageSize?: number;
+    data?: {};
+    operationId?: string; // uuid
+    expectedOwnerId?: number;
   }
   export interface ContestVirtualRunDto {
     startTime: string; // date-time
     endTime: string; // date-time
   }
   export interface CreateDiscussionReplyRequestDto {
+    operationId?: string; // uuid
+    expectedOwnerId?: number;
     discussionId: number;
     content: string;
     isPublic?: boolean;
@@ -1034,6 +1089,8 @@ declare namespace ApiTypes {
     reply?: ApiTypes.DiscussionReplyDto;
   }
   export interface CreateDiscussionRequestDto {
+    operationId?: string; // uuid
+    expectedOwnerId?: number;
     type?: "Discussion" | "Solution";
     problemId?: number;
     title: string;
@@ -1071,6 +1128,59 @@ declare namespace ApiTypes {
   export interface CreateProblemTagResponseDto {
     error?: "PERMISSION_DENIED";
     id?: number;
+  }
+  export interface CreateTeamRequestDto {
+    group?: number | "none";
+    operationId?: string; // uuid
+    expectedOwnerId?: number;
+    groupPage?: number;
+    groupPageSize?: number;
+    page?: number;
+    pageSize?: number;
+    search?: string;
+    resource?: "problems" | "contests" | "discussions" | "assignments" | "files";
+    status?: "all" | "active" | "pending" | "blocked";
+    ids?: boolean;
+    teamId?: number;
+    id?: number;
+    name?: string;
+    description?: string;
+    announcement?: string;
+    joinPolicy?: "open" | "approval" | "closed";
+    groupChangeLocked?: boolean;
+    archived?: boolean;
+    message?: string;
+    userId?: number;
+    userIds?: number[];
+    action?: "approve" | "reject" | "remove" | "block" | "unblock" | "setGroup" | "note" | "permissions";
+    groupId?: number | null;
+    note?: string;
+    permissions?: ("settings" | "members" | "problems" | "contests" | "assignments" | "discussions" | "files")[];
+    sourceProblemId?: number;
+    title?: string;
+    subtitle?: string;
+    rule?: "noi" | "ioi" | "acm" | "strictioi";
+    startTime?: string;
+    endTime?: string;
+    languages?: string[];
+    visibility?: "private" | "public" | "invite";
+    invitedUserIds?: number[];
+    contestId?: number;
+    problemId?: number;
+    content?: string;
+    kind?: "problem" | "contest" | "discussion" | "assignment";
+    resourceId?: number;
+    items?: ApiTypes.TeamAssignmentItemDto[];
+    deadline?: string | null;
+    assignedUserIds?: number[];
+    assignedGroupIds?: number[];
+    size?: number;
+    uuid?: string; // uuid
+    part?: number;
+    uploadInfo?: ApiTypes.FileUploadInfoDto;
+    token?: string; // uuid
+    maxUses?: number;
+    expiresAt?: string;
   }
   export interface DeleteDiscussionReplyRequestDto {
     discussionReplyId: number;
@@ -1536,7 +1646,7 @@ declare namespace ApiTypes {
     hitokoto?: ApiTypes.HomepageSettingsHitokoto;
     countdown?: ApiTypes.HomepageSettingsCountdown;
     friendLinks?: ApiTypes.HomepageSettingsFriendLinks;
-    topUsers: ApiTypes.UserMetaDto[];
+    topUsers: ApiTypes.RankedUserMetaDto[];
     latestUpdatedProblems: ApiTypes.GetHomepageResponseProblemDto[];
   }
   export interface GetHomepageResponseProblemDto {
@@ -1862,18 +1972,22 @@ declare namespace ApiTypes {
     meta?: ApiTypes.UserMetaDto;
     information?: ApiTypes.UserInformationDto;
     submissionCountPerDay?: number[];
+    activityAvailable?: boolean;
     rank?: number;
     hasPrivilege?: boolean;
   }
   export interface GetUserListRequestDto {
     sortBy: "acceptedProblemCount" | "rating";
-    skipCount: number;
+    cursor?: string;
+    skipCount?: number;
     takeCount: number;
   }
   export interface GetUserListResponseDto {
     error?: "TAKE_TOO_MANY";
-    userMetas?: ApiTypes.UserMetaDto[];
+    userMetas?: ApiTypes.RankedUserMetaDto[];
     count?: number;
+    nextCursor?: string | null;
+    previousCursor?: string | null;
   }
   export interface GetUserMetaRequestDto {
     userId?: number;
@@ -2585,16 +2699,24 @@ declare namespace ApiTypes {
     ip?: string;
     firstObjectId?: number;
     secondObjectId?: number;
+    from?: string; // T.*(?:Z|[+-]\d{2}:\d{2})$
+    until?: string; // T.*(?:Z|[+-]\d{2}:\d{2})$
+    detailId?: number;
     locale: "en_US" | "zh_CN";
-    skipCount: number;
+    cursor?: string;
+    skipCount?: number;
     takeCount: number;
   }
   export interface QueryAuditLogsResponseDto {
     error?: "NO_SUCH_USER" | "PERMISSION_DENIED" | "TAKE_TOO_MANY";
     results?: ApiTypes.QueryAuditLogsResponseItemDto[];
     count?: number;
+    nextCursor?: string | null;
+    previousCursor?: string | null;
   }
   export interface QueryAuditLogsResponseItemDto {
+    id: number;
+    canViewDetails: boolean;
     user: ApiTypes.UserMetaDto;
     ip: string;
     ipLocation: string;
@@ -2622,7 +2744,8 @@ declare namespace ApiTypes {
      * Pass true to return discussion title only. For a preview in search bar.
      */
     titleOnly?: boolean;
-    skipCount: number;
+    cursor?: string;
+    skipCount?: number;
     takeCount: number;
   }
   export interface QueryDiscussionsResponseDiscussionDto {
@@ -2635,6 +2758,8 @@ declare namespace ApiTypes {
     discussions?: ApiTypes.QueryDiscussionsResponseDiscussionDto[];
     permissions?: ApiTypes.QueryDiscussionsResponsePermissionDto;
     count?: number;
+    nextCursor?: string | null;
+    previousCursor?: string | null;
     filterPublisher?: ApiTypes.UserMetaDto;
     filterProblem?: ApiTypes.QueryDiscussionsResponseProblemDto;
   }
@@ -2767,6 +2892,20 @@ declare namespace ApiTypes {
     error?: "ALREADY_LOGGEDIN" | "NO_SUCH_USER";
     migrated?: boolean;
     usernameMustChange?: boolean;
+  }
+  export interface RankedUserMetaDto {
+    id: number;
+    username: string;
+    email: string;
+    nickname: string;
+    bio: string;
+    avatar: ApiTypes.UserAvatarDto;
+    isAdmin: boolean;
+    acceptedProblemCount: number;
+    submissionCount: number;
+    rating: number;
+    registrationTime: string; // date-time
+    rank: number;
   }
   export interface ReauthenticateRequestDto {
     totpCode?: string;
@@ -3225,6 +3364,8 @@ declare namespace ApiTypes {
     usesOverride: boolean;
   }
   export interface StartAiJobDto {
+    operationId?: string; // uuid
+    expectedOwnerId?: number;
     translationTarget?: "en_US" | "zh_CN";
     translationMode?: "fill_missing" | "review";
     candidatePreview?: boolean;
@@ -3501,6 +3642,15 @@ declare namespace ApiTypes {
     note: string;
   }
   export interface TeamRequestDto {
+    group?: number | "none";
+    groupPage?: number;
+    groupPageSize?: number;
+    page?: number;
+    pageSize?: number;
+    search?: string;
+    resource?: "problems" | "contests" | "discussions" | "assignments" | "files";
+    status?: "all" | "active" | "pending" | "blocked";
+    ids?: boolean;
     teamId?: number;
     id?: number;
     name?: string;

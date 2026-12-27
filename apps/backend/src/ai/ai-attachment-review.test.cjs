@@ -167,6 +167,23 @@ test("foreign or expired token, duplicate or private selection, wrong upload and
   assert.equal(state.enqueued.length, 0);
 });
 
+test("a new operation reviews private selections before admitting an import, only its receipt skips a reread", async t => {
+  const { svc, input, user, select, state } = fixture(t);
+  const operationId = require("node:crypto").randomUUID();
+  const request = { ...input, operationId, expectedOwnerId: user.id };
+  await assert.rejects(svc.start(user, { ...request, attachmentSelection: await select(["checker.cpp"]) }),
+    /INVALID_ATTACHMENT_SELECTION/);
+  assert.deepEqual(state.enqueued, []);
+  const valid = { ...request, attachmentSelection: await select(["guide.pdf"]) };
+  const accepted = await svc.start(user, valid);
+  assert.deepEqual(state.enqueued[0].attachmentSelection, valid.attachmentSelection);
+  const copies = state.copies;
+  state.bytes = Buffer.alloc(0);
+  assert.equal((await svc.start(user, valid)).job.id, accepted.job.id);
+  assert.equal(state.copies, copies);
+  assert.equal(state.enqueued.length, 1);
+});
+
 test("a same-size substitution between review, start and execution cannot release files or register private bytes", async t => {
   const { svc, input, user, select, state, install } = fixture(t);
   const selection = await select();

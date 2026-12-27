@@ -51,7 +51,8 @@ export interface JudgeTaskService<TaskProgress extends JudgeTaskProgress, ExtraI
     taskId: string,
     progress: TaskProgress,
     completion?: JudgeTaskCompletion,
-    progressManager?: EntityManager
+    progressManager?: EntityManager,
+    attempt?: { fence: number; sequence: number }
   ): Promise<boolean>;
 
   /**

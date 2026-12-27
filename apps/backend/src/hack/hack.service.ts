@@ -12,10 +12,12 @@ import { HackProgress, HackStatus, JudgeTaskType, SubmissionStatus } from "@libr
 
 import { HackEntity, HackProblemEntity } from "./hack.entity";
 import { HackRequestDto } from "./hack-request.dto";
+import { hackTargetVisibility } from "./hack-visibility";
 import { validatorOptions } from "./validator-options";
 
 import { judgeTaskFiles } from "../judge/judge-task-files";
 
+import { ConfigService } from "../config/config.service";
 import { UserEntity } from "../user/user.entity";
 import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
 import { ProblemService } from "../problem/problem.service";
@@ -24,8 +26,7 @@ import { ProblemFileService } from "../problem/problem-file.service";
 import { ProblemLockService } from "../problem/problem-lock.service";
 import { lockProblemRow } from "../problem/problem-row-lock";
 import { ProblemEntity, ProblemType } from "../problem/problem.entity";
-import { DeferredFileDeletionEntity } from "../problem/deferred-file-deletion.entity";
-import { FileEntity } from "../file/file.entity";
+import { lockRetainedFiles, pinSnapshot, releaseSnapshot } from "../problem/active-task-file";
 import {
   admitOperation,
   Operation,
@@ -130,7 +131,8 @@ export class HackService implements JudgeTaskService<HackProgress, HackSnapshot 
     private readonly files: FileService,
     private readonly languages: CodeLanguageService,
     private readonly submissionAccess: SubmissionAccessService,
-    private readonly submissionJudging: SubmissionJudgingService
+    private readonly submissionJudging: SubmissionJudgingService,
+    private readonly configService: ConfigService
   ) {
     queue.registerTaskType(JudgeTaskType.Hack, this);
   }
@@ -159,11 +161,11 @@ export class HackService implements JudgeTaskService<HackProgress, HackSnapshot 
     );
   }
 
-  async eligibility(user: UserEntity, submissionId: number) {
+  async eligibility(user: UserEntity, submissionId: number, locked?: SubmissionEntity) {
     this.id(submissionId);
     await this.require(user, UserPrivilegeType.ViewHack);
     await this.require(user, UserPrivilegeType.ViewSubmission);
-    const submission = await this.submissions.findSubmissionById(submissionId);
+    const submission = locked ?? (await this.submissions.findSubmissionById(submissionId));
     if (!submission) throw new NotFoundException();
     if (!(await this.submissionAccess.userHasTeamResourceAccess(user, submission))) throw new ForbiddenException();
     let inContest: Awaited<ReturnType<ContestAccessService["get"]>>;
@@ -273,14 +275,7 @@ export class HackService implements JudgeTaskService<HackProgress, HackSnapshot 
   private async assertRetainedFiles(manager: EntityManager, uuids: string[]): Promise<void> {
     const unique = [...new Set(uuids)];
     if (!unique.length) return;
-    const where = { uuid: In(unique) };
-    await manager.find(DeferredFileDeletionEntity, {
-      where,
-      select: ["uuid"],
-      order: { uuid: "ASC" },
-      lock: { mode: "pessimistic_read" }
-    });
-    if ((await manager.countBy(FileEntity, where)) !== unique.length) throw unavailableTarget();
+    if (!(await lockRetainedFiles(manager, unique))) throw unavailableTarget();
     // A partial restore can leave any registered object missing, including one still in current use.
     for (let i = 0; i < unique.length; i += 16) {
       // eslint-disable-next-line no-await-in-loop
@@ -403,13 +398,14 @@ export class HackService implements JudgeTaskService<HackProgress, HackSnapshot 
     await this.require(user, UserPrivilegeType.ViewSubmission);
     const submission = await this.submissions.findSubmissionById(submissionId);
     if (!submission) throw new NotFoundException();
+    const permitted = async (target: SubmissionEntity) =>
+      (await this.canConfigure(user, target.problemId)) &&
+      (await this.submissionAccess.userHasPermission(user, target, SubmissionPermissionType.View));
+    // A publication conflict must not disclose the state of a private target.
+    if (submission.contestId && !(await permitted(submission))) throw new ForbiddenException();
     return await this.submissionJudging.lockSubmission(submission, true, async (locked, problem) => {
       if (!locked) throw new NotFoundException();
-      if (
-        !(await this.canConfigure(user, locked.problemId)) ||
-        !(await this.submissionAccess.userHasPermission(user, locked, SubmissionPermissionType.View))
-      )
-        throw new ForbiddenException();
+      if (!(await permitted(locked))) throw new ForbiddenException();
       if (locked.status !== SubmissionStatus.Accepted || locked.taskId)
         throw new BadRequestException(
           "Only a finished accepted submission can be used as the trusted standard program"
@@ -452,7 +448,9 @@ export class HackService implements JudgeTaskService<HackProgress, HackSnapshot 
     hack.status = HackStatus.Pending;
     const saved = await this.db.transaction("READ COMMITTED", async manager => {
       if (!(await lockProblemRow(manager, hack.problemId))) throw new NotFoundException();
-      await this.assertRetainedFiles(manager, Object.values((hack.snapshot as HackSnapshot).testData ?? {}));
+      await pinSnapshot(manager, hack.taskId, (hack.snapshot as HackSnapshot).testData ?? {}, ids =>
+        this.assertRetainedFiles(manager, ids)
+      );
       const row = await manager.save(hack);
       await saveOperation(manager, operation, row.id, acceptedAt);
       await this.queue.enqueue(row.taskId, JudgeTaskType.Hack, JudgeTaskPriorityType.Low + row.id / 1e9, manager);
@@ -502,8 +500,9 @@ export class HackService implements JudgeTaskService<HackProgress, HackSnapshot 
           .getCount();
         if (recent >= 30 || pending >= 3)
           throw new BadRequestException("Hack quota exceeded (three active tasks, thirty per hour)");
-        const fresh = await this.eligibility(user, request.submissionId);
-        if (!locked || !fresh.canHack) throw new BadRequestException(fresh.reason || "Target unavailable");
+        if (!locked) throw new BadRequestException("Target unavailable");
+        const fresh = await this.eligibility(user, request.submissionId, locked);
+        if (!fresh.canHack) throw new BadRequestException(fresh.reason || "Target unavailable");
         const config = await this.db.getRepository(HackProblemEntity).findOneBy({ problemId: locked.problemId });
         const targetDetail = await this.submissions.getSubmissionDetail(locked);
         const reference = await this.standardContent(config);
@@ -568,10 +567,15 @@ export class HackService implements JudgeTaskService<HackProgress, HackSnapshot 
     return await this.submissionAccess.userHasPermission(user, target, SubmissionPermissionType.View);
   }
 
-  private async meta(hack: HackEntity) {
-    const ids = [...new Set([hack.submitterId, hack.hackerId])];
-    const users = await this.db.getRepository(UserEntity).findByIds(ids);
-    const user = (id: number) => ({ id, username: users.find(value => value.id === id)?.username || "Deleted user" });
+  private async usernames(hacks: HackEntity[]) {
+    const ids = [...new Set(hacks.flatMap(hack => [hack.submitterId, hack.hackerId]))];
+    if (!ids.length) return new Map<number, string>();
+    const users = await this.db.getRepository(UserEntity).find({ select: ["id", "username"], where: { id: In(ids) } });
+    return new Map(users.map(user => [user.id, user.username]));
+  }
+
+  private meta(hack: HackEntity, names: Map<number, string>) {
+    const user = (id: number) => ({ id, username: names.get(id) || "Deleted user" });
     return {
       id: hack.id,
       status: hack.status,
@@ -620,26 +624,37 @@ export class HackService implements JudgeTaskService<HackProgress, HackSnapshot 
     }
     const page = Number(request.page) || 1;
     if (!Number.isSafeInteger(page) || page < 1 || page > 1000000) throw new BadRequestException("Invalid page");
-    // Authorize distinct targets before pagination and counting, without loading inputs/snapshots.
-    const targets = await query
-      .clone()
-      .select("h.submissionId", "submissionId")
-      .distinct(true)
-      .getRawMany<{ submissionId: number }>();
-    const allowed: number[] = [];
-    for (const target of targets) {
-      // eslint-disable-next-line no-await-in-loop
-      if (await this.canView(user, { submissionId: Number(target.submissionId) } as HackEntity))
-        allowed.push(Number(target.submissionId));
-    }
-    if (!allowed.length) return { hacks: [], total: 0, pageSize: 30 };
-    query.andWhere("h.submissionId IN (:...allowedTargets)", { allowedTargets: allowed });
-    const [records, total] = await query
-      .orderBy("h.id", "DESC")
-      .skip((page - 1) * 30)
-      .take(30)
-      .getManyAndCount();
-    return { hacks: await Promise.all(records.map(hack => this.meta(hack))), total, pageSize: 30 };
+    const visibility = await hackTargetVisibility(
+      user,
+      this.privileges,
+      this.configService.config.preference.security.allowNonPrivilegedUserEditPublicProblem
+    );
+    // All joins are unique. Apply precisely the same filters to the count and the page.
+    query.leftJoin(SubmissionEntity, "s", "s.id = h.submissionId").andWhere(visibility.sql, visibility.parameters);
+    const [count, records] = await Promise.all([
+      query.clone().select("COUNT(*)", "total").getRawOne<{ total: string }>(),
+      query
+        .select([
+          "h.id",
+          "h.status",
+          "h.submissionId",
+          "h.problemId",
+          "h.contestId",
+          "h.contestProblemId",
+          "h.submitterId",
+          "h.hackerId",
+          "h.timeUsed",
+          "h.memoryUsed",
+          "h.createTime",
+          "h.finishTime"
+        ])
+        .orderBy("h.id", "DESC")
+        .offset((page - 1) * 30)
+        .limit(30)
+        .getMany()
+    ]);
+    const names = await this.usernames(records);
+    return { hacks: records.map(hack => this.meta(hack, names)), total: Number(count.total), pageSize: 30 };
   }
 
   async get(user: UserEntity, id: number) {
@@ -658,7 +673,7 @@ export class HackService implements JudgeTaskService<HackProgress, HackSnapshot 
     const positiveLimit = (value: unknown) =>
       typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
     return {
-      ...(await this.meta(hack)),
+      ...this.meta(hack, await this.usernames([hack])),
       inputData: conceal ? undefined : hack.inputData,
       message: conceal ? undefined : hack.message,
       testcaseResult: conceal ? undefined : safeHackTargetResult(snapshot?.targetResult),
@@ -716,6 +731,7 @@ export class HackService implements JudgeTaskService<HackProgress, HackSnapshot 
   private async cancelUnauthorized(id: number, taskId: string) {
     await this.db.transaction("READ COMMITTED", async manager => {
       await this.queue.cancel(taskId, manager, JudgeTaskType.Hack);
+      await releaseSnapshot(manager, taskId);
       await manager.update(
         HackEntity,
         { id, taskId },
@@ -809,13 +825,14 @@ export class HackService implements JudgeTaskService<HackProgress, HackSnapshot 
     const hack = await this.db.getRepository(HackEntity).findOneBy({ taskId });
     if (!hack) return;
     await this.locks.lock(`Hack_${hack.id}`, async () => {
-      await this.db.transaction("READ COMMITTED", manager =>
-        manager.update(
+      await this.db.transaction("READ COMMITTED", async manager => {
+        await manager.update(
           HackEntity,
           { id: hack.id, taskId },
           { taskId: null, status: HackStatus.SystemError, message: message.slice(0, 4096), finishTime: new Date() }
-        )
-      );
+        );
+        await releaseSnapshot(manager, taskId);
+      });
     });
   }
 
@@ -865,6 +882,7 @@ export class HackService implements JudgeTaskService<HackProgress, HackSnapshot 
       const saveResult = async (manager: EntityManager) => {
         if (completion && !(await completion.confirm(manager))) throw new ObsoleteResultError();
         await manager.save(fresh);
+        await releaseSnapshot(manager, taskId);
       };
       try {
         if (progress.status === HackStatus.Success) {

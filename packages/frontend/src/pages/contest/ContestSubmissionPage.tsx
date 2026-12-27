@@ -1,45 +1,58 @@
 import React, { useEffect, useState } from "react";
-import { Button, Header, Message, Table, Segment, Popup } from "semantic-ui-react";
+import { observer } from "mobx-react";
+import { Button, Header, Loader, Message, Table, Segment, Popup } from "semantic-ui-react";
 import api from "@/api";
 import { appState } from "@/appState";
 import { defineRoute } from "@/AppRouter";
 import ContestFrame from "./ContestFrame";
 import { callContest, tr, formatDate, contestStatusText, contestLanguageName } from "./api";
-import { useLocalizer } from "@/utils/hooks";
+import { askForSession, SessionAnswer, useLocalizer, usePoll, useSessionState } from "@/utils/hooks";
 import HackAction from "@/pages/hack/HackAction";
 import SubmissionReferenceButton from "@/pages/hack/SubmissionReferenceButton";
 import hackStyle from "@/pages/hack/HackPages.module.less";
 
-function ContestSubmissionPage({ detail, initial, embedded }: { detail: any; initial: any; embedded?: boolean }) {
+const ContestSubmissionPage = observer(function ContestSubmissionPage({
+  id,
+  submissionId,
+  detail: initialDetail,
+  initial,
+  embedded
+}: {
+  id: number;
+  submissionId: number;
+  detail: SessionAnswer<any>;
+  initial: SessionAnswer<any>;
+  embedded?: boolean;
+}) {
   const localizeLanguage = useLocalizer("code_language"),
     localizeSubmission = useLocalizer("submission");
-  const [data, setData] = useState(initial),
-    [error, setError] = useState(""),
+  const [detail, setDetail] = useSessionState<any>(initialDetail),
+    [data, setData] = useSessionState<any>(initial);
+  const [error, setError] = useState(""),
+    [pollError, setPollError] = useState(""),
     [operationPending, setOperationPending] = useState(false),
     [fakePopupOpen, setFakePopupOpen] = useState(false),
     [restorePopupOpen, setRestorePopupOpen] = useState(false);
-  const id = detail.contest.id,
-    submissionId = initial.submission.id;
-  useEffect(() => {
-    let live = true,
-      refreshing = false;
-    const interval = setInterval(async () => {
-      if (!live || refreshing) return;
-      refreshing = true;
+  usePoll(
+    async (signal, first) => {
+      // The page has just loaded it
+      if (first && detail && data) return;
       try {
-        const result = await callContest("submission", { id, submissionId });
-        if (live) setData(result);
+        if (!detail) setDetail(await callContest("detail", { id }, { signal }));
+        const result = await callContest("submission", { id, submissionId }, { signal });
+        if (signal.aborted) return;
+        setData(result);
+        setPollError("");
       } catch (e) {
-        if (live) setError(e.message);
-      } finally {
-        refreshing = false;
+        if (signal.aborted) return;
+        // The source and the results of somebody who may no longer see them
+        if (e.denied) setData(null);
+        setPollError(e.message);
       }
-    }, 3000);
-    return () => {
-      live = false;
-      clearInterval(interval);
-    };
-  }, [id, submissionId]);
+    },
+    [id, submissionId, appState.token],
+    { intervalMs: 3000 }
+  );
   async function rejudge() {
     if (operationPending) return;
     setOperationPending(true);
@@ -72,6 +85,8 @@ function ContestSubmissionPage({ detail, initial, embedded }: { detail: any; ini
       setOperationPending(false);
     }
   }
+  if (!detail || !data)
+    return pollError ? <Message negative role="alert" content={pollError} /> : <Loader active inline="centered" />;
   const content = (
     <>
       {!embedded && <Header as="h2">#{submissionId}</Header>}
@@ -79,7 +94,7 @@ function ContestSubmissionPage({ detail, initial, embedded }: { detail: any; ini
         <HackAction submissionId={submissionId} />
         <SubmissionReferenceButton submissionId={submissionId} status={data.submission.status} />
       </div>
-      {error && <Message negative>{error}</Message>}
+      {(error || pollError) && <Message negative>{error || pollError}</Message>}
       {data.submission.status === "Fake" && (
         <Message negative icon="ban" content={localizeSubmission(".fake_notice")} />
       )}
@@ -185,14 +200,14 @@ function ContestSubmissionPage({ detail, initial, embedded }: { detail: any; ini
       {content}
     </ContestFrame>
   );
-}
+});
 
 export async function loadContestSubmissionPage(id: number, submissionId: number, embedded = false) {
   const [detail, initial] = await Promise.all([
-    callContest("detail", { id }),
-    callContest("submission", { id, submissionId })
+    askForSession(() => callContest("detail", { id })),
+    askForSession(() => callContest("submission", { id, submissionId }))
   ]);
-  return <ContestSubmissionPage key={submissionId} detail={detail} initial={initial} embedded={embedded} />;
+  return <ContestSubmissionPage key={submissionId} {...{ id, submissionId, detail, initial, embedded }} />;
 }
 
 export default defineRoute(async req =>

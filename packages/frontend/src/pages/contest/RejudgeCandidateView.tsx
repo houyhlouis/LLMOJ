@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Button, Checkbox, Header, Label, Message, Table } from "semantic-ui-react";
 
-import { contestRequest, tr } from "./api";
+import { contestFailure, contestRequest, tr } from "./api";
 
 interface Result {
   status: string;
@@ -72,15 +72,12 @@ export const RejudgeCandidateView: React.FC<{
     [pending, setPending] = useState(false);
 
   async function call(action: string, body: object) {
-    const { requestError, requestErrorCode, response } = await contestRequest(action)({
-      id: contestId,
-      batchId,
-      ...body
-    });
+    const reply = await contestRequest(action)({ id: contestId, batchId, ...body });
+    const { requestError, requestErrorCode, response } = reply;
     const code = requestErrorCode ?? response?.error;
     if (response?.candidate) setPage(current => (current ? { ...current, candidate: response.candidate } : current));
     if (requestError || code)
-      throw new Error(errors[code] ? tr(...errors[code]) : code || tr("请求失败，请稍后重试。", "Request failed."));
+      throw new Error(errors[code] ? tr(...errors[code]) : reply.requestFailure || code || contestFailure(reply));
     return response;
   }
 

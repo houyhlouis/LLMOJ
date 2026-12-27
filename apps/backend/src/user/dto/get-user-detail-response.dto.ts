@@ -30,6 +30,9 @@ export class GetUserDetailResponseDto {
   submissionCountPerDay?: number[];
 
   @ApiProperty()
+  activityAvailable?: boolean;
+
+  @ApiProperty()
   rank?: number;
 
   @ApiProperty()

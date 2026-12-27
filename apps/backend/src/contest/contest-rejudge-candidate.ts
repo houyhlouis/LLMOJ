@@ -1,5 +1,3 @@
-import { createHash } from "crypto";
-
 import { ConflictException } from "@nestjs/common";
 
 import { DataSource, EntityManager } from "typeorm";
@@ -10,27 +8,23 @@ import {
   ContestRejudgeCandidateEntity as Candidate,
   ContestRejudgeCandidateResultEntity as Result
 } from "./contest-rejudge-candidate.entity";
-import { ContestEntity } from "./contest.entity";
-import { ContestProblemEntity } from "./contest-problem.entity";
-import { ContestVirtualParticipationEntity } from "./contest-virtual-participation.entity";
+import { candidateOwnerIds, candidateOwnersAllowed } from "./contest-candidate-owners";
+import { beginReviewDigest, reviewBaseline } from "./contest-review-baseline";
 
 import { SubmissionEntity } from "../submission/submission.entity";
 import { SubmissionDetailEntity } from "../submission/submission-detail.entity";
 import { SubmissionProgress, SubmissionProgressType } from "../submission/submission-progress.interface";
 import { SubmissionJudgingService } from "../submission/submission-judging.service";
-import { contestScoreRevision } from "../submission/contest-score-revision.service";
 import { ShadowSubmissionHandler, shadowTaskId } from "../submission/shadow-submission";
 import { makeSubmissionPriority } from "../submission/submission-priority";
 import { JudgeTaskPriorityType } from "../judge/judge-queue.service";
 import { JudgeTaskCompletion } from "../judge/judge-task-service.interface";
+import { sqlIdEquals } from "../database/database.utils";
 import { canonicalJson } from "../problem/canonical-json";
 import { ProblemEntity, ProblemType } from "../problem/problem.entity";
 import { ProblemDataVersionEntity } from "../problem/problem-data-version.entity";
-import { teamResourceAccess } from "../team/team-access";
-import { UserEntity } from "../user/user.entity";
 
 const prefix = "ca5e4a11";
-const hash = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
 const imageSql = `JSON_OBJECT('status',s.status,'score',s.score,'timeUsed',s.timeUsed,'memoryUsed',s.memoryUsed,
   'totalOccupiedTime',s.totalOccupiedTime,'judgeRuntimeId',s.judgeRuntimeId,'problemDataVersionId',s.problemDataVersionId,
   'result',JSON_EXTRACT(d.result,'$'))`;
@@ -57,49 +51,7 @@ export class ContestRejudgeCandidates implements ShadowSubmissionHandler {
     this.judging.registerShadowHandler(prefix, this);
   }
 
-  // A reviewed rank depends on other submissions too. Only fixed-size hashes leave SQL, even for very large outputs.
-  // Lock current rows when capturing/publishing; contest admission takes the opposing contest lock before inserting.
-  async baseline(manager: EntityManager, contestId: number, lock: boolean) {
-    const contest = await manager.findOneByOrFail(ContestEntity, { id: contestId });
-    const slots = await manager.find(ContestProblemEntity, {
-      where: { contestId },
-      order: { id: "ASC" },
-      select: ["id", "problemId", "position", "weight", "inputFilename", "outputFilename", "subtaskAllOrNothing"]
-    });
-    const runs = await manager.find(ContestVirtualParticipationEntity, { where: { contestId }, order: { id: "ASC" } });
-    const [{ revision }] = await manager.query(
-      "SELECT MAX(c.revision) revision FROM contest_rejudge_candidate c JOIN contest_rejudge_batch b ON b.id=c.batchId WHERE b.contestId=?",
-      [contestId]
-    );
-    const rows: { signature: string }[] = await manager.query(
-      `SELECT SHA2(JSON_ARRAY(s.id,s.problemId,s.contestProblemId,s.submitterId,s.submitTime,s.taskId,
-        s.contestInputFilename,s.contestOutputFilename,s.contestSubtaskAllOrNothing,s.status,s.score,s.timeUsed,s.memoryUsed,
-        s.totalOccupiedTime,s.judgeRuntimeId,s.problemDataVersionId,SHA2(d.content,256),d.fileUuid,SHA2(d.result,256)),256) signature
-       FROM submission s LEFT JOIN submission_detail d ON d.submissionId=s.id
-       WHERE s.contestId=? ORDER BY s.id${lock ? " FOR UPDATE" : ""}`,
-      [contestId]
-    );
-    // On publication, read after locking the submissions. A concurrent rejudge may have
-    // restored the same values while we waited. Preserve existing reviews until the first change.
-    const grades = await contestScoreRevision(manager, contestId);
-    const digest = hash([
-      revision,
-      ...(grades ? [grades] : []),
-      contest.rule,
-      contest.ruleOptions,
-      +contest.startTime,
-      +contest.endTime,
-      slots,
-      runs.map(run => [run.userId, +run.startTime, +run.endTime]),
-      rows.map(row => row.signature)
-    ]);
-    // Keep a zero-revision baseline byte-compatible. The tag lets rollback recognize
-    // live reviews that require revision-aware comparisons. Both forms contain all 256 bits.
-    return grades ? `v2:contest-revisions:${Buffer.from(digest, "hex").toString("base64url")}` : digest;
-  }
-
-  async capture(manager: EntityManager, batch: Batch) {
-    const baseline = await this.baseline(manager, batch.contestId, true);
+  async capture(manager: EntityManager, batch: Batch, baseline: string) {
     const moved = await manager.query(
       `SELECT i.submissionId FROM contest_rejudge_item i LEFT JOIN submission s ON s.id=i.submissionId
       WHERE i.batchId=? AND (s.id IS NULL OR NOT (s.contestId <=> ?) OR i.problemId<>s.problemId OR i.submitterId<>s.submitterId
@@ -114,6 +66,17 @@ export class ContestRejudgeCandidates implements ShadowSubmissionHandler {
       [batch.id]
     );
     if (unfinished.length) throw candidateConflict("CANDIDATE_INCOMPLETE");
+    // Serialize the previous versions in the rollback image against file settlement.
+    await manager.query(
+      `SELECT DISTINCT d.uuid FROM (SELECT DISTINCT s.problemDataVersionId id
+       FROM contest_rejudge_item i JOIN submission s ON s.id=i.submissionId
+       WHERE i.batchId=? AND i.status='queued') prior
+       JOIN problem_data_version v ON v.id=prior.id
+       JOIN JSON_TABLE(v.testData,'$[*]' COLUMNS (uuid char(36) PATH '$.uuid')) f
+       JOIN deferred_file_deletion d ON ${sqlIdEquals("d.uuid", "f.uuid")}
+       ORDER BY d.uuid LOCK IN SHARE MODE`,
+      [batch.id]
+    );
     await manager.insert(Candidate, { batchId: batch.id, phase: "pending", baseline });
     await manager.query(
       `INSERT INTO contest_rejudge_candidate_result (batchId,submissionId,prior)
@@ -203,39 +166,46 @@ export class ContestRejudgeCandidates implements ShadowSubmissionHandler {
   }
 
   async summary(manager: EntityManager, batch: Batch, candidate: Candidate): Promise<CandidateSummary> {
-    const rows: { submissionId: number; fingerprint: string; changed: number }[] = await manager.query(
-      `SELECT submissionId, SHA2(judged,256) fingerprint, IF(judged IS NOT NULL AND NOT (
+    const hash = beginReviewDigest([batch.operationId, batch.selection, batch.pins, candidate.baseline]);
+    const counts = { total: 0, judged: 0, changed: 0 };
+    let after = 0;
+    for (;;) {
+      // eslint-disable-next-line no-await-in-loop -- Ordered digest input must also support interrupted historical batches.
+      const page: { submissionId: number; fingerprint: string; changed: number }[] = await manager.query(
+        `SELECT submissionId, SHA2(judged,256) fingerprint, IF(judged IS NOT NULL AND NOT (
         CAST(JSON_VALUE(prior,'$.status') AS BINARY) <=> CAST(JSON_VALUE(judged,'$.status') AS BINARY) AND
         CAST(JSON_VALUE(prior,'$.score') AS SIGNED) <=> CAST(JSON_VALUE(judged,'$.score') AS SIGNED)),1,0) changed
-       FROM contest_rejudge_candidate_result WHERE batchId=? ORDER BY submissionId`,
-      [batch.id]
-    );
-    const judged = rows.filter(row => row.fingerprint).length;
+       FROM contest_rejudge_candidate_result WHERE batchId=? AND submissionId>? ORDER BY submissionId LIMIT 512`,
+        [batch.id, after]
+      );
+      for (const row of page) {
+        if (counts.total) hash.update(",");
+        hash.update(canonicalJson(row));
+        counts.total++;
+        if (row.fingerprint) counts.judged++;
+        counts.changed += Number(row.changed);
+      }
+      if (page.length < 512) break;
+      after = page[page.length - 1].submissionId;
+    }
     return {
-      state: candidate.phase === "pending" ? (judged === rows.length ? "ready" : "judging") : candidate.phase,
-      digest: hash([batch.operationId, batch.selection, batch.pins, candidate.baseline, rows]),
-      counts: { total: rows.length, judged, changed: rows.reduce((n, row) => n + Number(row.changed), 0) }
+      state: candidate.phase === "pending" ? (counts.judged === counts.total ? "ready" : "judging") : candidate.phase,
+      digest: hash.update("]]").digest("hex"),
+      counts
     };
   }
 
-  async current(manager: EntityManager, batch: Batch, candidate: Candidate, lock: boolean) {
-    const baseline = candidate.phase === "applied" ? candidate.published : candidate.baseline;
-    if ((await this.baseline(manager, batch.contestId, lock)) !== baseline) return false;
-    if (candidate.phase === "applied") return true;
+  async current(manager: EntityManager, batch: Batch, candidate: Candidate) {
+    if ((await reviewBaseline(manager, batch.contestId)).baseline !== candidate.baseline) return false;
+    return await this.authorized(manager, batch, await candidateOwnerIds(manager, batch.id), false);
+  }
+
+  async authorized(manager: EntityManager, batch: Batch, owners: number[], lock: boolean) {
     /* eslint-disable no-await-in-loop -- Stable lock order for problem versions and then participant access. */
     for (const pin of batch.pins)
       if (!(await this.judging.hasCurrentPin(manager, pin.problemId, pin.dataVersionId))) return false;
-    const owners: { id: number }[] = await manager.query(
-      `SELECT DISTINCT i.submitterId id FROM contest_rejudge_candidate_result r
-      JOIN contest_rejudge_item i ON i.batchId=r.batchId AND i.submissionId=r.submissionId WHERE r.batchId=? ORDER BY i.submitterId`,
-      [batch.id]
-    );
-    for (const { id } of owners) {
-      const user = await manager.findOneBy(UserEntity, { id });
-      if (!user || (await teamResourceAccess(manager, user, "contest", batch.contestId)) === false) return false;
-    }
     /* eslint-enable no-await-in-loop */
-    return true;
+    return await candidateOwnersAllowed(manager, batch.contestId, owners, lock);
   }
 
   async changes(manager: EntityManager, batchId: number, offset: number) {
@@ -278,28 +248,5 @@ export class ContestRejudgeCandidates implements ShadowSubmissionHandler {
         after: { status: judgedStatus, score: judgedScore == null ? null : Number(judgedScore) }
       })
     );
-  }
-
-  async publish(manager: EntityManager, batchId: number, actorId: number, action: "apply" | "revert") {
-    // Read one submission image at a time: a single output can be large. All writes share the publication transaction.
-    const ids = await manager.find(Result, {
-      where: { batchId },
-      select: ["submissionId"],
-      order: { submissionId: "ASC" }
-    });
-    /* eslint-disable no-await-in-loop -- Ordered publication retains the previous result and its latest five histories. */
-    for (const { submissionId } of ids) {
-      const [submission, row] = await Promise.all([
-        manager.findOneByOrFail(SubmissionEntity, { id: submissionId }),
-        manager.findOneByOrFail(Result, { batchId, submissionId })
-      ]);
-      await this.judging.publishContestResult(
-        manager,
-        submission,
-        action === "apply" ? row.judged : row.prior,
-        actorId
-      );
-    }
-    /* eslint-enable no-await-in-loop */
   }
 }

@@ -19,4 +19,6 @@ export class ContestScoreChangeEntity {
   @Column({ type: "int" }) contestId: number;
 
   @Column({ type: "boolean" }) isVirtual: boolean;
+
+  @Column({ type: "int", nullable: true }) submitterId: number;
 }

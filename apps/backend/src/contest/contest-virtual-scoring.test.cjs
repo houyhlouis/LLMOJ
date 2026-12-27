@@ -46,14 +46,22 @@ async function fixture(t) {
   t.after(() => db.close());
   db.exec(`
     CREATE TABLE user (id INTEGER PRIMARY KEY, username TEXT, isAdmin INTEGER DEFAULT 0);
+    CREATE TABLE contest (id INTEGER PRIMARY KEY);
+    INSERT INTO contest VALUES (6);
+    CREATE TABLE contest_grade_generation (contestId INTEGER PRIMARY KEY,token TEXT);
     INSERT INTO user(id,username) VALUES (2,'u2'),(5,'u5'),(7,'u7'),(9,'u9');
     CREATE TABLE submission (id INTEGER PRIMARY KEY, contestId INTEGER, submitterId INTEGER, contestProblemId INTEGER,
       submitTime TEXT, status TEXT, score INTEGER, problemDataVersionId INTEGER);
-    CREATE TABLE submission_detail (submissionId INTEGER PRIMARY KEY, result TEXT);
+    CREATE TABLE submission_detail (submissionId INTEGER PRIMARY KEY, result TEXT, scoreInvalidatedAt TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TRIGGER changed AFTER UPDATE OF result ON submission_detail
+      BEGIN UPDATE submission_detail SET scoreInvalidatedAt=CURRENT_TIMESTAMP WHERE submissionId=NEW.submissionId; END;
+    CREATE TABLE contest_grade_release (contestId INTEGER PRIMARY KEY,batchId INTEGER,actorId INTEGER,action TEXT,lastId INTEGER,activatedAt TEXT);
+    CREATE TABLE contest_grade_delta (batchId INTEGER,submissionId INTEGER,prior TEXT,judged TEXT,originalHash TEXT,judgedHash TEXT,PRIMARY KEY(batchId,submissionId));
     CREATE TABLE contest_problem (id INTEGER PRIMARY KEY, contestId INTEGER);
     CREATE TABLE contest_score_revision (contestId INTEGER PRIMARY KEY, officialRevision INTEGER NOT NULL DEFAULT 0,
       virtualRevision INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE contest_score_change (id INTEGER PRIMARY KEY, contestId INTEGER NOT NULL, isVirtual INTEGER NOT NULL);
+    CREATE TABLE contest_score_change (id INTEGER PRIMARY KEY, contestId INTEGER NOT NULL, isVirtual INTEGER NOT NULL, submitterId INTEGER);
+    CREATE TABLE submission_subtask_score (submissionId INTEGER PRIMARY KEY, versionId INTEGER, status TEXT, grade TEXT, taskId TEXT, fence INTEGER, resultDigest TEXT, updatedAt TEXT);
     INSERT INTO contest_problem VALUES (4,6), (5,6);
     CREATE TABLE contest_virtual_participation (id INTEGER PRIMARY KEY, contestId INTEGER, userId INTEGER, startTime TEXT, endTime TEXT);
     CREATE TABLE DUAL (dummy INTEGER);
@@ -65,7 +73,9 @@ async function fixture(t) {
   runner.query = async (sql, args) => {
     if (sql.startsWith("INSERT INTO `contest_score_change`")) return db.prepare(sql).run(...args);
     // Track the large scoring reads separately from the one-row revision lookup.
-    if (sql.includes("`contest_score_revision`")) return db.prepare(sql).all(...args);
+    if (sql.endsWith(" LOCK IN SHARE MODE")) return db.prepare(sql.replace(" LOCK IN SHARE MODE","")).all(...args);
+    if (sql.startsWith("DELETE FROM `submission_subtask_score`") || sql.startsWith("DELETE FROM contest_grade_generation")) return db.prepare(sql).run(...args);
+    if (sql.startsWith("SELECT id,username FROM user") || sql.startsWith("SELECT submitterId,isVirtual") || sql.includes("`contest_score_revision`")) return db.prepare(sql).all(...args);
     queries.push(sql);
     // SQLite accepts a quoted function unit. Parameters and timestamps use the same sortable UTC representation.
     const converted = sql.replace(/TIMESTAMPADD\(SECOND,/ig, "TIMESTAMPADD('SECOND',");
@@ -91,7 +101,7 @@ async function fixture(t) {
     insertRun.run(contest.id, user, base.toISOString(), at(base, 240).toISOString());
   }
   const insert = db.prepare("INSERT INTO submission VALUES (?,?,?,?,?,?,?,?)");
-  const detail = db.prepare("INSERT INTO submission_detail VALUES (?,?)");
+  const detail = db.prepare("INSERT INTO submission_detail(submissionId,result) VALUES (?,?)");
   function add(id, user, base, seconds, problemId, status, score, version = 1, subScores, contestId = contest.id) {
     const when = at(base, seconds);
     insert.run(id, contestId, user, problemId, when.toISOString(), status, score, version);
@@ -310,6 +320,37 @@ test("virtual cache bounds, expiry and a missing revision keep timelines fresh",
   assert.equal(scores.virtualCache.has(contest.id), false);
 });
 
+test("only pageSize opts into ranklist paging, including on a board larger than 200", async t => {
+  const { validateSync } = require("class-validator");
+  const { ContestRequestDto } = require("./contest-request.dto.ts");
+  const { db, scores } = await fixture(t);
+  db.exec("DELETE FROM submission");
+  const insert = db.prepare("INSERT INTO submission VALUES (?,6,?,4,?,'Accepted',100,1)");
+  for (let id = 1; id <= 201; id++) insert.run(id, id, start.toISOString());
+  const access = {
+    board: async (actor, id, snapshot) => ({ actor, contest, now: +virtualB, view: { snapshot } }),
+    scoreboard: async () => "allowed"
+  };
+  const endpoint = new ContestController(new ContestService(scores.db, access, scores, { problemList: async () => problems }));
+  const request = fields => Object.assign(new ContestRequestDto(), { id: contest.id }, fields);
+  const ranklist = fields => {
+    const dto = request(fields);
+    assert.deepEqual(validateSync(dto), []);
+    return endpoint.ranklist(null, dto);
+  };
+  const full = await ranklist({});
+  assert.deepEqual(Object.keys(full), ["problems", "rows"]);
+  assert.equal(full.rows.length, 201);
+  assert.deepEqual(await ranklist({ page: 1 }), full);
+  assert.deepEqual(await ranklist({ page: 2 }), full);
+  const first = await ranklist({ page: 1, pageSize: 200 });
+  const last = await ranklist({ page: 2, pageSize: 200 });
+  assert.deepEqual(await ranklist({ pageSize: 200 }), first);
+  assert.deepEqual([first.page, first.pageSize, first.total, first.rows.length, last.rows.length], [1, 200, 201, 200, 1]);
+  assert.deepEqual([...first.rows, ...last.rows], full.rows);
+  for (const pageSize of [0, 201, 1.5]) assert.equal(validateSync(request({ pageSize }))[0].property, "pageSize");
+});
+
 test("ranklist defaults are byte-stable; presence, opt-in, active clocks, CSV, and rule secrecy go through the endpoints", async t => {
   const { db, scores, official, replay } = await fixture(t);
   const access = Object.assign(Object.create(ContestAccessService.prototype), {
@@ -331,9 +372,14 @@ test("ranklist defaults are byte-stable; presence, opt-in, active clocks, CSV, a
   assert.equal(JSON.stringify(await ranklist()), expected);
   assert.equal(JSON.stringify(await ranklist({ virtual: "true" })), expected);
   assert.equal(JSON.stringify(await ranklist({ virtual: true })), body(expectedScores(c.rule, official, replay)));
+  assert.equal(JSON.stringify(await endpoint.ranklist(viewer, { id: contest.id, page: 1, data: { virtual: true } })), body(expectedScores(c.rule, official, replay)));
   assert.equal(JSON.stringify(await ranklist({ virtual: false })), expected);
   assert.equal(await scores.hasVirtualParticipants(c), true);
   const csv = () => endpoint.export(viewer, { id: contest.id, data: { virtual: true } }).then(result => result.csv);
+  const firstPage = await endpoint.ranklist(viewer,{id:contest.id,page:1,pageSize:1});
+  const secondPage = await endpoint.ranklist(viewer,{id:contest.id,page:2,pageSize:1});
+  assert.deepEqual([firstPage.page,firstPage.pageSize,firstPage.total],[1,1,2]);
+  assert.deepEqual([...firstPage.rows,...secondPage.rows],(await ranklist()).rows);
   const fullCsv = await csv();
   assert.doesNotMatch(fullCsv, /"u7"|"u9"/);
   assert.match(fullCsv, /"Time \(seconds\)"/);
@@ -364,7 +410,7 @@ test("both worker generations commit one exact grade for all scoring views and s
     problemTypeFactoryService: { type: () => ({ getTimeAndMemoryUsedFromFinishedSubmissionProgress: () => ({}) }) }
   });
   const insert = db.prepare("INSERT INTO submission VALUES (?,?,?,?,?,?,?,?)");
-  const detail = db.prepare("INSERT INTO submission_detail VALUES (?,?)");
+  const detail = db.prepare("INSERT INTO submission_detail(submissionId,result) VALUES (?,?)");
   const save = (id, user, result) => {
     insert.run(id, board.id, user, 5, at(start, id).toISOString(), result.status, result.score, 12);
     detail.run(id, JSON.stringify(result));
@@ -480,4 +526,225 @@ test("both worker generations commit one exact grade for all scoring views and s
   const merged = await scores.virtualScores(board, problems);
   assert.equal(merged.find(row => row.userId === 6).problems[5].score,15);
   assert.equal(merged.find(row => row.userId === 2).problems[5].score,100);
+});
+
+test("paged projection and changed-owner refresh match full scoring under late commits, new pins and reversals", async t => {
+  const { scoreProjection } = require("../submission/contest-score-projection.ts");
+  const { db, scores, runner, queries, revision } = await fixture(t);
+  db.exec("DELETE FROM submission;DELETE FROM submission_detail;");
+  const put = db.prepare("INSERT OR REPLACE INTO submission VALUES(?,?,?,?,?,?,?,?)");
+  const putGrade = db.prepare("INSERT OR REPLACE INTO submission_subtask_score VALUES(?,?,?,?,?,?,?,?)");
+  const putDetail = db.prepare("INSERT OR REPLACE INTO submission_detail VALUES(?,?,NULL)");
+  let state = 341;
+  const pick = n => ((state = (Math.imul(1664525, state) + 1013904223) >>> 0) % n);
+  const statuses = ["Fake","Pending","Hacked","Accepted","WrongAnswer","FileError","PartiallyCorrect"];
+  const history = new Map();
+  function change(id) {
+    const submitterId = id%47 + 1;
+    const instant = history.get(id)?.submitTime ?? at(start, pick(240));
+    const status = statuses[pick(statuses.length)];
+    const origin = submitterId === 7 ? virtualA : submitterId === 9 ? virtualB : start;
+    const row = {
+      id,submitterId,contestProblemId:4+id%3,submitTime:instant,status,score:status==="Accepted"?100:pick(90),
+      problemDataVersionId:pick(4)||null
+    };
+    const result = {subtasks:[0,1].map(()=>({score:pick(51),fullScore:50,testcases:["not projected"]})),
+      completion:{taskId:"task-"+state,fence:pick(8)},systemMessage:"not projected"};
+    const projected = scoreProjection(row,result);
+    assert.equal(projected.fence,result.completion.fence);
+    assert.equal(projected.taskId,result.completion.taskId);
+    assert.equal(projected.versionId,row.problemDataVersionId);
+    assert.doesNotMatch(JSON.stringify(projected.grade),/not projected/);
+    put.run(id,contest.id,submitterId,row.contestProblemId,new Date(+origin+(+instant-+start)).toISOString(),status,row.score,row.problemDataVersionId);
+    putGrade.run(id,projected.versionId,status,JSON.stringify(projected.grade),projected.taskId,projected.fence,projected.resultDigest,+projected.updatedAt);
+    putDetail.run(id,JSON.stringify(result));
+    history.set(id,{...row,...projected.grade});
+    return submitterId;
+  }
+  for(let id=1;id<=620;id++) change(id);
+  for (const rule of ["acm","noi","ioi","strictioi"]) {
+    const c = {...contest,rule};
+    for (let turn=0;turn<15;turn++) {
+      if (turn) {
+        const id = turn%5===0 ? 6 : 1+pick(620);
+        const owner = change(id);
+        await revision.noteChange(runner.manager,c.id,[7,9].includes(owner),owner);
+      }
+      const all = [...history.values()];
+      const official = all.filter(r=>![7,9].includes(r.submitterId));
+      const replay = all.filter(r=>[7,9].includes(r.submitterId));
+      const elapsed = turn%2===0 ? pick(240)*1000 : Infinity;
+      assert.deepEqual(await scores.contestScores(c,problems),scoreContest(rule,start,problems,official));
+      assert.deepEqual(await scores.virtualScores(c,problems,elapsed),expectedScores(rule,official,replay,elapsed));
+      assert.deepEqual(await scores.virtualScores(c,problems,elapsed,false),expectedScores(rule,official,[],elapsed));
+    }
+    assert.deepEqual(await scores.contestScores(c,[]),[]);
+  }
+  assert.ok(queries.some(q=>q.includes("LIMIT 512") && q.includes("ORDER BY")));
+  assert.ok(queries.some(q=>q.includes("submitterId` IN")), "an update must select affected owners only");
+  // The indexed attempt check may read the invalidation bit. No result or source leaves SQL.
+  assert.ok(queries.some(q=>q.includes("scoreInvalidatedAt")));
+  assert.equal(queries.some(q=>q.includes("FROM `submission_detail`") || /`(content|result)`/.test(q)), false);
+  const { changedOwners, boundCache } = require("./contest-score-cache.ts");
+  const late = {revision:"5:1",lastChange:"10"};
+  const read = {query:async()=>[{submitterId:3,isVirtual:0}]};
+  assert.deepEqual(await changedOwners(read,6,late,"6:1"),new Set([3]));
+  assert.equal(await changedOwners(read,6,late,"7:1"),undefined,"late low ID or compacted change");
+  assert.equal(await changedOwners(read,6,late,"5:2"),undefined,"wrong scope");
+  for (const virtual of [false,true]) {
+    const cache = new Map([[1,{bytes:40*1024*1024}]]);
+    boundCache(cache,virtual);
+    assert.equal(cache.size,0);
+  }
+});
+
+test("an older writer replacing the same total and version invalidates only that attempt before backfill", async t => {
+  const { db, runner, scores } = await fixture(t);
+  const problem={...problems[0],weight:1};
+  const strict={...contest,rule:"strictioi"};
+  const result=(taskId,a,b)=>({completion:{taskId},subtasks:[{score:a,fullScore:50},{score:b,fullScore:50}]});
+  db.exec("DELETE FROM submission;DELETE FROM submission_detail");
+  for (const id of [1,2]) {
+    db.prepare("INSERT INTO submission VALUES(?,?,?,?,?,?,?,?)").run(id,6,2,4,start.toISOString(),"PartiallyCorrect",50,1);
+    const old=result("old"+id,50,0);
+    db.prepare("INSERT INTO submission_detail VALUES(?,?,NULL)").run(id,JSON.stringify(old));
+    db.prepare("INSERT INTO submission_subtask_score(submissionId,versionId,status,grade) VALUES(?,1,'PartiallyCorrect',?)")
+      .run(id,JSON.stringify({subtasks:old.subtasks}));
+  }
+  assert.equal((await scores.contestScores(strict,[problem]))[0].score,50);
+  for (const [a,b] of [[0,50],[50,0],[0,50]]) {
+    db.prepare("UPDATE submission_detail SET result=? WHERE submissionId=2").run(JSON.stringify(result("changed",a,b)));
+    const restarted = new ContestScoreService({transaction:(_level,read)=>read(runner.manager)});
+    assert.equal((await restarted.contestScores(strict,[problem]))[0].score,50+b);
+    assert.equal((await restarted.virtualScores(strict,[problem]))[0].score,50+b);
+  }
+});
+
+test("backfill rolls back with its page and rechecks a visited attempt after resuming", async t => {
+  const { backfillContestScores } = require("../submission/contest-score-projection.ts");
+  const { ContestScoreRevisionService } = require("../submission/contest-score-revision.service.ts");
+  const rows = Array.from({length:36},(_,i)=>({id:i+1,contestId:1,status:"Accepted",problemDataVersionId:1}));
+  let cursor=0;
+  let fail=true;
+  let saved = new Map();
+  let dirty, fetched=0;
+  const pages=[];
+  const source = {transaction:async(isolation,work)=>{
+    assert.equal(isolation,"READ COMMITTED");
+    const pending = new Map(saved);
+    let next = cursor;
+    const more = await work({
+      query: async (sql, args) => {
+        if (sql.startsWith("INSERT INTO contest_score_backfill")) return;
+        if (sql.startsWith("SELECT lastId")) return [{lastId:cursor,throughId:36}];
+        if (sql.startsWith("SELECT 0 lastId")) return [{lastId:0,throughId:36}];
+        if (sql.startsWith("UPDATE contest_score_backfill SET lastId=0")) {next=0;return;}
+        if (sql.startsWith("SELECT id,")) {
+          assert.match(sql,/ORDER BY id LIMIT \? FOR UPDATE/);
+          assert.equal(args[2],32);
+          pages.push(args[0]);
+          return rows.slice(args[0], args[0]+args[2]);
+        }
+        if (sql.startsWith("SELECT d.submissionId")) {
+          assert.match(sql,/d.scoreInvalidatedAt IS NOT NULL/);
+          return args[0].filter(id=>!pending.has(id)||id===dirty).map(submissionId=>({submissionId}));
+        }
+        if (sql.startsWith("SELECT d.result")) {
+          fetched++;
+          return [{result:JSON.stringify({completion:{taskId:args[0]===dirty?"replacement":"task"+args[0]},subtasks:[]})}];
+        }
+        if (sql.startsWith("UPDATE submission_detail")) {
+          assert.match(sql,/scoreInvalidatedAt=NULL/);
+          assert.ok(pending.has(args[0]));
+          return;
+        }
+        assert.match(sql,/UPDATE contest_score_backfill/);
+        next=args[0];
+        if (fail) throw new Error("lost transaction");
+      },
+      upsert:async (_entity,row)=>pending.set(row.submissionId,row)
+    });
+    saved=pending;cursor=next;
+    return more;
+  }};
+  await assert.rejects(backfillContestScores(source),/lost transaction/);
+  assert.equal(saved.size,0);
+  assert.equal(cursor,0);
+  fail=false;
+  assert.equal(await backfillContestScores(source),true);
+  assert.equal(cursor,32);
+  // A rollback writer updates a row behind the durable cursor before upgrade.
+  dirty=3;fetched=0;pages.length=0;
+  saved.set(35,{taskId:"newer"});
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const worker=new ContestScoreRevisionService({...source,subscribers:[],hasMetadata:()=>true});
+  worker.onModuleInit();
+  try {
+    for (const delay of [1000,100,100,100]) {
+      t.mock.timers.tick(delay);
+      await worker.filling;
+    }
+  } finally {await worker.onModuleDestroy();}
+  assert.deepEqual(pages,[32,0,32]);
+  assert.equal(fetched,4);
+  assert.equal(saved.get(3).taskId,"replacement");
+  assert.equal(saved.get(35).taskId,"newer");
+  assert.equal(saved.get(36).taskId,"task36");
+  assert.equal(await backfillContestScores(source),false);
+  assert.equal(saved.size,36);
+  dirty=4;fetched=0;
+  assert.equal(await backfillContestScores(source,true),true);
+  assert.equal(await backfillContestScores(source),false);
+  assert.equal(fetched,1);
+  assert.equal(saved.get(4).taskId,"replacement");
+  assert.equal(saved.get(35).taskId,"newer");
+});
+
+test("an activated release exposes the entire board across copy checkpoints and across a reverted tail",async t=>{
+  const {db,scores}=await fixture(t);
+  const { activateGrades }=require("./contest-candidate-publication.ts");
+  const { publishedGrades }=require("./contest-publication.ts");
+  db.exec(`CREATE TABLE contest_rejudge_candidate_result(batchId INTEGER,submissionId INTEGER,prior TEXT,judged TEXT);
+    DELETE FROM submission;DELETE FROM submission_detail;`);
+  const insert=db.prepare("INSERT INTO submission VALUES(?,?,?,?,?,?,?,?)");
+  const pending=db.prepare("INSERT INTO contest_grade_delta VALUES(1,?,?,?,NULL,NULL)");
+  const ready=db.prepare("INSERT INTO contest_rejudge_candidate_result VALUES(1,?,?,?)");
+  for(let i=1;i<=35;i++) {
+    insert.run(i,contest.id,100+i,5,start.toISOString(),"WrongAnswer",0,1);
+    const before={status:"WrongAnswer",score:0,problemDataVersionId:1};
+    const after={status:"Accepted",score:100,problemDataVersionId:2};
+    pending.run(i,JSON.stringify({...before,grade:{}}),JSON.stringify({...after,grade:{}}));
+    ready.run(i,JSON.stringify({...before,result:{score:0}}),JSON.stringify({...after,result:{score:100}}));
+  }
+  const manager={
+    connection:{hasMetadata:()=>true},
+    query:async(sql,args)=>sql.startsWith("SELECT")?db.prepare(sql).all(...args.flat()):db.prepare(sql).run(...args),
+    insert:async(_,row)=>db.prepare("INSERT INTO contest_grade_release VALUES(?,?,?,?,?,?)")
+      .run(row.contestId,row.batchId,row.actorId,row.action,row.lastId,row.activatedAt.toISOString())
+  };
+  const assertBoard=async expected=>{
+    scores.scoreCache?.clear();
+    const rows=await scores.contestScores(contest,problems);
+    assert.equal(rows.length,35);
+    assert.ok(rows.every(row=>row.score===expected && row.rank===1));
+  };
+  await assertBoard(0);
+  for(const action of ["apply","revert"]){
+    const expected=action==="apply"?100:0;
+    await activateGrades(manager,contest.id,1,5,action);
+    for(const lastId of [0,16,32]){
+      db.prepare("UPDATE submission SET status=?,score=?,problemDataVersionId=? WHERE id<=?").run(
+        expected?"Accepted":"WrongAnswer",expected,expected?2:1,lastId);
+      db.prepare("UPDATE contest_grade_release SET lastId=?").run(lastId);
+      await assertBoard(expected);
+      const row={id:35,contestId:contest.id,score:100-expected};
+      const detail={};
+      const history=[];
+      await publishedGrades(manager,[row],detail,history);
+      assert.deepEqual([row.score,detail.result.score,history[0].score],[expected,expected,100-expected]);
+    }
+    db.prepare("UPDATE submission SET status=?,score=?,problemDataVersionId=?").run(expected?"Accepted":"WrongAnswer",expected,expected?2:1);
+    db.exec("DELETE FROM contest_grade_release");
+    await assertBoard(expected);
+  }
 });

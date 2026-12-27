@@ -3,7 +3,7 @@ import { createHash } from "crypto";
 import { Injectable, Inject, forwardRef } from "@nestjs/common";
 import { InjectRepository, InjectDataSource } from "@nestjs/typeorm";
 
-import { Repository, DataSource } from "typeorm";
+import { Repository, DataSource, EntityManager } from "typeorm";
 import * as bcrypt from "bcrypt";
 
 import { UserMigrationInfoEntity } from "./user-migration-info.entity";
@@ -72,9 +72,14 @@ export class UserMigrationService {
 
   // If an user has NOT been migrated, but we need to change its password
   // We must change its "password in old system" so that the user can migrate with its "new password"
-  async changeOldPassword(userMigrationInfo: UserMigrationInfoEntity, oldPassword: string): Promise<void> {
+  async changeOldPassword(
+    userMigrationInfo: UserMigrationInfoEntity,
+    oldPassword: string,
+    manager?: EntityManager
+  ): Promise<void> {
     const oldPasswordHash = this.hashOldPassword(oldPassword);
     userMigrationInfo.oldPasswordHashBcrypt = await bcrypt.hash(oldPasswordHash, 10);
-    await this.userMigrationInfoRepository.save(userMigrationInfo);
+    if (manager) await manager.save(userMigrationInfo);
+    else await this.userMigrationInfoRepository.save(userMigrationInfo);
   }
 }

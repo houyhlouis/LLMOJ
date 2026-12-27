@@ -3,13 +3,13 @@ import { InjectRepository, InjectDataSource } from "@nestjs/typeorm";
 
 import { Repository, DataSource, IsNull, EntityManager } from "typeorm";
 import { ValidationError } from "class-validator";
-import moment from "moment-timezone";
 
 import { JudgeTaskType, SubmissionStatus } from "@libreoj/judge-protocol";
 
 import { SubmissionContent } from "./submission-content.interface";
 import { submissionDisplayProgress } from "./submission-display-progress";
 
+import { ProgressRead, progressRows } from "./submission-progress-reader";
 import { SubmissionProgressService, SubmissionEventType } from "./submission-progress.service";
 
 import { SubmissionStatisticsService } from "./submission-statistics.service";
@@ -32,6 +32,8 @@ import {
 } from "./dto";
 
 import { logger } from "../logger";
+import { activityDays } from "../user/activity-days";
+import { publishedGrades } from "../contest/contest-publication";
 import { UserEntity } from "../user/user.entity";
 import { ProblemEntity } from "../problem/problem.entity";
 import { readWithViewer } from "../problem/problem-access-read";
@@ -67,6 +69,20 @@ type CreateSubmissionResult = [
   submission: SubmissionEntity
 ];
 
+const listColumns = [
+  "id",
+  "problemId",
+  "submitterId",
+  "isPublic",
+  "codeLanguage",
+  "answerSize",
+  "timeUsed",
+  "memoryUsed",
+  "score",
+  "status",
+  "submitTime"
+].map(column => `submission.${column}`);
+
 /**
  * Submissions: taking them (admission), reading and listing them, and the changes people make to them (publicness,
  * fake, hack, deletion). Who may do what is `SubmissionAccessService`; judging and results are
@@ -101,9 +117,37 @@ export class SubmissionService {
     private readonly testDataRetentionService: TestDataRetentionService,
     private readonly admissionMetrics: SubmissionAdmissionMetrics
   ) {
-    this.auditService.registerObjectTypeQueryHandler(AuditLogObjectType.Submission, async submissionId => {
-      const submission = await this.findSubmissionById(submissionId);
-      return !submission ? null : await this.getSubmissionBasicMeta(submission);
+    this.auditService.registerObjectTypeQueryHandler(AuditLogObjectType.Submission, async (ids, locale, viewer) => {
+      if (!(await this.userPrivilegeService.userHasPrivilege(viewer, UserPrivilegeType.ViewSubmission)))
+        return new Map();
+      const query = this.submissionRepository
+        .createQueryBuilder("submission")
+        .select(listColumns)
+        .where("submission.id IN (:...ids)", { ids })
+        .andWhere(teamResourceVisibilitySql("problem", "submission.problemId", viewer));
+      // Contest feedback is filtered on its own pages. Never include a contestant's hidden grades here.
+      if (!viewer.isAdmin) {
+        query.andWhere("submission.contestId IS NULL");
+        if (
+          !(await this.userPrivilegeService.permissionDecision(viewer, UserPrivilegeType.ReadAnySubmissionCode, false))
+        ) {
+          const publicAllowed = await this.userPrivilegeService.permissionDecision(
+            viewer,
+            UserPrivilegeType.ReadAnySubmissionCode,
+            true
+          );
+          query.andWhere(
+            publicAllowed
+              ? "(submission.submitterId=:viewer OR submission.isPublic=1)"
+              : "submission.submitterId=:viewer",
+            { viewer: viewer.id }
+          );
+        }
+      }
+      const rows = await query.getMany();
+      return new Map(
+        await Promise.all(rows.map(async row => [row.id, await this.getSubmissionBasicMeta(row)] as const))
+      );
     });
   }
 
@@ -114,9 +158,9 @@ export class SubmissionService {
         .innerJoinAndSelect("submission.problem", "problem")
         .where("submission.id = :submissionId", { submissionId })
         .getOne();
-    return await this.submissionRepository.findOneBy({
-      id: submissionId
-    });
+    const row = await this.submissionRepository.findOneBy({ id: submissionId });
+    if (row?.contestId) await publishedGrades(this.submissionRepository.manager, [row]);
+    return row;
   }
 
   /** Reread publicness and the current viewer without replacing a contest grade snapshot. */
@@ -135,10 +179,12 @@ export class SubmissionService {
     });
   }
 
-  async findSubmissionsByExistingIds(submissionIds: number[]): Promise<SubmissionEntity[]> {
+  async findSubmissionsByExistingIds(submissionIds: number[], progress?: ProgressRead): Promise<SubmissionEntity[]> {
     if (submissionIds.length === 0) return [];
     const uniqueIds = Array.from(new Set(submissionIds));
-    const records = await this.submissionRepository.findByIds(uniqueIds);
+    const records = progress
+      ? await progressRows(this.submissionRepository, uniqueIds, progress)
+      : await this.submissionRepository.findByIds(uniqueIds);
     const map = Object.fromEntries(records.map(record => [record.id, record]));
     return submissionIds.map(submissionId => map[submissionId]);
   }
@@ -156,6 +202,7 @@ export class SubmissionService {
   ): Promise<{ result: SubmissionEntity[]; hasSmallerId: boolean; hasLargerId: boolean }> {
     const queryBuilder = this.submissionRepository
       .createQueryBuilder("submission")
+      .select([...listColumns, "submission.taskId"])
       .andWhere("contestId IS NULL")
       .andWhere(teamResourceVisibilitySql("problem", "submission.problemId", currentUser));
 
@@ -207,9 +254,11 @@ export class SubmissionService {
       queryBuilder.orderBy("id", "DESC");
     }
 
-    queryBuilder.take(takeCount);
+    queryBuilder.take(takeCount + 1);
 
     const result = await queryBuilder.getMany();
+    const hasMore = result.length > takeCount;
+    if (hasMore) result.pop();
     if (reversed) result.reverse();
 
     if (result.length === 0)
@@ -219,22 +268,21 @@ export class SubmissionService {
         hasLargerId: false
       };
 
-    const largestId = result[0].id;
-    const smallestId = result[result.length - 1].id;
-    const [hasSmallerId, hasLargerId] = await Promise.all([
-      queryBuilderWithoutPagination
-        .clone()
+    // A lookahead answers the forward direction. Only bounded pages need a reverse probe.
+    const opposite =
+      (minId != null || maxId != null) &&
+      !!(await queryBuilderWithoutPagination
         .select("1")
-        .andWhere("id < :smallestId", { smallestId })
+        .andWhere(reversed ? "id < :boundary" : "id > :boundary", {
+          boundary: reversed ? result[result.length - 1].id : result[0].id
+        })
         .take(1)
-        .getRawOne(),
-      queryBuilderWithoutPagination.clone().select("1").andWhere("id > :largestId", { largestId }).take(1).getRawOne()
-    ]);
+        .getRawOne());
 
     return {
       result,
-      hasSmallerId: !!hasSmallerId,
-      hasLargerId: !!hasLargerId
+      hasSmallerId: reversed ? opposite : hasMore,
+      hasLargerId: reversed ? hasMore : opposite
     };
   }
 
@@ -389,6 +437,7 @@ export class SubmissionService {
           "replacedAt"
         ]
       });
+      await publishedGrades(manager, [submission], detail, history);
       return { submission, detail, history };
     });
   }
@@ -398,50 +447,24 @@ export class SubmissionService {
     days: number,
     timezone: string,
     now: string
-  ): Promise<number[]> {
-    if (!moment.tz.zone(timezone)) timezone = "UTC";
-
-    const startDate = moment(now)
-      .tz(timezone)
-      .startOf("day")
-      .subtract(days - 1, "day");
-
-    const localTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    const getConvertTimezoneExpression = (valueToBeConverted: string) =>
-      timezone === localTimezone ? valueToBeConverted : `CONVERT_TZ(${valueToBeConverted}, :localTimezone, :timezone)`;
-    const queryResult: { submitDate: Date; count: string }[] = await this.submissionRepository
+  ): Promise<number[] | null> {
+    const calendar = activityDays(timezone, now, days);
+    if (!calendar) return null;
+    const rows = await this.submissionRepository
       .createQueryBuilder()
-      .select(`DATE(${getConvertTimezoneExpression("submitTime")})`, "submitDate")
+      .select(calendar.expression, "dayIndex")
       .addSelect("COUNT(*)", "count")
       .where("submitterId = :submitterId", { submitterId: user.id })
       .andWhere("contestId IS NULL")
-      .andWhere(`submitTime >= DATE_SUB(${getConvertTimezoneExpression(":now")}, INTERVAL :offsetDays DAY)`, {
-        now,
-        offsetDays: days - 1
-      })
-      .groupBy("submitDate")
-      .setParameters({
-        localTimezone,
-        timezone
-      })
-      .getRawMany();
-
-    // The database doesn't support timezone
-    if (queryResult.length === 1 && queryResult[0].submitDate === null) return new Array(days).fill(0);
-
-    const map = new Map(
-      queryResult.map(row => [
-        // Get the timestemp of result datetime
-        // 1. Get the date string of result datetime
-        // 2. Get the moment() object in requested timezone of the date
-        // 3. Get its timestamp
-        moment.tz(moment(row.submitDate).format("YYYY-MM-DD"), timezone).valueOf(),
-        Number(row.count)
-      ])
-    );
-
-    const result = [...new Array(days).keys()].map(i => map.get(startDate.clone().add(i, "day").valueOf()) || 0);
-
+      .andWhere("submitTime >= :firstDay AND submitTime < :afterLastDay", calendar.parameters)
+      .groupBy("dayIndex")
+      .getRawMany<{ dayIndex: number | string; count: string }>();
+    const result = new Array<number>(days).fill(0);
+    for (const row of rows) {
+      const index = Number(row.dayIndex);
+      if (row.dayIndex == null || !Number.isInteger(index) || index < 0 || index >= days) return null;
+      result[index] = Number(row.count);
+    }
     return result;
   }
 
@@ -539,8 +562,11 @@ export class SubmissionService {
       if (!submission) return;
 
       const { id, taskId } = submission;
+      const before = { ...submission, id };
       let countChanges: number[] = [];
       await this.connection.transaction("READ COMMITTED", async transactionalEntityManager => {
+        // record checks for a released verdict. TypeORM clears the ID on remove.
+        countChanges = await this.statisticsOutboxService.record(transactionalEntityManager, before, null);
         const submissionDetail = await this.getSubmissionDetail(submission);
         if (submissionDetail.fileUuid)
           deleteFileActually = await this.fileService.deleteFile(
@@ -551,9 +577,8 @@ export class SubmissionService {
 
         if (taskId) await this.judgeQueueService.cancel(taskId, transactionalEntityManager, JudgeTaskType.Submission);
         await transactionalEntityManager.remove(submission);
-        countChanges = await this.statisticsOutboxService.record(transactionalEntityManager, submission, null);
       });
-      await this.submissionStatisticsService.onSubmissionUpdated(submission, null);
+      await this.submissionStatisticsService.onSubmissionUpdated(before, null);
       if (taskId) {
         await this.judgeGateway.notifyCancellation(taskId);
         await this.submissionProgressService.emitSubmissionEvent(id, SubmissionEventType.Deleted);
@@ -619,7 +644,7 @@ export class SubmissionService {
   async getUserLatestSubmissionByProblems(
     user: UserEntity,
     problems: ProblemEntity[],
-    acceptedOnly?: boolean
+    acceptedOnly?: boolean | "preferAccepted"
   ): Promise<Map<number, SubmissionEntity>> {
     if (
       problems.length === 0 ||
@@ -627,20 +652,28 @@ export class SubmissionService {
     )
       return new Map();
 
-    const queryBuilder = this.submissionRepository
-      .createQueryBuilder()
-      .select("MAX(id)", "id")
-      .where("submitterId = :submitterId", { submitterId: user.id })
-      .andWhere("problemId IN (:...problemIds)", { problemIds: problems.map(problem => problem.id) })
-      .andWhere("contestId IS NULL")
-      .groupBy("problemId");
-    const queryResult: { id: string }[] = await (
-      acceptedOnly
-        ? queryBuilder.andWhere("status = :status", { status: SubmissionStatus.Accepted })
-        : queryBuilder.andWhere("status != :status", { status: SubmissionStatus.Pending })
-    ).getRawMany();
-    const submissionIds = queryResult.map(result => Number(result.id));
-    const submissions = await this.findSubmissionsByExistingIds(submissionIds);
+    const latest = this.submissionRepository
+      .createQueryBuilder("history")
+      .select(
+        acceptedOnly === "preferAccepted"
+          ? "COALESCE(MAX(CASE WHEN history.status = :accepted THEN history.id END), MAX(history.id))"
+          : "MAX(history.id)",
+        "id"
+      )
+      .where("history.submitterId = :submitterId", { submitterId: user.id })
+      .andWhere("history.problemId IN (:...problemIds)", { problemIds: problems.map(problem => problem.id) })
+      .andWhere("history.contestId IS NULL")
+      .andWhere(acceptedOnly === true ? "history.status = :accepted" : "history.status != :pending", {
+        accepted: SubmissionStatus.Accepted,
+        pending: SubmissionStatus.Pending
+      })
+      .groupBy("history.problemId");
+    const submissions = await this.submissionRepository
+      .createQueryBuilder("submission")
+      .select(listColumns)
+      .innerJoin(`(${latest.getQuery()})`, "chosen", "chosen.id = submission.id")
+      .setParameters(latest.getParameters())
+      .getMany();
     return new Map(submissions.map(submission => [submission.problemId, submission]));
   }
 

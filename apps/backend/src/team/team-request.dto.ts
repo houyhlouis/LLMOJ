@@ -1,3 +1,5 @@
+import { ApiPropertyOptional, IntersectionType } from "@nestjs/swagger";
+
 import { Type } from "class-transformer";
 import {
   ArrayMaxSize,
@@ -11,6 +13,7 @@ import {
   Length,
   Max,
   Min,
+  ValidateIf,
   ValidateNested
 } from "class-validator";
 
@@ -22,6 +25,7 @@ import {
   TEAM_PERMISSIONS
 } from "./team.entity";
 
+import { CreateRequestDto } from "../common/create-request.dto";
 import { FileUploadInfoDto } from "../file/dto";
 
 import { CONTEST_RULES, ContestRule } from "../contest/contest-rules";
@@ -34,7 +38,38 @@ class TeamAssignmentItemDto {
   @IsString() @Length(0, 10000) note: string;
 }
 
+export const TEAM_RESOURCE_LISTS = ["problems", "contests", "discussions", "assignments", "files"] as const;
+
 export class TeamRequestDto {
+  @IsOptional() @IsInt() @Min(1) @Max(1000000) groupPage?: number;
+
+  @IsOptional() @IsInt() @Min(1) @Max(200) groupPageSize?: number;
+
+  @IsOptional() @IsInt() @Min(1) @Max(1000000) page?: number;
+
+  @IsOptional() @IsInt() @Min(1) @Max(100) pageSize?: number;
+
+  @IsOptional() @IsString() @Length(0, 200) search?: string;
+
+  @IsOptional() @IsIn(TEAM_RESOURCE_LISTS) resource?: (typeof TEAM_RESOURCE_LISTS)[number];
+
+  @IsOptional() @IsIn(["all", "active", "pending", "blocked"]) status?: "all" | "active" | "pending" | "blocked";
+
+  @ApiPropertyOptional({
+    oneOf: [
+      { type: "integer", minimum: 1 },
+      { type: "string", enum: ["none"] }
+    ]
+  })
+  @IsOptional()
+  @ValidateIf((_object, value) => value !== "none")
+  @IsInt()
+  @Min(1)
+  @Max(Number.MAX_SAFE_INTEGER)
+  group?: number | "none";
+
+  @IsOptional() @IsBoolean() ids?: boolean;
+
   @IsOptional() @IsInt() @Min(1) teamId?: number;
 
   @IsOptional() @IsInt() @Min(1) id?: number;
@@ -137,3 +172,5 @@ export class TeamRequestDto {
 
   @IsOptional() @IsString() expiresAt?: string;
 }
+
+export class CreateTeamRequestDto extends IntersectionType(TeamRequestDto, CreateRequestDto) {}

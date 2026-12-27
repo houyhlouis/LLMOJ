@@ -2,6 +2,9 @@ import Noty from "noty";
 
 import { announce } from "./announce";
 
+/** Long enough to read it, and to note down an error ID */
+const readingTime = (text: string) => Math.max(5000, text.length * 90);
+
 function noty(type: Noty.Type, text: string, timeout: number) {
   const noty = new Noty({
     type,
@@ -26,16 +29,16 @@ function noty(type: Noty.Type, text: string, timeout: number) {
 }
 
 export default {
-  success(message: string, timeout: number = 5000) {
+  success(message: string, timeout: number = readingTime(message)) {
     noty("success", message, timeout);
   },
-  info(message: string, timeout: number = 5000) {
+  info(message: string, timeout: number = readingTime(message)) {
     noty("alert", message, timeout);
   },
-  warning(message: string, timeout: number = 5000) {
+  warning(message: string, timeout: number = readingTime(message)) {
     noty("warning", message, timeout);
   },
-  error(message: string, timeout: number = 5000) {
+  error(message: string, timeout: number = readingTime(message)) {
     noty("error", message, timeout);
   }
 };

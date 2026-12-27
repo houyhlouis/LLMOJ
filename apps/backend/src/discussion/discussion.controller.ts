@@ -135,7 +135,8 @@ export class DiscussionController {
       problem,
       undefined,
       undefined,
-      request.type ?? DiscussionType.Discussion
+      request.type ?? DiscussionType.Discussion,
+      request
     );
 
     return {
@@ -174,7 +175,7 @@ export class DiscussionController {
       UserPrivilegeType.ManageDiscussion
     );
 
-    const reply = await this.discussionService.addReply(currentUser, discussion, request.content);
+    const reply = await this.discussionService.addReply(currentUser, discussion, request.content, request);
 
     return {
       reply: {
@@ -281,16 +282,17 @@ export class DiscussionController {
 
     const filterProblem = !request.problemId ? null : await this.problemService.findProblemById(request.problemId);
     const filterPublisher = !request.publisherId ? null : await this.userService.findUserById(request.publisherId);
-    const [candidates, count] = await this.discussionService.queryDiscussionsAndCount(
+    const [candidates, count, nextCursor, previousCursor] = await this.discussionService.queryDiscussionsAndCount(
       currentUser,
       hasPrivilege,
       request.keyword,
       filterProblem || request.problemId === -1 || request.problemId === -2 ? request.problemId : null,
       filterPublisher ? request.publisherId : null,
       request.nonpublic,
-      request.skipCount,
+      request.skipCount ?? 0,
       request.takeCount,
-      request.type
+      request.type,
+      request.cursor
     );
 
     const canSee = await Promise.all(
@@ -359,6 +361,8 @@ export class DiscussionController {
         filterNonpublic: hasPrivilege
       },
       count,
+      nextCursor,
+      previousCursor,
       filterPublisher:
         !request.titleOnly && filterPublisher && (await this.userService.getUserMeta(filterPublisher, currentUser)),
       filterProblem: !request.titleOnly && problems[filterProblem?.id]

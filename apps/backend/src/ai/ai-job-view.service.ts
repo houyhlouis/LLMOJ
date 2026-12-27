@@ -222,10 +222,10 @@ export class AiJobViewService {
     const clients = (await this.judges.listJudgeClients()).slice(0, 100);
     const workers = await Promise.all(
       clients.map(async client => {
-        const capabilities = await this.judges.getJudgeClientCapabilities(client);
+        const { online, capabilities } = await this.judges.displayState(client);
         return {
           id: client.id,
-          online: await this.judges.isJudgeClientOnline(client),
+          online,
           build: isDigest(capabilities?.runtime?.judgeProgram) ? capabilities.runtime.judgeProgram : null,
           provenance: workerProvenance(capabilities?.runtime?.judgeProgram),
           sandboxImage: capabilities?.runtime?.sandboxImage || null,

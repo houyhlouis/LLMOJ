@@ -108,6 +108,8 @@ class FakeHost(d.Host):
         if args[0] == 'redis-cli':
             ok = env == {'REDISCLI_AUTH': 'redis-password-55d0'}
             return subprocess.CompletedProcess(args, 0 if ok else 1, '# Server\r\n' + ''.join(f'{k}:{v}\r\n' for k, v in self.redis.items()) if ok else '', '')
+        if args[0] == 'mariadb' and 'CONVERT_TZ' in args[-1]:
+            return subprocess.CompletedProcess(args, 0, getattr(self, 'zones', '2025-01-01 08:00:00'), '')
         if args[0] == 'mariadb' and 'sha256' in args[-1]:
             return subprocess.CompletedProcess(args, *((0, self.hashes + '\n', '') if self.hashes else (1, '', 'ERROR 1054')))
         if args[0] == 'mariadb':
@@ -254,6 +256,13 @@ class DoctorTests(unittest.TestCase):
     def assertReported(self, report, level, pattern):
         self.assertTrue(self.found(report, level, pattern),
                         f'no {level} matching {pattern!r} in:\n' + '\n'.join(f'{i["status"]} {i["message"]}' for i in report.items))
+
+    def test_database_time_zones_are_optional(self):
+        self.assertReported(self.run_doctor()[0], d.OK, 'named time zones are available')
+        self.host.zones = 'NULL'
+        self.assertReported(self.run_doctor()[0], d.INFO, 'named time zones are unavailable')
+        self.host.zones = ''
+        self.assertReported(self.run_doctor()[0], d.INFO, 'Could not check MariaDB named time zones')
 
     def test_healthy_installation(self):
         report, text = self.run_doctor()

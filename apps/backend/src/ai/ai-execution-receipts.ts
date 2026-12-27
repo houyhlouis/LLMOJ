@@ -21,16 +21,32 @@ import type { AiWorkflowState } from "./ai-workflow-state";
 import type { AiJobEntity } from "./ai.entity";
 import { AiError } from "./ai.types";
 
-export function executionCapabilityGaps(job: AiJobEntity, contract: AiTaskContract, worker?: AiRunnerCapabilities) {
-  const gaps = taskCapabilityGaps(contract, worker);
-  if (job.state.buildReceiptVersion === 1 && worker?.buildReceipts !== 1) gaps.push("buildReceipts:1");
-  if (job.state.verificationVersion === 1 && worker?.verificationReceipts !== 1) gaps.push("verificationReceipts:1");
-  if (job.state.verificationVersion === 1 && worker?.protectedSamples !== 1) gaps.push("protectedSamples:1");
-  if (job.state.developmentCases && worker?.filteredQualification !== 1) gaps.push("filteredQualification:1");
-  if (job.state.wholeProgram && worker?.wholeProgram !== 1) gaps.push("wholeProgram:1");
-  if (job.state.wholeProgram && contract.mode === "batch" && worker?.selfEvalProbe !== 1) gaps.push("selfEvalProbe:1");
-  if (job.state.dataset && worker?.datasetSeeds !== 1) gaps.push("datasetSeeds:1");
-  if (job.state.sharedQualificationEnabled && worker?.sharedQualification !== 1) gaps.push("sharedQualification:1");
+import type { AiRequiredFeature } from "../judge/ai-requirements";
+
+export function executionCapabilityGaps(
+  job: AiJobEntity,
+  contract: AiTaskContract | undefined,
+  worker?: AiRunnerCapabilities,
+  requestFeatures?: readonly AiRequiredFeature[]
+) {
+  const gaps = contract ? taskCapabilityGaps(contract, worker) : [];
+  // One worker must support both the job's pinned features and the exact request sent to the queue.
+  const required = new Set(requestFeatures);
+  const { state } = job;
+  if (state?.buildReceiptVersion === 1) required.add("buildReceipts");
+  if (state?.verificationVersion === 1) {
+    required.add("verificationReceipts");
+    required.add("protectedSamples");
+  }
+  if (state?.developmentCases) required.add("filteredQualification");
+  if (state?.wholeProgram) {
+    required.add("wholeProgram");
+    if (contract?.mode === "batch") required.add("selfEvalProbe");
+  }
+  if (state?.dataset) required.add("datasetSeeds");
+  if (state?.sharedQualificationEnabled) required.add("sharedQualification");
+  if (state?.holdoutExclusion) required.add("holdoutExclusion");
+  for (const feature of required) if (worker?.[feature] !== 1) gaps.push(`${feature}:1`);
   return gaps;
 }
 

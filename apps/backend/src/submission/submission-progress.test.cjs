@@ -23,6 +23,7 @@ const {submissionDisplayProgress} = load('submission-display-progress.ts', {
   './submission-progress.interface':{SubmissionProgressType:{Finished:'Finished'}}
 });
 const {SubmissionProgressGateway:Gateway, SubmissionProgressSubscriptionType:T} = load('submission-progress.gateway.ts', {
+  '../common/request-context':{requestContext:{run:(_store,work)=>work()}},
   '@nestjs/common':{Inject:decorator,forwardRef:x=>x},
   '@nestjs/websockets':{WebSocketGateway:decorator,WebSocketServer:decorator},
   'jsonwebtoken':jwt, 'jsondiffpatch/with-text-diffs':{diff}, './submission-redaction':redaction,
@@ -37,10 +38,10 @@ const {SubmissionProgressGateway:Gateway, SubmissionProgressSubscriptionType:T} 
 });
 function fixture() {
   const state = {view:true,site:true,data:true,session:true,problem:true,code:true,team:true,fail:false};
-  const records = new Map([[74,{id:74,problemId:1,submitterId:5,isPublic:true,status:'Pending'}]]);
+  const records = new Map([[74,{id:74,problemId:1,submitterId:5,isPublic:true,status:'Pending',taskId:'task',progressJob:{fence:1}}]]);
   const metrics = {inc:noop,dec:noop};
   const access = {
-    userHasTeamResourceAccess:async()=>state.team,
+    userHasTeamResourceAccess:async()=>{state.teamReads=(state.teamReads||0)+1;return state.team;},
     userHasPermission:async (user, submission, type)=> {assert.equal(type,'View');if(state.fail)throw Error('storage unavailable');return state.view && state.code && (submission.isPublic || user?.id===submission.submitterId || state.problem);}
   };
   const problems = {canReadTestData:async(_user, problem)=> {
@@ -48,6 +49,15 @@ function fixture() {
     return state.data && !problem.privateTestData;
   }, findProblemById:async ()=>({id:1}), userHasPermission:async ()=>state.problem};
   const g = new Gateway({config:{security:{sessionSecret:'test-fixture-only'}}}, {
+    async findSubmissionsByExistingIds(ids,{problem,result}) {
+      (state.batches??=[]).push(ids.length);
+      state.beforeRead?.(state.batches.length);
+      return await Promise.all(ids.map(async id=>{
+        const row = await this.findSubmissionById(id,problem);
+        if (result && row && row.status!=='Pending') return {...row,detail:await this.getSubmissionDetail(row)};
+        return row;
+      }));
+    },
     findSubmissionById:async (id, withProblem)=>{
       const row=records.get(id);
       if (!withProblem || !row) return row;
@@ -62,6 +72,10 @@ function fixture() {
     userHasPrivilege:async (user,p)=>p===P.ViewSite ? state.site : p===P.ViewSubmission ? state.view : false,
     permissionDecision:async (user,p)=> {assert.equal(p,P.ReadProblemData);return state.data;}
   }, problems, problems, access);
+  let sequence=0;
+  const event = g.onSubmissionEvent.bind(g);
+  g.onSubmissionEvent = (id,type,value,attempt={taskId:'task',fence:1,sequence:++sequence})=>event(id,type,value,attempt);
+  g.scheduleReconciliation=noop;
   const messages=[];
   g.server={sockets:new Map(),to:id=>({emit:(event, submissionId, delta)=>messages.push({id,submissionId,delta})})};
   function key(type=T.Detail,ids=[74],userId=5,sessionId=8) {return g.encodeSubscription({type,submissionIds:ids,userId,sessionId});}
@@ -129,13 +143,13 @@ test('one joined authorization read covers all viewers of a detailed delivery an
   await g.handleConnection(socket(key(), 'first'));
   await g.handleConnection(socket(key(), 'second'));
   await g.handleConnection(socket(key(T.Meta), 'list'));
-  assert.equal(state.detailReads,2);
+  assert.equal(state.detailReads,4);
   await g.onSubmissionEvent(74,0,progress);
-  assert.equal(state.detailReads,3);
+  assert.equal(state.detailReads,5);
   assert.equal(messages.length,3);
   state.protected=true;
   await g.onSubmissionEvent(74,0,{...progress, score:64});
-  assert.equal(state.detailReads,4);
+  assert.equal(state.detailReads,6);
   assert.equal(messages.filter(x=>x.id!=='list').length,2);
 });
 test('permission changes after handshake are checked on already-finished results',async()=>{
@@ -164,7 +178,7 @@ test('deleted submissions and finished rooms release client state',async()=>{
   const t=socket(key());records.delete(74);await g.handleConnection(t);assert.equal(t.connected,false);
 });
 test('concurrent progress events retain wire order',async()=>{
-  const {g,key,socket,messages}=fixture();const s=socket(key());await g.handleConnection(s);const seen=[];const send=g.sendMessage.bind(g);g.sendMessage=async(to,id,message)=>{if(typeof to==='string' && to.startsWith('1_'))seen.push(message.progressDetail.score);await send(to,id,message);};
+  const {g,key,socket,messages}=fixture();const s=socket(key());await g.handleConnection(s);const seen=[];const send=g.sendMessage.bind(g);g.sendMessage=async(...args)=>{seen.push(args[2].progressDetail.score);await send(...args);};
   await Promise.all([g.onSubmissionEvent(74,0,{...progress,score:1}),g.onSubmissionEvent(74,0,{...progress,score:2})]);assert.deepEqual(seen,[1,2]);assert.equal(g.eventQueues.size,0);assert.equal(messages.length,2);
 });
 
@@ -221,4 +235,95 @@ test('private data never appears in a redacted reference, a patch, or a renewed 
   await g.handleConnection(redacted);
   await g.onSubmissionEvent(74,0,protectedProgress);
   assert(messages.length && !JSON.stringify(messages).includes(marker));
+});
+
+test('100 ids use two batch observations, including a finish between joining and the second read',async()=>{
+  const {g,key,socket,records,messages,state}=fixture();
+  const ids=Array.from({length:100},(_,i)=>i+1);
+  for (const id of ids) records.set(id,{...records.get(74),id});
+  state.beforeRead=n=>{if(n===2){assert.equal(g.rooms.size,100);records.get(42).status='Accepted';}};
+  const s=socket(key(T.Meta,ids));
+  await g.handleConnection(s);
+  assert.deepEqual(state.batches,[100,100]);
+  assert.equal(state.teamReads,2);
+  assert.equal(messages.length,1);
+  assert.equal(messages[0].submissionId,42);
+  assert.equal(messages[0].delta[0].progressMeta.resultMeta.status,'Accepted');
+  assert.equal(g.rooms.size,99);
+  records.get(43).status='Canceled';
+  await g.reconcile();
+  assert.equal(messages.at(-1).delta[0].progressMeta.resultMeta.status,'Canceled');
+  assert.equal(g.rooms.size,98);
+});
+
+test('fences, new tasks, duplicate sequence and delayed events cannot overwrite durable state',async()=>{
+  const {g,key,socket,records,messages}=fixture();
+  const client=socket(key());
+  await g.handleConnection(client);
+  const send=(sequence,taskId='task',fence=1)=>g.onSubmissionEvent(74,0,{...progress,score:sequence},{sequence,taskId,fence});
+  await send(3);
+  await send(2);
+  await send(3);
+  assert.equal(messages.length,1);
+  records.get(74).progressJob={fence:2};
+  await send(5);
+  await send(1,'task',2);
+  assert.equal(messages.length,2);
+  Object.assign(records.get(74),{taskId:'retry',progressJob:{fence:1}});
+  await send(6,'task',2);
+  await send(1,'retry',1);
+  assert.equal(messages.length,2,'identical new pending progress needs no patch');
+  Object.assign(records.get(74),{status:'Accepted',taskId:null});
+  await g.onSubmissionEvent(74,0,{progressType:'Finished',systemMessage:'obsolete image'});
+  assert.equal(client.connected,false);
+  assert.equal(messages.length,3);
+  assert.doesNotMatch(JSON.stringify(messages),/obsolete image/);
+  assert.match(JSON.stringify(messages.at(-1)),/Accepted/);
+  await send(9);
+  assert.equal(messages.length,3);
+});
+
+test('one active and one replaceable pending event bound a burst',async()=>{
+  const {g,key,socket,messages}=fixture();
+  await g.handleConnection(socket(key()));
+  const seen=[];
+  const send=g.sendMessage.bind(g);
+  g.sendMessage=async(...args)=>{seen.push(args[2].progressDetail.score);await send(...args);};
+  await Promise.all(Array.from({length:100},(_,i)=>g.onSubmissionEvent(74,0,{...progress,score:i})));
+  assert.deepEqual(seen,[0,99]);
+  assert.equal(messages.length,2);
+  assert.equal(g.pendingEvents.size,0);
+});
+
+test("pending reads validate task and lease in one SQL lookup per bounded Redis batch",async()=>{
+  const snapshots=load("submission-progress-snapshot.ts",{
+    "./submission-progress.interface":{SubmissionProgressType:{Finished:"Finished"}}
+  });
+  const {SubmissionProgressService}=load("submission-progress.service.ts",{
+    "./submission-progress-snapshot":snapshots,
+    "@nestjs/common":{Injectable:decorator},"@nestjs/typeorm":{InjectDataSource:decorator},
+    "./submission-progress.interface":{SubmissionProgressType:{Finished:"Finished"}}
+  });
+  const calls=[];
+  const service=Object.assign(Object.create(SubmissionProgressService.prototype),{
+    redis:{mget:async(...keys)=>{
+      calls.push(keys.length);
+      return keys.map(key=>{
+        const id=Number(key.split(":").at(-1));
+        if(id===3) return '{"progressType":"Running"}';
+        return JSON.stringify({submissionId:id,type:0,progress:{progressType:"Running",score:10},
+          attempt:{taskId:"job"+id,sequence:1,fence:4},expiresAt:id===4?0:Date.now()+60000});
+      });
+    }},
+    db:{query:async(sql,[ids])=>{
+      assert.match(sql,/state='Leased'.*leaseUntil>NOW/);
+      calls.push(ids.length);
+      return ids.filter(id=>id!==5).map(id=>({id,taskId:id===1?"other":"job"+id,fence:id===2?5:4}));
+    }}
+  });
+  const data=await service.getPendingSubmissionProgresses(Array.from({length:115},(_,i)=>i+1));
+  assert.deepEqual(calls,[100,98,15,15]);
+  assert.equal(data.size,110);
+  assert.equal(data.get(6).score,10);
+  for(let id=1;id<=5;id++) assert.equal(data.has(id),false);
 });

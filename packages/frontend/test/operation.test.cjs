@@ -2,16 +2,13 @@
 // Hacks and self evaluations use up attempts, so trying again after a lost reply must reach the record that already
 // exists instead of creating another one. The real pages and the real hook, with a small model of the server.
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const vm = require("node:vm");
 const { test } = require("node:test");
-const ts = require("typescript");
 const { componentHarness } = require("./helpers/component-harness.cjs");
+const { apiClients } = require("./helpers/transport.cjs");
 
 const stub = name => ({ __esModule: true, default: { name } });
 const plain = value => JSON.parse(JSON.stringify(value));
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 /** Keeps one record per operation ID. `next` says what goes wrong with the next request: "lost", "refused", "empty". */
 function fakeServer() {
@@ -211,67 +208,49 @@ test("a self evaluation is created once, and shown even if asking for it fails",
   assert.match(JSON.stringify(h.tree()), /"Pending"/, "the page goes on asking for it");
 });
 
-function extensionApi(fetch, locale = "en_US") {
-  const module = { exports: {} };
-  class RouteError {
-    constructor(message, options = { showBack: true }) {
-      Object.assign(this, { message, options });
-    }
-  }
-  vm.runInNewContext(
-    ts.transpileModule(fs.readFileSync(path.join(__dirname, "../src/utils/extensionApi.ts"), "utf8"), {
-      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
-    }).outputText,
-    {
-      module,
-      exports: module.exports,
-      fetch,
-      window: { apiEndpoint: "/" },
-      require: name =>
-        ({
-          "@/appState": { appState: { token: "", locale } },
-          "@/AppRouter": { RouteError },
-          "@/utils/reauthentication": { needsReauthentication: () => false, confirmIdentity: async () => false },
-          "@/utils/session": { noteSessionEnded() {}, responseRequestId: () => undefined, sessionHeaders: () => ({}) }
-        })[name]
-    }
-  );
-  return module.exports.extensionApi;
-}
+/** The real client over the real transport. `answer` is the HTTP client's answer, or throws like a lost connection. */
+const extensionApi = (answer, locale = "en_US") =>
+  apiClients({ axios: answer, appState: { token: "", locale } }).extensionApi;
 
 test("lost connections and changed accounts are explained in the page's language", async () => {
   const offline = async () => {
-    throw new TypeError("Failed to fetch");
+    throw new Error("Network Error");
   };
-  await assert.rejects(extensionApi(offline)("hack/create", {}), error => {
+  // A Hack is created under an operation ID, so trying again finds the one that already exists
+  const hack = { operationId: "0f8fad5b-d9cb-469f-a165-70867728950e" };
+  await assert.rejects(extensionApi(offline)("hack/create", hack), error => {
     assert.equal(error.message, "The connection was lost. Please try again.");
     assert.equal(error.options.showRefresh, true, "a page that couldn't load can be loaded again");
     return true;
   });
-  await assert.rejects(extensionApi(offline, "zh_CN")("hack/create", {}), { message: "网络连接中断，请重试。" });
+  await assert.rejects(extensionApi(offline, "zh_CN")("hack/create", hack), { message: "网络连接中断，请重试。" });
 
-  const changed = async () => ({
-    ok: true,
-    status: 201,
-    headers: new Map(),
-    text: async () => JSON.stringify({ error: "OPERATION_OWNER_CHANGED" })
-  });
+  const changed = async () => ({ status: 201, headers: {}, data: { error: "OPERATION_OWNER_CHANGED" } });
   await assert.rejects(extensionApi(changed)("hack/create", {}), { message: /now signed in to another account/ });
   await assert.rejects(extensionApi(changed, "zh_CN")("hack/create", {}), { message: /已登录另一个账号/ });
 });
 
 test("an answer that breaks off or can't be read is no success; an empty one has nothing to say", async () => {
-  const answer = text => async () => ({ ok: true, status: 201, headers: new Map(), text });
-  const broken = answer(async () => {
+  const broken = async () => {
     throw new TypeError("network error");
-  });
-  await assert.rejects(extensionApi(broken)("hack/create", {}), {
+  };
+  const answer =
+    (data, status = 201) =>
+    () =>
+      Promise.resolve({ status, headers: {}, data });
+  const page = answer("<html>gateway</html>");
+  // Sent again, a Hack under an operation ID is found. Without one it could be made twice.
+  const hack = { operationId: "0f8fad5b-d9cb-469f-a165-70867728950e" };
+  const unconfirmed = { message: /may already have been made\. Check before you try again/ };
+  await assert.rejects(extensionApi(broken)("hack/create", hack), {
     message: "The connection was lost. Please try again."
   });
-  const page = answer(async () => "<html>gateway</html>");
-  await assert.rejects(extensionApi(page)("hack/create", {}), { message: /couldn't be read/ });
-  await assert.rejects(extensionApi(page, "zh_CN")("hack/create", {}), { message: /无法识别/ });
-  assert.deepEqual(plain(await extensionApi(answer(async () => ""))("hack/config", {})), {});
-  const refused = async () => ({ ok: false, status: 502, headers: new Map(), text: async () => "<html>" });
-  await assert.rejects(extensionApi(refused)("hack/create", {}), { message: "Request failed. Please try again." });
+  await assert.rejects(extensionApi(broken)("hack/create", {}), unconfirmed);
+  await assert.rejects(extensionApi(page)("hack/create", hack), { message: /couldn't be read/ });
+  await assert.rejects(extensionApi(page, "zh_CN")("hack/create", hack), { message: /无法识别/ });
+  await assert.rejects(extensionApi(page)("hack/create", {}), unconfirmed);
+  assert.deepEqual(plain(await extensionApi(answer(""))("hack/config", {})), {});
+  const gateway = answer("<html>", 502);
+  await assert.rejects(extensionApi(gateway)("hack/create", hack), { message: "Request failed. Please try again." });
+  await assert.rejects(extensionApi(gateway)("hack/create", {}), unconfirmed);
 });

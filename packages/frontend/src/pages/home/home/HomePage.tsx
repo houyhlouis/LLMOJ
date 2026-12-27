@@ -399,7 +399,7 @@ let HomePage: React.FC<HomePageProps> = props => {
             <Table.Body>
               {props.topUsers.map((user, i) => (
                 <Table.Row key={user.id}>
-                  <Table.Cell>{i + 1}</Table.Cell>
+                  <Table.Cell>{user.rank ?? i + 1}</Table.Cell>
                   <Table.Cell>
                     <UserLink user={user} />
                   </Table.Cell>

@@ -22,7 +22,7 @@ import {
   RejudgePageDto,
   StartRejudgeDto
 } from "./contest-rejudge.dto";
-import { ContestRequestDto } from "./contest-request.dto";
+import { ContestRequestDto, ContestSaveRequestDto } from "./contest-request.dto";
 import { StartVirtualRequestDto, StartVirtualResponseDto } from "./contest-virtual.dto";
 
 import { CurrentUser } from "../common/user.decorator";
@@ -47,7 +47,7 @@ export class ContestController {
   ) {}
 
   @Post("list") list(@CurrentUser() u: UserEntity, @Body() r: ContestRequestDto) {
-    return this.service.list(u, r.page);
+    return this.service.list(u, r.page, r.cursor);
   }
 
   @Post("detail") detail(@CurrentUser() u: UserEntity, @Body() r: ContestRequestDto) {
@@ -62,8 +62,12 @@ export class ContestController {
     return await this.service.startVirtual(user, request.id);
   }
 
-  @Post("save") save(@CurrentUser() u: UserEntity, @Body() r: ContestRequestDto) {
-    return this.service.save(u, r.id, r.data ?? {});
+  @Post("save") save(@CurrentUser() u: UserEntity, @Body() r: ContestSaveRequestDto) {
+    return this.service.save(u, r.id, {
+      ...r.data,
+      operationId: r.operationId ?? r.data?.operationId,
+      expectedOwnerId: r.expectedOwnerId ?? r.data?.expectedOwnerId
+    });
   }
 
   @Post("delete") delete(@CurrentUser() u: UserEntity, @Body() r: ContestRequestDto) {
@@ -128,7 +132,7 @@ export class ContestController {
   }
 
   @Post("ranklist") ranklist(@CurrentUser() u: UserEntity, @Body() r: ContestRequestDto) {
-    return this.service.ranklist(u, r.id, r.data?.virtual === true);
+    return this.service.ranklist(u, r.id, r.data?.virtual === true, r.page, r.pageSize);
   }
 
   @Post("export") export(@CurrentUser() u: UserEntity, @Body() r: ContestRequestDto) {

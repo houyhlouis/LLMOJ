@@ -12,6 +12,7 @@ import { useLocalizer, useNavigationChecked } from "@/utils/hooks";
 import { DiscussionEditor } from "../view/DiscussionViewPage";
 import { getBreadcrumb } from "../discussions/DiscussionsPage";
 import toast from "@/utils/toast";
+import { OperationKeys } from "@/utils/operationKey";
 import { makeToBeLocalizedText } from "@/locales";
 import ProblemSearch from "@/components/ProblemSearch";
 import { getProblemDisplayName, getProblemUrl } from "@/pages/problem/utils";
@@ -46,11 +47,13 @@ let DiscussionEditPage: React.FC<DiscussionEditPageProps> = props => {
     );
   }, [appState.locale, props.discussion, type]);
 
+  const [keys] = useState(() => new OperationKeys());
   async function onSubmit() {
     if (type === "Solution" && !problem) {
       toast.error(_(".errors.SOLUTION_REQUIRES_PROBLEM"));
       return false;
     }
+    const newDiscussion = { problemId: problem?.meta?.id, title, content, type };
     const { requestError, response } = props.discussion
       ? await api.discussion.updateDiscussion({
           discussionId: props.discussion.meta.id,
@@ -59,15 +62,14 @@ let DiscussionEditPage: React.FC<DiscussionEditPageProps> = props => {
           ...(canClassify ? { type, problemId: problem?.meta.id ?? null } : {})
         })
       : await api.discussion.createDiscussion({
-          problemId: problem?.meta?.id,
-          title,
-          content,
-          type
+          ...newDiscussion,
+          ...keys.of(newDiscussion)
         });
 
     if (requestError) toast.error(requestError(_));
     else if (response.error) toast.error(_(`.errors.${response.error}`));
     else {
+      keys.done();
       const newId = props.discussion
         ? props.discussion.meta.id
         : (response as ApiTypes.CreateDiscussionResponseDto).discussionId;

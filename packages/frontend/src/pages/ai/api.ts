@@ -1,7 +1,7 @@
 import { callApiWithFileUpload, FileUploadApiProgress } from "@/utils/callApiWithFileUpload";
-import axios from "axios";
 import { appState } from "@/appState";
-import { noteSessionEnded, responseRequestId, sessionHeaders } from "@/utils/session";
+import { OperationKeys } from "@/utils/operationKey";
+import { describeFailure, send } from "@/utils/transport";
 import type { AiPublication } from "./AiPublication";
 export const aiText = (zh: string, en: string) => (appState.locale === "zh_CN" ? zh : en);
 const errors: Record<string, [string, string]> = {
@@ -573,37 +573,24 @@ export async function aiCall<T = any>(
   body: any = {},
   options: { signal?: AbortSignal; timeout?: number } = {}
 ): Promise<T> {
-  if (options.signal?.aborted) throw new DOMException("AI request cancelled.", "AbortError");
-  let response;
-  const { token } = appState;
-  try {
-    response = await axios.post(window.apiEndpoint + `api/ai/${method}`, body, {
-      headers: sessionHeaders(token),
-      validateStatus: () => true,
-      signal: options.signal,
-      timeout: options.timeout
-    });
-  } catch (error) {
-    if (options.signal?.aborted || axios.isCancel(error)) throw new DOMException("AI request cancelled.", "AbortError");
-    if (["ECONNABORTED", "ETIMEDOUT"].includes(error?.code))
-      throw new Error(
-        method === "start"
-          ? aiText(
-              "创建任务的请求超时，请先检查任务列表，避免重复导入。",
-              "The job request timed out. Check the job list before importing again."
-            )
-          : aiText("OJ 请求超时，请稍后重试。", "The OJ request timed out. Please retry later.")
-      );
+  const reply = await send({
+    path: `ai/${method}`,
+    method: "post",
+    body,
+    signal: options.signal,
+    timeoutMs: options.timeout
+  });
+  if (reply.lost === "cancelled") throw new DOMException("AI request cancelled.", "AbortError");
+  // An import may have been taken over all the same. The job list knows.
+  if (method === "start" && (reply.lost || reply.unconfirmed))
     throw new Error(
       aiText(
-        "无法连接到 OJ 服务器，请检查网络后重试。",
-        "Unable to connect to the OJ server. Check your connection and retry."
+        "没有收到服务器的确认，任务可能已经创建。请先检查任务列表，避免重复导入。",
+        "The server's confirmation didn't arrive, so the job may already exist. Check the job list before importing again."
       )
     );
-  }
-  if (options.signal?.aborted) throw new DOMException("AI request cancelled.", "AbortError");
-  const { status, data } = response;
-  if (response.headers?.["x-session-ended"]) noteSessionEnded(token);
+  if (reply.lost || reply.unconfirmed) throw new Error(describeFailure(reply));
+  const { status, data, requestId } = reply;
   if (status === 400) throw new Error(validationError(data) + " (HTTP 400)");
   const httpErrors: Record<number, [string, string]> = {
     401: ["登录已失效，请重新登录后重试。", "Your session has expired. Sign in again and retry."],
@@ -621,16 +608,16 @@ export async function aiCall<T = any>(
       "The OJ timed out waiting for the provider. Configuration may already be saved; refresh to confirm before testing again."
     ]
   };
-  if (status < 200 || status >= 300) {
+  if (![200, 201].includes(status)) {
     // The server's log quotes the same ID for the failure.
-    const requestId = status >= 500 ? responseRequestId(response.headers, data) : undefined;
+    const errorId = status >= 500 ? requestId : undefined;
     throw new Error(
       aiText(
         ...(httpErrors[status] || [
           "OJ 服务器处理请求失败，请稍后重试。",
           "The OJ server could not process the request. Please retry later."
         ])
-      ) + (requestId ? ` (HTTP ${status}, ${aiText("错误编号", "error ID")} ${requestId})` : ` (HTTP ${status})`)
+      ) + (errorId ? ` (HTTP ${status}, ${aiText("错误编号", "error ID")} ${errorId})` : ` (HTTP ${status})`)
     );
   }
   if (!data || typeof data !== "object")
@@ -639,6 +626,16 @@ export async function aiCall<T = any>(
     );
   if (data.error) throw Object.assign(new Error(aiError(data.message || data.error)), { code: String(data.error) });
   return data;
+}
+const jobKeys = new OperationKeys();
+/** Starts a job somebody asked for. Sent again after a lost answer, it's the same job. */
+export async function startAiJob(
+  fields: Record<string, unknown>,
+  options?: { signal?: AbortSignal; timeout?: number }
+) {
+  const result = await aiCall("start", { ...fields, ...jobKeys.of(fields) }, options);
+  jobKeys.done();
+  return result;
 }
 export async function uploadAiAttachment(
   file: File,

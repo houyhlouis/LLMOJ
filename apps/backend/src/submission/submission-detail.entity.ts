@@ -8,7 +8,13 @@ import { JsonColumn } from "../database/json-column";
 
 /** Local result metadata, stored with the verdict so a rejudge assigns a new time and machine. */
 export type StoredSubmissionProgress = SubmissionProgress & {
-  completion?: { judgedAt: string; judgeMachineId: number | null; taskId?: string; scoring?: GradeEvidence };
+  completion?: {
+    judgedAt: string;
+    judgeMachineId: number | null;
+    taskId?: string;
+    fence?: number;
+    scoring?: GradeEvidence;
+  };
 };
 
 @Entity("submission_detail")
@@ -32,4 +38,18 @@ export class SubmissionDetailEntity {
 
   @JsonColumn({ nullable: true })
   result: StoredSubmissionProgress;
+
+  // An old writer cannot clear this marker. MariaDB sets it on every change
+  // to the detail, even when the next verdict has the same score and status.
+  @Column({
+    type: "datetime",
+    precision: 3,
+    nullable: true,
+    default: () => "CURRENT_TIMESTAMP(3)",
+    onUpdate: "CURRENT_TIMESTAMP(3)",
+    select: false,
+    insert: false,
+    update: false
+  })
+  scoreInvalidatedAt?: Date;
 }

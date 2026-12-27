@@ -390,15 +390,23 @@ export class AiWorkflowService implements AiWorkflowRunner {
     job: AiJobEntity,
     config: AiConfiguration,
     problem: ProblemEntity,
-    snapshot: AiProblemSnapshot
-  ) {
+    snapshot: AiProblemSnapshot,
+    allowCollection = job.step === "testdata"
+  ): Promise<void> {
     const state = workflowState(job.state, job.input?.workflow);
     const projected = job.input?.features?.prompts === 1;
     const { source, references, fingerprint, saved, step } = contractInputs(job, snapshot, problem.type);
-    // Only this claimed worker attempt can reuse an availability check. The runner still checks ABI and capability
-    // at actual dispatch. A new worker gets a fresh job object and therefore rechecks before it spends anything.
-    if (projected && state.contract?.status === "verified" && this.checkedContracts?.get(job) === fingerprint) return;
-    const available = (await this.execution?.availableCapabilities(job)) || [];
+    const verified =
+      state.contract?.status === "verified" && state.contract.snapshot === fingerprint
+        ? state.contract.value
+        : undefined;
+    // Availability is reusable only within this claim. A new claim can collect a retained result without a judge.
+    if (projected && verified && this.checkedContracts?.get(job) === fingerprint) return;
+    if (verified && allowCollection) {
+      const check = () => this.ensureTaskContract(job, config, problem, snapshot, false);
+      if (await this.execution?.deferForCompletedRun(job, check)) return;
+    }
+    const available = (await this.execution?.availableCapabilities(job, verified)) || [];
     if (!state.contract?.value || state.contract.snapshot !== fingerprint) {
       state.contract = { status: "unverified", snapshot: fingerprint, available, checkedAt: new Date().toISOString() };
       await this.coordinator.checkpoint(job, "contract.extract", job.progress);

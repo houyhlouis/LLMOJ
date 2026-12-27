@@ -5,6 +5,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { componentHarness } = require("./helpers/component-harness.cjs");
+const { aiModules } = require("./helpers/transport.cjs");
 
 const text = node =>
   node == null || typeof node === "boolean"
@@ -16,11 +17,7 @@ const text = node =>
         : text(node.props?.children);
 
 // The modules the AI API module imports; no request is made here
-const deps = {
-  axios: { post: async () => assert.fail("no request"), isCancel: () => false },
-  "@/utils/callApiWithFileUpload": { callApiWithFileUpload: async () => ({}) },
-  "@/utils/session": { noteSessionEnded() {}, responseRequestId() {}, sessionHeaders: () => ({}) }
-};
+const deps = aiModules(() => assert.fail("no request"));
 const page = "pages/ai/AiCoverage.tsx";
 
 // A receipt as a judge before this part sends it

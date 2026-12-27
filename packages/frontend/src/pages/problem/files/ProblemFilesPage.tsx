@@ -1095,8 +1095,7 @@ let ProblemFilesPage: React.FC<ProblemFilesPageProps> = props => {
           retry: () => restartItem(item)
         });
       } else if (uploadError) {
-        console.log("Error uploading file", uploadError);
-        failed(String(uploadError));
+        failed(uploadError.text);
       } else if (requestError) {
         failed(requestError(_));
       } else if (response.error) {

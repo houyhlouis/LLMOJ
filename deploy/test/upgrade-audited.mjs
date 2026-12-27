@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { auditSchema, applySchema, SchemaCompatibilityError } from '../upgrade-schema.mjs';
+import { SITE_PROJECTION_SQL } from '../site-projection-schema.mjs';
 import { JOB_SESSION_STATE_SQL } from '../job-session-state-schema.mjs';
 import { CONTEST_REJUDGE_SQL } from '../contest-rejudge-schema.mjs';
 import { PROBLEM_ARCHIVE_PLAN_SQL } from '../problem-archive-plan-schema.mjs';
@@ -17,6 +18,7 @@ import { AI_MEASUREMENTS_SQL } from '../ai-measurements-schema.mjs';
 import { JUDGING_SQL, JUDGING_TRIGGERS } from '../judging-schema.mjs';
 import { PROBLEM_AUTHORING_SQL } from '../problem-authoring-schema.mjs';
 import { PROBLEM_ARCHIVE_UPLOAD_SQL } from '../problem-archive-upload-schema.mjs';
+import { ATTEMPT_SQL, CONTEST_SCORE_SQL } from '../contest-score-schema.mjs';
 import { SUBMISSION_INTEGRITY_SQL } from '../submission-integrity-schema.mjs';
 import { REVIEW_PUBLICATION_SQL } from '../review-publication-schema.mjs';
 
@@ -25,7 +27,7 @@ const backend = createRequire(path.join(root, 'apps/backend/package.json'));
 const original = 'efd20690c1b68b8207629aca13a087bb8b9b067f';
 const tree = 'cb8d5281d72d8cbb27813f8eb1d23e42c124e440';
 const adjacent = [...JOB_SESSION_STATE_SQL, ...CONTEST_REJUDGE_SQL, ...PROBLEM_ARCHIVE_PLAN_SQL, ...PROBLEM_ARCHIVE_UPLOAD_SQL];
-const required = [...adjacent, ...REVIEW_PUBLICATION_SQL, ...AI_MEASUREMENTS_SQL, ...AI_RECEIPT_SQL, ...SUBMISSION_INTEGRITY_SQL, ...PROBLEM_AUTHORING_SQL, ...JUDGING_SQL, ...JUDGING_TRIGGERS];
+const required = [...adjacent, ...SITE_PROJECTION_SQL, ...REVIEW_PUBLICATION_SQL, ...AI_MEASUREMENTS_SQL, ...AI_RECEIPT_SQL, ...SUBMISSION_INTEGRITY_SQL, ...CONTEST_SCORE_SQL, ATTEMPT_SQL, ...PROBLEM_AUTHORING_SQL, ...JUDGING_SQL, ...JUDGING_TRIGGERS];
 const tables = required.flatMap(sql => /^CREATE TABLE /.test(sql) ? [sql.split('\x60')[1]] : []);
 const sha = text => createHash('sha256').update(text).digest('hex');
 
@@ -108,6 +110,10 @@ async function fingerprints(ds) {
   const data = {};
   for (const table of ['submission', 'submission_detail', 'submission_result_history', 'problem_data_version', 'contest']) {
     const rows = await ds.query('SELECT * FROM ' + table + ' ORDER BY 1');
+    if (table === 'submission_detail' && 'scoreInvalidatedAt' in rows[0]) {
+      assert.ok(rows[0].scoreInvalidatedAt);
+      delete rows[0].scoreInvalidatedAt;
+    }
     assert.equal(rows.length, table === 'problem_data_version' ? 2 : 1);
     if (table === 'submission') for (const row of rows) {
       assert.equal(row.judgePriority ?? null, null);
@@ -149,10 +155,12 @@ async function guardCases(ds, work, mysql) {
   const batch = "INSERT INTO contest_rejudge_batch (id,operationId,contestId,operatorId,operatorName,actingOperatorId,pins,cutoff,state,createdAt) VALUES (1,UUID(),1,1,'fixture',1,'[]',1,?,NOW())";
   const cases = [
     ['problem_cleanup', "INSERT INTO problem_cleanup VALUES ('file',UUID(),NOW())", /problem cleanup/],
+    ['site_operation', "INSERT INTO site_operation VALUES (1,UUID(),'team',REPEAT('a',64),'1',NOW())", /creation receipts/],
     ['submission_operation', "INSERT INTO submission_operation VALUES (1,UUID(),'practice:1',REPEAT('a',64),NOW(),1)", /submission receipts/],
     ['session_revocation', 'INSERT INTO session_revocation VALUES (1,1,NOW())', /session revocations/],
     ['ai_job_action', "INSERT INTO ai_job_action VALUES (UUID(),1,'replay',UUID(),NOW()+INTERVAL 1 HOUR)", /AI job actions/],
     ['problem_archive_upload', "INSERT INTO problem_archive_upload VALUES (UUID(),1,1,16,NULL,NULL,'uploading',NOW(),NOW()+INTERVAL 1 HOUR)", /archive uploads/],
+    ['contest_grade_release', "INSERT INTO contest_grade_release VALUES (1,1,1,'revert',NOW(3),0)", /contest grade publication/],
     ['contest_rejudge_batch', batch.replace('?', "'running'"), /contest rejudge batches/],
     ['ai_testdata_manifest', "INSERT INTO ai_testdata_manifest VALUES (UUID(),UUID(),1,'pending',1,0,0,REPEAT('a',64),REPEAT('b',64),'{}','{}',NOW(),NOW()+INTERVAL 1 DAY)", /AI data manifests/],
     ['contest_rejudge_candidate', "INSERT INTO contest_rejudge_candidate VALUES (1,'pending',REPEAT('a',64),NULL,NULL)", /candidate rejudges/]

@@ -231,6 +231,9 @@ export class JudgeQueueService implements OnModuleInit, OnApplicationBootstrap, 
 
   private readonly redisForSubscribe: Redis;
 
+  // The gateway passes the same server-owned assignment for every report.
+  private readonly progressSequences = new WeakMap<JudgeTaskMeta, number>();
+
   private readonly taskServices: Map<JudgeTaskType, JudgeTaskService<JudgeTaskProgress, JudgeTaskExtraInfo>> =
     new Map();
 
@@ -858,6 +861,19 @@ export class JudgeQueueService implements OnModuleInit, OnApplicationBootstrap, 
     const taskService = this.taskServices.get(type);
     if (!taskService) return false;
     if (!isFinalProgress(progress)) {
+      if (type === JudgeTaskType.Submission) {
+        const sequence = (this.progressSequences.get(taskMeta) ?? 0) + 1;
+        this.progressSequences.set(taskMeta, sequence);
+        const held = await this.connection.query(
+          "SELECT 1 FROM judge_job WHERE taskId=? AND type=? AND state=? AND fence=? AND leaseOwner=? AND leaseUntil>NOW(3)",
+          [taskId, type, JudgeJobState.Leased, lease.fence, lease.connectionId]
+        );
+        if (!held.length) return false;
+        return await taskService.onTaskProgress(taskId, progress, undefined, undefined, {
+          fence: lease.fence,
+          sequence
+        });
+      }
       if (type !== JudgeTaskType.AiExecution) return await taskService.onTaskProgress(taskId, progress);
       // Buffered progress can outlive a connection. Lock in the same order as
       // completion so a reclaimed lease cannot overwrite the new owner's work.

@@ -1,16 +1,23 @@
 import { ApiProperty } from "@nestjs/swagger";
 
-import { IsIn, IsInt, Min } from "class-validator";
+import { IsIn, IsInt, IsOptional, IsString, MaxLength, Min } from "class-validator";
 
 export class GetUserListRequestDto {
   @ApiProperty({ enum: ["acceptedProblemCount", "rating"] })
   @IsIn(["acceptedProblemCount", "rating"])
   sortBy: "acceptedProblemCount" | "rating";
 
-  @ApiProperty()
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  cursor?: string;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
   @IsInt()
   @Min(0)
-  skipCount: number;
+  skipCount?: number;
 
   @ApiProperty()
   @IsInt()

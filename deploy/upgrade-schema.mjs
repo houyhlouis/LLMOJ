@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { SITE_PROJECTION_SQL, validateSiteProjectionSchema } from './site-projection-schema.mjs';
 // Deliberately imports entity metadata only: no Nest application or background jobs.
 import path from 'node:path';
 import fs from 'node:fs';
@@ -25,6 +26,7 @@ import { REVIEW_PUBLICATION_SQL, validateReviewPublicationSchema } from './revie
 import { CONTEST_REJUDGE_SQL, validateContestRejudgeSchema } from './contest-rejudge-schema.mjs';
 import { PROBLEM_ARCHIVE_PLAN_SQL, validateProblemArchivePlanSchema } from './problem-archive-plan-schema.mjs';
 import { AI_MEASUREMENTS_SQL, validateAiMeasurementsSchema } from './ai-measurements-schema.mjs';
+import { ATTEMPT_ADD, ATTEMPT_SQL, CONTEST_SCORE_SQL, SCORE_OWNER_SQL, validateContestScoreSchema } from './contest-score-schema.mjs';
 import { SUBMISSION_INTEGRITY_SQL, validateSubmissionIntegritySchema } from './submission-integrity-schema.mjs';
 import { JUDGING_SQL, JUDGING_TRIGGERS, REQUIREMENTS_ADD, REQUIREMENTS_SQL, judgingGuardPlan, validateJudgingSchema } from './judging-schema.mjs';
 import { PROBLEM_AUTHORING_SQL, validateProblemAuthoringSchema, backfillPrivateTestData, backfillGeneratedFiles } from './problem-authoring-schema.mjs';
@@ -203,7 +205,8 @@ export async function validatePrivilegeSchema(connection, queries) {
 export function validateQueries(queries) {
   const statements = [];
   for (const query of queries) {
-    const sql = sqlOf(query) === REQUIREMENTS_ADD ? REQUIREMENTS_SQL : sqlOf(query);
+    const raw = sqlOf(query);
+    const sql = raw === REQUIREMENTS_ADD ? REQUIREMENTS_SQL : raw === ATTEMPT_ADD ? ATTEMPT_SQL : raw;
     statements.push(sql);
     if (typeof sql !== 'string' || (!JUDGING_TRIGGERS.includes(sql) && /;|--|\/\*|\b(DROP|TRUNCATE|INSERT|DELETE FROM|RENAME)\b/i.test(sql)) ||
         (query.parameters != null && (!Array.isArray(query.parameters) || query.parameters.length))) {
@@ -229,7 +232,7 @@ export function validateQueries(queries) {
         !DATA_RETENTION_SQL.includes(sql) && !AI_EVIDENCE_SQL.includes(sql) && !AI_OPERATION_SQL.includes(sql) && !AI_USAGE_IDENTITY_SQL.includes(sql) && !AI_LIFECYCLE_SQL.includes(sql) &&
         !CONTEST_VIRTUAL_SQL.includes(sql) && !JOB_SESSION_STATE_SQL.includes(sql) &&
         !CONTEST_REJUDGE_SQL.includes(sql) && !PROBLEM_ARCHIVE_PLAN_SQL.includes(sql) && !PROBLEM_ARCHIVE_UPLOAD_SQL.includes(sql) && !JUDGING_SQL.includes(sql) && !JUDGING_TRIGGERS.includes(sql) && !PROBLEM_AUTHORING_SQL.includes(sql) && !AI_MEASUREMENTS_SQL.includes(sql) &&
-        !SUBMISSION_INTEGRITY_SQL.includes(sql) && !REVIEW_PUBLICATION_SQL.includes(sql) && !communityCreateSql.has(normalizeGeneratedIndexes(sql))) {
+        !SITE_PROJECTION_SQL.includes(sql) && !CONTEST_SCORE_SQL.includes(sql) && sql !== SCORE_OWNER_SQL && sql !== ATTEMPT_SQL && !SUBMISSION_INTEGRITY_SQL.includes(sql) && !REVIEW_PUBLICATION_SQL.includes(sql) && !communityCreateSql.has(normalizeGeneratedIndexes(sql))) {
       throw new SchemaCompatibilityError('Existing schema is outside this upgrader compatibility contract');
     }
   }
@@ -308,7 +311,9 @@ export async function auditSchema(connection) {
   await validateProblemArchiveUploadSchema(connection, queries, SchemaCompatibilityError);
   await validateProblemAuthoringSchema(connection, queries, SchemaCompatibilityError);
   await validateSubmissionIntegritySchema(connection, queries, SchemaCompatibilityError);
+  await validateContestScoreSchema(connection, queries, SchemaCompatibilityError);
   await validateAiMeasurementsSchema(connection, queries, SchemaCompatibilityError);
+  await validateSiteProjectionSchema(connection, queries, SchemaCompatibilityError);
   const migration = await inspectLegacyRegistration(connection);
   const solutions = await inspectVerifiedSolutions(connection);
   const teamStorage = await inspectTeamStorage(connection);
@@ -355,6 +360,9 @@ export async function applySchema(connection) {
   await validateProblemArchiveUploadSchema(connection, [], SchemaCompatibilityError);
   await validateProblemAuthoringSchema(connection, [], SchemaCompatibilityError);
   await validateAiMeasurementsSchema(connection, [], SchemaCompatibilityError);
+  await validateSiteProjectionSchema(connection, [], SchemaCompatibilityError);
+  await validateSubmissionIntegritySchema(connection, [], SchemaCompatibilityError);
+  await validateContestScoreSchema(connection, [], SchemaCompatibilityError);
   await backfillPrivateTestData(connection);
   await backfillGeneratedFiles(connection);
   const migration = await migrateLegacyRegistration(connection);

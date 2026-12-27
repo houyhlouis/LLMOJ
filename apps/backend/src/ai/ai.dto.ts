@@ -25,6 +25,7 @@ import { AiAction } from "./ai.entity";
 import { AiRetryFrom } from "./ai.types";
 import { MAX_CONFIGURED_OUTPUT_TOKENS } from "./ai-validation";
 
+import { CreateRequestDto } from "../common/create-request.dto";
 import { Locale } from "../common/locale.type";
 
 export class LlmConfigurationDto {
@@ -84,7 +85,7 @@ export class AiAttachmentSelectionDto {
   @IsArray() @ArrayMaxSize(4096) @IsString({ each: true }) publicFileIds: string[];
 }
 
-export class StartAiJobDto {
+export class StartAiJobDto extends CreateRequestDto {
   @IsOptional() @IsIn(Object.values(Locale)) translationTarget?: Locale;
   @IsOptional() @IsIn(["fill_missing", "review"]) translationMode?: "fill_missing" | "review";
   @IsOptional() @IsBoolean() candidatePreview?: boolean;

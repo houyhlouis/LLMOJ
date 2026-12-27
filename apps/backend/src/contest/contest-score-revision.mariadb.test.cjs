@@ -34,7 +34,8 @@ const configPath = process.env.LLMOJ_OPERATIONS_TEST_DB_CONFIG;
 
 test("contest score revisions follow commits", { skip: !configPath && "needs LLMOJ_OPERATIONS_TEST_DB_CONFIG" }, async t => {
   const { database } = JSON.parse(fs.readFileSync(configPath, "utf8")).services;
-  const entities = [StatisticsOutboxEntity, ContestScoreRevisionEntity, ContestScoreChangeEntity, ContestVirtualParticipationEntity, ContestEntity, UserEntity, UserAuthEntity];
+  const entities = [StatisticsOutboxEntity, ContestScoreRevisionEntity, ContestScoreChangeEntity, ContestVirtualParticipationEntity,
+    require("./contest-publication.entity.ts").ContestGradeGenerationEntity, ContestEntity, UserEntity, UserAuthEntity];
   const ds = new DataSource({ ...database, entities, synchronize: true, dropSchema: true, logging: false });
   await ds.initialize();
   t.after(() => ds.destroy());

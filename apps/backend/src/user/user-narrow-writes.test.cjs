@@ -50,9 +50,10 @@ function fixture(requireEmailVerification) {
     connection: {
       transaction: async (level, callback) => {
         assert.equal(level, "READ COMMITTED");
-        return callback({ update: async (...args) => writes.push(args) });
+        return callback({ findOneOrFail: async (_,{lock})=> {assert.equal(lock.mode,"pessimistic_write");return identity();},update: async (...args) => writes.push(args) });
       }
     },
+    auditService:{logInTransaction:async()=>{}},
     userRepository: { update: async (...args) => writes.push(args) },
     checkUsernameAvailability: async () => true,
     checkEmailAvailability: async () => true
@@ -119,7 +120,7 @@ test("self email consumes the account-scoped code after the security delay and u
     ["delay", securityDelay.DELAY_FOR_SECURITY],
     ["consume", EmailVerificationCodeType.ChangeEmail, "new@example.test", "fixture-code", 11]
   ]);
-  assert.deepEqual(writes, [[{ id: 11 }, { email: "new@example.test" }]]);
+  assert.deepEqual(writes, [[UserEntity,{ id: 11 }, { email: "new@example.test" }]]);
 });
 
 test("invalid email verification does not persist anything", async t => {
@@ -136,7 +137,7 @@ test("invalid email verification does not persist anything", async t => {
 test("self email without required verification still updates only email", async () => {
   const { service, writes } = fixture(false);
   assert.equal(await service.updateUserSelfEmail(identity(), "new@example.test", null), null);
-  assert.deepEqual(writes, [[{ id: 11 }, { email: "new@example.test" }]]);
+  assert.deepEqual(writes, [[UserEntity,{ id: 11 }, { email: "new@example.test" }]]);
 });
 
 test("unrelated persistence errors are propagated", async () => {
@@ -153,4 +154,19 @@ test("unrelated persistence errors are propagated", async () => {
     failure
   );
   await assert.rejects(service.updateUserSelfEmail(identity(), "new@example.test", null), failure);
+});
+
+test("a password change audits the target, through the same transaction, without any password data",async()=>{
+  const {service}=fixture(false);
+  const calls=[];
+  let write;
+  service.auditService.logInTransaction=async(tx,...args)=>{
+    assert.equal(tx,write);
+    calls.push(args);
+    if(args[0]===4)throw Error("audit failed");
+  };
+  const change=async tx=>{write=tx;};
+  await service.savePasswordChange(3,3,change);
+  await assert.rejects(service.savePasswordChange(4,3,change),/audit failed/);
+  assert.deepEqual(calls,[[3,"auth.change_password",null,undefined],[4,"auth.change_others_password",null,{type:"User",id:3}]]);
 });

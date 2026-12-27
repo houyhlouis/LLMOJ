@@ -30,6 +30,12 @@
 
 **详细权限管理**只属于管理员：任何规则或特权都不能授予。在**权限管理**页所做的修改会记入审计日志（`user.set_permissions`）。
 
+- **个人主页活动日历：** `user/getUserDetail` 在查看者请求的 IANA 时区下使用应用内时区规则计算 377 天练习提交活动，不依赖 MariaDB 命名时区表。`activityAvailable: false`（`submissionCountPerDay` 为 `[]`）表示所请求的时区或日历不可用；正常的无提交记录返回 `activityAvailable: true` 及 377 个 0。
+- **审计日志（`user/queryAuditLogs`）：** 普通用户可查阅本人记录，持有 `ManageUser` 特权者可查阅其他用户或全部账号（同时传 `userId` 与 `username` 时须一致）。列表摘要不含题面正文、回复内容或详细变更载荷；仅站点管理员可在相关对象仍可见时（`canViewDetails: true`）通过 `detailId`（配合 `takeCount: 1`，不传偏移或游标）按需读取单条 `details`。非管理员看到的审计对象引用不包含比赛成绩或他人的隐藏回复。
+- **评测能力接口：** `capacity/hint` 面向已登录且具 `ViewSite` 权限的用户；`capacity/status` 仅限站点管理员调用（未授权均返回 HTTP 403）。
+- **Hack 列表：** `hack/list` 仅统计并展示查看者当前仍有权查看的目标提交。
+- **幂等创建：** 通过 `operationId` 重放讨论、回复、团队、比赛或手动 AI 任务的创建请求时，仍会重新校验对原记录的当前访问权限。
+
 ## 示例
 
 **与用户组共享隐藏题目。** Bob 创建了一道题目，它是隐藏的。他在题目的**权限**中给用户组 *Setters* 读取权限。*Setters* 的成员 Carol 可以打开它；不在该组的 Dave 不能。

@@ -4,14 +4,11 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { componentHarness } = require("./helpers/component-harness.cjs");
+const { aiModules } = require("./helpers/transport.cjs");
 
 const page = "pages/ai/AiScoringReview.tsx";
 // What the AI API module imports; nothing here calls it
-const deps = {
-  axios: { post: async () => assert.fail("no request"), isCancel: () => false },
-  "@/utils/callApiWithFileUpload": { callApiWithFileUpload: async () => ({}) },
-  "@/utils/session": { noteSessionEnded() {}, responseRequestId() {}, sessionHeaders: () => ({}) }
-};
+const deps = aiModules(() => assert.fail("no request"));
 const text = node =>
   node == null || typeof node === "boolean"
     ? ""

@@ -1,8 +1,11 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useState } from "react";
+import CapacityHint from "@/components/CapacityHint";
 import { Button, Dropdown, Form, Header, Label, Message, Progress, Table } from "semantic-ui-react";
-import { v4 as uuid } from "uuid";
 
-import { contestRequest, formatDate, problemLetter, tr } from "./api";
+import { usePoll } from "@/utils/hooks";
+import { OperationKeys } from "@/utils/operationKey";
+import type { RequestOptions } from "@/utils/transport";
+import { contestFailure, contestRequest, formatDate, problemLetter, tr } from "./api";
 import { RejudgeCandidateView } from "./RejudgeCandidateView";
 
 export interface RejudgeBatch {
@@ -64,15 +67,13 @@ const reasons: Record<string, [string, string]> = {
 };
 const reasonText = (code: string) => (code ? (reasons[code] ? tr(...reasons[code]) : code) : "");
 
-async function call(action: string, body: unknown) {
-  const { requestError, requestErrorCode, response } = await contestRequest(action)(body);
+async function call(action: string, body: unknown, options?: RequestOptions) {
+  const result = await contestRequest(action)(body, options);
+  const { requestCancelled, requestError, requestErrorCode, response } = result;
+  if (requestCancelled) throw new DOMException("Request cancelled.", "AbortError");
   const code = requestErrorCode ?? response?.error;
   if (requestError || code)
-    throw new Error(
-      errors[code]
-        ? tr(...errors[code])
-        : code || tr("请求失败，请稍后重试。", "Request failed. Please try again later.")
-    );
+    throw new Error(errors[code] ? tr(...errors[code]) : result.requestFailure || code || contestFailure(result));
   return response;
 }
 
@@ -93,28 +94,24 @@ export const ContestRejudgePanel: React.FC<{
     [candidateMode, setCandidateMode] = useState(false),
     [asCandidate, setAsCandidate] = useState(false),
     [reviewing, setReviewing] = useState<number>(null);
-  // Kept until the server answers, so that repeating a request whose reply was lost never starts a second batch.
-  const operation = useRef<{ id: string; problemIds: number[]; mode: string }>(null);
-
-  async function load() {
-    try {
-      const response = await call("rejudgeBatches", { id: contestId });
-      setBatches(response.batches);
-      setCandidateMode(!!response.candidateMode);
-    } catch (e) {
-      setError(e.message);
-    }
-  }
+  // A request keeps its key until the server answers, so that repeating one whose reply was lost never starts a second
+  // batch
+  const [keys] = useState(() => new OperationKeys());
 
   const running = batches.some(batch => batch.state === "running");
-  useEffect(() => {
-    load();
-  }, [contestId]);
-  useEffect(() => {
-    if (!running) return;
-    const timer = setInterval(load, 5000);
-    return () => clearInterval(timer);
-  }, [running, contestId]);
+  const load = usePoll(
+    async signal => {
+      try {
+        const response = await call("rejudgeBatches", { id: contestId }, { signal });
+        setBatches(response.batches);
+        setCandidateMode(!!response.candidateMode);
+      } catch (e) {
+        if (!signal.aborted) setError(e.message);
+      }
+    },
+    [contestId, running],
+    { intervalMs: running ? 5000 : null }
+  );
 
   async function act(action: () => Promise<unknown>) {
     if (pending) return;
@@ -132,21 +129,13 @@ export const ContestRejudgePanel: React.FC<{
 
   function start() {
     const problemIds = [...selection].sort((a, b) => a - b);
-    const mode = candidateMode && asCandidate ? "candidate" : "official";
-    if (
-      !operation.current ||
-      operation.current.problemIds.join() !== problemIds.join() ||
-      operation.current.mode !== mode
-    )
-      operation.current = { id: uuid(), problemIds, mode };
+    const request = {
+      ...(candidateMode && asCandidate ? { mode: "candidate" } : {}),
+      ...(problemIds.length ? { problemIds } : {})
+    };
     return act(async () => {
-      await call("startRejudge", {
-        id: contestId,
-        operationId: operation.current.id,
-        ...(operation.current.mode === "candidate" ? { mode: "candidate" } : {}),
-        ...(problemIds.length ? { problemIds } : {})
-      });
-      operation.current = null;
+      await call("startRejudge", { id: contestId, operationId: keys.of(request).operationId, ...request });
+      keys.done();
       setConfirming(false);
     });
   }
@@ -187,6 +176,7 @@ export const ContestRejudgePanel: React.FC<{
       />{" "}
       {confirming ? (
         <>
+          <CapacityHint role="Submission" />
           <Button negative loading={pending} disabled={pending} onClick={start}>
             {tr("确认重测", "Confirm rejudge")}
           </Button>

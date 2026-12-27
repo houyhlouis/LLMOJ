@@ -1,5 +1,5 @@
-import React, { useEffect } from "react";
-import { Grid, Header, Button, List, Icon, Segment, Popup, Divider } from "semantic-ui-react";
+import React, { useEffect, useRef, useState } from "react";
+import { Grid, Header, Button, List, Icon, Message, Segment, Popup, Divider } from "semantic-ui-react";
 import { observer } from "mobx-react";
 import dayjs from "dayjs";
 
@@ -70,11 +70,39 @@ const SubwayGraph: React.FC<SubwayGraphProps> = props => {
 
   const getLevel = (count: number) => [1, 10, 20, 25, Infinity].findIndex(x => count < x);
 
+  // The day under the pointer or, moved with the arrow keys, under the keyboard's focus
+  const [day, setDay] = useState<number>(null);
+  const cell = useRef<HTMLDivElement>(null);
+  const countText = (count: number) =>
+    count
+      ? _(count === 1 ? ".subway_graph.popup.submission" : ".subway_graph.popup.submissions", {
+          count: count.toString()
+        })
+      : _(".subway_graph.popup.no_submissions");
+  const dateText = (index: number) => _.formatDate(startDate.add(index, "day").toDate());
+  function onKeyDown(event: React.KeyboardEvent) {
+    const last = data.length - 1;
+    const step = { ArrowUp: -1, ArrowDown: 1, ArrowLeft: -7, ArrowRight: 7 }[event.key];
+    const target = event.key === "Home" ? 0 : event.key === "End" ? last : step && (day ?? last) + step;
+    if (target == null || event.altKey || event.ctrlKey || event.metaKey) return;
+    event.preventDefault();
+    if (target >= 0 && target <= last) setDay(target);
+  }
+
   return (
     <Segment className={style.subwayGraphSegment}>
       <div className={style.graphWrapper}>
-        <div className={style.graph}>
-          <div className={style.weeks}>
+        <div
+          className={style.graph}
+          role="group"
+          tabIndex={0}
+          aria-label={_(".subway_graph.label")}
+          onKeyDown={onKeyDown}
+          onFocus={() => setDay(previous => previous ?? data.length - 1)}
+          onBlur={() => setDay(null)}
+          onMouseLeave={() => setDay(null)}
+        >
+          <div className={style.weeks} aria-hidden="true">
             <div />
             {[...new Array(7).keys()].map(i => (
               <div key={i} className={style.label}>
@@ -83,7 +111,7 @@ const SubwayGraph: React.FC<SubwayGraphProps> = props => {
             ))}
           </div>
           {dataOfWeek.map((weekData, i) => (
-            <div key={i}>
+            <div key={i} aria-hidden="true">
               <div className={style.label}>
                 {
                   // If the first month has too less weeks (less than 3), omit its month label
@@ -93,30 +121,35 @@ const SubwayGraph: React.FC<SubwayGraphProps> = props => {
                 }
               </div>
               {weekData.map((dayData, j) => (
-                <div key={j} data-level={getLevel(dayData)}>
-                  <Popup
-                    trigger={<div />}
-                    content={
-                      <span className={style.subwayGraphPopup}>
-                        <span className={style.submissions}>
-                          {dayData
-                            ? _(dayData === 1 ? ".subway_graph.popup.submission" : ".subway_graph.popup.submissions", {
-                                count: dayData.toString()
-                              })
-                            : _(".subway_graph.popup.no_submissions")}
-                        </span>
-                        <span className={style.date}>{_.formatDate(startDateOfWeek[i].add(j, "day").toDate())}</span>
-                      </span>
-                    }
-                    size="small"
-                    inverted
-                    on="hover"
-                    position="top center"
-                  />
+                <div
+                  key={j}
+                  data-level={getLevel(dayData)}
+                  data-shown={i * 7 + j === day || undefined}
+                  ref={i * 7 + j === day ? cell : undefined}
+                  onMouseEnter={() => setDay(i * 7 + j)}
+                >
+                  <div />
                 </div>
               ))}
             </div>
           ))}
+        </div>
+        <Popup
+          open={day != null}
+          context={cell}
+          popperDependencies={[day]}
+          content={
+            <span className={style.subwayGraphPopup}>
+              <span className={style.submissions}>{countText(data[day])}</span>
+              <span className={style.date}>{dateText(day ?? 0)}</span>
+            </span>
+          }
+          size="small"
+          inverted
+          position="top center"
+        />
+        <div className="visually-hidden" role="status">
+          {day != null && `${dateText(day)}: ${countText(data[day])}`}
         </div>
         <div className={style.footer}>
           <Link
@@ -357,7 +390,12 @@ let UserPage: React.FC<UserPageProps> = props => {
   ];
   const contents = (
     <>
-      {!isMobile && <SubwayGraph username={props.meta.username} now={props.now} data={props.submissionCountPerDay} />}
+      {!isMobile &&
+        (props.activityAvailable === false ? (
+          <Message info content={_(".subway_graph.unavailable")} />
+        ) : (
+          <SubwayGraph username={props.meta.username} now={props.now} data={props.submissionCountPerDay} />
+        ))}
       {!isMobile ? (
         <Segment attached="top">
           <div className={style.statictics}>

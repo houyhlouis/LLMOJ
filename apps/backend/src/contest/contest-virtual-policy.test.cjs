@@ -231,6 +231,11 @@ test("schedule edits hold the exclusive contest lock and preserve every stored r
   await assert.rejects(update({ startTime: new Date(start + 100).toISOString(), endTime: new Date(start + 900).toISOString() }),
     /Invalid time range/);
   assert.deepEqual(locks, Array(4).fill("pessimistic_write"));
+  // Team contests start with SQL NULL, which is part of an existing review's fingerprint.
+  saved.ruleOptions = null;
+  await update({ description: "New description", ruleOptions: {} });
+  assert.equal(saved.ruleOptions, null);
+  assert.equal(saved.description, "New description");
 });
 
 test("an API-created schedule keeps its seconds through title edits across the DST offset change and a virtual start", async t => {
@@ -279,6 +284,13 @@ test("contest deletion drains new submissions outside its finalization lock", as
     return f.contest;
   };
   f.transaction.find = async entity => { assert.equal(entity.name, "SubmissionEntity"); return [...records]; };
+  let copying = true;
+  f.transaction.existsBy = async (entity, where) => {
+    assert.equal(entity.name,"ContestGradeReleaseEntity");
+    assert.equal(where.contestId,f.contest.id);
+    assert.ok(locked);
+    return copying;
+  };
   f.transaction.getRepository = () => {
     const query = { where: () => query, setLock: () => query, getMany: async () => [{ attachments: [{ uuid: "file" }] }] };
     return { createQueryBuilder: () => query };
@@ -296,6 +308,9 @@ test("contest deletion drains new submissions outside its finalization lock", as
     assert.deepEqual(ids, ["file"]); assert.equal(locked, true);
     return () => { assert.equal(locked, false); removedFiles = true; return removal.promise; };
   } };
+  await assert.rejects(f.service.delete(f.me, f.contest.id),e=>e.getStatus()===409);
+  assert.deepEqual(cleaned,[]);
+  copying = false;
   assert.deepEqual(await f.service.delete(f.me, f.contest.id), {});
   assert.deepEqual(cleaned, [8, 9]);
   assert.equal(contestDeleted, true);

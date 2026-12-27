@@ -6,14 +6,17 @@ import {
   EntityManager,
   EntitySubscriberInterface,
   In,
-  SelectQueryBuilder,
   TransactionCommitEvent,
   TransactionRollbackEvent
 } from "typeorm";
 
+import { backfillContestScores } from "./contest-score-projection";
+import { ContestScoreBackfillEntity } from "./contest-score-projection.entity";
 import { ContestScoreChangeEntity, ContestScoreRevisionEntity } from "./contest-score-revision.entity";
 
 import type { AccessSnapshot } from "../access/access-transaction";
+import { invalidateGrades } from "../contest/contest-grade-generation";
+import type { ContestProblemEntity } from "../contest/contest-problem.entity";
 import { logger } from "../logger";
 import { RedisService } from "../redis/redis.service";
 
@@ -23,6 +26,13 @@ const CHANGED_CONTESTS = "changedContestScoreKeys";
 
 const revisionKey = (contestId: number, virtual: boolean) =>
   virtual ? `contest-virtual-score-revision:${contestId}` : `contest-score-revision:${contestId}`;
+
+export function announceScoreChange(manager: EntityManager, contestId: number, virtual: boolean) {
+  const { queryRunner } = manager;
+  if (!queryRunner?.isTransactionActive) return;
+  queryRunner.data[CHANGED_CONTESTS] ??= new Set<string>();
+  queryRunner.data[CHANGED_CONTESTS].add(revisionKey(contestId, virtual));
+}
 
 const COMPACTION_INTERVAL = 10000;
 const BATCH = 5000;
@@ -43,39 +53,50 @@ function revisionSql(db: EntityManager | DataSource, parameter: "?" | ":contestI
   return `SELECT CAST(COALESCE((SELECT officialRevision FROM ${checkpoint} WHERE contestId=${parameter}),0)
               + COUNT(CASE WHEN isVirtual=0 THEN 1 END) AS CHAR) official,
             CAST(COALESCE((SELECT virtualRevision FROM ${checkpoint} WHERE contestId=${parameter}),0)
-              + COUNT(CASE WHEN isVirtual=1 THEN 1 END) AS CHAR) \`virtual\`
+              + COUNT(CASE WHEN isVirtual=1 THEN 1 END) AS CHAR) \`virtual\`, CAST(COALESCE(MAX(id),0) AS CHAR) lastChange, COUNT(submitterId) AS owned
        FROM ${changes} WHERE contestId=${parameter}`;
 }
 
 interface ScoreRevision {
   official: string;
   virtual: string;
+  lastChange: string;
+  owned: number;
 }
 
 const boardRevisions = new WeakMap<AccessSnapshot, ScoreRevision & { contestId: number }>();
 
 /** The aggregate contributes exactly one row regardless of the number of slots.
  * Keep both revisions as decimal strings, scoped to this read-only view. */
-export async function slotsWithRevision<T>(view: AccessSnapshot, contestId: number, slots: SelectQueryBuilder<T>) {
-  const { raw, entities } = await slots
-    .innerJoin(`(${revisionSql(view.snapshot, ":contestId")})`, "rev", "1=1")
-    .addSelect("rev.official", "official")
-    .addSelect("rev.virtual", "virtual")
-    .setParameter("contestId", contestId)
-    .getRawAndEntities<ScoreRevision>();
-  if (raw.length) boardRevisions.set(view, { contestId, official: raw[0].official, virtual: raw[0].virtual });
-  return entities;
+export async function slotsWithRevision(view: AccessSnapshot, contestId: number): Promise<ContestProblemEntity[]> {
+  const rows = await view.snapshot.query(
+    `SELECT slot.id,slot.contestId,slot.problemId,slot.position,slot.title,slot.weight,
+       slot.subtaskAllOrNothing,slot.inputFilename,slot.outputFilename,slot.attachments,
+       rev.official,rev.virtual,rev.lastChange,rev.owned
+     FROM contest_problem slot CROSS JOIN (${revisionSql(view.snapshot, "?")}) rev
+     WHERE slot.contestId=? ORDER BY slot.position,slot.id`,
+    [contestId, contestId, contestId, contestId]
+  );
+  if (rows.length) boardRevisions.set(view, { ...rows[0], contestId });
+  return rows.map(row => ({
+    ...row,
+    subtaskAllOrNothing: !!row.subtaskAllOrNothing,
+    attachments: JSON.parse(row.attachments)
+  }));
 }
 
 export async function contestScoreRevision(db: EntityManager | DataSource, contestId: number) {
   const [row]: ScoreRevision[] = await db.query(revisionSql(db, "?"), [contestId, contestId, contestId]);
-  return row.official === "0" && row.virtual === "0" ? null : row;
+  return row.official === "0" && row.virtual === "0" ? null : { official: row.official, virtual: row.virtual };
 }
 
 @Injectable()
 export class ContestScoreRevisionService implements EntitySubscriberInterface, OnModuleInit, OnModuleDestroy {
   private timer: ReturnType<typeof setInterval>;
   private compacting: Promise<unknown>;
+  private filling: Promise<void>;
+  private backfillTimer: ReturnType<typeof setTimeout>;
+  private stopping = false;
 
   constructor(
     @InjectDataSource()
@@ -94,10 +115,29 @@ export class ContestScoreRevisionService implements EntitySubscriberInterface, O
         });
     }, COMPACTION_INTERVAL);
     this.timer.unref();
+    if (this.connection.hasMetadata(ContestScoreBackfillEntity)) this.scheduleBackfill(1000, true);
+  }
+
+  private scheduleBackfill(delay: number, startup = false) {
+    if (this.stopping) return;
+    this.backfillTimer = setTimeout(() => {
+      this.filling = backfillContestScores(this.connection, startup)
+        .then(more => {
+          if (more) this.scheduleBackfill(100, more === "resume");
+        })
+        .catch(error => {
+          logger.warn(`Contest score backfill deferred: ${error}`);
+          this.scheduleBackfill(COMPACTION_INTERVAL, startup);
+        });
+    }, delay);
+    this.backfillTimer.unref();
   }
 
   async onModuleDestroy() {
+    this.stopping = true;
+    clearTimeout(this.backfillTimer);
     clearInterval(this.timer);
+    await this.filling;
     await this.compacting;
     const index = this.connection.subscribers.indexOf(this);
     if (index !== -1) this.connection.subscribers.splice(index, 1);
@@ -136,17 +176,22 @@ export class ContestScoreRevisionService implements EntitySubscriberInterface, O
   }
 
   /** Advance once per grade write, including writes inside savepoints. Only announcements are coalesced. */
-  async noteChange(manager: EntityManager, contestId: number, virtual = false): Promise<void> {
+  async noteChange(
+    manager: EntityManager,
+    contestId: number,
+    virtual = false,
+    submitterId?: number,
+    admitted = false
+  ): Promise<void> {
+    await invalidateGrades(manager, contestId, admitted);
     const changes = tableName(manager, ContestScoreChangeEntity);
-    await manager.query(`INSERT INTO ${changes} (contestId, isVirtual) VALUES (?, ?)`, [contestId, Number(virtual)]);
-    const key = revisionKey(contestId, virtual);
-    const { queryRunner } = manager;
-    if (!queryRunner?.isTransactionActive) {
-      this.advance([key]);
-      return;
-    }
-    if (!queryRunner.data[CHANGED_CONTESTS]) queryRunner.data[CHANGED_CONTESTS] = new Set<string>();
-    queryRunner.data[CHANGED_CONTESTS].add(key);
+    await manager.query(`INSERT INTO ${changes} (contestId, isVirtual, submitterId) VALUES (?, ?, ?)`, [
+      contestId,
+      Number(virtual),
+      submitterId ?? null
+    ]);
+    if (manager.queryRunner?.isTransactionActive) announceScoreChange(manager, contestId, virtual);
+    else this.advance([revisionKey(contestId, virtual)]);
   }
 
   afterTransactionCommit(event: TransactionCommitEvent): void {
@@ -166,13 +211,19 @@ export class ContestScoreRevisionService implements EntitySubscriberInterface, O
   async revision(
     contestId: number,
     virtual = false,
-    db: EntityManager | DataSource | AccessSnapshot = this.connection
+    db: EntityManager | DataSource | AccessSnapshot = this.connection,
+    observed?: { lastChange?: string; owned?: number }
   ): Promise<string> {
     const known = "snapshot" in db ? boardRevisions.get(db) : undefined;
-    const row =
+    const source = "snapshot" in db ? db.snapshot : db;
+    const row: ScoreRevision =
       known?.contestId === contestId
         ? known
-        : await contestScoreRevision("snapshot" in db ? db.snapshot : db, contestId);
+        : (await source.query(revisionSql(source, "?"), [contestId, contestId, contestId]))[0];
+    if (observed) {
+      observed.lastChange = row.lastChange;
+      observed.owned = Number(row.owned);
+    }
     const official = row?.official ?? "0";
     return virtual ? `${official}:${row?.virtual ?? "0"}` : official;
   }

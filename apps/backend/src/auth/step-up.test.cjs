@@ -212,7 +212,7 @@ test("the judge machine list never includes keys; they are shown one at a time",
   const machine = { id: 7, name: "judge", key: "k".repeat(40), allowedHosts: ["10.0.0.2"], draining: false };
   const service = Object.assign(Object.create(JudgeClientService.prototype), {
     listJudgeClients: async () => [machine],
-    isJudgeClientOnline: async () => true,
+    diagnosticStates: async () => [{ online: true, revoked: false, capabilities: null }],
     getJudgeClientSystemInfo: async () => null,
     getJudgeClientCapabilities: async () => null,
     judgeJobRepository: { countBy: async () => 0 }

@@ -42,17 +42,44 @@
 
 - **成功：** HTTP 200 或 201，回答为 JSON。
 - **预期内的失败**放在回答中，HTTP 状态仍为 200 或 201：`{"error": "NO_SUCH_PROBLEM"}`、`{"error": "PERMISSION_DENIED"}`、`{"error": "STATEMENT_CHANGED", "current": ...}`、`{"error": "PROBLEM_IN_USE", "summary": ...}`、`{"error": "PROBLEM_ARCHIVED"}`、`{"error": "OPERATION_CONFLICT"}`、`{"error": "OPERATION_OWNER_CHANGED"}`、`{"error": "RECEIPT_NOT_FOUND"}`、`{"error": "JUDGE_INFO_CONFLICT", "currentRevision": 4}`（`problem/updateProblemJudgeInfo` 的 `expectedRevision` 已过期时）、`{"error": "AMBIGUOUS_ZIP_PAIR"}` / `{"error": "AMBIGUOUS_TESTCASE_FILES"}` / `{"error": "EXPLICIT_TESTCASES_REQUIRED"}`、`{"error": "PLAN_CONFLICT"}` / `{"error": "PLAN_MISMATCH"}` / `{"error": "PLAN_EXPIRED"}`、`{"error": "ATTACHMENT_REVIEW_CHANGED"}` / `{"error": "INVALID_ATTACHMENT_SELECTION"}`、`{"error": "AI_JOB_BUSY"}` / `{"error": "AI_REPLAY_BUSY"}`、`{"error": "AI_PROTOCOL_HELPER_MISSING"}` / `{"error": "AI_PROTOCOL_HELPER_UNSUPPORTED"}`、`{"error": "INVALID_AI_TRANSLATION"}` / `{"error": "INVALID_AI_STATEMENT"}` / `{"error": "DISCUSSION_CHANGED_DURING_AI"}`、`{"error": "CANDIDATE_REGENERATION_REQUIRED"}`、`{"error": "CANDIDATE_FINISHED", "candidate": ...}` 等。生成的客户端列出了每个接口的错误码。
-- **HTTP 错误：** 400 表示请求格式不对或当前状态拒绝该请求（例如 Hack 发起/重测或复制 STD 时目标绑定数据已缺失返回 `HACK_TARGET_DATA_UNAVAILABLE`、已有虚拟参赛记录后在 `contest/save` 中修改整秒 `startTime` 或 `endTime` 返回 `VIRTUAL_RUNS_EXIST`、`ai/jobsSummary` 收到无效游标返回 `INVALID_JOB_CURSOR`、`INVALID_COMPARISON_WAIVER`，或 `contest/applyRejudge` 未传 `confirm: true`）；403 表示站点权限、功能开关（`CLARIFICATIONS_DISABLED`、`CLARIFICATIONS_CLOSED`、`AI_MANIFEST_DISABLED`）或工作量证明拒绝了请求；404；409 表示请求与在途工作或并发修改冲突（例如 `REJUDGE_IN_PROGRESS`、`REJUDGE_OPERATION_MISMATCH`、`CANDIDATE_MODE_DISABLED`、`CANDIDATE_INCOMPLETE`、`CANDIDATE_COMPARISONS_CHANGED`、`CANDIDATE_STALE` 或 `CANDIDATE_DIGEST_MISMATCH`）；429 表示该地址请求过多（`security.rateLimit`：默认 10 秒 200 个，或 `contest/ask` 触发单用户 30 秒提问冷却返回 `RATE_LIMITED`）；500 表示意外服务器故障；503 表示底层存储暂时不可用：
+- **HTTP 错误：** 400 表示请求格式不对或当前状态拒绝该请求（例如 Hack 发起/重测或复制 STD 时目标绑定数据已缺失返回 `HACK_TARGET_DATA_UNAVAILABLE`、已有虚拟参赛记录后在 `contest/save` 中修改整秒 `startTime` 或 `endTime` 返回 `VIRTUAL_RUNS_EXIST`、`ai/jobsSummary` 收到无效游标返回 `INVALID_JOB_CURSOR`、`INVALID_COMPARISON_WAIVER`，或 `contest/applyRejudge` 未传 `confirm: true`）；403 表示站点权限、功能开关（`CLARIFICATIONS_DISABLED`、`CLARIFICATIONS_CLOSED`、`AI_MANIFEST_DISABLED`）或工作量证明拒绝了请求；404；409 表示请求与在途工作或并发修改冲突（例如 `REJUDGE_IN_PROGRESS`、`REJUDGE_OPERATION_MISMATCH`、`CANDIDATE_MODE_DISABLED`、`CANDIDATE_INCOMPLETE`、`CANDIDATE_COMPARISONS_CHANGED`、`CANDIDATE_STALE`、`CANDIDATE_DIGEST_MISMATCH`、`OPERATION_OWNER_CHANGED`、`OPERATION_CONFLICT`，或发布大型比赛重测复制结果期间修改尚未拷完的成绩）；429 表示该地址请求过多（`security.rateLimit`：默认 10 秒 200 个，或 `contest/ask` 触发单用户 30 秒提问冷却返回 `RATE_LIMITED`）；500 表示意外服务器故障；503 表示底层存储暂时不可用：
+  - 异常响应统一为 `{"statusCode": <数字>, "error": "<大写错误码>", "requestId": "<UUID>"}`（`error` 匹配 `^[A-Z][A-Z0-9_]*$`，否则按状态码映射为 `BAD_REQUEST`、`FORBIDDEN`、`NOT_FOUND`、`CONFLICT`、`PAYLOAD_TOO_LARGE`、`RATE_LIMITED`、`INTERNAL_ERROR` 或 `SERVICE_UNAVAILABLE`）。两类异常保留结构化恢复字段：`REJUDGE_IN_PROGRESS` 保留 `batchId`，`SESSION_REVOCATION_UNAVAILABLE` 保留 `outcome: "pending"`。
   - `{"error": "INTERNAL_ERROR", "requestId": "..."}`（HTTP 500）表示意外故障。
   - `{"error": "LOCK_LEASE_LOST", "requestId": "..."}`（HTTP 500）表示操作失去了保护它的 Redis 锁（Redis 无法连接、变慢、重启或淘汰了锁，或后端进程暂停超过了锁的租期）。失锁之后该操作本来要写入的内容都不会写入，但在失锁前已完成的步骤可能已经保存，因此重试前请先重新加载该资源。
   - `{"error": "SESSION_STORE_UNAVAILABLE"}`（HTTP 503）表示校验有效签名的会话凭据时 Redis 或 `session_revocation` 暂时不可达；请保留凭据并稍后重试。
   - `{"error": "DATA_VERSION_UNAVAILABLE"}`（HTTP 503）在 `submission/submit`、`contest/submit`、`submission/rejudgeSubmission` 或 `contest/rejudge` 无法捕获评测数据版本元数据时返回；系统不会写入未绑定版本的提交，也不会覆盖原结果，恢复后重试即可。
+  - `{"error": "SELF_EVAL_HISTORY_UNAVAILABLE"}`（HTTP 503）表示 `selfEval/list` 读取自测历史时遇到运行故障（与空列表区分开）。
   - `{"outcome": "pending", "error": "SESSION_REVOCATION_UNAVAILABLE"}`（HTTP 503）在 `auth/logout` 期间 Redis 与 SQL 均无法确认或记录退出时返回。
-- **请求编号：** 每个回答都有 `X-Request-Id` 响应头，服务器错误还会在响应体中重复它。报告问题时请附上它：服务器日志中该请求的记录带有同一编号。
+- **请求编号：** 每个回答都有 `X-Request-Id` 响应头，服务器错误还会在响应体中重复它。客户端可在 `X-Request-Id` 中发送一个 36 字符的 RFC 变体 UUID（版本 1–8）；无效或重复值会被服务器重新生成，请以响应头为准。报告问题时请附上它：服务器日志中该请求的记录带有同一编号。客户端中断连接或请求耗时达到 60 秒及以上时，服务端记录一行日志，包含编号、注册路由模板（不含查询参数、请求头或请求体）、状态码或 `client gone` 以及耗时毫秒数。引导页故障返回 HTTP 500、`Cache-Control: no-store`、`text/plain; charset=utf-8`、新编号和本地化纯文本（`Accept-Language` 以 `zh` 开头时返回中文，否则英文）。在浏览器中，读取请求静默超过 60 秒超时，修改请求为 5 分钟，耗时操作（如导入导出包、比赛导出/重测、AI 检查）为 60 分钟。
 
 ## 分页
 
-列表按页读取：`skipCount`（跳过多少条）和 `takeCount`（返回多少条），每个接口都有上限（后端配置中的 `queryLimit`；`takeCount` 超过上限会被拒绝）。有总数的接口会在回答中给出 `count`。比赛中的列表改用 `page`，每页 50 行。读取期间结果可能变化：要读取全部内容，请按编号范围或筛选条件读取，不要只靠页码。
+列表按页读取：`skipCount`（跳过多少条）和 `takeCount`（返回多少条），每个接口都有上限（后端配置中的 `queryLimit`；`takeCount` 超过上限会被拒绝）。有总数的接口会在回答中给出 `count`。比赛列表改用 `page`（每页 30 条）。读取期间结果可能变化：支持游标的接口请使用游标，否则请按编号范围或筛选条件读取，不要只靠页码。
+
+### 游标与偏移分页并行
+
+以下四个列表接口在保留原有 `skipCount` / `page` 的同时接受可选字符串 `cursor`：
+
+| 路由 | 排序 | 响应游标与总数 |
+| --- | --- | --- |
+| `user/getUserList` | `rating` 或 `acceptedProblemCount` 降序，其次 `id` 降序 | `{userMetas, count, nextCursor, previousCursor}` |
+| `discussion/queryDiscussion` | `sortTime`（最近活动）降序，其次 `id` 降序 | `{discussions, count, nextCursor, previousCursor, ...}` |
+| `contest/list` | `startTime` 降序，其次 `id` 降序 | `{contests, total, canCreate, nextCursor, previousCursor}` |
+| `user/queryAuditLogs` | `time` 降序，其次 `id` 降序 | `{results, count, nextCursor, previousCursor}` |
+
+首页省略 `cursor`。下一页把当前响应的 `nextCursor` 原样放入 `cursor`；上一页同样原样传入 `previousCursor`（例如 `"before:rating:1500:71"`），并保持相同筛选、排序、语言和页大小。任一游标为 `null` 时停用对应方向。两个方向均按正常的降序返回，无需倒排或保存游标栈。传入 `cursor` 后会忽略 `skipCount` 或 `page`。站点页面现已使用这些游标翻页，带 `?page=N` 的地址仍可直接打开第 `N` 页。切换账户、筛选或排序时请重置。`count` / `total` 在游标筛选前统计全部匹配记录。`user/getUserList`（`userMetas[].rank`）与首页（`topUsers[].rank`）均返回全局竞争名次（数值严格更高的用户数加 1），跨页同分并列（例如 `1, 2, 2, 4`）。游标仅记录位置而不授予权限；无效或与排序不匹配的游标返回 HTTP 400 `BAD_REQUEST`（请从第一页重新开始）。
+
+`POST /api/contest/ranklist` 仅在顶层传入 `pageSize`（整数 `1..200`，`page` 默认 `1`、上限 `100000`）时启用分页；省略 `pageSize` 仍返回完整榜单（见[比赛赛制](Contest-Rules.zh-CN.md#预置成绩表与分页排名)）。
+
+### 团队列表、审计详情、活动日历与评测能力
+
+- **团队列表（`team/get`、`team/members`、`team/assignment`）。** 三者均接受可选的从 1 开始的 `page`（默认 `1`，默认页大小 `30`；`team/members` 与 `team/assignment` 的 `pageSize` 可取 `1..100`，资源列表固定 `30`）和 `search`（最多 200 字符，去除首尾空白后不区分大小写按字面子串匹配，`%`、`_` 和反斜杠不作通配符）。当 `search` 是带或不带 `#` 的十进制数字（如 `"31"` 或 `"#31"`）时，还会精确匹配 `team/get` 中各资源条目的 `id` 或 `team/members`、`team/assignment` 中的 `userId`，有权查看的精确命中排在最前（`ids` 同序），同时保留字面文字匹配与全部其余筛选。`team/get` 返回五类资源的 `resourceTotals`（`problems`、`contests`、`discussions`、`assignments`、`files`），支持 `resource` 和 `archived`。`team/get` 与 `team/members` 还支持独立的 `groupPage` 和 `groupPageSize`（`1..200`），按分组编号升序返回 `groupPage`、`groupPageSize`、`groupTotal` 和 `groups`。`team/members` 支持 `status`（`all`、`active`、`pending`、`blocked`）、`group`（数字分组 ID 或 `"none"`）、`ids: true`（仅成员管理员可用，跨页最多返回 1,000 个匹配的用户 ID），以及 `userIds`（1–1,000 个不重复的正整数，例如来自作业的 `assignedUserIds`；先排除未知、非成员及无权查看者，再与其余筛选取交集），返回 `total` 和筛选前可见总数 `memberTotal`。`team/assignment` 返回 `page`、`pageSize` 与 `total`；`team/exportAssignment` 仍导出全部获准的已分配成员。
+- **审计日志（`user/queryAuditLogs`）。** 接受可选的带时区偏移 ISO 时间 `from`（包含）与 `until`（不含）；起止倒置或为空返回 HTTP 400。同时传入 `userId` 和 `username` 时须指向同一账号（否则返回 `{error: "NO_SUCH_USER"}`）。摘要返回 9 个标量字段、可见对象元数据及 `canViewDetails`，不含题面正文、回复内容或详细变更载荷（除脱敏后的 AI 摘要元数据外，`details` 省略或为 `null`）。仅站点管理员可传 `detailId` 且 `takeCount: 1`（不传 `cursor` 和 `skipCount`）读取单条 `details`（题面变更含 `{oldStatement, newStatement}`）；非管理员返回 `PERMISSION_DENIED`。关联对象被删除或无权访问时，对象元数据与详情为 `null`。
+- **活动日历（`user/getUserDetail`）。** 新增 `activityAvailable: boolean`。为 `true` 时，`submissionCountPerDay` 包含所选 `timezone` 下从早到晚含今天的 377 个自然日练习提交数（可全为 0）；为 `false` 时为空数组 `[]`。
+- **题库提交字段（`problem/queryProblemSet`）。** 每行 `submission` 仅返回 `id`、`isPublic`、`codeLanguage`、`answerSize`、`score`、`status`、`submitTime`、`timeUsed` 和 `memoryUsed`（题目元数据保留 `isArchived`）。
+- **评测能力（`capacity/hint`、`capacity/status`）。** 两者均要求站点访问权限，未授权调用返回 HTTP 403。读取每 15 秒刷新一次的进程缓存；只有已连接评测机的最新上报才计入（当前会话 60 秒内有心跳且能力信息属于该会话；缓存最长保留 30 秒且不超过已计入心跳的 60 秒有效期，离线评测机未登记撤销状态不再使整份采样变成 `unknown`）。页面不要轮询 `capacity/hint`。
+  - `POST /api/capacity/hint`（登录且有站点访问权限的用户）：在耗时操作前发送 `{"role": "Submission"|"Hack"|"SelfEvalPrepare"|"SelfEval"|"AiExecution", "architecture"?: "64"|"32", "locale"?: "zh_CN"|"en_US"}`（默认 `architecture` 为 `"64"`，默认语言为英语）。返回 `{state: "available", queued: 0}`、`{state: "waiting", queued, message}`（如“目前有 3 个同类任务正在等待。”，不承诺顺序或时长）或 `{state: "unavailable"|"unknown", message}`。
+  - `POST /api/capacity/status`（仅站点管理员，请求体 `{}`）：返回 `{status: "unknown"}` 或 `{status: "ok", checkedAt, onlineJudges, rows}`，包含十行角色 × 目标位数组合（`role`、`architecture`、`requiredProtocol`、`compatibleJudges`、`slots`、`protocols`、`hosts`、`queued`、`oldestEligibleAt`、`ageSeconds`）。`slots` 为共享兼容容量（勿跨角色相加）；`queued` 仅计已到可领取时间的等待任务（不含租约中和延迟重试任务）。
 
 `POST /api/ai/jobsSummary` 改用基于值的不透明游标分页：传入 `section`（`"history"` 或 `"attention"`）、可选的 `problemId`、`limit`（`1..100`，默认 `50`）、上一页 `nextCursor` 给出的 `cursor`，以及可选的 `ifVersion`（仅限未带 `problemId` 和 `cursor` 的 `history` 首页）。每条任务的 `createdAt` 精确到 6 位 UTC 微秒，到达该账号/分区/题目筛选切片末尾时 `nextCursor` 为 `null`；来自其他账号、其他分区或其他题目筛选条件的游标（或损坏的游标）会返回 HTTP 400 `INVALID_JOB_CURSOR`。`contest/rejudgeBatch`、`contest/rejudgeCandidate` 和 `contest/clarifications` 同样使用 `cursor` / `nextCursor` 游标分页（每页最多 50 条；`contest/clarifications` 只把本次返回的那一页标为已读）。
 
@@ -155,6 +182,22 @@ curl -s https://oj.example.com/api/problem/queryProblemSet \
 // POST /api/selfEval/create
 {"contestId":3,"problemId":42,"submissionId":984,"operationId":"2d57e475-10cc-4e8b-a35d-ff76bd43b673","expectedOwnerId":21}
 ```
+
+### 讨论、回复、比赛、团队与 AI 任务的幂等创建
+
+以下五个创建接口接受可选的顶层 `operationId`（客户端 UUID，不区分大小写）和 `expectedOwnerId`（正整数），并在创建记录的同一数据库事务中写入 `site_operation`：
+
+| POST 路由 | 与原请求同级追加 | 仍保留的原响应 |
+| --- | --- | --- |
+| `discussion/createDiscussion` | `{title, content, problemId?, type?}` | `{discussionId}` |
+| `discussion/createDiscussionReply` | `{discussionId, content}` | `{reply}` |
+| `contest/save` | 仅新建（省略 `id`），置于顶层与 `data` 同级 | `{id}` |
+| `team/create` | `{name, description?, joinPolicy?}` | `{teamId}` |
+| `ai/start` | 手动发起的任务（`{action, problemId?, ...}`；即使与进行中任务合并也会记录任务 UUID） | `{job}` |
+
+- 回执保留 **30 天**（每个后端每分钟最多清理 5,000 条过期记录），按所有者、操作类型和 UUID 隔离，不设级联删除外键，因此删除已创建的记录后重放也不会重建。过期后重试可能创建新记录。
+- 重放会重新校验对原记录的当前访问权限并返回原接口响应结构。`ai/start` 导入重试在 30 天内沿用原请求和 `operationId`（仍省略 `problemId`）：即使草稿题目已创建或暂存上传已过期，通过权限校验后仍返回原 `job.id` 和已分配的 `job.problemId`（任务已删除返回 `NO_SUCH_JOB`，题目已删除返回 `NO_SUCH_PROBLEM`，撤权返回 `PERMISSION_DENIED`）。新写入照常执行权限、会话、验证码和工作量证明校验。
+- `expectedOwnerId` 不匹配返回 HTTP 409 `OPERATION_OWNER_CHANGED`；同一 key 用于不同内容返回 HTTP 409 `OPERATION_CONFLICT`。切换账号、失去权限或记录已删除时不要自动重发；发起新修改请换用新 UUID。未传键时沿用旧行为（结果不明的写入请先核对再重发）。题面编辑仍使用 `revision` 和 `STATEMENT_CHANGED`。
 
 ## 题面、AI 导入、预估与发布
 

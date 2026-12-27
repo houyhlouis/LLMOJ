@@ -1,7 +1,7 @@
 import { Injectable, Inject, forwardRef } from "@nestjs/common";
 import { InjectRepository, InjectDataSource } from "@nestjs/typeorm";
 
-import { Repository, DataSource } from "typeorm";
+import { Repository, DataSource, EntityManager } from "typeorm";
 
 import { UserEntity } from "./user.entity";
 import { UserPrivilegeEntity, UserPrivilegeType } from "./user-privilege.entity";
@@ -95,20 +95,28 @@ export class UserPrivilegeService {
 
   async setUserPrivileges(
     userId: number,
-    newPrivilegeTypes: UserPrivilegeType[]
+    newPrivilegeTypes: UserPrivilegeType[],
+    audit?: (manager: EntityManager, oldPrivileges: UserPrivilegeType[]) => Promise<void>
   ): Promise<SetUserPrivilegesResponseError> {
     if (!(await this.userService.userExists(userId))) return SetUserPrivilegesResponseError.NO_SUCH_USER;
 
     const error = await this.connection.transaction("READ COMMITTED", async transactionalEntityManager => {
       // Share the per-user serialization point used by detailed permission edits
       // and registration review transactions before changing either grant table.
-      if (
-        !(await transactionalEntityManager.findOne(UserEntity, {
-          where: { id: userId },
-          lock: { mode: "pessimistic_write" }
-        }))
-      )
-        return SetUserPrivilegesResponseError.NO_SUCH_USER;
+      const user = await transactionalEntityManager.findOne(UserEntity, {
+        where: { id: userId },
+        lock: { mode: "pessimistic_write" }
+      });
+      if (!user) return SetUserPrivilegesResponseError.NO_SUCH_USER;
+      if (audit) {
+        const view = { snapshot: transactionalEntityManager };
+        const privileges = Object.values(UserPrivilegeType);
+        const decisions = await Promise.all(privileges.map(privilege => this.userHasPrivilege(user, privilege, view)));
+        await audit(
+          transactionalEntityManager,
+          privileges.filter((_, index) => decisions[index])
+        );
+      }
       await transactionalEntityManager.delete(UserPrivilegeEntity, {
         userId
       });

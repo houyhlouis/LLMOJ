@@ -2,7 +2,8 @@ import { appState } from "@/appState";
 import { extensionApi } from "@/utils/extensionApi";
 
 export const tr = (zh: string, en: string) => (appState.locale === "zh_CN" ? zh : en);
-export const teamApi = (action: string, body?: unknown) => extensionApi("team/" + action, body);
+export const teamApi = (action: string, body?: unknown, options?: { signal?: AbortSignal }) =>
+  extensionApi("team/" + action, body, options);
 export const parseIds = (value: string) => {
   const ids = value.trim()
     ? value

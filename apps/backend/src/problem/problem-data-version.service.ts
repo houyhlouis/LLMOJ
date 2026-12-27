@@ -13,6 +13,7 @@ import {
 } from "typeorm";
 
 import { DataPin, lockForRepair, readActiveData, readGuardSignature, writeActiveData } from "./problem-active-data";
+import { lockRetainedFiles } from "./active-task-file";
 import { takePublications } from "./problem-publication";
 import { lockProblemRow } from "./problem-row-lock";
 import { canonicalJson } from "./canonical-json";
@@ -258,14 +259,37 @@ export class ProblemDataVersionService implements EntitySubscriberInterface {
     };
   }
 
-  async current(problem: ProblemEntity, manager: EntityManager, mode: "pin"): Promise<DataPin>;
+  async current(
+    problem: ProblemEntity,
+    manager: EntityManager,
+    mode: "pin" | { rejudgeFrom: number | null }
+  ): Promise<DataPin>;
   async current(problem: ProblemEntity, manager?: EntityManager): Promise<ProblemDataVersionEntity>;
-  async current(problem: ProblemEntity, manager?: EntityManager, mode?: "pin"): Promise<DataPin> {
+  async current(
+    problem: ProblemEntity,
+    manager?: EntityManager,
+    mode?: "pin" | { rejudgeFrom: number | null }
+  ): Promise<DataPin> {
     if (!manager)
       return await transactionWithRetry(this.problemDataVersionRepository.manager, "READ COMMITTED", tx =>
         this.current(problem, tx)
       );
-    if (mode === "pin") return (await this.check(manager, problem.id, true, true)).pin;
+    if (mode) {
+      const { pin } = await this.check(manager, problem.id, true, true);
+      if (mode === "pin" || !pin) return pin;
+      // Rejudging publishes both a new pin and an earlier result. A historical
+      // version already missing a file does not prevent judging with live data.
+      const versions = await manager.find(ProblemDataVersionEntity, {
+        where: { id: In([...new Set([pin.id, mode.rejudgeFrom].filter(Boolean))]) },
+        select: ["id", "testData"]
+      });
+      const current = versions.find(v => v.id === pin.id);
+      if (!current) return null;
+      const files = (version: ProblemDataVersionEntity) => [...new Set(version.testData.map(file => file.uuid))];
+      const prior = versions.find(v => v.id !== pin.id);
+      if (prior) await lockRetainedFiles(manager, files(prior));
+      return (await lockRetainedFiles(manager, files(current))) ? pin : null;
+    }
     const content = await this.currentContent(problem, manager);
     if (!content) throw new Error("Current judging files are unavailable");
     return await this.retain(manager, problem.id, content, dataVersionDigest(content));

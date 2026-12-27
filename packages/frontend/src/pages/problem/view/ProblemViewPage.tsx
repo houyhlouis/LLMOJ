@@ -404,7 +404,7 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
       // The receipt's status says what happened, or the person cancelled
       if (!reply || reply.uploadCancelled) return;
       const { uploadError, requestError, response } = reply;
-      if (uploadError) toast.error(_(".upload_error", { error: String(uploadError) }));
+      if (uploadError) toast.error(_(".upload_error", { error: uploadError.text }));
       else if (requestError) toast.error(requestError(_));
       else if (response.error) toast.error(_(`.error.${response.error}`));
       else {
@@ -427,12 +427,11 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
           callApiWithFileUpload({
             api: (request: ApiTypes.SubmitRequestDto) =>
               final(() => api.submission.submit(request, captcha)) as ReturnType<typeof api.submission.submit>,
-            prepareUploadApi: (request, file) =>
-              api.submission.prepareFileUpload({
-                problemId: request.problemId,
-                content: request.content,
-                fileSize: file.size
-              }),
+            prepareUploadApi: (request, file, options) =>
+              api.submission.prepareFileUpload(
+                { problemId: request.problemId, content: request.content, fileSize: file.size },
+                options
+              ),
             request: { problemId, content: submissionContent, ...operation },
             file
           }),

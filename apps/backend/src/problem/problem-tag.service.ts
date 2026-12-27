@@ -1,4 +1,4 @@
-import { Injectable } from "@nestjs/common";
+import { forwardRef, Inject, Injectable } from "@nestjs/common";
 import { InjectDataSource, InjectRepository } from "@nestjs/typeorm";
 
 import { DataSource, Repository, EntityManager, In } from "typeorm";
@@ -11,6 +11,7 @@ import { LocalizedProblemTagDto } from "./dto";
 
 import { LocalizedContentService } from "../localized-content/localized-content.service";
 import { LocalizedContentEntity, LocalizedContentType } from "../localized-content/localized-content.entity";
+import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
 import { Locale } from "../common/locale.type";
 import { transactionWithRetry } from "../database/transaction-retry";
 import { AuditLogObjectType, AuditService } from "../audit/audit.service";
@@ -26,11 +27,13 @@ export class ProblemTagService {
     @InjectRepository(ProblemTagMapEntity)
     private readonly problemTagMapRepository: Repository<ProblemTagMapEntity>,
     private readonly localizedContentService: LocalizedContentService,
-    private readonly auditService: AuditService
+    private readonly auditService: AuditService,
+    @Inject(forwardRef(() => UserPrivilegeService)) private readonly privileges: UserPrivilegeService
   ) {
-    this.auditService.registerObjectTypeQueryHandler(AuditLogObjectType.ProblemTag, async (problemTagId, locale) => {
-      const problemTag = await this.findProblemTagById(problemTagId);
-      return !problemTag ? null : await this.getProblemTagLocalized(problemTag, locale);
+    this.auditService.registerObjectTypeQueryHandler(AuditLogObjectType.ProblemTag, async (ids, locale, viewer) => {
+      if (!(await this.privileges.userHasPrivilege(viewer, UserPrivilegeType.ViewProblem))) return new Map();
+      const tags = (await this.findProblemTagsByExistingIds(ids)).filter(Boolean);
+      return new Map((await this.getProblemTagsLocalized(tags, locale)).map(tag => [tag.id, tag]));
     });
   }
 

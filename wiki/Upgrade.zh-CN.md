@@ -159,6 +159,8 @@ sudo bash /opt/LLMOJ/deploy/upgrade.sh --prefix /opt/LLMOJ \
   - 仍有已归档的题目（`problem.isArchived = 1`），且目标后端不支持归档限制；
   - `problem_cleanup` 表中仍有待处理记录，且目标后端缺少清理工作进程；
   - `submission_operation` 表中仍有未满 30 天保留期的操作回执（涵盖提交、Hack、单次自测与带幂等键的 `problem-create` 建题请求），且目标后端不支持对应回执；
+  - `site_operation` 表中仍有未满 30 天保留期的创建回执（涵盖带幂等键的讨论、回复、团队、新建比赛与手动 AI 任务），且目标后端不支持对应回执（`dist/common/create-operation.js`）；
+  - `contest_grade_release` 表仍非空（大型待确认比赛重测尚未把结果全部拷回普通表），且目标后端不支持发布指针读取（`dist/contest/contest-publication.js`）——请先等复制完成、`contest_grade_release` 清空后再回滚；
   - 仍有带上传附件、附件尚未安装且状态为排队中、运行中或失败的 AI 导入任务（失败的任务同样阻止回滚，因为其所有者可以重试；上传令牌过期也不能解除此限制）：请先在当前版本上让任务完成、重试完成或取消后再回滚；
   - 新旧后端写入进程可能混跑而接触到新的 `evidence.comparisons` JSON（旧版可能误判并批准未完成对比的候选数据）；
   - 仍有使用 v2 格式（`v2:...`）计分修订基线或发布的待处理或已发布候选重测，且目标后端的 `contestCandidateRejudge` 低于版本 2（请先放弃待处理候选、撤销已发布候选，或保留当前版本）。
@@ -171,7 +173,7 @@ sudo bash /opt/LLMOJ/deploy/upgrade.sh --prefix /opt/LLMOJ \
 
 读写锁改用新的 Redis 键（`rwlock-v2:…`）和新协议。旧版和新版后端不能同时连接同一个 Redis 运行。官方升级器在切换代码前就会停止 Nginx、评测机和后端，回滚时也是如此，因此普通升级不需要额外操作；旧版本留下的键会在一个租期（5 秒）内过期。
 
-只有多台后端服务器共用同一个 Redis 的自定义部署需要额外注意：无论升级还是回滚，都要先停止所有旧版后端，再启动新版后端。这一“全部停旧再启新”的规则同样适用于题目归档、SQL 比赛计分修订、精确评分、题面修订号、私有测试数据标记和候选对比豁免（新旧写入进程混跑可能绕过归档规则、漏写计分修订、无修订号覆盖题面、漏标 `problem.privateTestData`，或误批准未完成对比的候选数据）。升级时请先停止全部后端写入进程，应用增量表结构（含 `problem.privateTestData` 回填）并部署新代码（依次构建 `@libreoj/judge-protocol`、后端、评测机与前端），再启动新版后端；远程评测机可另行分批更新（无论评测机新旧，后端都会依据逐点结果计算新提交的精确分数，现有评测机也会按保守证据策略处理普通请求；启用独立用例退役前请先更新评测机）。此项不需要额外修改配置。
+只有多台后端服务器共用同一个 Redis 的自定义部署需要额外注意：无论升级还是回滚，都要先停止所有旧版后端，再启动新版后端。这一“全部停旧再启新”的规则同样适用于题目归档、SQL 比赛计分修订、精确评分、题面修订号、私有测试数据标记、候选对比豁免、比赛子任务投影（`submission_subtask_score`、`submission_detail.scoreInvalidatedAt`、`contest_score_backfill`）、重测发布指针（`contest_grade_generation`、`contest_grade_delta`、`contest_grade_release`）、任务文件引用（`active_task_file`）和幂等创建回执（`site_operation`）——新旧写入进程混跑可能绕过归档规则、漏写计分修订或让子任务投影过期、无修订号覆盖题面、漏标 `problem.privateTestData`、误批准未完成对比的候选数据、在清理时漏看等待中的任务文件引用，或忽略生效中的 `contest_grade_release` 指针。升级时请先停止全部后端写入进程，应用增量表结构（含使用 `ALGORITHM=INSTANT` 添加的 `submission_detail.scoreInvalidatedAt` 及 `problem.privateTestData` 回填）并部署新代码（依次构建 `@libreoj/judge-protocol`、后端、评测机与前端），再启动新版后端（启动时会在首次清理前用 SQL 回填 `active_task_file`，并在后台通过 `contest_score_backfill` 恢复或复查 `submission_subtask_score`，借助 `scoreInvalidatedAt` 识别回滚期间被旧写入进程改动的详情）；远程评测机可另行分批更新（无论评测机新旧，后端都会依据逐点结果计算新提交的精确分数，现有评测机也会按保守证据策略处理普通请求；启用独立用例退役前请先更新评测机）。请将 `active_task_file`、`site_operation`、`submission_subtask_score`、`contest_score_backfill`、`contest_grade_generation`、`contest_grade_delta`、`contest_grade_release`、`submission_detail.scoreInvalidatedAt` 与 `contest_score_change.submitterId` 一并纳入数据库备份（恢复进行中的 `contest_grade_release` 时须同时恢复 `contest_rejudge_candidate_result` 中的私有候选映像）。旧版审核实现可能将新的紧凑发布摘要视为过期，请在当前后端上执行撤销发布。此项不需要额外修改配置。
 
 ## 注册审核数据迁移
 

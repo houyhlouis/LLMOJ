@@ -48,6 +48,8 @@ import {
   UpdateProblemJudgeInfoResponseError
 } from "./dto";
 
+import { problemVisibilitySql } from "../discussion/discussion-visibility";
+import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
 import { UserEntity } from "../user/user.entity";
 import { GroupEntity } from "../group/group.entity";
 import { LocalizedContentService } from "../localized-content/localized-content.service";
@@ -60,7 +62,7 @@ import { AuditLogObjectType, AuditService } from "../audit/audit.service";
 import { ProblemTypeFactoryService } from "../problem-type/problem-type-factory.service";
 import { type AfterCommit, isTransactionConflict, transactionWithRetry } from "../database/transaction-retry";
 import { escapeLike } from "../database/database.utils";
-import { teamResourceVisibilitySql } from "../team/team-access";
+import { prefetchTeamResources, teamResourceVisibilitySql } from "../team/team-access";
 
 export class MissingStatementTag extends Error {}
 
@@ -79,6 +81,20 @@ export async function readJudgingInputs(problemId: number, manager: EntityManage
   const judgeInfo = types.type(problem.type).preprocessJudgeInfo(settings.judgeInfo, files);
   return { problemType: problem.type, judgeInfo, files, samples };
 }
+
+const metaColumns: (keyof ProblemEntity)[] = [
+  "id",
+  "displayId",
+  "type",
+  "isPublic",
+  "isArchived",
+  "publicTime",
+  "ownerId",
+  "locales",
+  "difficulty",
+  "originalProblem",
+  "originalProblemTitle"
+];
 
 /**
  * The problem catalog: finding and listing problems, creating them, their statements, samples and judge info, who
@@ -105,16 +121,18 @@ export class ProblemService {
     private readonly auditService: AuditService,
     private readonly problemAccess: ProblemAccessService,
     private readonly problemFiles: ProblemFileService,
-    private readonly problemTags: ProblemTagService
+    private readonly problemTags: ProblemTagService,
+    @Inject(forwardRef(() => UserPrivilegeService)) private readonly userPrivilegeService: UserPrivilegeService
   ) {
-    this.auditService.registerObjectTypeQueryHandler(AuditLogObjectType.Problem, async (problemId, locale) => {
-      const problem = await this.findProblemById(problemId);
-      return !problem
-        ? null
-        : await Promise.all([
-            this.getProblemMeta(problem),
-            this.getProblemLocalizedTitle(problem, problem.locales.includes(locale) ? locale : problem.locales[0])
-          ]);
+    this.auditService.registerObjectTypeQueryHandler(AuditLogObjectType.Problem, async (ids, locale, viewer) => {
+      const rows = (await this.findProblemsByExistingIds(ids, { fields: "meta", visibleTo: viewer })).filter(Boolean);
+      const titles = await this.getProblemLocalizedTitles(
+        rows,
+        rows.map(p => (p.locales.includes(locale) ? locale : p.locales[0]))
+      );
+      return new Map(
+        await Promise.all(rows.map(async (row, i) => [row.id, [await this.getProblemMeta(row), titles[i]]] as const))
+      );
     });
   }
 
@@ -122,10 +140,36 @@ export class ProblemService {
     return await this.problemRepository.findOneBy({ id });
   }
 
-  async findProblemsByExistingIds(problemIds: number[]): Promise<ProblemEntity[]> {
-    if (problemIds.length === 0) return [];
-    const uniqueIds = Array.from(new Set(problemIds));
-    const records = await this.problemRepository.findByIds(uniqueIds);
+  async findProblemsByExistingIds(
+    problemIds: number[],
+    options: { fields?: "meta" | "titles" | "references"; visibleTo?: UserEntity } = {}
+  ): Promise<ProblemEntity[]> {
+    if (!problemIds.length) return [];
+    const query = this.problemRepository
+      .createQueryBuilder("visible_problem")
+      .where("visible_problem.id IN (:...ids)", { ids: [...new Set(problemIds)] });
+    if (options.fields) {
+      const columns = { meta: metaColumns, titles: ["id", "locales", "isArchived"], references: ["id", "isArchived"] };
+      query.select(columns[options.fields].map(column => `visible_problem.${column}`));
+    }
+    if ("visibleTo" in options) {
+      const user = options.visibleTo;
+      const privileges = this.userPrivilegeService;
+      // Read membership and both direct and group grants in the same statement as the problem.
+      query.andWhere(
+        problemVisibilitySql(user, {
+          viewProblems: await privileges.userHasPrivilege(user, UserPrivilegeType.ViewProblem),
+          manageProblems: await privileges.userHasPrivilege(user, UserPrivilegeType.ManageProblem),
+          hiddenProblemWithGrant: await privileges.permissionDecision(user, UserPrivilegeType.ViewHiddenProblem, true),
+          hiddenProblemWithoutGrant: await privileges.permissionDecision(
+            user,
+            UserPrivilegeType.ViewHiddenProblem,
+            false
+          )
+        })
+      );
+    }
+    const records = await query.getMany();
     const map = Object.fromEntries(records.map(record => [record.id, record]));
     return problemIds.map(problemId => map[problemId]);
   }
@@ -233,38 +277,57 @@ export class ProblemService {
       queryBuilder.andWhere("problem.ownerId = :ownerId", { ownerId });
     }
 
-    // QueryBuilder.getManyAndCount() has bug with GROUP BY
-    const count = Number(
-      (
-        await this.connection
+    // Counting a tag intersection must retain its HAVING clause. Keep that
+    // grouped subquery narrow, including on servers with ONLY_FULL_GROUP_BY.
+    const grouped = groupByAdded || !!keyword;
+    const total = grouped
+      ? this.connection
           .createQueryBuilder()
           .select("COUNT(*)", "count")
           .from(`(${queryBuilder.getQuery()})`, "temp")
-          .setParameters(queryBuilder.expressionMap.parameters)
+          .setParameters(queryBuilder.getParameters())
           .getRawOne()
-      ).count
-    );
-
-    queryBuilder
+          .then(row => Number(row.count))
+      : queryBuilder.clone().getCount();
+    const page = queryBuilder
       .orderBy("problem.displayId IS NOT NULL", "DESC")
       .addOrderBy("problem.displayId", "ASC")
-      .addOrderBy("problem.id", "ASC");
-    const result = await queryBuilder.limit(takeCount).offset(skipCount).getRawMany();
-    const rows = await this.findProblemsByExistingIds(result.map(row => row.id));
-    return [rows.filter(row => row && !!row.isArchived === archived), count];
+      .addOrderBy("problem.id", "ASC")
+      .limit(takeCount)
+      .offset(skipCount);
+    const columns = [...metaColumns, "submissionCount", "acceptedSubmissionCount"].map(key => `problem.${key}`);
+    const rows = grouped
+      ? this.problemRepository
+          .createQueryBuilder("problem")
+          .innerJoin(`(${page.getQuery()})`, "matches", "matches.id = problem.id")
+          .setParameters(page.getParameters())
+          .orderBy("problem.displayId IS NOT NULL", "DESC")
+          .addOrderBy("problem.displayId", "ASC")
+          .addOrderBy("problem.id", "ASC")
+      : page;
+    const [problems, count] = await Promise.all([rows.select(columns).getMany(), total]);
+    return [problems, count];
   }
 
   async getLatestUpdatedProblems(takeCount: number): Promise<ProblemEntity[]> {
-    return await this.problemRepository.find({
+    const problems = await this.problemRepository.find({
+      select: metaColumns,
       where: {
         isPublic: true,
         isArchived: false
       },
       order: {
-        publicTime: "DESC"
+        publicTime: "DESC",
+        id: "DESC"
       },
       take: takeCount
     });
+    await prefetchTeamResources(
+      this.connection,
+      "problem",
+      problems.map(problem => problem.id)
+    );
+    return problems;
   }
 
   async readStatement(manager: EntityManager, problem: ProblemEntity) {

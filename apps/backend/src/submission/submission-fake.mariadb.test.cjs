@@ -52,7 +52,7 @@ test("fake retains evidence, updates statistics and resists judge races (real Ma
       status: { type: String }, score: { ...n, nullable: true }, timeUsed: { ...n, nullable: true }, memoryUsed: { ...n, nullable: true },
       totalOccupiedTime: { ...n, nullable: true }, result: { type: "json", nullable: true }, replacedAt: { type: Date }, replacedBy: { ...n, nullable: true } }],
     [StatisticsOutboxEntity, "outbox", { id: { ...n, primary: true, generated: true }, kind: { type: String }, targetId: n, submissions: n, accepted: n, createdAt: { type: Date } }],
-    [ContestScoreChangeEntity, "changes", { id: { ...n, primary: true, generated: true }, contestId: n, isVirtual: n }],
+    [ContestScoreChangeEntity, "changes", { id: { ...n, primary: true, generated: true }, contestId: n, isVirtual: n, submitterId: { ...n, nullable:true } }],
     [ContestScoreRevisionEntity, "revision", { contestId: { ...n, primary: true },
       officialRevision: { ...n, default: 0 }, virtualRevision: { ...n, default: 0 } }],
     [ContestVirtualParticipationEntity, "run", { id: { ...n, primary: true }, contestId: n, userId: n, startTime: { type: Date }, endTime: { type: Date } }],

@@ -1,9 +1,10 @@
 import React, { useState } from "react";
+import CapacityHint from "@/components/CapacityHint";
 import { Button, Dropdown, Form, Header, Message } from "semantic-ui-react";
 import { observer } from "mobx-react";
 import { appState } from "@/appState";
 import { Link } from "@/utils/hooks";
-import { aiCall, AiJobSummary, aiText, actionName } from "./api";
+import { AiJobSummary, aiText, actionName, startAiJob } from "./api";
 import AiJobs from "./AiJobs";
 import AiStartOptions, { defaultStartOptions, startOptionFields } from "./AiStartOptions";
 import style from "./Ai.module.less";
@@ -46,7 +47,7 @@ export const AiProblemPanel = observer(function AiProblemPanel({
     setPending(true);
     setError("");
     try {
-      await aiCall("start", {
+      await startAiJob({
         problemId,
         action,
         count,
@@ -90,6 +91,7 @@ export const AiProblemPanel = observer(function AiProblemPanel({
         </p>
       )}
       {error && <Message negative>{error}</Message>}
+      {canGenerate && <CapacityHint role="AiExecution" />}
       <Form className={style.problemToolbar} onSubmit={e => e.preventDefault()}>
         {canGenerate && (
           <>

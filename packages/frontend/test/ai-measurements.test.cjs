@@ -3,6 +3,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { componentHarness } = require("./helpers/component-harness.cjs");
+const { aiModules } = require("./helpers/transport.cjs");
 
 const id = n => `${String(n).padStart(8, "0")}-2222-4222-8222-222222222222`;
 const accounting = {
@@ -66,9 +67,7 @@ function panel(props, options = {}) {
     ...options,
     props: { job: summary(), measurements: measurements(), metrics: null, onDetails() {}, ...props },
     deps: {
-      axios: {},
-      "@/utils/callApiWithFileUpload": {},
-      "@/utils/session": {},
+      ...aiModules(() => assert.fail("no request")),
       "./AiJobs": {
         elapsedText: ms => `${Math.floor(ms / 60000)}m ${Math.floor(ms / 1000) % 60}s`
       }

@@ -20,6 +20,7 @@ import {
 } from "./submission-progress.interface";
 
 import type { ShadowSubmissionHandler } from "./shadow-submission";
+import { projectContestResult } from "./contest-score-projection";
 import { SubmissionContent } from "./submission-content.interface";
 import { admissionTransaction, SubmissionAdmissionMetrics } from "./submission-admission";
 import { SubmissionOccupancyService } from "./submission-occupancy.service";
@@ -34,6 +35,7 @@ import { SubmissionDetailEntity } from "./submission-detail.entity";
 import { SubmissionResultHistoryEntity } from "./submission-result-history.entity";
 import { StatisticsOutboxService } from "./statistics-outbox.service";
 
+import { requireMaterialized } from "../contest/contest-publication";
 import { taskArchitectures } from "../judge/judge-architecture";
 import { judgeTaskFiles } from "../judge/judge-task-files";
 
@@ -189,7 +191,11 @@ export class SubmissionJudgingService
     actingUserId?: number
   ): Promise<void> {
     const notify = await admissionTransaction(this.connection, this.admissionMetrics, async (manager, afterCommit) => {
-      const pin = await this.dataVersionToPin(problem, manager);
+      const pin = await this.dataVersionToPin(
+        problem,
+        manager,
+        isRejudge ? { rejudgeFrom: submission.problemDataVersionId } : "pin"
+      );
       const attempt = Object.assign(new SubmissionEntity(), submission);
       const publish = await this.queuePinnedSubmission(manager, attempt, pin.id, isRejudge, actingUserId);
       afterCommit(() => Object.assign(submission, attempt));
@@ -263,15 +269,21 @@ export class SubmissionJudgingService
       "status" | "score" | "timeUsed" | "memoryUsed" | "totalOccupiedTime" | "problemDataVersionId" | "judgeRuntimeId"
     > &
       Pick<SubmissionDetailEntity, "result">,
-    actorId: number
+    actorId: number,
+    activatedAt?: Date
   ) {
     const old = { ...submission };
-    await this.retainResult(manager, submission, actorId);
+    await this.retainResult(manager, submission, actorId, undefined, activatedAt);
     const { result, ...columns } = image;
     await manager.update(SubmissionEntity, submission.id, columns);
     await manager.update(SubmissionDetailEntity, submission.id, { result });
+    if (activatedAt) {
+      // A released generation already advanced its revisions at activation.
+      await projectContestResult(manager, { ...old, ...columns }, result);
+      return;
+    }
     // Contest grades have no practice counters. record coalesces score-revision invalidation by contest and audience.
-    await this.statisticsOutboxService.record(manager, old, { ...old, ...columns });
+    await this.statisticsOutboxService.record(manager, old, { ...old, ...columns }, result);
   }
 
   async hasCurrentPin(manager: EntityManager, problemId: number, dataVersionId: number) {
@@ -289,10 +301,11 @@ export class SubmissionJudgingService
   /** Every new submission and rejudge must have a pin before its transaction may replace any result. */
   async dataVersionToPin(
     problem: ProblemEntity,
-    manager: EntityManager
+    manager: EntityManager,
+    mode: "pin" | { rejudgeFrom: number | null } = "pin"
   ): Promise<Pick<ProblemDataVersionEntity, "id" | "digest">> {
     try {
-      const version = await this.problemDataVersionService.current(problem, manager, "pin");
+      const version = await this.problemDataVersionService.current(problem, manager, mode);
       if (!version?.id) throw new Error("No current data version");
       return version;
     } catch (error) {
@@ -313,7 +326,8 @@ export class SubmissionJudgingService
     manager: EntityManager,
     submission: SubmissionEntity,
     actingUserId?: number,
-    submissionDetail?: SubmissionDetailEntity
+    submissionDetail?: SubmissionDetailEntity,
+    replacedAt = new Date()
   ): Promise<void> {
     if (submissionDetail === undefined)
       submissionDetail = await manager.findOneBy(SubmissionDetailEntity, { submissionId: submission.id });
@@ -328,7 +342,7 @@ export class SubmissionJudgingService
         memoryUsed: submission.memoryUsed,
         totalOccupiedTime: submission.totalOccupiedTime,
         result: submissionDetail?.result ?? null,
-        replacedAt: new Date(),
+        replacedAt,
         replacedBy: actingUserId ?? null
       });
       const kept: { id: number }[] = await manager
@@ -465,7 +479,12 @@ export class SubmissionJudgingService
         await this.judgeQueueService.cancel(oldSubmission.taskId, transactionalEntityManager, JudgeTaskType.Submission);
         await transactionalEntityManager.save(submission);
         await transactionalEntityManager.save(submissionDetail);
-        countChanges = await this.statisticsOutboxService.record(transactionalEntityManager, oldSubmission, submission);
+        countChanges = await this.statisticsOutboxService.record(
+          transactionalEntityManager,
+          oldSubmission,
+          submission,
+          submissionDetail.result
+        );
       });
       await this.submissionStatisticsService.onSubmissionUpdated(oldSubmission, submission);
       await this.judgeGateway.notifyCancellation(oldSubmission.taskId);
@@ -502,7 +521,12 @@ export class SubmissionJudgingService
         if (completion && !(await completion.confirm(transactionalEntityManager))) throw new ObsoleteResultError();
         await transactionalEntityManager.save(submission);
         await transactionalEntityManager.save(submissionDetail);
-        countChanges = await this.statisticsOutboxService.record(transactionalEntityManager, oldSubmission, submission);
+        countChanges = await this.statisticsOutboxService.record(
+          transactionalEntityManager,
+          oldSubmission,
+          submission,
+          submissionDetail.result
+        );
       });
     } catch (e) {
       if (!(e instanceof ObsoleteResultError)) throw e;
@@ -529,6 +553,7 @@ export class SubmissionJudgingService
         judgedAt: new Date().toISOString(),
         judgeMachineId: completion?.judgeClientId ?? null,
         ...(completion?.scoring && { scoring: completion.scoring }),
+        ...(completion?.fence != null && { fence: completion.fence }),
         taskId
       }
     };
@@ -552,7 +577,9 @@ export class SubmissionJudgingService
   async onTaskProgress(
     taskId: string,
     progress: SubmissionProgress,
-    completion?: JudgeTaskCompletion
+    completion?: JudgeTaskCompletion,
+    _manager?: EntityManager,
+    attempt?: { fence: number; sequence: number }
   ): Promise<boolean> {
     const shadow = this.shadowHandler(taskId);
     if (shadow) return await shadow.progress(taskId, progress, completion);
@@ -575,7 +602,12 @@ export class SubmissionJudgingService
       // First update database, then report progress
       if (finished && !(await this.onSubmissionFinished(submission, problem, progress, completion))) return false;
 
-      await this.submissionProgressService.emitSubmissionEvent(submission.id, SubmissionEventType.Progress, progress);
+      await this.submissionProgressService.emitSubmissionEvent(
+        submission.id,
+        SubmissionEventType.Progress,
+        progress,
+        attempt && { taskId, ...attempt }
+      );
       return true;
     });
 
@@ -751,7 +783,12 @@ export class SubmissionJudgingService
       await this.connection.transaction("READ COMMITTED", async transactionalEntityManager => {
         await transactionalEntityManager.save(submission);
         await transactionalEntityManager.save(submissionDetail);
-        countChanges = await this.statisticsOutboxService.record(transactionalEntityManager, oldSubmission, submission);
+        countChanges = await this.statisticsOutboxService.record(
+          transactionalEntityManager,
+          oldSubmission,
+          submission,
+          submissionDetail.result
+        );
       });
       await this.submissionStatisticsService.onSubmissionUpdated(oldSubmission, submission);
       await this.statisticsOutboxService.apply(countChanges);
@@ -771,10 +808,13 @@ export class SubmissionJudgingService
     if (lockProblem) {
       return await this.problemLocks.lockProblemById(submission.problemId, "Read", async problem => {
         if (!problem) return await callback(null);
-        return await this.lockService.lock(
-          `Submission_${submission.id}`,
-          async () => await callback(await this.findSubmissionById(submission.id), problem)
-        );
+        return await this.lockService.lock(`Submission_${submission.id}`, async () => {
+          // Publication and copying take the opposing problem lock. Only hand a
+          // writer the physical row if it represents the currently visible grade.
+          const row = await this.findSubmissionById(submission.id);
+          if (row?.contestId) await requireMaterialized(this.submissionRepository.manager, row.contestId, row.id);
+          return await callback(row, problem);
+        });
       });
     }
     return await this.lockService.lock(

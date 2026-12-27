@@ -56,43 +56,48 @@ export class ContestAccessService {
     return await isContestManager(this.db, this.privileges, user, contest, transaction);
   }
 
-  private async boardRows(snapshot: EntityManager, user: UserEntity, id: number) {
-    // Both joins are unique. Read the viewer name here too, so an own rank needs no second user lookup.
-    const { entities, raw } = await snapshot
-      .createQueryBuilder(ContestEntity, "c")
-      .leftJoinAndMapOne("c.viewer", UserEntity, "viewer", "viewer.id = :viewer", { viewer: user?.id ?? null })
-      .leftJoinAndMapOne(
-        "c.resource",
-        TeamResourceEntity,
-        "resource",
-        "resource.kind = 'contest' AND resource.resourceId = c.id"
-      )
-      .select([
-        "c",
-        "viewer.id",
-        "viewer.isAdmin",
-        "viewer.username",
-        "resource.teamId",
-        "resource.visibility",
-        "resource.invitedUserIds",
-        "resource.archived"
-      ])
-      .addSelect(
-        `NOT EXISTS (SELECT 1 FROM user_permission_rule r WHERE r.userId=viewer.id)
-         AND NOT EXISTS (SELECT 1 FROM user_privilege p WHERE p.userId=viewer.id)`,
-        "defaultsOnly"
-      )
-      .where("c.id = :id", { id })
-      .getRawAndEntities<{ defaultsOnly: number | string }>();
-    const row = entities[0] as ContestEntity & { viewer: UserEntity; resource: TeamResourceEntity };
+  private async boardRows(snapshot: EntityManager, user: UserEntity, id: number, overview: boolean) {
+    // Both joins are unique. Rankings don't need the contest statements or language list.
+    const [row] = await snapshot.query(
+      `SELECT c.id,c.rule,c.startTime,c.endTime,c.ownerId,c.adminIds,c.isPublic,c.hideStatistics,c.ruleOptions,
+        ${overview ? "c.title,c.subtitle,c.description,c.languages,c.createdAt," : ""}
+        viewer.id viewerId,viewer.isAdmin,viewer.username,resource.teamId,resource.visibility,resource.invitedUserIds,resource.archived,
+        NOT EXISTS (SELECT 1 FROM user_permission_rule r WHERE r.userId=viewer.id)
+        AND NOT EXISTS (SELECT 1 FROM user_privilege p WHERE p.userId=viewer.id) AS defaultsOnly
+       FROM contest c LEFT JOIN user viewer ON viewer.id=?
+       LEFT JOIN \`team_resource\` resource ON resource.kind='contest' AND resource.resourceId=c.id
+       WHERE c.id=?`,
+      [user?.id ?? null, id]
+    );
     if (!row) {
       // Check export permission before disclosing whether the contest exists.
       const actor =
         user && (await snapshot.findOne(UserEntity, { where: { id: user.id }, select: { id: true, isAdmin: true } }));
       return { actor, contest: null, resource: null };
     }
-    const { viewer, resource, ...contest } = row;
-    return { actor: viewer, contest, resource, defaultsOnly: Number(raw[0]?.defaultsOnly) === 1 };
+    const { viewerId, isAdmin, username, teamId, visibility, invitedUserIds, archived, defaultsOnly, ...fields } = row;
+    const actor =
+      viewerId == null ? null : Object.assign(new UserEntity(), { id: viewerId, isAdmin: !!isAdmin, username });
+    const resource =
+      teamId == null
+        ? null
+        : Object.assign(new TeamResourceEntity(), {
+            teamId,
+            visibility,
+            invitedUserIds: JSON.parse(invitedUserIds),
+            archived: !!archived
+          });
+    const contest: ContestEntity = {
+      ...fields,
+      adminIds: JSON.parse(fields.adminIds),
+      ruleOptions: JSON.parse(fields.ruleOptions ?? "null"),
+      startTime: new Date(fields.startTime),
+      endTime: new Date(fields.endTime),
+      isPublic: !!fields.isPublic,
+      hideStatistics: !!fields.hideStatistics,
+      ...(overview && { languages: JSON.parse(fields.languages), createdAt: new Date(fields.createdAt) })
+    };
+    return { actor, contest, resource, defaultsOnly: Number(defaultsOnly) === 1 };
   }
 
   /** Refresh admin status along with the contest and its grants in the board's snapshot. */
@@ -100,7 +105,7 @@ export class ContestAccessService {
     // A slow read must not cross a disclosure deadline using a now superseded end time.
     const wallNow = Date.now();
     if (!Number.isSafeInteger(id) || id < 1) throw new BadRequestException();
-    const { actor, contest, resource, defaultsOnly } = await this.boardRows(snapshot, user, id);
+    const { actor, contest, resource, defaultsOnly } = await this.boardRows(snapshot, user, id, mode === "overview");
     if (user && !actor) throw new ForbiddenException();
     const view = { snapshot };
     if (actor && defaultsOnly) rememberDefaultCapabilities(view, actor.id);

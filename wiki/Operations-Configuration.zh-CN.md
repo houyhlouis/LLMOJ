@@ -79,7 +79,7 @@ sudo systemctl reload libreoj-nginx
 
 ### 服务器错误
 
-页面报告服务器错误时，消息末尾会附上错误编号。后端日志以同一编号（在行首的方括号中）记录了详细信息；对于 AI 页面，日志只记录错误类型，不记录具体内容。每个 API 响应的 `X-Request-Id` 头中也带有它的编号；后端在处理该请求期间记录的其他日志行都标有 `[request <编号>]`，一次搜索即可全部找到。
+页面报告服务器错误时，消息末尾会附上错误编号。后端日志以同一编号（在行首的方括号中）记录了详细信息；对于 AI 页面，日志只记录错误类型，不记录具体内容。每个 API 响应的 `X-Request-Id` 头中也带有它的编号，浏览器或客户端也可自行发送单个 36 字符的 RFC 变体 UUID（版本 1–8；无效或重复值会被替换，请以响应头为准）。客户端断开连接或请求耗时达到 60 秒及以上时，后端会记录一行日志，包含编号、注册路由模板（不含请求头、查询参数或请求体）、状态码或 `client gone` 以及耗时毫秒数。引导页故障返回 HTTP 500、`Cache-Control: no-store` 与带新编号的本地化纯文本，并在日志中只记录该编号和固定提示。后端在处理该请求期间记录的其他日志行都标有 `[request <编号>]`，一次搜索即可全部找到。
 
 ```bash
 sudo journalctl -u libreoj-backend --since today | grep '消息中的错误编号'
@@ -101,8 +101,9 @@ sudo bash /opt/LLMOJ/deploy/doctor.sh
 | 服务 | 各服务正在运行、没有因故障反复重启；`libreoj.target` 开机自启 |
 | 后端 | 后端有响应，并能连接数据库、Redis 和对象存储；Nginx 正常转发请求；`nginx.conf` 中配置的 HTTPS 证书至少还有 14 天有效期；数据库与当前版本的定义一致（见[启动时检查数据库](Upgrade.zh-CN.md#启动时检查数据库)） |
 | Redis | 数据能保存到磁盘；内存用量（用满后写入会失败）；从不淘汰键；连接数 |
-| 数据库、对象存储 | MariaDB 和 MinIO 有响应；网站数据的大小 |
+| 数据库、对象存储 | MariaDB 和 MinIO 有响应；网站数据的大小；MariaDB 命名时区表是否可用（仅供参考：个人主页活动日历始终使用应用内时区） |
 | 本机评测 | 沙箱镜像与配置一致；评测能限制 CPU、内存和进程；工作目录已挂载；AI 运行器套接字存在 |
+| 评测能力 | 后端每 15 秒采样一次已连接、未排空且未吊销的评测机（当前会话 60 秒内有心跳且能力信息绑定到该会话）与可领取的等待任务。缓存最长保留 30 秒且不超过已计入心跳的 60 秒有效期；离线评测机未登记撤销状态不会使整份采样变成 `unknown`。站点管理员在 **评测机** → **评测能力**（`capacity/status`）查看状态表，有积压且无兼容评测机的行置顶；已登录用户在发起耗时操作前会通过 `capacity/hint` 看到单行提示 |
 | 工作队列 | 已连接的评测机（设置了 `server.clusters` 时，从 `metrics.basePort` 读取一次全局队列指标，并在 `metrics.basePort + 槽位` 上分别读取各工作进程槽位 `1..N`，检查 `libreoj_backend_scrape_time_seconds{slot}` 在 30 秒以内；无响应或过期的槽位会单独列出，同时给出已响应工作进程的评测机小计）、等待中的提交及最早一个的等待时间、等待中的进行中比赛的提交、失去评测机的任务、失败的任务、题目和用户计数落后多少、等待中的 AI 任务、账号可以使用哪些 AI 地址、没有报告用量的 AI 请求。需要后端的[指标](#指标)，安装器默认开启。 |
 | 本服务器 | 磁盘剩余空间和 inode、可用内存、系统时间是否同步 |
 | 文件与权限 | 配置（含 `config/install-complete.json`）、密钥、数据目录以及最近 10 份备份归档（`*.tar.gz` 与 `*.tar.gz.gpg`）的所有者与安装器设置的一致，其他用户无法读取 |
@@ -251,7 +252,7 @@ WantedBy=timers.target
 
 然后运行 `sudo systemctl daemon-reload && sudo systemctl enable --now llmoj-backup.timer`。每次运行都会让网站短暂不可用，请选择访问较少的时间。
 
-备份不包括沙箱镜像、已安装的运行环境、`/etc/systemd/system` 中的 drop-in、`data/ai-generated` 中未发布的 AI 结果，也不包括远程评测机。`backup.sh` 生成的物理备份会一并归档 MariaDB 数据目录（包含账号、主机与触发器）。如需制作可移植的逻辑 SQL 导出（与 `upgrade.py` 相同），请加上 `--skip-triggers`，导入空数据库后使用目标版本应用表结构，以在目标账号下重建评测失效触发器；切勿重放孤儿 `DEFINER` 或向正在写入的库导入。站点运行时不要在 SQL 中直接修改测试数据：进行直接 SQL、触发器 DDL 或恢复操作前先停止全部写入进程，事后运行 `deploy/check-judging-data.mjs`（先只读检查，按需 `--repair`，再只读复查）并重启后端。请另外保存你需要的其他内容，把备份存放到其他机器上，并实际演练恢复。备份中包含网站的全部密钥：离开服务器的备份请加密。
+备份不包括沙箱镜像、已安装的运行环境、`/etc/systemd/system` 中的 drop-in、`data/ai-generated` 中未发布的 AI 结果，也不包括远程评测机。`backup.sh` 生成的物理备份会一并归档 MariaDB 数据目录（包含账号、主机与触发器）。如需制作可移植的逻辑 SQL 导出（与 `upgrade.py` 相同），请加上 `--skip-triggers`，导入空数据库后使用目标版本应用表结构，以在目标账号下重建评测失效触发器；切勿重放孤儿 `DEFINER` 或向正在写入的库导入。备份时请将比赛计分、重测发布、任务文件引用与幂等创建回执相关的表与对象存储一并纳入：`active_task_file`、`site_operation`（保存讨论、回复、团队、比赛与 AI 任务的 30 天创建回执）、`submission_subtask_score`、`contest_score_backfill`、`contest_grade_generation`、`contest_grade_delta`、`contest_grade_release`、`submission_detail.scoreInvalidatedAt` 以及 `contest_score_change.submitterId` 列（恢复进行中的 `contest_grade_release` 时须同时恢复 `contest_rejudge_candidate_result` 中的私有候选映像）。站点运行时不要在 SQL 中直接修改测试数据：进行直接 SQL、触发器 DDL 或恢复操作前先停止全部写入进程，事后运行 `deploy/check-judging-data.mjs`（先只读检查，按需 `--repair`，再只读复查）并重启后端。请另外保存你需要的其他内容，把备份存放到其他机器上，并实际演练恢复。备份中包含网站的全部密钥：离开服务器的备份请加密。
 
 ### 检查备份
 

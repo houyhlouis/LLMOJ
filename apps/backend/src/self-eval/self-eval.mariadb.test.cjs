@@ -52,7 +52,7 @@ test('private fixed prediction sets and contest-wide quotas (real MariaDB)', {sk
       return callback({id});
     }};
     let allowed=true;
-    Object.assign(service,{db,locks,queue,privileges:{userHasPrivilege:async()=>allowed,permissionDecision:async()=>allowed},contestAccess:{get:async()=>({contest:{rule:"noi",ruleOptions:{selfEvalEnabled:true}}})}});
+    Object.assign(service,{db,locks,queue,privileges:{userHasPrivilege:async()=>allowed,permissionDecision:async()=>allowed},contestAccess:{get:async()=>({manager:true,contest:{rule:"noi",ruleOptions:{selfEvalEnabled:true}}})}});
     const contexts = problemId => ({problem:{id:problemId},manager:true,enabled:true,active:true,limit:2,scope:`contest:7:problem:${problemId}`,quotaScope:'contest:7',recipeHash:'recipe',configHash:'config',languages:['cpp:c++17'],judgeInfo:{selfEval:{subtaskIds:[1]},timeLimit:1000,memoryLimit:128,subtasks:[{testcases:[],scoringType:'Sum'}],checker:{type:'tokens'}},testData:{}});
     service.context=async(_u, request)=>contexts(request.problemId);
     for(const problemId of [1,2]) await db.getRepository(SelfEvalSetEntity).save({scope:contexts(problemId).scope,problemId,contestId:7,recipeHash:'recipe',configHash:'config',status:'Ready',taskId:null,cases:[{subtask:1,input:Buffer.from('SECRET INPUT').toString('base64'),output:Buffer.from('SECRET EXPECTED').toString('base64')}],snapshot:{judgeInfo:contexts(problemId).judgeInfo},createdAt:new Date()});
@@ -149,7 +149,11 @@ test('private fixed prediction sets and contest-wide quotas (real MariaDB)', {sk
       const response=await service.get(user,ids[0]);
       assert.deepEqual(Object.keys(response).sort(),['contestId','createTime','feedback','finishTime','id','memoryUsed','problemId','score','status','timeUsed'].sort());
       assert.doesNotMatch(JSON.stringify(response),/SECRET|snapshot|code|input|output/);
+      await db.getRepository('contest').insert({ id:7, title:'Practice', subtitle:'', description:'', rule:'noi', ruleOptions:{selfEvalEnabled:true}, startTime:new Date(0), endTime:new Date(), ownerId:user.id, adminIds:[], languages:[], createdAt:new Date() });
+      for (const problemId of [1,2]) await db.getRepository('contest_problem').insert({contestId:7,problemId,position:problemId,attachments:[]});
+      assert.equal((await service.list(user,{contestId:7})).total, 2);
       assert.doesNotMatch(JSON.stringify(await service.list(user,{contestId:7})),/SECRET|snapshot|code|input|output/);
+      await db.getRepository('contest').delete({id:7});
     });
     await t.test('configuration drift refuses evaluation without resetting used attempts',async()=>{
       await db.getRepository(SelfEvalSetEntity).update(contexts(1).scope,{configHash:'changed'});

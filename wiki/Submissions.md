@@ -15,7 +15,7 @@ The preview shows the submission's normal page (1100 × 720 pixels, smaller on s
 
 ## Live updates
 
-A submission's page and the submission list update while the submission is judged. If the connection drops, the page says so and retries, and offers to reload when it can't reconnect. Screen readers hear the result when judging finishes. See [Keyboard and screen readers](Accessibility.md#live-updates).
+A submission's page and the submission list update while the submission is judged. Interim progress entries are stored under `submission-progress:v2:<id>` with task ID, fence, sequence and a refreshed 120-second TTL, rechecked against SQL before delivery. The server also reconciles subscribed IDs in groups of up to 100 every 5 seconds, so reconnecting with a valid key recovers a terminal result after a lost notification. Pending rows in submission lists may omit `progressType` when no current progress update is available. If the connection drops, the page says so and retries, and offers to reload when it can't reconnect. Screen readers hear the result when judging finishes. See [Keyboard and screen readers](Accessibility.md#live-updates).
 
 ## When a submission's reply is lost
 
@@ -86,7 +86,7 @@ A problem's type (traditional, interactive, communication, answer submission) ca
 
 A data version names its test data files, but a result can only be judged again with the same data while those files exist. When test data is replaced or removed, its files aren't deleted at once. A cleanup every ten minutes deletes those that nothing keeps any more:
 
-- **Always kept:** files that a waiting submission's data version uses, files pinned by `queued` or `dispatched` items of a contest rejudge batch (or by a pending or applied reviewed contest rejudge candidate), files that a waiting hack or self-evaluation was given, and the data versions a problem manager chose to keep. Every removed file also stays at least 15 minutes.
+- **Always kept:** files that a waiting submission's data version uses, files pinned by `queued` or `dispatched` items of a contest rejudge batch (or by a pending or applied reviewed contest rejudge candidate, including during a revert while a `contest_grade_release` pointer is still copying rows), files that a waiting hack or self-evaluation was given (tracked per task ID in `active_task_file` and released when the task finishes, fails, cancels or is replaced), and the data versions a problem manager chose to keep. Every removed file also stays at least 15 minutes.
 - **Kept by the site's policy** (**Site management**, **Removed test data**): files that submissions to a contest were judged with stay while the contest runs and 30 days after it ends; files that results were judged with stay 7 days after their removal, and 7 days after a rejudge replaces such a result. Administrators can change both numbers; 0 keeps nothing beyond the always-kept cases.
 
 Users who can rejudge a submission see whether its data version's test data is all still there, next to the version and in **Earlier results**:
@@ -99,7 +99,7 @@ Users who can rejudge a submission see whether its data version's test data is a
 
 **Site management** shows how much removed test data still exists, and a dry run of the next cleanup: each removed file, with its problem and data versions, whether the cleanup deletes or keeps it, until when, and why. The cleanup makes the same decisions, and decides once more just before deleting, so a version kept in between keeps its files.
 
-Rejudging still uses the problem's current data; keeping an older version's test data doesn't change that.
+Rejudging still uses the problem's current data; keeping an older version's test data doesn't change that. If a file has been removed, a Hack may return HTTP 400 `HACK_TARGET_DATA_UNAVAILABLE`, and a self evaluation or rejudge may return HTTP 503 `DATA_VERSION_UNAVAILABLE` (refresh the problem or result and verify its data version before retrying). In the cleanup report, the reason names `WaitingHack`, `WaitingSelfEval` and `WaitingSubmission` remain unchanged.
 
 ### Content hashes
 

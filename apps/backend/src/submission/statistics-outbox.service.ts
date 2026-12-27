@@ -5,10 +5,14 @@ import { DataSource, EntityManager, In, IsNull, LessThan } from "typeorm";
 
 import { SubmissionStatus } from "@libreoj/judge-protocol";
 
+import { projectContestResult } from "./contest-score-projection";
+import { SubmissionSubtaskScoreEntity } from "./contest-score-projection.entity";
+import type { StoredSubmissionProgress } from "./submission-detail.entity";
 import { StatisticsOutboxEntity, StatisticsOutboxKind } from "./statistics-outbox.entity";
 import { SubmissionEntity } from "./submission.entity";
 import { ContestScoreRevisionService } from "./contest-score-revision.service";
 
+import { requireMaterialized } from "../contest/contest-publication";
 import { isVirtualContestSubmission } from "../contest/contest-virtual-timeline";
 import { logger } from "../logger";
 import { ProblemEntity } from "../problem/problem.entity";
@@ -26,7 +30,8 @@ const REDIS_KEY_REPLAY_TURN = "statistics-outbox:replay-turn";
 export type CountedSubmission = Pick<
   SubmissionEntity,
   "problemId" | "submitterId" | "contestId" | "status" | "submitTime"
->;
+> &
+  Partial<Pick<SubmissionEntity, "id" | "problemDataVersionId">>;
 
 /**
  * Keeps the counts derived from non-contest submissions (problems' submissions and accepted submissions, users'
@@ -85,12 +90,26 @@ export class StatisticsOutboxService implements OnModuleInit, OnModuleDestroy {
    * @param after `null` for a deleted submission
    * @return The records to `apply` after the transaction commits
    */
-  async record(manager: EntityManager, before: CountedSubmission, after: CountedSubmission): Promise<number[]> {
+  async record(
+    manager: EntityManager,
+    before: CountedSubmission,
+    after: CountedSubmission,
+    grade?: StoredSubmissionProgress
+  ): Promise<number[]> {
     const { problemId, submitterId, contestId } = after ?? before;
     // Contest submissions aren't counted, but what's computed from them is kept for each revision of the contest
     if (contestId != null) {
+      if (before) await requireMaterialized(manager, contestId, before.id);
       const virtual = await isVirtualContestSubmission(manager, after ?? before);
-      await this.contestScores.noteChange(manager, contestId, virtual);
+      if (after?.id && grade !== undefined)
+        await projectContestResult(
+          manager,
+          { id: after.id, status: after.status, problemDataVersionId: after.problemDataVersionId },
+          grade
+        );
+      else if (before && after?.id && after.status === SubmissionStatus.Pending)
+        await manager.delete(SubmissionSubtaskScoreEntity, after.id);
+      await this.contestScores.noteChange(manager, contestId, virtual, submitterId, !before);
       return [];
     }
     const submissions = Number(!!after) - Number(!!before);

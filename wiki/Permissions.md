@@ -30,6 +30,12 @@ Some actions need several permissions, and each must pass: every problem page fi
 
 **Detailed permission management** is reserved to administrators: no rule or privilege grants it. Changes on the **Permissions** page are recorded in the audit log (`user.set_permissions`).
 
+- **Profile activity calendar:** `user/getUserDetail` computes the 377-day practice activity calendar in the viewer's requested IANA time zone using application time-zone rules, without requiring MariaDB named time-zone tables. `activityAvailable: false` (with an empty `submissionCountPerDay: []`) indicates the requested zone or calendar is unavailable; a valid empty history returns `activityAvailable: true` with 377 zeroes.
+- **Audit logs (`user/queryAuditLogs`):** users may read their own history; `ManageUser` allows reading other users or all accounts (when both `userId` and `username` are sent, they must match). List summaries omit statement bodies, reply content and detailed change payloads. Only site administrators may pass `detailId` (with `takeCount: 1`, no offset or cursor) to load one entry's full `details` when all referenced objects remain visible (`canViewDetails: true`). Non-admin audit references omit contest grades and other users' hidden replies.
+- **Judge capacity endpoints:** `capacity/hint` is open to signed-in users with `ViewSite`; `capacity/status` is restricted to site administrators (both reject unauthorized requests with HTTP 403).
+- **Hack list:** `hack/list` counts and displays only target submissions the viewer can currently see.
+- **Keyed creates:** replaying an `operationId` on discussions, replies, teams, contests or manual AI jobs still rechecks current access to the original record.
+
 ## Examples
 
 **Sharing a hidden problem with a group.** Bob creates a problem; it's hidden. In its **Permissions** he gives the group *Setters* read access. Carol, a member of *Setters*, can open it; Dave, who isn't, can't.

@@ -1,8 +1,10 @@
 import { appState } from "@/appState";
 import { extensionApi } from "@/utils/extensionApi";
+import type { RequestOptions } from "@/utils/transport";
 
 export const tr = (zh: string, en: string) => (appState.locale === "zh_CN" ? zh : en);
-export const hackApi = <T = any>(action: string, body?: unknown) => extensionApi<T>("hack/" + action, body);
+export const hackApi = <T = any>(action: string, body?: unknown, options?: RequestOptions) =>
+  extensionApi<T>("hack/" + action, body, options);
 export const hackStatuses = [
   "Pending",
   "Running",

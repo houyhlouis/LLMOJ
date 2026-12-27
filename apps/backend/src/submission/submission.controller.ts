@@ -240,45 +240,28 @@ export class SubmissionController {
       currentUser
     );
 
-    const submissionMetas: SubmissionMetaDto[] = new Array(queryResult.result.length);
-    const [problems, submitters] = await Promise.all([
-      this.problemService.findProblemsByExistingIds(queryResult.result.map(submission => submission.problemId)),
-      this.userService.findUsersByExistingIds(queryResult.result.map(submission => submission.submitterId))
+    const pending = queryResult.result.filter(submission => submission.status === SubmissionStatus.Pending);
+    const pendingSubmissionIds = pending.map(submission => submission.id);
+    const [problems, submitters, progress] = await Promise.all([
+      this.problemService.findProblemsByExistingIds(
+        queryResult.result.map(submission => submission.problemId),
+        { fields: "meta" }
+      ),
+      this.userService.findUsersByExistingIds(queryResult.result.map(submission => submission.submitterId)),
+      pending.length ? this.submissionProgressService.getPendingSubmissionProgressTypes(pending) : null
     ]);
-    const pendingSubmissionIds: number[] = [];
-    await Promise.all(
-      queryResult.result.map(async (_, i) => {
-        const submission = queryResult.result[i];
-        const titleLocale = problems[i].locales.includes(request.locale) ? request.locale : problems[i].locales[0];
-
-        submissionMetas[i] = {
-          id: submission.id,
-          isPublic: submission.isPublic,
-          codeLanguage: submission.codeLanguage,
-          answerSize: submission.answerSize,
-          score: submission.score,
-          status: submission.status,
-          submitTime: submission.submitTime,
-          problem: await this.problemService.getProblemMeta(problems[i]),
-          problemTitle: await this.problemService.getProblemLocalizedTitle(problems[i], titleLocale),
-          submitter: await this.userService.getUserMeta(submitters[i], currentUser),
-          timeUsed: submission.timeUsed,
-          memoryUsed: submission.memoryUsed
-        };
-
-        // For progress reporting
-        const progress =
-          submission.status === SubmissionStatus.Pending &&
-          (await this.submissionProgressService.getPendingSubmissionProgress(submission.id));
-
-        if (progress) {
-          submissionMetas[i].progressType = progress.progressType;
-        }
-
-        if (submission.status === SubmissionStatus.Pending) {
-          pendingSubmissionIds.push(submission.id);
-        }
-      })
+    const titles = await this.problemService.getProblemLocalizedTitles(
+      problems,
+      problems.map(problem => (problem.locales.includes(request.locale) ? request.locale : problem.locales[0]))
+    );
+    const submissionMetas: SubmissionMetaDto[] = await Promise.all(
+      queryResult.result.map(async (submission, i) => ({
+        ...(await this.submissionService.getSubmissionBasicMeta(submission)),
+        problem: await this.problemService.getProblemMeta(problems[i]),
+        problemTitle: titles[i],
+        submitter: await this.userService.getUserMeta(submitters[i], currentUser),
+        progressType: progress?.get(submission.id)
+      }))
     );
 
     return {

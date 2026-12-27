@@ -11,6 +11,7 @@ import {
   Menu,
   Message,
   Modal,
+  Pagination,
   Progress,
   Segment,
   Table
@@ -30,6 +31,9 @@ const bytes = (value: number) =>
     ? (Number(value) / 1073741824).toFixed(1) + " GiB"
     : (Number(value) / 1048576).toFixed(1) + " MiB";
 
+const GROUPS_PER_REQUEST = 200;
+const RESOURCE_TABS = ["problems", "contests", "discussions", "assignments", "files"];
+
 export default observer(function TeamPage({
   teamId,
   initialTab = "overview"
@@ -39,7 +43,10 @@ export default observer(function TeamPage({
 }) {
   const nav = useNavigationChecked();
   const [data, setData] = useState<any>(null),
-    [members, setMembers] = useState<any[]>([]);
+    // One page of the list on the current tab, with the query it answers
+    [list, setList] = useState<{ query: string; rows: any[]; total: number; pageSize: number }>(null),
+    [listPage, setListPage] = useState(1),
+    [assignmentPage, setAssignmentPage] = useState(1);
   const [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [tab, setTab] = useState(initialTab);
@@ -64,7 +71,21 @@ export default observer(function TeamPage({
   async function refresh() {
     const isCurrent = captureSession();
     const key = ++generation.current,
-      result = await teamApi("get", { teamId });
+      // Each tab reads its own list. Without a kind, the server would put together all five
+      result = await teamApi("get", { teamId, resource: "files", groupPageSize: GROUPS_PER_REQUEST });
+    // Each group can be chosen in the filters, for a member and in an assignment
+    for (let page = 2; result.groups?.length < result.groupTotal; page++) {
+      // eslint-disable-next-line no-await-in-loop -- One page after the other: teams with more than 200 groups are rare
+      const { groups } = await teamApi("members", {
+        teamId,
+        pageSize: 1,
+        groupPage: page,
+        groupPageSize: GROUPS_PER_REQUEST
+      });
+      if (!isCurrent() || key !== generation.current) return;
+      if (!groups.length) break;
+      result.groups = [...result.groups, ...groups];
+    }
     if (!isCurrent() || key !== generation.current) return;
     setData(result);
     setAssignment(null);
@@ -76,16 +97,49 @@ export default observer(function TeamPage({
       groupChangeLocked: result.team.groupChangeLocked,
       archived: result.team.archived
     });
-    if (result.membership?.status === "member" || appState.currentUserHasPrivilege("ManageTeams")) {
-      const m = await teamApi("members", { teamId });
-      if (isCurrent() && key === generation.current) setMembers(m.members);
-    } else setMembers([]);
   }
+  const listed = RESOURCE_TABS.includes(tab) ? tab : null;
+  const readable = !!data && (data.membership?.status === "member" || appState.currentUserHasPrivilege("ManageTeams"));
+  const listQuery = JSON.stringify([teamId, listed, filter.trim(), showArchived, listPage]);
+  useEffect(() => {
+    if (!listed || !readable) return undefined;
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => {
+        teamApi(
+          "get",
+          {
+            teamId,
+            resource: listed,
+            page: listPage,
+            archived: showArchived,
+            ...(filter.trim() ? { search: filter.trim() } : {})
+          },
+          { signal: controller.signal }
+        )
+          .then(result => {
+            const rows = result.resources[listed] ?? [];
+            // The last entry of this page has gone
+            if (!rows.length && listPage > 1) setListPage(1);
+            else setList({ query: listQuery, rows, total: result.resourceTotals[listed], pageSize: result.pageSize });
+          })
+          .catch(e => {
+            if (!controller.signal.aborted) setError(e.message);
+          });
+      },
+      filter ? 300 : 0
+    );
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [listQuery, readable, data]);
+  useEffect(() => setListPage(1), [teamId, listed, filter, showArchived]);
   useEffect(() => {
     const isCurrent = captureSession();
     setData(null);
     setAssignment(null);
-    setMembers([]);
+    setList(null);
     setEditor("");
     setEditorInitial(undefined);
     setFile(null);
@@ -134,14 +188,17 @@ export default observer(function TeamPage({
     setEditorInitial(initial);
     setEditor(mode);
   }
-  async function readAssignment(id: number) {
+  async function readAssignment(id: number, page = 1) {
     const isCurrent = captureSession(),
       key = generation.current;
     setBusy(true);
     setError("");
     try {
-      const result = await teamApi("assignment", { teamId, id });
-      if (isCurrent() && key === generation.current) setAssignment(result);
+      const result = await teamApi("assignment", { teamId, id, page, pageSize: 100 });
+      if (isCurrent() && key === generation.current) {
+        setAssignment(result);
+        setAssignmentPage(page);
+      }
     } catch (e) {
       if (isCurrent() && key === generation.current) setError(e.message);
     } finally {
@@ -240,7 +297,7 @@ export default observer(function TeamPage({
         )}
       </div>
     );
-  const { team, membership, permissions = [], groups = [], resources = {} } = data;
+  const { team, membership, permissions = [], groups = [] } = data;
   const member =
     (membership?.status === "member" && membership.userId === appState.currentUser?.id) ||
     appState.currentUserHasPrivilege("ManageTeams");
@@ -290,14 +347,33 @@ export default observer(function TeamPage({
     );
   const can = (permission: string) => permissions.includes(permission);
   const activeTab = !member || (tab === "settings" && !can("settings")) ? "overview" : tab;
-  const visible = (rows: any[] = []) =>
-    rows.filter(
-      row =>
-        (showArchived || !row.archived) &&
-        String(row.title || row.name || "")
-          .toLowerCase()
-          .includes(filter.toLowerCase())
-    );
+  const empty = <div className={style.empty}>{tr("暂无内容。", "No content yet.")}</div>;
+  // While another page or search loads, the last rows of the same tab stay
+  const current = list && JSON.parse(list.query)[1] === activeTab ? list : null;
+  const rows = current?.rows ?? [];
+  const listFooter = !current ? (
+    <p role="status">{tr("正在加载…", "Loading…")}</p>
+  ) : !rows.length ? (
+    empty
+  ) : (
+    current.total > current.pageSize && (
+      <div className={style.actions}>
+        <span role="status">
+          {tr(
+            `第 ${listPage} 页，共 ${current.total} 条`,
+            `Page ${listPage} of ${Math.ceil(current.total / current.pageSize)} · ${current.total} in total`
+          )}
+        </span>
+        <Pagination
+          firstItem={null}
+          lastItem={null}
+          activePage={listPage}
+          totalPages={Math.ceil(current.total / current.pageSize)}
+          onPageChange={(_, { activePage }) => setListPage(Number(activePage))}
+        />
+      </div>
+    )
+  );
   const archive = (kind: string, row: any) =>
     kind === "file"
       ? run("archiveFile", { id: row.id, archived: !row.archived })
@@ -312,7 +388,6 @@ export default observer(function TeamPage({
     ["files", tr("文件", "Files")],
     ...(can("settings") ? [["settings", tr("设置", "Settings")]] : [])
   ];
-  const empty = <div className={style.empty}>{tr("暂无内容。", "No content yet.")}</div>;
   const searchToolbar = (
     <div className={style.actions}>
       <Form.Input
@@ -401,7 +476,7 @@ export default observer(function TeamPage({
           team={team}
           membership={membership}
           permissions={permissions}
-          members={members}
+          version={data}
           groups={groups}
           busy={busy}
           run={run}
@@ -432,7 +507,7 @@ export default observer(function TeamPage({
               </Table.Row>
             </Table.Header>
             <Table.Body>
-              {visible(resources[activeTab]).map(row => (
+              {rows.map(row => (
                 <Table.Row key={row.id}>
                   <Table.Cell>
                     {row.unavailable ? (
@@ -519,7 +594,7 @@ export default observer(function TeamPage({
               ))}
             </Table.Body>
           </Table>
-          {!visible(resources[activeTab]).length && empty}
+          {listFooter}
         </>
       )}
       {member &&
@@ -620,6 +695,24 @@ export default observer(function TeamPage({
                 </Table.Body>
               </Table>
             </div>
+            {assignment.total > assignment.pageSize && (
+              <div className={style.actions}>
+                <span role="status">
+                  {tr(
+                    `第 ${assignmentPage} 页，共 ${assignment.total} 人`,
+                    `Page ${assignmentPage} of ${Math.ceil(assignment.total / assignment.pageSize)} · ${assignment.total} members`
+                  )}
+                </span>
+                <Pagination
+                  firstItem={null}
+                  lastItem={null}
+                  disabled={busy}
+                  activePage={assignmentPage}
+                  totalPages={Math.ceil(assignment.total / assignment.pageSize)}
+                  onPageChange={(_, { activePage }) => readAssignment(assignment.assignment.id, Number(activePage))}
+                />
+              </div>
+            )}
           </>
         ) : (
           <>
@@ -644,7 +737,7 @@ export default observer(function TeamPage({
                 </Table.Row>
               </Table.Header>
               <Table.Body>
-                {visible(resources.assignments).map(row => (
+                {rows.map(row => (
                   <Table.Row key={row.id}>
                     <Table.Cell>
                       <Button basic onClick={() => readAssignment(row.id)}>
@@ -665,7 +758,7 @@ export default observer(function TeamPage({
                 ))}
               </Table.Body>
             </Table>
-            {!visible(resources.assignments).length && empty}
+            {listFooter}
           </>
         ))}
       {member && activeTab === "files" && (
@@ -719,7 +812,7 @@ export default observer(function TeamPage({
               </Table.Row>
             </Table.Header>
             <Table.Body>
-              {visible(resources.files).map(row => (
+              {rows.map(row => (
                 <Table.Row key={row.id}>
                   <Table.Cell>
                     {row.name}
@@ -748,7 +841,7 @@ export default observer(function TeamPage({
               ))}
             </Table.Body>
           </Table>
-          {!visible(resources.files).length && empty}
+          {listFooter}
         </>
       )}
       {member && activeTab === "settings" && can("settings") && (
@@ -798,9 +891,8 @@ export default observer(function TeamPage({
       <ResourceEditor
         mode={member ? editor : ""}
         initial={editorInitial}
-        members={members}
+        teamId={teamId}
         groups={groups}
-        problems={resources.problems || []}
         busy={busy}
         error={error}
         onClose={() => setEditor("")}
@@ -824,7 +916,6 @@ export default observer(function TeamPage({
                 await teamApi("leave", { teamId });
                 if (!isCurrent()) return;
                 setData(null);
-                setMembers([]);
                 setAssignment(null);
                 setLeaveOpen(false);
                 await nav.navigate("/teams");

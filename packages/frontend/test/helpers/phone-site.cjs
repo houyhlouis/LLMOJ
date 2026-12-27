@@ -266,19 +266,45 @@ const api = {
   "auth/getSessionInfo": ({ signedIn }) => session(signedIn),
   "user/getUserMeta": () => ({ meta: user, privileges: ["ManageContest"] }),
   "user/getUserPreference": () => ({ meta: user, preference: {} }),
-  "user/queryAuditLogs": () => ({
-    results: [1, 2].map(() => ({
-      user,
-      ip: "2001:db8:1234:5678:9abc:def0:1234:5678",
-      ipLocation: "A place with a long name",
-      action: "problem.update_judge_info",
-      time: AT,
-      firstObjectType: "Problem",
-      firstObjectId: 1,
-      firstObject: [problemMeta, problemTitle],
-      details: { before: SAMPLE, after: SAMPLE }
-    })),
-    count: 2
+  // An entry's details come only when they're asked for
+  "user/queryAuditLogs": (_state, { detailId }) => ({
+    results: [1, 2]
+      .filter(id => detailId === undefined || id === detailId)
+      .map(id => ({
+        id,
+        user,
+        ip: "2001:db8:1234:5678:9abc:def0:1234:5678",
+        ipLocation: "A place with a long name",
+        action: "problem.update_judge_info",
+        time: AT,
+        firstObjectType: "Problem",
+        firstObjectId: 1,
+        firstObject: [problemMeta, problemTitle],
+        canViewDetails: true,
+        ...(detailId === undefined ? {} : { details: { oldStatement: SAMPLE, newStatement: SAMPLE, step: "a step" } })
+      })),
+    count: 2,
+    nextCursor: null
+  }),
+  "capacity/hint": () => ({ state: "waiting", queued: 3, message: "3 tasks are waiting before yours." }),
+  "capacity/status": () => ({
+    status: "ok",
+    checkedAt: AT,
+    onlineJudges: 1,
+    rows: ["Submission", "Hack", "SelfEvalPrepare", "SelfEval", "AiExecution"].flatMap(role =>
+      ["64", "32"].map(architecture => ({
+        role,
+        architecture,
+        requiredProtocol: 9,
+        compatibleJudges: architecture === "32" ? 0 : 1,
+        slots: architecture === "32" ? 0 : 2,
+        protocols: [9],
+        hosts: architecture === "32" ? [] : ["arm64"],
+        queued: role === "AiExecution" ? 3 : 0,
+        oldestEligibleAt: role === "AiExecution" ? AT : null,
+        ageSeconds: role === "AiExecution" ? 45 : null
+      }))
+    )
   }),
   "homepage/getHomepageSettings": () => ({
     settings: {
@@ -591,12 +617,18 @@ async function startPhoneSite(t, answers = {}) {
       request.on("end", async () => {
         const name = pathname.slice("/api/".length);
         const body = text ? JSON.parse(text) : undefined;
-        requests.push({ name, body });
+        const received = { name, body, headers: request.headers, givenUp: false };
+        requests.push(received);
+        // The page aborted it, or was left, before there was an answer
+        response.on("close", () => (received.givenUp = !response.writableFinished));
         const answer = answers[name] || api[name];
         if (!answer) unanswered.add(name);
         const reply = answer ? await answer(state, body) : {};
         if (reply === LOST) request.socket.destroy();
-        else send(answer ? (reply?.[STATUS] ?? 200) : 404, "application/json", JSON.stringify(reply));
+        // An answer that the test writes itself, e.g. piece by piece
+        else if (typeof reply === "function") reply(response);
+        else if (!received.givenUp)
+          send(answer ? (reply?.[STATUS] ?? 200) : 404, "application/json", JSON.stringify(reply));
       });
       return;
     }

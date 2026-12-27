@@ -43,6 +43,9 @@ function revisionRepository(name) {
   return { metadata: { tableName: tables[name], connection: { driver: { escape: value => value } } } };
 }
 
+function raw(row) {
+  return Object.fromEntries(Object.entries(row).map(([key,value])=>["s_"+key,value]));
+}
 function fixture({ revisions } = {}) {
   const rows = [
     { id: 1, submitterId: 7, contestProblemId: 1, submitTime: at(10), status: "WrongAnswer", score: 0 },
@@ -58,10 +61,12 @@ function fixture({ revisions } = {}) {
           const builder = {
             select: columns => ((reads.selected = columns), builder),
             where: () => builder,
-            getMany: async () => {
+            leftJoin() {return this}, addSelect() {return this}, andWhere() {return this},
+            orderBy() {return this}, limit() {return this}, setParameter() {return this},
+            getRawMany: async () => {
               reads.count++;
               await new Promise(resolve => setTimeout(resolve, 5));
-              return rows.map(row => ({ ...row }));
+              return rows.map(raw);
             }
           };
           return builder;
@@ -145,13 +150,14 @@ test("a rejudge between the Strict IOI reads keeps each board on one revision, e
         };
         assert.equal(name, "SubmissionEntity");
         const query = {
-          select: () => query, where: () => query, leftJoinAndMapOne: () => query,
-          async getMany() {
+          select: () => query, where: () => query, leftJoin: () => query, addSelect: () => query, andWhere: () => query,
+          orderBy: () => query, limit: () => query, setParameter: () => query,
+          async getRawMany() {
             const { score, pin } = state();
             current = next;
             const row = { submitterId: 7, contestProblemId: 1, status: "PartiallyCorrect" };
             return [{ ...row, id: 1, submitTime: at(1), score, problemDataVersionId: pin },
-              { ...row, id: 2, submitTime: at(2), score: 50, problemDataVersionId: null }];
+              { ...row, id: 2, submitTime: at(2), score: 50, problemDataVersionId: null }].map(raw);
           }
         };
         return { createQueryBuilder: () => query };
@@ -244,7 +250,7 @@ test("a contest's revision is announced only once the transaction that changed i
   const manager = queryRunner => ({
     ...db, queryRunner,
     query: async (sql, [contestId, virtual]) => {
-      assert.match(sql, /^INSERT INTO contest_score_change \(contestId, isVirtual\) VALUES \(\?, \?\)$/);
+      assert.equal(sql, "INSERT INTO contest_score_change (contestId, isVirtual, submitterId) VALUES (?, ?, ?)");
       assert.equal(virtual, 0);
       writes.push(contestId);
     }

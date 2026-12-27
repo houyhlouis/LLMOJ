@@ -38,11 +38,12 @@ const { ProblemEntity: Problem } = require("../problem/problem.entity.ts");
 const { ProblemSampleEntity } = require("../problem/problem-sample.entity.ts");
 const { ProblemJudgeInfoEntity: Info } = require("../problem/problem-judge-info.entity.ts");
 const { ProblemDataVersionEntity: Version } = require("../problem/problem-data-version.entity.ts");
+const { DeferredFileDeletionEntity } = require("../problem/deferred-file-deletion.entity.ts");
 const { UserEntity: User } = require("../user/user.entity.ts");
 const { UserAuthEntity } = require("../auth/user-auth.entity.ts");
 const { UserPermissionRuleEntity: Rule } = require("../access/user-permission-rule.entity.ts");
 const { UserPrivilegeEntity: Priv } = require("../user/user-privilege.entity.ts");
-const { TeamResourceEntity } = require("../team/team.entity.ts");
+const { TeamEntity, TeamMemberEntity, TeamResourceEntity } = require("../team/team.entity.ts");
 const { AuditLogEntity: Audit } = require("../audit/audit-log.entity.ts");
 const { SubmissionEntity: Submission } = require("../submission/submission.entity.ts");
 const { SubmissionDetailEntity: Detail } = require("../submission/submission-detail.entity.ts");
@@ -50,8 +51,10 @@ const { SubmissionResultHistoryEntity: History } = require("../submission/submis
 const { FileEntity } = require("../file/file.entity.ts");
 const { JudgeJobEntity: Job, JudgeJobAttemptEntity: Attempt } = require("../judge/judge-job.entity.ts");
 const configPath = process.env.LLMOJ_CONTEST_REJUDGE_TEST_DB_CONFIG;
-const entities = [Batch, Item, Candidate, CandidateResult, Contest, Slot, Run, Problem, Info, ProblemSampleEntity, Version, require("../problem/problem-active-data.entity.ts").ProblemActiveDataEntity, User, UserAuthEntity,
-  Priv, Rule, TeamResourceEntity, Audit, Submission, Detail, History, Job, Attempt, FileEntity, ContestScoreRevisionEntity, ContestScoreChangeEntity];
+const entities = [Batch, Item, Candidate, CandidateResult, DeferredFileDeletionEntity,
+  ...Object.values(require("./contest-publication.entity.ts")),
+  ...Object.values(require("../submission/contest-score-projection.entity.ts")), Contest, Slot, Run, Problem, Info, ProblemSampleEntity, Version, require("../problem/problem-active-data.entity.ts").ProblemActiveDataEntity, User, UserAuthEntity,
+  Priv, Rule, TeamEntity, TeamMemberEntity, TeamResourceEntity, Audit, Submission, Detail, History, Job, Attempt, FileEntity, ContestScoreRevisionEntity, ContestScoreChangeEntity];
 const verdict = { progressType: "Finished", status:"Accepted", score:100, totalOccupiedTime:5 };
 function judged(...scores) {
   const fullScore = 100 / scores.length;
@@ -114,10 +117,9 @@ test("durable contest rejudge batches on MariaDB", {
   t.after(() => locks.onModuleDestroy());
   let queries = 0;
   db.subscribers.push({beforeQuery() {queries++;}});
-  const queue = Object.assign(Object.create(JudgeQueueService.prototype), {
-    connection:db,taskServices:new Map(), agingTurns:new Map(),
-    metricJudgeTaskQueueTime:{observe(){}}, notifyJobsAvailable(){}
-  });
+  const queue = new JudgeQueueService(db, redis, {histogram:()=>({observe(){}}),gauge:()=>({})});
+  queue.notifyJobsAvailable=()=>{};
+  t.after(()=>queue.onModuleDestroy());
   const config = {config:{resourceLimit:{problemSamplesToRun:2},preference:{serverSideOnly:{dynamicTaskPriority:false}}}};
   const problems = {
     findProblemById: id => m.findOneBy(Problem,{id}),
@@ -507,6 +509,283 @@ test("durable contest rejudge batches on MariaDB", {
         }
       }
     });
+
+  await t.test("ordinary pending reports retain the current assignment until its terminal SQL commit",async scenario=>{
+    const {SubmissionProgressService}=require("../submission/submission-progress.service.ts");
+    const connections=[];
+    const cache=new SubmissionProgressService({getClient(){
+      const client=redis.getClient();connections.push(client);return client;
+    }},{async onSubmissionEvent(){}},db);
+    const previous=judging.submissionProgressService;
+    judging.submissionProgressService=cache;
+    scenario.after(()=>{judging.submissionProgressService=previous;connections.forEach(client=>client.disconnect());});
+    const c=await createContest(),p=await createProblem(),sl=await slot(c,p);
+    const [id]=await seed(c,p,sl,1);
+    await controller.rejudge(a,{id:c.id,submissionId:id});
+    const {task,fence}=await queue.claim(judge,["Submission"]);
+    const send=(lease,value)=>queue.onTaskProgress(task,{...judge,fence:lease},{progressType:"Running",score:value});
+    assert.equal(await send(fence+1,70),false);
+    assert.equal(await send(fence,20),true);
+    const key="submission-progress:v2:"+id;
+    const packet=JSON.parse(await redis.client.get(key));
+    assert.deepEqual(packet.attempt,{taskId:task.taskId,fence,sequence:2});
+    const ttl=await redis.client.ttl(key);
+    assert.ok(ttl>0 && ttl<=120);
+    await redis.client.expire(key,5);
+    assert.equal(await send(fence,40),true);
+    assert.ok(await redis.client.ttl(key)>5);
+    await cache.emitSubmissionEvent(id,0,packet.progress,packet.attempt);
+    assert.equal((await cache.getPendingSubmissionProgress(id)).score,40);
+    const old=await redis.client.get(key);
+    assert.equal(await queue.onTaskProgress(task,{...judge,fence},judged(100)),true);
+    assert.equal(await redis.client.exists(key),0);
+    await redis.client.set(key,old,"EX",120);
+    assert.equal(await cache.getPendingSubmissionProgress(id),null);
+    await controller.rejudge(a,{id:c.id,submissionId:id});
+    assert.equal(await cache.getPendingSubmissionProgress(id),null);
+    assert.equal(await send(fence,80),false);
+  });
+
+  await t.test("team publication rechecks a description-only edit and rolls back each conflicting decision",async scenario=>{
+    candidateFlag(scenario,"1");
+    const c=await createContest(),p=await createProblem();
+    const [id]=await seed(c,p,await slot(c,p),1);
+    await m.update(Contest,c.id,{languages:["c"]});
+    const team=await m.save(TeamEntity,{name:"reviewers",description:"",announcement:"",ownerId:a.id,
+      permissionGroupId:1,createdAt:new Date()});
+    await m.insert(TeamResourceEntity,{teamId:team.id,kind:"contest",resourceId:c.id,visibility:"public",invitedUserIds:[]});
+    const {batch}=await startCandidate(a,c),request={id:c.id,batchId:batch.id};
+    await tick(service,batch.id);await finish();await tick(service,batch.id);
+    const {candidate}=await controller.rejudgeCandidate(a,request);
+    const acquire=judging.withPublicationLocks.bind(judging);
+    const edit=scenario.mock.method(judging,"withPublicationLocks",async (ids,commit)=>{
+      const settings=await m.findOneByOrFail(Contest,{id:c.id});
+      await new ContestService(db,access).save(a,c.id,{...settings,description:"another description"});
+      return await acquire(ids,commit);
+    },{times:1});
+    const audit=service.audit.bind(service);
+    const conflict=scenario.mock.method(service,"audit",async (...args)=>{
+      await audit(...args);
+      throw Object.assign(new Error("participant lock"),{driverError:{errno:1213}});
+    },{times:1});
+    try {
+      assert.equal((await controller.applyRejudge(a,{...request,confirm:true,digest:candidate.digest})).candidate.state,"applied");
+    } finally {edit.mock.restore();conflict.mock.restore();}
+    const saved=await m.findOneByOrFail(Contest,{id:c.id});
+    assert.equal(saved.description,"another description");
+    assert.equal(saved.ruleOptions,null);
+    assert.equal((await m.findOneByOrFail(Submission,{id})).status,"Accepted");
+    assert.equal(await m.count(History),1);
+    assert.equal(await m.countBy(Audit,{action:"contest.rejudge.apply"}),1);
+    assert.equal(await m.count(ContestScoreChangeEntity),1);
+  });
+
+  await t.test("a second problem changing after fingerprint preparation fences activation",async scenario=>{
+    candidateFlag(scenario,"1");
+    const c=await createContest(), p=await createProblem(), q=await createProblem();
+    const [selected]=await seed(c,p,await slot(c,p),1);
+    const [other]=await seed(c,q,await slot(c,q),1);
+    const {batch}=await controller.startRejudge(a,{id:c.id,operationId:randomUUID(),mode:"candidate",problemIds:[p.id]});
+    await tick(service,batch.id);await finish();await tick(service,batch.id);
+    const request={id:c.id,batchId:batch.id};
+    const {candidate}=await controller.rejudgeCandidate(a,request);
+    const acquire=judging.withPublicationLocks.bind(judging);
+    const guard=scenario.mock.method(judging,"withPublicationLocks",async (ids,commit)=>{
+      assert.deepEqual(ids,[p.id]);
+      const [prepared]=await db.query("SELECT token FROM contest_grade_generation WHERE contestId=?",[c.id]);
+      assert.ok(prepared);
+      await db.transaction("READ COMMITTED",async manager=>{
+        const row=await manager.findOneByOrFail(Submission,{id:other});
+        await manager.update(Detail,other,{result:judged(0)});
+        await outbox.record(manager,row,row,judged(0));
+      });
+      assert.deepEqual(await db.query("SELECT token FROM contest_grade_generation WHERE contestId=?",[c.id]),[]);
+      return await acquire(ids,commit);
+    },{times:1});
+    try {
+      await assert.rejects(controller.applyRejudge(a,{...request,digest:candidate.digest,confirm:true}),
+        expectedCode("CANDIDATE_STALE"));
+    } finally {guard.mock.restore();}
+    assert.equal((await m.findOneByOrFail(Submission,{id:selected})).status,"WrongAnswer");
+    assert.equal(await m.count(History),0);
+    assert.equal(await m.countBy(Audit,{action:"contest.rejudge.apply"}),0);
+    assert.equal((await m.findOneByOrFail(Candidate,{batchId:batch.id})).phase,"stale");
+  });
+
+  await t.test("a single reviewed submission in 100000 uses indexed preparation and a short decision",async scenario=>{
+    candidateFlag(scenario,"1");
+    const c=await createContest(), p=await createProblem(), q=await createProblem();
+    const [selected]=await seed(c,p,await slot(c,p),1), other=await slot(c,q);
+    // MariaDB's sequence engine supplies fixture IDs without sending 100000 rows over the wire.
+    for (let i=0;i<10;i++) {
+      await db.query(`INSERT INTO submission(id,contestId,contestProblemId,problemId,submitterId,isPublic,submitTime,status,score)
+        SELECT seq+?, ?,?,?,?,0,NOW(),'WrongAnswer',0 FROM seq_1_to_10000 WHERE seq+?<=100000`,
+        [1+i*10000,c.id,other.id,q.id,player.id,1+i*10000]);
+    }
+    await db.query("INSERT INTO submission_detail(submissionId,content,result) SELECT id,'{}','{}' FROM submission WHERE id<>?",[selected]);
+    assert.equal(await m.count(Submission),100000);
+    const {batch}=await controller.startRejudge(a,{id:c.id,operationId:randomUUID(),mode:"candidate",problemIds:[p.id]});
+    await tick(service,batch.id);await finish();await tick(service,batch.id);
+    const summary=await service.candidates.summary(m,await m.findOneByOrFail(Batch,{id:batch.id}),
+      await m.findOneByOrFail(Candidate,{batchId:batch.id}));
+    assert.equal(summary.counts.total,1);
+    const queries=[], locked=[];
+    let holding=false,elapsed;
+    const acquire=judging.withPublicationLocks.bind(judging);
+    const observation={beforeQuery({query,parameters}){
+      if (holding) locked.push(query);
+      if (/SELECT s\.id,SHA2|SELECT r\.submissionId,i\.submitterId|SELECT token FROM contest_grade_generation/.test(query))
+        queries.push([query,parameters]);
+    }};
+    db.subscribers.push(observation);
+    const guard=scenario.mock.method(judging,"withPublicationLocks",(ids,commit)=>acquire(ids,async()=>{
+      holding=true;
+      const started=performance.now();
+      try {return await commit();} finally {elapsed=performance.now()-started;holding=false;}
+    }));
+    try {
+      await controller.applyRejudge(a,{id:c.id,batchId:batch.id,digest:summary.digest,confirm:true});
+    } finally {guard.mock.restore();db.subscribers.splice(db.subscribers.indexOf(observation),1);}
+    assert.equal(await m.count(History),1);
+    assert.equal((await m.findOneByOrFail(Submission,{id:selected})).score,100);
+    assert.ok(locked.some(sql=>/SELECT token FROM contest_grade_generation.*FOR UPDATE/.test(sql)));
+    assert.ok(!locked.some(sql=>/SHA2|SELECT DISTINCT i\.submitterId|STRAIGHT_JOIN contest_rejudge_item/i.test(sql)));
+    assert.equal(locked.filter(sql=>/FROM `submission`.*FOR UPDATE/.test(sql)).length,1);
+    const pages=queries.filter(([sql])=>sql.startsWith("SELECT s.id,SHA2"));
+    assert.equal(pages.length,Math.ceil(100000/512));
+    // Also prove a late owner page with a full selection. A one-row candidate
+    // table could otherwise hide a repeated sort of the entire batch.
+    const template=await m.findOneByOrFail(Batch,{id:batch.id});
+    const broad=await m.save(Batch,{...template,id:undefined,operationId:randomUUID(),selection:null});
+    await m.insert(Candidate,{batchId:broad.id,phase:"discarded",baseline:"0".repeat(64)});
+    await db.query(`INSERT INTO contest_rejudge_item(batchId,submissionId,submitterId,problemId,status)
+      SELECT ?,id,submitterId,problemId,'done' FROM submission WHERE contestId=?`,[broad.id,c.id]);
+    await db.query(`INSERT INTO contest_rejudge_candidate_result(batchId,submissionId,prior,judged)
+      SELECT ?,id,'{}','{}' FROM submission WHERE contestId=?`,[broad.id,c.id]);
+    const {candidateOwnerIds}=require("./contest-candidate-owners.ts");
+    const ownerPages=[];
+    const tracing={beforeQuery({query,parameters}){
+      if(query.startsWith("SELECT r.submissionId,i.submitterId")) ownerPages.push([query,parameters]);
+    }};
+    db.subscribers.push(tracing);
+    try {
+      assert.deepEqual(await candidateOwnerIds(m,broad.id),[player.id]);
+    } finally {db.subscribers.splice(db.subscribers.indexOf(tracing),1);}
+    assert.equal(ownerPages.length,Math.ceil(100000/512));
+    assert.deepEqual(ownerPages[100][1],[broad.id,51200]);
+    assert.equal(ownerPages[100][0],queries.find(([sql])=>sql.startsWith("SELECT r.submissionId,i.submitterId"))[0]);
+    // Recreate the consumed key so EXPLAIN can resolve a real const access.
+    await require("./contest-grade-generation.ts").observeGrades(db,c.id);
+    const plans={};
+    for (const [name,statement] of [["fingerprints",pages[100]],
+      ["owners",ownerPages[100]],
+      ["generation",queries.find(([sql])=>sql.startsWith("SELECT token"))]]) {
+      assert.ok(statement,name);
+      const plan=await db.query("EXPLAIN "+statement[0],statement[1]);
+      plans[name]=plan.map(({table,type,key,Extra})=>({table,type,key,Extra}));
+      assert.ok(plan.length);
+      for (const row of plan) {
+        assert.ok(["const","eq_ref","ref","range"].includes(row.type),JSON.stringify(row));
+        assert.ok(row.key,JSON.stringify(row));
+        assert.doesNotMatch(row.Extra??"",/filesort|temporary/i);
+        if(row.table!=="s" && row.table!=="d") assert.equal(row.key,"PRIMARY");
+      }
+    }
+    scenario.diagnostic(JSON.stringify({elapsed,decisionStatements:locked.length,plans}));
+  });
+
+  await t.test("a rollback writer cannot reuse the previous Strict IOI attempt after a completed backfill",async ()=>{
+    const {backfillContestScores}=require("../submission/contest-score-projection.ts");
+    const {SubmissionSubtaskScoreEntity:Projection}=require("../submission/contest-score-projection.entity.ts");
+    const c=await createContest(),p=await createProblem(2),sl=await slot(c,p);
+    c.rule="strictioi";
+    await m.save(Contest,c);
+    const ids=await seed(c,p,sl,2);
+    const image=(taskId,a,b)=>JSON.stringify({...judged(a,b),completion:{taskId,fence:3}});
+    await m.update(Submission, {contestId:c.id},{status:"PartiallyCorrect",score:50,problemDataVersionId:8});
+    await db.query("UPDATE submission_detail SET result=?",[image("first",50,0)]);
+    const read = async ()=>(await new ContestScoreService(db).contestScores(c,[sl]))[0].score;
+    assert.equal(await backfillContestScores(db,true),false);
+    assert.equal(await read(),50);
+    const id=ids[1];
+    for (const [taskId,a,b] of [["second",0,50],["third",50,0],["fourth",0,50]]) {
+      // No score projection knowledge, no change to the status, pin or total.
+      await db.query("UPDATE submission_detail SET result=? WHERE submissionId=?",[image(taskId,a,b),id]);
+      const [old] = await db.query("SELECT scoreInvalidatedAt FROM submission_detail WHERE submissionId=?",[id]);
+      assert.ok(old.scoreInvalidatedAt);
+      assert.equal(await read(),50+b);
+      assert.equal(await backfillContestScores(db,true),false);
+      assert.equal((await m.findOneByOrFail(Projection,{submissionId:id})).taskId,taskId);
+      const [fresh]=await db.query("SELECT scoreInvalidatedAt FROM submission_detail WHERE submissionId=?",[id]);
+      assert.equal(fresh.scoreInvalidatedAt,null);
+      assert.equal(await read(),50+b);
+    }
+  });
+
+  await t.test("large publication checkpoints, immediate effective histories and recovery after copy loss",async scenario=>{
+    candidateFlag(scenario,"1");
+    const { ContestGradeReleaseEntity:Release,ContestGradeDeltaEntity:Delta }=require("./contest-publication.entity.ts");
+    const { SubmissionSubtaskScoreEntity:Projection }=require("../submission/contest-score-projection.entity.ts");
+    const c=await createContest(),p=await createProblem(),sl=await slot(c,p);
+    const ids=await seed(c,p,sl,19);
+    const {batch}=await startCandidate(a,c),request={id:c.id,batchId:batch.id};
+    for(let i=0;i<ids.length;i+=8) {
+      await tick(service,batch.id);
+      for(let j=i;j<Math.min(ids.length,i+8);j++) await finish();
+    }
+    await tick(service,batch.id);
+    const {candidate}=await controller.rejudgeCandidate(a,request);
+    const approved={...request,digest:candidate.digest,confirm:true};
+    const scores=Object.assign(new ContestScoreService(db),{scoreRevisions:revisions});
+    const raw=Object.assign(Object.create(SubmissionService.prototype),{connection:db});
+    const check=async (expected,history)=>{
+      const board=await scores.contestScores(c,[sl]);
+      assert.equal(board[0].score,expected);
+      for(const index of [0,18]) {
+        const view=await raw.contestGradeSnapshot(await m.findOneByOrFail(Submission,{id:ids[index]}));
+        assert.deepEqual([view.submission.score,view.detail.result.score,view.history.map(x=>x.score)],[expected,expected,history]);
+      }
+    };
+    await check(0,[]);
+    await controller.applyRejudge(a,approved);
+    assert.equal(await m.count(Delta),ids.length);
+    assert.equal(await m.count(History),0);
+    await check(100,[0]);
+    const original=judging.publishContestResult;
+    const stop=scenario.mock.method(judging,"publishContestResult",async function(...args){
+      await original.apply(this,args);
+      throw Error("interrupted materialization");
+    });
+    try {await assert.rejects(service.recover(),/interrupted materialization/);} finally {stop.mock.restore();}
+    assert.equal((await m.findOneByOrFail(Release,{contestId:c.id})).lastId,0);
+    assert.equal(await m.count(History),0);
+    await check(100,[0]);
+    await coordinator().recover();
+    assert.equal(await m.count(History),16);
+    assert.equal(await m.count(Projection),16);
+    const uncopied = await m.findOneByOrFail(Submission,{id:ids[17]});
+    Object.assign(raw, {submissionJudgingService:judging,submissionRepository:db.getRepository(Submission),
+      submissionDetailRepository:db.getRepository(Detail),statisticsOutboxService:outbox});
+    for (const change of [()=>raw.deleteSubmission(uncopied),()=>judging.cancelSubmission(uncopied),
+      ()=>judging.rejudgeSubmission(uncopied,a),()=>raw.fakeSubmission(uncopied,a.id),
+      ()=>new ContestService(db,access,scores,null,raw).delete(a,c.id)]) {
+      await assert.rejects(change(),e=>e.getStatus()===409);
+    }
+    assert.equal(await m.count(Submission),ids.length);
+    assert.equal(await m.count(History),16);
+    assert.equal(await raw.setSubmissionPublic(uncopied,true),true);
+    await check(100,[0]);
+    await service.recover();
+    const copied=await m.findOneByOrFail(Submission,{id:uncopied.id});
+    assert.deepEqual([copied.isPublic,copied.score],[true,100]);
+    assert.equal(await m.count(Release),0);
+    await check(100,[0]);
+    await controller.revertRejudge(a,request);
+    await check(0,[100,0]);
+    await service.recover();await service.recover();
+    assert.equal(await m.count(History),2*ids.length);
+    await check(0,[100,0]);
+  });
 
   await t.test("review, interrupted publication, concurrent managers and audited rollback",async scenario=>{
     await db.query("ALTER TABLE contest_rejudge_candidate_result MODIFY judged longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL");

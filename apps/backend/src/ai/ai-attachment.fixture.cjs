@@ -6,6 +6,9 @@ const assert = require("node:assert/strict");
 const { services } = require("./ai-prompt-replay.fixture.cjs");
 const { zip } = require("../archive/zip.fixture.cjs");
 const { signAiAttachment } = require("./ai-attachment.ts");
+const { UserEntity } = require("../user/user.entity.ts");
+const { AiJobEntity } = require("./ai.entity.ts");
+const { CreateOperationEntity } = require("../common/create-operation.entity.ts");
 
 const privateMarker = "HIDDEN_SENTINEL";
 const header = "int api_call(int);";
@@ -73,12 +76,43 @@ function fixture(t, type = "Traditional", ownerId = 42) {
   svc.assertJob = async () => user;
   svc.problemAccess = { userHasCreateProblemPermission: async () => true };
   svc.config = async () => ({ llm: { model: "fixture", apiKey: randomUUID() }, search: {} });
-  svc.enqueue = async (_, data) => {
-    state.enqueued.push(data);
-    job.input = data;
-    return job;
+  // Exercise the coordinator's actual receipt lookup and review callback. The
+  // installation fixture owns a separate, already attached running draft.
+  const receipts = new Map();
+  const jobs = {
+    countBy: async () => 0,
+    findOneBy: async ({ id, ownerId }) => id === job.id && ownerId === job.ownerId ? job : null,
+    save: async row => {
+      state.enqueued.push(row.input);
+      job.id = row.id;
+      job.input = row.input;
+      return job;
+    }
   };
-  svc.aiAudit = { log: async (...entry) => state.audit.push(entry) };
+  const tx = {
+    getRepository(entity) { assert.equal(entity, AiJobEntity); return jobs; },
+    async findOne(entity, { where, lock }) {
+      assert.equal(lock.mode, "pessimistic_write");
+      if (entity === UserEntity) {
+        assert.equal(where.id, user.id);
+        return user;
+      }
+      assert.equal(entity, CreateOperationEntity);
+      assert.equal(where.ownerId, user.id);
+      return receipts.get(where.operationId);
+    },
+    async insert(entity, row) {
+      assert.equal(entity, CreateOperationEntity);
+      receipts.set(row.operationId, row);
+    }
+  };
+  const admission = Object.create(svc.services.coordinator);
+  admission.db = { transaction: async (_level, work) => work(tx) };
+  svc.enqueue = admission.enqueue.bind(admission);
+  svc.aiAudit = {
+    log: async (...entry) => state.audit.push(entry),
+    logInTransaction: async (_tx, ...entry) => state.audit.push(entry)
+  };
   svc.files = {
     downloadUploadToPath: async (id, target) => {
       assert.equal(id, attachment.uuid);

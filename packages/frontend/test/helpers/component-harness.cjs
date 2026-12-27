@@ -5,6 +5,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { randomUUID } = require("node:crypto");
 const ts = require("typescript");
+const uuid = require("uuid");
 const src = path.join(__dirname, "../../src");
 
 function frontendCatalog() {
@@ -142,7 +143,7 @@ function componentHarness(file, options = {}) {
     "semantic-ui-react": widgets,
     "mobx-react": { observer: value => (observedComponent = value) },
     navi: { route: value => value },
-    uuid: { v4: () => randomUUID() },
+    uuid: { v4: () => randomUUID(), v7: uuid.v7 },
     "react-navi": { useCurrentRoute: () => ({ url: { query: {} } }) },
     "@/AppRouter": { defineRoute: value => value, RouteError: Error },
     "@/appState": { appState: state },
@@ -159,7 +160,8 @@ function componentHarness(file, options = {}) {
       ],
       useNavigationChecked: () => ({
         navigate: value => calls.push({ name: "navigate", body: value }),
-        refresh: () => calls.push({ name: "refresh" })
+        refresh: () => calls.push({ name: "refresh" }),
+        subscribe() {}
       }),
       useLoginOrRegisterNavigation: () => () => {},
       useFieldCheck: value => [() => {}, async () => true, () => false, () => "", () => value],
@@ -172,6 +174,10 @@ function componentHarness(file, options = {}) {
         check: async () => {}
       }),
       useModalFocus: () => ({ current: null }),
+      // Whose state it is has a test of its own (session-state.test.cjs)
+      useSessionState: useState,
+      // Tests of polling run the real one (options.realHooks)
+      usePoll: () => () => {},
       useScreenWidthWithin: () => false,
       // With options.dialogs, an open dialog's parts are found in the tree
       useDialog(props, ...parts) {
@@ -205,19 +211,30 @@ function componentHarness(file, options = {}) {
     },
     "@/initApp": { refreshSession: async () => calls.push({ name: "refreshSession" }) },
     "@/components/PseudoLink": { name: "PseudoLink" },
+    "@/components/CapacityHint": { __esModule: true, default: { name: "CapacityHint" } },
     "@/components/SubmissionReceiptStatus": { __esModule: true, default: { name: "SubmissionReceiptStatus" } },
     "@/components/TwoFactorPrompt": { name: "TwoFactorPrompt" },
     "@/components/UserSearch": { name: "UserSearch" },
     "@/utils/extensionApi": {
-      extensionApi: async (name, body) => {
+      extensionApi: async (name, body, requestOptions) => {
         calls.push({ name, body });
-        return options.api?.(name, body) || {};
+        return options.api?.(name, body, requestOptions) || {};
       }
     },
     "@/utils/onEnterPress": { onEnterPress: callback => callback },
     "@/utils/keyboard": {
       actsAsButton: { tabIndex: 0, role: "button", onKeyDown() {} },
       keyboardMenu: { "data-keyboard-menu": "" }
+    },
+    // The keys have a test of their own (operation-key.test.cjs). With options.realKeys, requests carry them.
+    "@/utils/operationKey": {
+      OperationKeys: class {
+        of() {
+          return {};
+        }
+
+        done() {}
+      }
     },
     "@/utils/announce": { announce: value => announcements.push(value), initAnnouncer() {} },
     "class-validator": { isEmail: value => value.includes("@") },
@@ -255,8 +272,15 @@ function componentHarness(file, options = {}) {
           }
           throw new Error(`Unexpected import ${name}`);
         },
-        setTimeout: fn => timers.push(fn),
-        clearTimeout() {},
+        // Tests run the timers in `timers` themselves; a cleared one is gone
+        setTimeout: fn => {
+          const timer = () => fn();
+          timers.push(timer);
+          return timer;
+        },
+        clearTimeout: timer => {
+          if (timers.includes(timer)) timers.splice(timers.indexOf(timer), 1);
+        },
         setInterval: () => 0,
         clearInterval() {},
         Date,
@@ -269,6 +293,7 @@ function componentHarness(file, options = {}) {
     );
     return module.exports;
   }
+  if (options.realKeys) deps["@/utils/operationKey"] = load(path.join(src, "utils/operationKey.ts"));
   // Hooks to run for real, from src/utils/hooks, instead of the stubs above (e.g. ["usePoll"])
   for (const hook of options.realHooks || [])
     Object.assign(deps["@/utils/hooks"], load(path.join(src, `utils/hooks/${hook}.ts`)));

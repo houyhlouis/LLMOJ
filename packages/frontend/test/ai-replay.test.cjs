@@ -4,6 +4,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { componentHarness } = require("./helpers/component-harness.cjs");
+const { aiModules } = require("./helpers/transport.cjs");
 
 const plain = value => JSON.parse(JSON.stringify(value));
 const text = node =>
@@ -16,20 +17,12 @@ const text = node =>
         : text(node.props?.children);
 
 function aiApi(answers, calls) {
-  return {
-    axios: {
-      post: async (url, body) => {
-        const method = url.replace(/^.*api\/ai\//, "");
-        calls.push({ method, body });
-        const answer = answers[method];
-        if (!answer) return { status: 200, data: { error: "NO_SUCH_JOB" }, headers: {} };
-        return { status: 200, data: typeof answer === "function" ? answer(body) : answer, headers: {} };
-      },
-      isCancel: () => false
-    },
-    "@/utils/callApiWithFileUpload": { callApiWithFileUpload: async () => ({}) },
-    "@/utils/session": { noteSessionEnded() {}, responseRequestId() {}, sessionHeaders: () => ({}) }
-  };
+  return aiModules((method, body) => {
+    calls.push({ method, body });
+    const answer = answers[method];
+    if (!answer) return { error: "NO_SUCH_JOB" };
+    return typeof answer === "function" ? answer(body) : answer;
+  });
 }
 
 const job = {

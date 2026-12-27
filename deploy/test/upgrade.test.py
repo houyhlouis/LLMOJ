@@ -626,6 +626,21 @@ class UpgradeTests(unittest.TestCase):
         (self.source/'packages/bootstrap-core/src').mkdir(parents=True)
         (self.source/'packages/bootstrap-core/src/index.ts').write_text('changed bootstrap code')
         with self.assertRaisesRegex(u.UpgradeError,'frozen runtime contract'): self.up.compatibility(self.source)
+    def test_reviewed_bootstrap_response_transition_is_exact(self):
+        self.up.preflight()
+        name='packages/bootstrap-core/src/index.ts'
+        for folder in [self.source,self.root]:
+            (folder/name).parent.mkdir(parents=True,exist_ok=True)
+        shutil.copyfile(MODULE.parents[1]/name,self.source/name)
+        (self.root/name).write_text('previous handler')
+        original=u.digest
+        with patch.object(u,'digest',side_effect=lambda p: 'a68ac615d90b4b0696464d3556b20cdc0c1d2a1f4747c6881536942b6fb57b73' if Path(p)==self.root/name else original(p)):
+            self.up.compatibility(self.source)
+            self.assertEqual((self.up.runtime_changes,self.up.native_rebuild),([],[]))
+            with (self.source/name).open('a') as handler:
+                handler.write(' // drift')
+            with self.assertRaisesRegex(u.UpgradeError,'frozen runtime contract'):
+                self.up.compatibility(self.source)
     def test_pairing_source_rebuilds_protocol_backend_and_frontend_without_install(self):
         pairing_upgrade_inputs(self.root, self.source)
         self.up.preflight()
@@ -1120,6 +1135,7 @@ class RecoverableWorkDowngradeTests(unittest.TestCase):
             'submission_operation': 'acceptedAt > CURRENT_TIMESTAMP(3) - INTERVAL 30 DAY',
             'session_revocation': '1=1',
             'ai_job_action': 'expiresAt > CURRENT_TIMESTAMP(3)',
+            'contest_grade_release': '1=1',
             'contest_rejudge_batch': "state='running'",
             'contest_rejudge_item': "status='dispatched'",
             'problem_archive_plan': 'receipt IS NULL AND expiresAt > CURRENT_TIMESTAMP(3)',

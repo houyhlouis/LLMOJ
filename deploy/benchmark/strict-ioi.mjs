@@ -16,6 +16,7 @@ export async function measureStrictScore(runner, manifest, mode) {
   const { ContestScoreService } = backend("./dist/contest/contest-score.service");
   const { ContestEntity } = backend("./dist/contest/contest.entity");
   const { ContestProblemEntity } = backend("./dist/contest/contest-problem.entity");
+  const { SubmissionEntity } = backend("./dist/submission/submission.entity");
   const { SubmissionDetailEntity } = backend("./dist/submission/submission-detail.entity");
   // One leased mysql2 socket. Its read counter includes result-set metadata and packet headers.
   const { stream } = await runner.connect();
@@ -29,28 +30,38 @@ export async function measureStrictScore(runner, manifest, mode) {
     select: { id: true, weight: true },
     order: { position: "ASC", id: "ASC" }
   });
-  let detailQueryBytes = 0;
   let detailRows = 0;
   const repository = runner.manager.getRepository(SubmissionDetailEntity);
-  const details = {
-    async find(options) {
-      const start = stream.bytesRead;
-      const rows = mode === "full" ? await repository.findBy(options.where) : await repository.find(options);
-      detailQueryBytes += stream.bytesRead - start;
-      detailRows += rows.length;
-      return rows;
+  const details = { find: options => mode === "full" ? repository.findBy(options.where) : repository.find(options) };
+  // The subtask grade now arrives with the summary. Measure both statements
+  // on the same socket, including any legacy detail fallback during backfill.
+  const summaries = {
+    createQueryBuilder(alias) {
+      const query = runner.manager.getRepository(SubmissionEntity).createQueryBuilder(alias);
+      const read = query.getRawMany.bind(query);
+      query.getRawMany = async () => {
+        const page = await read();
+        detailRows += page.length;
+        // Use the full-detail fallback for every row on the reference path,
+        // even if a worker finished projecting this fixture before the run.
+        if (mode === "full") for (const row of page) row.grade = null;
+        return page;
+      };
+      return query;
     }
   };
-  // The measured detail repository and both snapshot reads must use the same leased connection.
   const measured = {
     transaction: (level, read) => runner.manager.transaction(level, () => read(measured)),
-    getRepository: entity => (entity === SubmissionDetailEntity ? details : runner.manager.getRepository(entity))
+    getRepository: entity => entity === SubmissionEntity ? summaries :
+      entity === SubmissionDetailEntity ? details : runner.manager.getRepository(entity)
   };
+  const bytesBefore = stream.bytesRead;
   const service = new ContestScoreService(measured);
   const rssBeforeBytes = process.memoryUsage.rss();
   const started = performance.now();
   const scores = await service.contestScores(contest, problems);
   const elapsedMs = performance.now() - started;
+  const detailQueryBytes = stream.bytesRead - bytesBefore;
   const peakRssBytes = process.resourceUsage().maxRSS * 1024;
   if (detailRows !== manifest.counts.strictSubmissions || !detailQueryBytes || !scores.length)
     throw new MeasurementError(

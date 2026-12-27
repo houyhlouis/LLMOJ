@@ -68,7 +68,7 @@ test("study lists: owner only, saved on top of the loaded version, notes kept (r
     const archived = new Set();
     const problems = {
       archivedProblemIds: async ids => new Set(ids.filter(id => archived.has(id))),
-      findProblemById: async id => (viewable[id] ? { id } : null),
+      findProblemsByExistingIds: async (ids, {visibleTo}) => ids.map(id => viewable[id]?.(visibleTo) ? {id, isArchived: archived.has(id)} : null),
       userHasPermission: async (user, problem) => viewable[problem.id](user)
     };
     const service = new StudyListService(db, problems, problems, {});

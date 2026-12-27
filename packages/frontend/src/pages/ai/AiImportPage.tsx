@@ -6,7 +6,8 @@ import { appState } from "@/appState";
 import { defineRoute } from "@/AppRouter";
 import { Link } from "@/utils/hooks";
 import { readBrowserFile } from "@/utils/readBrowserFile";
-import { aiCall, aiText, uploadAiAttachment } from "./api";
+import CapacityHint from "@/components/CapacityHint";
+import { aiCall, aiText, uploadAiAttachment, startAiJob } from "./api";
 import AiJobs from "./AiJobs";
 import { AiAttachmentSelection, AiImportPreflight, AiImportPreflightResult } from "./AiImportPreflight";
 import AiStartOptions, { defaultStartOptions, labelledBy, startOptionFields } from "./AiStartOptions";
@@ -282,7 +283,7 @@ export const AiImportPage = observer(function AiImportPage() {
       }
       const { fields, selection } = confirmed;
       try {
-        await aiCall("start", selection ? { ...fields, attachmentSelection: selection } : fields, {
+        await startAiJob(selection ? { ...fields, attachmentSelection: selection } : fields, {
           signal: controller.signal,
           timeout: 30000
         });
@@ -460,6 +461,7 @@ export const AiImportPage = observer(function AiImportPage() {
             setAttachmentToken(null);
           }}
         />
+        <CapacityHint role="AiExecution" />
         <Button
           primary
           type="button"

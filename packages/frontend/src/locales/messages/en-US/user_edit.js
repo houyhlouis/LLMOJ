@@ -312,8 +312,17 @@ return {
       ip: "IP Address",
       first_object_id: "Object 1",
       second_object_id: "Object 2",
-      filter: "Filter"
+      filter: "Filter",
+      from: "From",
+      until: "Through",
+      wrong_dates: "The end date must be on or after the start date."
     },
+    view_details: "View changes",
+    close_details: "Close",
+    loading_details: "Loading…",
+    no_details: "No details are available to you.",
+    before: "Before",
+    after: "After",
     no_audit_log: "No audit log",
     no_matched_audit_log: "No matched audit log",
     copy_details: "Copy details",

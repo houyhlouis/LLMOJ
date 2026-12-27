@@ -38,9 +38,9 @@ export class GroupService {
     private readonly userService: UserService,
     private readonly auditService: AuditService
   ) {
-    this.auditService.registerObjectTypeQueryHandler(AuditLogObjectType.Group, async groupId => {
-      const group = await this.findGroupById(groupId);
-      return !group ? null : await this.getGroupMeta(group);
+    this.auditService.registerObjectTypeQueryHandler(AuditLogObjectType.Group, async ids => {
+      const groups = (await this.findGroupsByExistingIds(ids)).filter(Boolean);
+      return new Map(await Promise.all(groups.map(async group => [group.id, await this.getGroupMeta(group)] as const)));
     });
   }
 

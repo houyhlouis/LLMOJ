@@ -49,6 +49,10 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 
 **“数据库与当前版本的定义有 N 处不同”**：后端仍可运行，但某列的定义不同或缺少索引，因此有些页面可能更慢，或约束更少。后端启动时会在日志中列出最先发现的差异。如果是升级留下的，请附上该日志报告。
 
+**“MariaDB 不支持命名时区。个人主页的提交统计使用应用内时区”**（或 **“无法检查 MariaDB 的命名时区……”**）：仅为提示信息（`INFO`）。个人主页活动日历（`user/getUserDetail`）在应用内按所选时区计算自然日边界，不依赖数据库时区表。如果用户看到 `activityAvailable: false`，请检查其请求的 IANA 时区名称。
+
+**请求编号、慢请求与引导页故障**：浏览器可在 `X-Request-Id` 中发送自己的 36 字符 RFC 变体 UUID（无效或重复值会被替换，请以响应头为准）。客户端断开连接或请求耗时达到 60 秒及以上时，`libreoj-backend` 会记录一行警告：`[<requestId>] <路由模板> <状态码或 client gone> <耗时>ms`（不含请求头、查询参数或请求体）。引导页故障返回 HTTP 500、`Cache-Control: no-store` 与带新编号的纯文本，并在日志中记录 `[<requestId>] Bootstrap response failed (500)`。排查审计日志时，`user/queryAuditLogs` 支持带偏移量的 `from`（包含）与 `until`（不含）时间范围；站点管理员可通过 `detailId` 按需打开完整 `details`（修改前/修改后题面以纯文本显示）。自测历史返回 HTTP 503 `SELF_EVAL_HISTORY_UNAVAILABLE` 表示临时读取故障，而不是没有记录。
+
 ## 评测
 
 **“工作进程槽位 …… 的评测机连接数未知；有响应的进程报告 X 台接收提交、Y 台正在排空”**：`config/backend.yaml` 启用了 `server.clusters`，但有一个或多个工作进程的指标端口（`metrics.basePort + 槽位`）无法读取、返回指标不完整，或 `libreoj_backend_scrape_time_seconds{slot}` 时间戳已超过 30 秒。请检查 `basePort + 1` 到 `basePort + N` 未被其他程序占用、`metrics.allowedIps` 包含 `127.0.0.1`，并查看 `sudo journalctl -u libreoj-backend` 中是否有工作进程反复重启或阻塞。
@@ -77,6 +81,8 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 
 **缺少评测机指标（`libreoj_judge_execution_*`）或 `executionStatus` 上报**：工作进程每 5 秒上报一次，静默 15 秒或断开后指标消失。若在线评测机缺少指标，说明它早于 `executionScheduling: 1`（或已停止上报）：请排空、更新并重启该远程评测机以启用本地预留策略和监控指标。
 
+**评测能力表与提示（`capacity/status`、`capacity/hint`）**：在 **评测机** → **评测能力** 中，有等待任务且没有兼容评测机的行会置顶并高亮显示。采样每 15 秒执行一次，仅计入当前会话 60 秒内有心跳且能力信息绑定到该会话的已连接评测机；缓存最长保留 30 秒且不超过已计入心跳的 60 秒有效期（离线评测机未登记撤销状态不再使整份采样变成 `unknown`；排除离线、排空和已吊销的评测机）。**共享槽位**在多类任务之间可能重叠，请勿相加；**等待任务**和**最早等待时间**仅统计已到可领取时间的等待任务（不含租约中和延迟重试任务）。未声明能力的旧版评测机仅计入提交与重测（`Submission`），32 位 C/C++ 编译需要兼容的 x64 评测机。用户在耗时操作前通过 `capacity/hint` 看到当前同类任务等待数的单行提示（不承诺顺序或时长），不会限制提交。如果文件已被清理，Hack 可能返回 HTTP 400 `HACK_TARGET_DATA_UNAVAILABLE`，自测或重测可能返回 HTTP 503 `DATA_VERSION_UNAVAILABLE`（请先刷新题目或结果并核对数据版本）。
+
 **触发器权限不足或 MariaDB `1419` 错误**：若数据库缺少 `TRIGGER` 权限，或在开启 `log_bin=1` 且 `log_bin_trust_function_creators=0` 的情况下没有 `SUPER` 权限，初始化和升级会发出警告并跳过十个失效触发器；入队时会自动安全回退到完整重建。逻辑恢复后请检查授权并确认不存在孤儿触发器 `DEFINER`。
 
 ## 统计数据
@@ -85,8 +91,11 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 
 **`problem_cleanup` 或 `contest_score_change` 中有等待处理的记录**：
 - **`problem_cleanup`** 保存尚未确认的已退场评测任务取消（`kind='task'`）和未注册存储对象删除（`kind='file'`）。后台任务每分钟轮询一次（每批最多 250 条），认领时将 `availableAt` 顺延 60 秒以便中断后安全重试，确认完成后再删除该行。记录持续积压通常表示对象存储或评测队列暂时不可达或报错，请在后端日志中查找 `Problem cleanup deferred`。
-- **`contest_score_change`** 在每次成绩变更的事务内为正式或虚拟榜单追加一条独立记录。后台任务每 10 秒在 `READ COMMITTED` 事务中用 `FOR UPDATE SKIP LOCKED` 将最多 5,000 条已提交记录合并进 `contest_score_revision`（`officialRevision`、`virtualRevision`），再删除已合并的行。数据库恢复后积压会自行消化；请在后端日志中查找 `Contest score compaction deferred`。
-- **`submission_operation`** 保留 30 天内的操作回执（涵盖练习与比赛提交、Hack 创建与重试、单次自测及带幂等键的 `problem-create` 建题请求），每分钟清理最多 5,000 条过期记录。Redis 键（`SubmissionOperation_<ownerId>_<uuid>_<resource>` 以及提交后的 `contest-score-revision` / `contest-virtual-score-revision` 通知键）仅用于协调和提示，以 SQL 为准。
+- **`contest_score_change`** 在每次成绩变更的事务内为正式或虚拟榜单追加一条独立记录（包含可空的 `submitterId`，用于按提交者增量刷新缓存；`NULL` 使整个范围失效）。后台任务每 10 秒在 `READ COMMITTED` 事务中用 `FOR UPDATE SKIP LOCKED` 将最多 5,000 条已提交记录合并进 `contest_score_revision`（`officialRevision`、`virtualRevision`），再删除已合并的行。数据库恢复后积压会自行消化；请在后端日志中查找 `Contest score compaction deferred`。
+- **`submission_subtask_score`、`submission_detail.scoreInvalidatedAt` 与 `contest_score_backfill`**：每次插入或修改 `submission_detail`（含回滚期间旧版后端的写入）时，MariaDB 会自动标记 `scoreInvalidatedAt`，只有投影事务会将其清为 `NULL`。后台工作器在启动 1 秒后开始工作，恢复未完成的 `contest_score_backfill` 进度或复查已完成范围至新的最大提交编号，每个 `READ COMMITTED` 事务锁定检查点和最多 32 份提交（批量核对标记后仅修复脏行或缺失行，每批间隔 100 毫秒，出错 10 秒重试）。请在后端日志中查找 `Contest score backfill deferred`。
+- **`contest_grade_generation`、`contest_grade_delta` 与 `contest_grade_release`**：`contest_grade_generation` 让待确认比赛重测在发布锁与提交行锁之外完成核验；大型待确认比赛重测（超过 16 份结果）在 `contest_grade_release` 中维护发布指针，每轮将 16 对结果拷入普通表（跳过发布提交后已被删除的提交）。复制期间修改尚未拷完的成绩会返回 HTTP 409，启动新批次会返回 `REJUDGE_IN_PROGRESS`。请在后端日志中查找 `Contest rejudge recovery`。
+- **`active_task_file`**：记录等待中的 Hack 与自测任务引用的文件 UUID（每次启动在首次清理前从活动任务行用 SQL 重建，随任务完成、失败、取消或替换而释放）。
+- **`submission_operation` 与 `site_operation`**：保留 30 天内的幂等回执（`submission_operation` 涵盖练习与比赛提交、Hack 创建与重试、单次自测及带幂等键的 `problem-create` 建题请求；`site_operation` 涵盖带幂等键的讨论、回复、团队、新建比赛与手动 AI 任务），每个后端每分钟各自清理最多 5,000 条过期记录。Redis 键（`SubmissionOperation_<ownerId>_<uuid>_<resource>` 以及提交后的 `contest-score-revision` / `contest-virtual-score-revision` 通知键）仅用于协调和提示，以 SQL 为准。
 
 ## AI
 

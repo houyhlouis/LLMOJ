@@ -51,7 +51,7 @@ Some results are kept between requests:
 | --- | --- | --- |
 | A problem's judge settings as judges receive them (with the test cases found in its data), in Redis | 5 minutes | when its settings, test data or type change |
 | A problem's practice statistics (the score distribution and the fastest, smallest-memory, shortest-code/answer and earliest accepted practice submissions, breaking ties by each user's lowest `submissionId` and then lowest `userId` up to the top 100 under `rank-v3`), in Redis | 60 seconds | when a submission's result changes: judging, rejudging, Fake, Hacked or deletion |
-| A contest's scores, in each backend process (keyed by contest and authorized audience: official vs merged virtual; `contest/detail` skips scoring and revision reads completely when a hidden scoreboard isn't visible to a visitor, and queries/scores only the viewer's own submissions when only personal results are visible) | 60 seconds | when any submission of the contest (or published contest rejudge revision) changes |
+| A contest's scores, in each backend process (keyed by contest and authorized audience: official vs merged virtual; `contest/detail` skips scoring and revision reads completely when a hidden scoreboard isn't visible to a visitor, and queries/scores only the viewer's own submissions when only personal results are visible). Official cache holds up to 50 entries / 16 MiB; virtual timelines hold up to 8 timelines (8 scored prefixes each) / 32 MiB | 60 seconds | when any submission of the contest (or published contest rejudge revision) changes; up to 256 owner deltas (`contest_score_change.submitterId`) recompute only the affected users before reranking |
 
 A change moves the cached result's generation on, so a request that started reading the old data before the change can't store it afterwards. If Redis can't be reached when something changes, the backend that made the change discards the cached result as soon as Redis is back, and the time limits above bound how long anything else could show it. Without Redis, results are computed from the database every time. Since November 2026, these Redis entries have new names: an upgrade doesn't need to clear Redis, and the old entries are no longer read (they expire by themselves within 30 days).
 
@@ -69,6 +69,8 @@ Computing a Strict IOI contest's scores reads each submission's judging result, 
 | Judging results only (now) | 0.58 MB | 35 ms | 143 MiB |
 
 Both give the same scores: the tool compares a digest of every ranked row. The peak memory includes the backend's own startup, about 140 MiB.
+
+With `submission_subtask_score` in place, contest scoring joins the narrow projection table (task, fence, nullable version, result digest, status and exact subtask grade) and checks `submission_detail.scoreInvalidatedAt` by primary key instead of scanning or hashing full `submission_detail` rows. Missing or dirtied projections are filled in the background by `contest_score_backfill` (starting 1 second after startup, resuming or rechecking through the new high ID, up to 32 submissions per `READ COMMITTED` batch, 100 ms yield, 10 s retry), while falling back in groups of at most 32 details inside the same snapshot until repaired. Large contest standings can also be read in pages of up to 200 rows (`pageSize` on `POST /api/contest/ranklist`). See [Contest rules](Contest-Rules.md#ready-score-tables-and-paged-standings).
 
 ## Polled reads, AI progress writes and comparing two builds
 

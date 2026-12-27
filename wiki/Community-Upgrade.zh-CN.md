@@ -75,6 +75,23 @@ LLMOJ 在原版 LibreOJ 之外增加的功能，例如团队、题解、Fake 处
 
 应用表结构和切换代码前，请先停止所有旧版后端写入进程和工作进程：先构建 `@libreoj/judge-protocol`，再构建后端与评测机（并依据新后端重新生成前端客户端），最后同步启动匹配版本。现有评测机仍可按保守证据策略处理普通请求；使用独立用例退役功能前需先更新评测机，并请排空、更新并重启每台远程评测机以获得本地预留策略、受限文件校验和 `executionScheduling: 1` 指标。
 
+**任务文件引用与幂等创建回执（`deploy/site-projection-schema.mjs`）：** 两张增量 InnoDB 表，无破坏性 DDL，也不在旧表上新增索引——
+- `active_task_file`（`uuid char(36)`、`taskId char(36)`，主键 `(uuid, taskId)`，索引 `IDX_active_task_file_task (taskId)`）：跟踪等待中的 Hack 与自测任务引用的文件。每次启动在首次清理前，后端会用 SQL（`JSON_TABLE`）从 `hack`、`self_eval` 和 `self_eval_set` 幂等重建引用。
+- `site_operation`（`ownerId int`、`operationId char(36)`、`action varchar(16)`、`digest char(64)`、`recordId varchar(36)`、`acceptedAt datetime(3)`，主键 `(ownerId, operationId, action)`，索引 `IDX_site_operation_age (acceptedAt)`）：保存讨论、回复、团队、新建比赛与手动 AI 任务的 30 天创建回执（不设级联删除外键）。
+
+请先停止旧版后端写入进程，再应用这两张表并启动新版写入与清理进程（切勿混跑新旧清理工作器）。
+
+**比赛子任务投影与分步重测发布（`deploy/contest-score-schema.mjs`）：** 五张增量 InnoDB 表（含四个级联外键）、`submission_detail` 上一个即时添加的可空列，以及在既有 `contest_score_change` 表上新增一个可空列（新安装建表语句已自带）——
+- `submission_subtask_score`（`submissionId int` 主键，外键 `FK_subtask_score_submission` → `submission(id)` `ON DELETE CASCADE`，`versionId int NULL`、`taskId varchar(36) NULL`、`fence int NULL`、`resultDigest char(64)`、`status varchar(32)`、`grade longtext`、`updatedAt datetime(3)`）：为每份当前比赛结果保存一行窄而无损的子任务得分投影。
+- `submission_detail.scoreInvalidatedAt datetime(3) NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)`（使用 `ALGORITHM=INSTANT` 添加，不支持即时加列的引擎会拒绝）：每次插入或修改详情行（包括回滚期间旧版后端的写入）时由 MariaDB 自动置为非 `NULL`，只有投影事务会将其清为 `NULL`。
+- `contest_score_backfill`（`id int` 主键、`lastId int`、`throughId int`）：后台回填的单行检查点（启动 1 秒后开始，恢复未完成的进度或复查已完成范围至新的最大编号，每个 `READ COMMITTED` 事务按编号顺序锁定最多 32 份提交，批次间隔 100 毫秒，失败后 10 秒重试）。
+- `contest_grade_generation`（`contestId int` 主键，外键 `FK_grade_generation_contest` → `contest(id)` `ON DELETE CASCADE`，`token char(36)`）：生成令牌，使待确认比赛重测能在发布锁与提交行锁之外完成核验；任何成绩、设置、题位、虚拟参赛或发布变更都会在比赛锁下删除它。
+- `contest_grade_delta`（`batchId int`、`submissionId int`，主键 `(batchId, submissionId)`，外键 `FK_grade_delta_candidate` → `contest_rejudge_candidate(batchId)` `ON DELETE CASCADE`，`originalHash char(64)`、`judgedHash char(64)`、`prior longtext`、`judged longtext`）：大型待确认比赛重测的紧凑准备记录。
+- `contest_grade_release`（`contestId int` 主键，外键 `FK_grade_release_contest` → `contest(id)` `ON DELETE CASCADE`，`batchId int`、`actorId int`、`action varchar(6)`、`activatedAt datetime(3)`、`lastId int`）：发布超过 16 份已审核结果并在后台拷回普通表期间的单一发布指针。
+- `contest_score_change.submitterId int NULL`：记录受影响的提交者，供按用户增量刷新缓存（`NULL` 使整个范围失效）。
+
+启用新表结构和工作进程前请先停止并排空旧版后端写入进程，不要让不同版本的写入进程混跑（回滚期间旧版写入进程改动的 `submission_detail` 会由 `scoreInvalidatedAt` 自动标脏，再次升级时可检测并修复这些行而不必清空投影）。旧版审核实现可能将新的紧凑发布摘要视为过期，请在当前后端上执行撤销发布。请将 `active_task_file`、`site_operation`、`submission_subtask_score`、`contest_score_backfill`、`contest_grade_generation`、`contest_grade_delta`、`contest_grade_release`、`submission_detail.scoreInvalidatedAt` 与 `contest_score_change.submitterId` 一并纳入备份，并在恢复进行中的 `contest_grade_release` 时同时恢复其私有候选映像（`contest_rejudge_candidate_result`）。
+
 已有的编号、回复、账号、题目和提交的代码永远不会被修改。MariaDB 在已知修改前后重建索引时，升级器会先检查索引定义，并且从不删除任何内容。
 
 ### 评测机的修改
@@ -125,7 +142,7 @@ LLMOJ 在原版 LibreOJ 之外增加的功能，例如团队、题解、Fake 处
 - 10 GiB 团队空间或正在进行的上传（旧的上传代码无法处理）；请先完成或取消上传；
 - 大于 2 GiB 的文件（旧的文件大小列无法保存）；
 - 尚未排空的 `session_revocation` 会话撤销记录、未过期的 `ai_job_action` 任务操作预留、正在运行的比赛重测批次或已派发的重测项、待处理或尚未完成的待确认比赛重测候选、进行中的测试数据 ZIP 或题目包断点续传上传、未过期且尚未应用的归档或题目包检查计划，或者暂存/待确认的 AI 测试数据清单、待完成的评测设置缓存失效及进行中的候选影子分数对比（请先完成、取消或丢弃这些工作，并等待待处理的会话撤销与租约排空）；
-- 已归档题目（`problem.isArchived = 1`）、仍在等待的 `problem_cleanup` 清理记录、未满 30 天保留期的 `submission_operation` 回执（含提交、Hack、单次自测及带幂等键的 `problem-create` 建题请求）、带上传附件且附件尚未安装、状态为排队中/运行中/失败的 AI 导入任务（失败的任务同样阻止回滚，因为其所有者可以重试；上传令牌过期也不能解除此限制；请先在当前版本上让任务完成、重试完成或取消），或使用 v2 计分修订格式（`v2:...`）的待处理/已发布候选重测，而目标后端不支持对应功能（`contestCandidateRejudge` 低于版本 2）。不要让旧版后端写入进程与新版混跑，也不要让旧版附件工作进程处理这些导入任务（旧版写入进程可能误批准未完成对比的候选数据）。
+- 已归档题目（`problem.isArchived = 1`）、仍在等待的 `problem_cleanup` 清理记录、未满 30 天保留期的 `submission_operation` 回执（含提交、Hack、单次自测及带幂等键的 `problem-create` 建题请求）、未满 30 天保留期的 `site_operation` 回执（含带幂等键的讨论、回复、团队、新建比赛与手动 AI 任务）、尚未清空的 `contest_grade_release` 行（回滚到不支持发布指针的后端前请先等复制完成并清空该表）、带上传附件且附件尚未安装、状态为排队中/运行中/失败的 AI 导入任务（失败的任务同样阻止回滚，因为其所有者可以重试；上传令牌过期也不能解除此限制；请先在当前版本上让任务完成、重试完成或取消），或使用 v2 计分修订格式（`v2:...`）的待处理/已发布候选重测，而目标后端不支持对应功能（`contestCandidateRejudge` 低于版本 2）。不要让旧版后端写入进程与新版混跑，也不要让旧版附件工作进程处理这些导入任务（旧版写入进程可能误批准未完成对比的候选数据）。
 
 回滚时在保持 `LIBREOJ_SCHEMA_SYNC=0` 的前提下，可保留 `problem_active_data`、`submission.judgePriority`、`submission.judgePriorityTaskId`、`judge_job.requirements` 和十个失效触发器：旧写入方会忽略新表和新列（插入 `NULL`，按列名更新时保留既有 `requirements` 值），但其写入仍会使旧指针失效。不要删除触发器或重新开启旧版自动结构同步；再次升级时请使用新版本的升级器（旧版升级器会把这些触发器视为自定义结构而拒绝）。
 

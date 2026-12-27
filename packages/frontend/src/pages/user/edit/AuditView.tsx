@@ -1,6 +1,6 @@
 import { actionName } from "@/pages/ai/api";
 import React, { useState, useEffect } from "react";
-import { Header, Button, Form, Segment, Icon, Comment, Accordion, Divider, Label } from "semantic-ui-react";
+import { Header, Button, Form, Segment, Icon, Comment, Divider, Label, Message } from "semantic-ui-react";
 import { observer } from "mobx-react";
 import replace from "string-replace-to-array";
 import { URLDescriptor } from "navi";
@@ -10,16 +10,18 @@ import style from "./UserEdit.module.less";
 import api from "@/api";
 import { appState } from "@/appState";
 import { useLocalizer, useNavigationChecked, Link } from "@/utils/hooks";
+import { pageCursors, pageNeighbours, pageOf } from "@/utils/pageCursors";
 import { RouteError } from "@/AppRouter";
 import UserAvatar from "@/components/UserAvatar";
 import UserLink from "@/components/UserLink";
 import { HighlightedCodeBox } from "@/components/CodeBox";
 import formatDateTime from "@/utils/formatDateTime";
 import fixChineseSpace from "@/utils/fixChineseSpace";
-import { Pagination } from "@/components/Pagination";
+import { hasMorePages, Pagination } from "@/components/Pagination";
 import { UserMeta } from "@/interfaces/UserMeta";
 import PseudoLink from "@/components/PseudoLink";
 import copyToClipboard from "@/utils/copyToClipboard";
+import { actsAsButton } from "@/utils/keyboard";
 import { getProblemDisplayName, getProblemUrl } from "@/pages/problem/utils";
 import { getDiscussionDisplayTitle, getDiscussionUrl } from "@/pages/discussion/utils";
 import { makeToBeLocalizedText } from "@/locales";
@@ -32,8 +34,18 @@ interface AuditQuery {
   ip?: string;
   firstObjectId?: number;
   secondObjectId?: number;
+  // The first and the last day, as the viewer's calendar has them
+  from?: string;
+  until?: string;
   page?: number;
 }
+
+const isDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value ?? "") && !Number.isNaN(Date.parse(value));
+/** The moment a day starts here, or the one after `days` more. */
+const startOfDay = (value: string, days = 0) => {
+  const [year, month, day] = value.split("-").map(Number);
+  return new Date(year, month - 1, day + days).toISOString();
+};
 
 function normalizeQuery(rawQuery: Record<string, string>): AuditQuery {
   const result: AuditQuery = {
@@ -41,14 +53,17 @@ function normalizeQuery(rawQuery: Record<string, string>): AuditQuery {
     ip: rawQuery.ip?.trim() ? rawQuery.ip.trim().substr(0, 45) : null,
     firstObjectId: Number.isSafeInteger(Number(rawQuery.firstObjectId)) ? Number(rawQuery.firstObjectId) : null,
     secondObjectId: Number.isSafeInteger(Number(rawQuery.secondObjectId)) ? Number(rawQuery.secondObjectId) : null,
-    page: Number.isSafeInteger(Number(rawQuery.page)) ? Number(rawQuery.page) : null
+    from: isDate(rawQuery.from) ? rawQuery.from : null,
+    until: isDate(rawQuery.until) && !(isDate(rawQuery.from) && rawQuery.until < rawQuery.from) ? rawQuery.until : null,
+    page: pageOf(rawQuery.page)
   };
   return Object.fromEntries(Object.entries(result).filter(([key, value]) => value != null));
 }
 
 export async function fetchData(username: string, rawQuery: Record<string, string>) {
   const query = normalizeQuery(rawQuery);
-  const page = query.page || 1;
+  const { page } = query;
+  const list = ["audit", username, { ...query, page: undefined }];
 
   const result = {
     query,
@@ -63,17 +78,86 @@ export async function fetchData(username: string, rawQuery: Record<string, strin
       ip: query.ip,
       firstObjectId: query.firstObjectId,
       secondObjectId: query.secondObjectId,
-      skipCount: AUDIT_LOGS_PER_PAGE * (page - 1),
+      ...(query.from ? { from: startOfDay(query.from) } : {}),
+      ...(query.until ? { until: startOfDay(query.until, 1) } : {}),
+      skipCount: AUDIT_LOGS_PER_PAGE * ((page ?? 1) - 1),
       takeCount: AUDIT_LOGS_PER_PAGE,
-      locale: appState.locale
+      locale: appState.locale,
+      ...pageCursors.at(list, page)
     })
   ])) {
+    if (requestError || response.error) pageCursors.forget(list);
     if (requestError) throw new RouteError(requestError, { showRefresh: true, showBack: true });
     else if (response.error) throw new RouteError(makeToBeLocalizedText(`user_edit.errors.${response.error}`));
     Object.assign(result.response, response);
   }
 
+  pageCursors.learn(list, page, result.response);
   return result;
+}
+
+/** What an entry changed, read only when somebody opens it and gone when it's closed. */
+function AuditDetails({ id, username }: { id: number; username: string }) {
+  const _ = useLocalizer("user_edit.audit");
+  const [details, setDetails] = useState<object>(undefined),
+    [error, setError] = useState("");
+  useEffect(() => {
+    let current = true;
+    void api.user
+      .queryAuditLogs({ username, detailId: id, takeCount: 1, locale: appState.locale })
+      .then(({ requestError, response }) => {
+        if (!current) return;
+        if (requestError) setError(requestError(_));
+        else if (response.error) setError(_(`user_edit.errors.${response.error}`));
+        else setDetails(response.results[0]?.details ?? null);
+      });
+    return () => {
+      current = false;
+    };
+  }, [id, username]);
+
+  if (error)
+    return (
+      <Message negative role="alert">
+        {error}
+      </Message>
+    );
+  if (details === undefined) return <p role="status">{_(".loading_details")}</p>;
+  if (!details || !Object.keys(details).length) return <p>{_(".no_details")}</p>;
+  const { oldStatement, newStatement, ...rest } = details as Record<string, unknown>;
+  const box = (value: unknown, title?: string) => {
+    const code = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+    return (
+      <div className={style.auditVersion}>
+        {title && <strong>{title}</strong>}
+        <HighlightedCodeBox
+          segmentClassName={style.codeboxSegment + " " + style.scrollableCodeBoxSegment}
+          code={code}
+          language="json"
+        >
+          <div
+            {...actsAsButton}
+            className={style.copyDetailsJson}
+            title={_(".copy_details")}
+            onClick={() => copyToClipboard(code)}
+          >
+            <Icon name="copy" />
+          </div>
+        </HighlightedCodeBox>
+      </div>
+    );
+  };
+  return (
+    <>
+      {(oldStatement != null || newStatement != null) && (
+        <div className={style.auditVersions}>
+          {box(oldStatement ?? null, _(".before"))}
+          {box(newStatement ?? null, _(".after"))}
+        </div>
+      )}
+      {Object.keys(rest).length > 0 && box(rest)}
+    </>
+  );
 }
 
 interface AuditViewProps {
@@ -98,12 +182,25 @@ const AuditView: React.FC<AuditViewProps> = props => {
     props.query.secondObjectId == null ? "" : props.query.secondObjectId.toString()
   );
 
+  const [from, setFrom] = useState(props.query.from ?? "");
+  const [until, setUntil] = useState(props.query.until ?? "");
+  const wrongDates = !!from && !!until && until < from;
+  const [opened, setOpened] = useState<number>(null);
+  useEffect(() => setOpened(null), [props.response]);
+  const pages = {
+    totalCount: props.response.count,
+    itemsPerPage: AUDIT_LOGS_PER_PAGE,
+    neighbours: pageNeighbours(props.response, props.response.results)
+  };
+
   function getFilterUrl(queryOverride?: Partial<AuditQuery>): Partial<URLDescriptor> {
     const query: Partial<AuditQuery> = {};
     if (actionQuery) query.actionQuery = actionQuery;
     if (ip) query.ip = ip;
     if (firstObjectId !== "") query.firstObjectId = Number(firstObjectId);
     if (secondObjectId !== "") query.secondObjectId = Number(secondObjectId);
+    if (from) query.from = from;
+    if (until && !wrongDates) query.until = until;
 
     return {
       query: Object.fromEntries(
@@ -266,7 +363,25 @@ const AuditView: React.FC<AuditViewProps> = props => {
             className={"labeled icon " + style.filterButton}
             icon="search"
             content={_(".query.filter")}
+            disabled={wrongDates}
             onClick={() => onFilter()}
+          />
+        </Form.Group>
+        <Form.Group inline className={style.auditDates}>
+          <Form.Input
+            type="date"
+            label={_(".query.from")}
+            value={from}
+            max={until || undefined}
+            onChange={(e, { value }) => setFrom(value)}
+          />
+          <Form.Input
+            type="date"
+            label={_(".query.until")}
+            value={until}
+            min={from || undefined}
+            error={wrongDates ? { content: _(".query.wrong_dates") } : false}
+            onChange={(e, { value }) => setUntil(value)}
           />
         </Form.Group>
       </Form>
@@ -297,7 +412,7 @@ const AuditView: React.FC<AuditViewProps> = props => {
         <>
           <Comment.Group className={style.auditLogs}>
             {props.response.results.map((result, i) => (
-              <React.Fragment key={i}>
+              <React.Fragment key={result.id}>
                 {i !== 0 && <Divider />}
                 <Comment className={style.logItem}>
                   {/* Comment.Avatar */}
@@ -346,37 +461,26 @@ const AuditView: React.FC<AuditViewProps> = props => {
                           }) as React.ReactNode[]
                         ).map((node, i) => <React.Fragment key={i}>{node}</React.Fragment>);
 
-                        return result.details && Object.keys(result.details) ? (
-                          <Accordion
-                            panels={[
-                              {
-                                key: "",
-                                title: {
-                                  className: style.message,
-                                  content: <span>{message}</span>
-                                },
-                                content: {
-                                  content: (
-                                    <HighlightedCodeBox
-                                      segmentClassName={style.codeboxSegment + " " + style.scrollableCodeBoxSegment}
-                                      code={JSON.stringify(result.details, null, 2)}
-                                      language="json"
-                                    >
-                                      <div
-                                        className={style.copyDetailsJson}
-                                        title={_(".copy_details")}
-                                        onClick={() => copyToClipboard(JSON.stringify(result.details, null, 2))}
-                                      >
-                                        <Icon name="copy" />
-                                      </div>
-                                    </HighlightedCodeBox>
-                                  )
-                                }
-                              }
-                            ]}
-                          />
-                        ) : (
-                          <div className={style.message}>{message}</div>
+                        if (!result.canViewDetails) return <div className={style.message}>{message}</div>;
+                        const open = opened === result.id;
+                        return (
+                          <>
+                            <div className={style.message}>
+                              {message}
+                              <Button
+                                type="button"
+                                basic
+                                compact
+                                size="mini"
+                                className={style.auditDetailsButton}
+                                aria-expanded={open}
+                                icon={open ? "angle up" : "angle down"}
+                                content={_(open ? ".close_details" : ".view_details")}
+                                onClick={() => setOpened(open ? null : result.id)}
+                              />
+                            </div>
+                            {open && <AuditDetails id={result.id} username={props.response.meta.username} />}
+                          </>
                         );
                       })()}
                     </Comment.Text>
@@ -398,18 +502,16 @@ const AuditView: React.FC<AuditViewProps> = props => {
               </React.Fragment>
             ))}
           </Comment.Group>
-          {props.response.count <= AUDIT_LOGS_PER_PAGE ? null : (
+          {hasMorePages(pages) && (
             <div className={style.pagination}>
               <Pagination
-                totalCount={props.response.count}
-                currentPage={props.query.page || 1}
-                itemsPerPage={AUDIT_LOGS_PER_PAGE}
+                {...pages}
+                currentPage={props.query.page ?? 1}
                 pageUrl={page => ({
                   query: Object.fromEntries(
-                    Object.entries({
-                      ...props.query,
-                      page
-                    }).map(([key, value]) => [key, value.toString()])
+                    Object.entries({ ...props.query, page })
+                      .filter(([, value]) => value != null)
+                      .map(([key, value]) => [key, value.toString()])
                   )
                 })}
               />

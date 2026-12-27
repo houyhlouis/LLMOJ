@@ -358,12 +358,13 @@ test("the server's reasons for refusing a virtual run, or a change of times, are
 
 test("retrying a lost rejudge start reply reuses the operation and selected problem IDs", async () => {
   const requests = [];
-  let serial = 0;
   const h = componentHarness("pages/contest/ContestRejudgePanel.tsx", {
+    user: true,
+    realKeys: true,
     component: "ContestRejudgePanel",
     props: { contestId: 9, problems: [{ id: 10, problemId: 888, title: "Problem" }] },
-    deps: { uuid: { v4: () => String(++serial) }, "./api": {
-      tr: (_zh, en) => en, formatDate: value => value, problemLetter: () => "A",
+    deps: { "./api": {
+      tr: (_zh, en) => en, formatDate: value => value, problemLetter: () => "A", contestFailure: () => "Request failed.",
       contestRequest: name => async body => {
         if (name === "rejudgeBatches") return { response: { batches: [] } };
         requests.push(JSON.parse(JSON.stringify(body)));
@@ -371,6 +372,7 @@ test("retrying a lost rejudge start reply reuses the operation and selected prob
       }
     } }
   });
+  h.state.currentUser.id = 7;
   await h.settle();
   const select = h.find("Dropdown");
   const chosen = select.props.options[0].value;
@@ -383,6 +385,8 @@ test("retrying a lost rejudge start reply reuses the operation and selected prob
   await button("Confirm rejudge");
   assert.equal(requests.length, 2);
   assert.deepEqual(requests[1], requests[0]);
-  assert.deepEqual(requests[0], { id: 9, operationId: "1", problemIds: [888] });
+  const { operationId, ...request } = requests[0];
+  assert.match(operationId, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(request, { id: 9, problemIds: [888] });
   h.unmount();
 });

@@ -13,7 +13,7 @@ const features = [
   "protectedSamples",
   "resultBundle"
 ] as const;
-type Feature = (typeof features)[number];
+export type AiRequiredFeature = (typeof features)[number];
 type Request = {
   selfEvalProbe?: 1;
   buildReceipts?: unknown;
@@ -26,7 +26,7 @@ type Request = {
   sampleSnapshot?: { protectedInputs?: string[] };
 };
 
-const name = (feature: Feature) => `ai:${feature}:1`;
+const name = (feature: AiRequiredFeature) => `ai:${feature}:1`;
 
 export const seededPreparation = name("datasetSeeds");
 
@@ -39,8 +39,8 @@ export function skippedAiRequirements(worker: AiRunnerCapabilities) {
 }
 
 /** Mandatory semantics are durable. Result packing is optional on each delivery. */
-export function aiRequirements(request: Request = {}) {
-  const required: Feature[] = [];
+export function requiredAiFeatures(request: Request = {}) {
+  const required: AiRequiredFeature[] = [];
   if (request.buildReceipts) required.push("buildReceipts");
   if (request.selfEvalProbe) required.push("selfEvalProbe");
   if (request.verification) required.push("verificationReceipts");
@@ -52,7 +52,11 @@ export function aiRequirements(request: Request = {}) {
   if (request.sharedQualification) required.push("sharedQualification");
   if (request.holdoutExclusion) required.push("holdoutExclusion");
   if (request.verification || request.sampleSnapshot?.protectedInputs?.length) required.push("protectedSamples");
-  return required.map(name);
+  return required;
+}
+
+export function aiRequirements(request: Request = {}) {
+  return requiredAiFeatures(request).map(name);
 }
 
 export function preparedAiRequirements(extra: { request?: Request; resultBundle?: 1 }, skip: string[]) {

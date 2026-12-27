@@ -63,6 +63,24 @@ const FULL_CREDIT_TOLERANCE = 1e-9;
 const fullCredit = (subtask: { score: number; fullScore: number }) =>
   subtask.score >= subtask.fullScore - FULL_CREDIT_TOLERANCE * Math.max(1, subtask.fullScore);
 
+export function submissionOrder(
+  a: Pick<ScoringSubmission, "id" | "submitTime">,
+  b: Pick<ScoringSubmission, "id" | "submitTime">
+) {
+  return +a.submitTime - +b.submitTime || a.id - b.id;
+}
+
+export function rankContest<T extends { userId: number; score: number; penalty: number }>(rows: T[]) {
+  rows.sort((a, b) => b.score - a.score || a.penalty - b.penalty || a.userId - b.userId);
+  // Equal score and penalty share the rank of the first of them
+  let rank = 0;
+  return rows.map((row, index) => {
+    const previous = rows[index - 1];
+    if (!previous || previous.score !== row.score || previous.penalty !== row.penalty) rank = index + 1;
+    return "rank" in row && row.rank === rank ? (row as T & { rank: number }) : { ...row, rank };
+  });
+}
+
 /**
  * NOI: latest; IOI: best; strict IOI: per-subtask best; ICPC: solved count and penalty.
  *
@@ -76,7 +94,9 @@ export function scoreContest(
   rule: ContestRule,
   startTime: Date,
   problems: { id: number; weight: number }[],
-  submissions: ScoringSubmission[]
+  submissions: readonly ScoringSubmission[],
+  ordered = false,
+  end = submissions.length
 ) {
   const problemIds = new Set(problems.map(problem => problem.id));
   const users = new Map<
@@ -92,7 +112,9 @@ export function scoreContest(
   const strictGroups = new Map<string, StrictGroup>();
   const strictChosen = new Map<string, StrictGroup>();
   const strictVersions = new Map<string, Set<string>>();
-  for (const s of [...submissions].sort((a, b) => +a.submitTime - +b.submitTime || a.id - b.id)) {
+  const input = ordered ? submissions : [...submissions].sort(submissionOrder);
+  for (let offset = 0; offset < end; offset++) {
+    const s = input[offset];
     if (!problemIds.has(s.contestProblemId)) continue;
     const row = getUser(s.submitterId);
     const prior = row.problems[s.contestProblemId];
@@ -225,12 +247,5 @@ export function scoreContest(
         if (rule === "noi" || rule === "ioi") row.penalty = Math.max(row.penalty, entry.seconds);
       }
     }
-  const rows = [...users.values()].sort((a, b) => b.score - a.score || a.penalty - b.penalty || a.userId - b.userId);
-  // Equal score and penalty share the rank of the first of them
-  let rank = 0;
-  return rows.map((row, index) => {
-    const previous = rows[index - 1];
-    if (!previous || previous.score !== row.score || previous.penalty !== row.penalty) rank = index + 1;
-    return { ...row, rank };
-  });
+  return rankContest([...users.values()]);
 }

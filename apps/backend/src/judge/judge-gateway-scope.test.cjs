@@ -112,8 +112,11 @@ function fixture() {
         return judgeClient;
       },
       findJudgeClientById: async id => (clients.has(id) ? { ...clients.get(id) } : null),
-      updateJudgeClientCapabilities: async (judgeClient, capabilities) => stored.push([judgeClient.id, capabilities]),
-      setJudgeClientOnlineSessionId: async () => {},
+      updateJudgeClientCapabilities: async (judgeClient, capabilities, sessionId) => {
+        assert.equal(sessionId, `socket-${judgeClient.id}`);
+        stored.push([judgeClient.id, capabilities]);
+      },
+      setJudgeClientOnlineSessionId: async judgeClient => stored.push([judgeClient.id, null]),
       checkJudgeClientSession: async () => true,
       disconnectJudgeClient: async () => {},
       isJudgeClientOnline: async () => true
@@ -324,6 +327,20 @@ test("an acknowledged task stays assigned for late progress from older clients, 
   assert.equal(progress.length, 1);
   // A no-op in the queue if the result was stored; otherwise the task is judged again
   assert.deepEqual(released, [["task-a", 1, "socket-1", "Abandoned"]]);
+});
+
+test("the renewal tick reports only connected judges and binds each heartbeat to its socket", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { gateway, connect } = fixture();
+  const samples = [];
+  gateway.judgeClientService.noteConnected = async sessions => samples.push(sessions);
+  gateway.onModuleInit();
+  t.after(() => gateway.onModuleDestroy());
+  await connect(1);
+  const other = await connect(2);
+  other.client.connected = false;
+  t.mock.timers.tick(30000);
+  assert.deepEqual(samples, [[{ id: 1, sessionId: "socket-1" }]]);
 });
 
 test("a disconnected client's leases are released, and only connected tasks are renewed", async t => {

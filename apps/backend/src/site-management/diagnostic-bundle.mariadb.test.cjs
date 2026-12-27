@@ -124,13 +124,13 @@ test("the administrator exports real stored jobs, queue counts, judge lifecycle 
   const machine = await clients.addJudgeClient("PRIVATE_FIXTURE_NAME", ["PRIVATE_FIXTURE_IP"]);
   const privateKey = machine.key;
   await clients.setJudgeClientOnlineSessionId(machine, "fixture-socket");
-  await clients.noteConnected([machine.id]);
+  await clients.noteConnected([{id:machine.id, sessionId:"fixture-socket"}]);
   await clients.setJudgeClientDraining(machine, true);
   await clients.updateJudgeClientCapabilities(machine, {
     protocolVersion: 9, consumerThreads: 8, executionSlots: 4, aiExecutionSlots: 2, memoryBudget: 4096,
     runtime: { arch: "arm64", node: "v24.21.0", os: "PRIVATE_FIXTURE_OS", cpu: "PRIVATE_FIXTURE_CPU",
       judgeProgram: "c".repeat(64), sandboxImage: "d".repeat(64) }
-  });
+  }, "fixture-socket");
 
   const taskId = randomUUID(), now = new Date();
   const sub = await db.getRepository(SubmissionEntity).save({

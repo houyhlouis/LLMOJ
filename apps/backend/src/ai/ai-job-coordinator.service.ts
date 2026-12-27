@@ -40,6 +40,7 @@ import { AiConfigurationService } from "./ai-configuration.service";
 import { withAiRuntime, aiWorkerLockName, AiUsageRecord } from "./ai-runtime";
 import { purposeOfStep, tallyUsage } from "./ai-session";
 
+import { beginCreate } from "../common/create-operation";
 import { UserEntity } from "../user/user.entity";
 import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
 import { AiPolicy, AiPolicyService, DEFAULT_AI_POLICY } from "../settings/ai-policy.service";
@@ -138,11 +139,17 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
    * Queues a job for the user. A problem has at most one active job: the user's own job with the same action is
    * returned instead of a new one. A user has at most 100 active jobs.
    */
-  async enqueue(user: UserEntity, input: StartAiJobDto): Promise<AiJobEntity> {
+  async enqueue(
+    user: UserEntity,
+    input: StartAiJobDto,
+    reviewAttachment?: () => Promise<StartAiJobDto["attachmentSelection"]>
+  ): Promise<AiJobEntity> {
     const review = needsReview(input, process.env.LLMOJ_AI_CANDIDATE_PREVIEW === "1");
     const task = compileAiTask(input.action, input);
     if (process.env.LLMOJ_AI_TESTDATA_MANIFEST === "0" && task.testdata) throw new AiError("AI_MANIFEST_DISABLED");
-    return await this.db.transaction("READ COMMITTED", async manager => {
+    // Bind the receipt to the original request. An uploaded archive may no longer exist on a retry.
+    let selection = reviewAttachment ? undefined : input.attachmentSelection;
+    const admit = async (manager: EntityManager) => {
       const problem = input.problemId ? await lockProblemRow(manager, input.problemId, "pessimistic_write") : null;
       if (input.problemId && !problem) throw new AiError("NO_SUCH_PROBLEM");
       const owner = await manager.findOne(UserEntity, { where: { id: user.id }, lock: { mode: "pessimistic_write" } });
@@ -159,6 +166,18 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
       )
         throw new AiError("PERMISSION_DENIED");
       const repository = manager.getRepository(AiJobEntity);
+      const operation = await beginCreate(manager, owner, "ai", input);
+      if (operation?.recordId) {
+        const original = await repository.findOneBy({ id: operation.recordId, ownerId: owner.id });
+        if (
+          !original ||
+          original.action !== input.action ||
+          (input.action !== "import" && original.problemId !== input.problemId)
+        )
+          throw new AiError("NO_SUCH_JOB");
+        return { job: original, replayOwner: owner };
+      }
+      if (reviewAttachment && !selection) return null;
       if (input.problemId) {
         const existing = await repository.findOneBy({ problemId: input.problemId, status: In(["queued", "running"]) });
         if (existing) {
@@ -170,8 +189,10 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
                 (input.action !== "translate" ||
                   (existing.input.translationTarget === input.translationTarget &&
                     (existing.input.translationMode ?? "fill_missing") === (input.translationMode ?? "fill_missing")))))
-          )
-            return existing;
+          ) {
+            await operation?.save(existing.id);
+            return { job: existing };
+          }
           throw new AiError("PROBLEM_AI_BUSY");
         }
       }
@@ -179,7 +200,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
         throw new AiError("TOO_MANY_ACTIVE_JOBS");
       const features = aiJobFeatures();
       const { count } = task;
-      return await repository.save({
+      const saved = await repository.save({
         ...(features.dispatch === 1
           ? { projection: projectJob({ state: {}, input: { count, features }, status: "queued" }) }
           : {}),
@@ -205,14 +226,27 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           markdown: input.markdown,
           image: input.image,
           attachmentToken: input.attachmentToken,
-          attachmentSelection: input.attachmentSelection,
+          attachmentSelection: selection,
           problemType: input.problemType,
           communicationMode: input.communicationMode
         },
         state: { completed: [], sourceHints: importSourceCandidates(input.markdown || "") },
         error: null
       });
-    });
+      await operation?.save(saved.id);
+      await this.recordAiAudit(owner, "job.queue", saved, {}, manager);
+      return { job: saved };
+    };
+    // Only the receipt can bypass attachment review. Never hold admission locks during archive IO.
+    let result = reviewAttachment && !input.operationId ? null : await this.db.transaction("READ COMMITTED", admit);
+    if (!result) {
+      selection = await reviewAttachment();
+      result = await this.db.transaction("READ COMMITTED", admit);
+    }
+    // The workflow can attach a newly created problem to an import. Recheck its current grants
+    // after releasing the owner lock, preserving the problem-before-owner lock order.
+    if (result.replayOwner) await this.assertJobAccess(result.replayOwner, result.job);
+    return result.job;
   }
 
   /** Cancels the user's job if it's queued or running, and stops its run at once. */

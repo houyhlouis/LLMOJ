@@ -12,6 +12,8 @@ import localeMeta from "@/locales/meta";
 import { appState } from "@/appState";
 import toast from "@/utils/toast";
 import { announce } from "@/utils/announce";
+import { isForgotten, newOperationId, tellsItsAge } from "@/utils/operationKey";
+import { describeFailure } from "@/utils/transport";
 import {
   useLocalizer,
   useConfirmNavigation,
@@ -214,9 +216,14 @@ let ProblemEditPage: React.FC<ProblemEditPageProps> = props => {
   }
 
   async function create(form: SavedStatement) {
+    // Nobody knows how old an attempt from an earlier version of this page is, and whether the server still knows it
+    if (attempt && !tellsItsAge(attempt.operationId)) {
+      setAttempt(null);
+      return void toast.error(describeFailure({ lost: "outdated", unconfirmed: false }));
+    }
     // The problem may exist already if an answer got lost. The same request once more finds it, or creates it now.
     const unanswered = !!attempt;
-    const request = attempt ?? { operationId: uuid(), type: newProblemType, statement: form };
+    const request = attempt ?? { operationId: newOperationId(), type: newProblemType, statement: form };
     setAttempt(request);
     draftWriter.current.keep({ ...draft, attempt: request });
     const { requestError, requestErrorStatus, response } = await api.problem.createProblem({
@@ -229,7 +236,8 @@ let ProblemEditPage: React.FC<ProblemEditPageProps> = props => {
       // server only knows once it has looked for that problem: other refusals, e.g. for lack of a right, may come before.
       const isRefused = !!response || (requestErrorStatus >= 400 && requestErrorStatus < 500);
       const hasLooked = response?.error === "NO_SUCH_PROBLEM_TAG";
-      if (hasLooked || (isRefused && !unanswered)) setAttempt(null);
+      // An attempt from weeks ago isn't sent again, as nobody can tell any more what came of it. The next one is new.
+      if (hasLooked || (isRefused && !unanswered) || isForgotten(request.operationId)) setAttempt(null);
       return void toast.error(requestError ? requestError(_) : _(`.error.${response.error}`));
     }
     if (response.operationId !== request.operationId) return void toast.error(_(".unconfirmed.incomplete"));

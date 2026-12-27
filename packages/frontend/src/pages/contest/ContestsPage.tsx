@@ -4,8 +4,9 @@ import { observer } from "mobx-react";
 import { defineRoute } from "@/AppRouter";
 import { appState } from "@/appState";
 import { Link } from "@/utils/hooks";
-import { Pagination } from "@/components/Pagination";
+import { hasMorePages, Pagination } from "@/components/Pagination";
 import MarkdownContent from "@/markdown/MarkdownContent";
+import { pageCursors, pageNeighbours, pageOf } from "@/utils/pageCursors";
 import { callContest, tr, formatDate } from "./api";
 import style from "./ContestPages.module.less";
 import { ruleLabel } from "./contest-rules";
@@ -14,17 +15,15 @@ const ContestsPage = observer(({ data, page }: { data: any; page: number }) => {
   useEffect(() => {
     appState.enterNewPage(tr("比赛", "Contests"), "contests");
   }, [appState.locale]);
+  const pages = { totalCount: data.total, itemsPerPage: 30, neighbours: pageNeighbours(data, data.contests) };
   const pagination = (top = false) =>
-    data.total <= 30 ? null : (
+    hasMorePages(pages) && (
       <div className={`${style.pagination}${top ? ` ${style.topPagination}` : ""}`}>
-        {data.total > 30 && (
-          <Pagination
-            currentPage={page}
-            totalCount={data.total}
-            itemsPerPage={30}
-            pageUrl={newPage => ({ pathname: "/contests", query: { page: String(newPage) } })}
-          />
-        )}
+        <Pagination
+          {...pages}
+          currentPage={page}
+          pageUrl={newPage => ({ query: newPage ? { page: String(newPage) } : {} })}
+        />
       </div>
     );
   return (
@@ -107,6 +106,14 @@ const ContestsPage = observer(({ data, page }: { data: any; page: number }) => {
   );
 });
 export default defineRoute(async request => {
-  const page = Math.max(1, parseInt(request.query.page) || 1);
-  return <ContestsPage data={await callContest("list", { page })} page={page} />;
+  const page = pageOf(request.query.page);
+  const list = ["contests"];
+  try {
+    const data = await callContest("list", { page: page ?? 1, ...pageCursors.at(list, page) });
+    pageCursors.learn(list, page, data);
+    return <ContestsPage data={data} page={page ?? 1} />;
+  } catch (error) {
+    pageCursors.forget(list);
+    throw error;
+  }
 });

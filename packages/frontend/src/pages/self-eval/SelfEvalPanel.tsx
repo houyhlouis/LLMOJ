@@ -1,17 +1,19 @@
 import React, { useEffect, useState } from "react";
 import { observer } from "mobx-react";
 import { Button, Form, Header, Label, Loader, Message, Pagination, Table } from "semantic-ui-react";
+import CapacityHint from "@/components/CapacityHint";
 import { extensionApi } from "@/utils/extensionApi";
+import type { RequestOptions } from "@/utils/transport";
 import { appState } from "@/appState";
 import CodeEditor from "@/components/LazyCodeEditor";
 import SourceEditor from "@/components/SourceEditor";
 import AiJobs from "@/pages/ai/AiJobs";
-import { aiCall } from "@/pages/ai/api";
+import { startAiJob } from "@/pages/ai/api";
 import CodeLanguageAndOptions from "@/components/CodeLanguageAndOptions";
 import { CodeLanguage, getPreferredCodeLanguage, getPreferredCompileAndRunOptions } from "@/interfaces/CodeLanguage";
 import { errorText, reasonText, tr } from "@/pages/hack/api";
 import { contestStatusText } from "@/pages/contest/api";
-import { useOperation } from "@/utils/hooks";
+import { useOperation, usePoll } from "@/utils/hooks";
 import { roundPoints } from "@judge-protocol/point-allocation";
 import style from "./SelfEvalPage.module.less";
 
@@ -20,7 +22,8 @@ export interface SelfEvalContent {
   code: string;
   compileAndRunOptions: Record<string, unknown>;
 }
-const selfEvalApi = (action: string, body: any) => extensionApi("selfEval/" + action, body);
+const selfEvalApi = (action: string, body: any, options?: RequestOptions) =>
+  extensionApi("selfEval/" + action, body, options);
 const isPending = (record: any) => record && ["Pending", "Running", "Preparing", "Compiling"].includes(record.status);
 
 export default observer(function SelfEvalPanel({
@@ -81,24 +84,21 @@ export default observer(function SelfEvalPanel({
       .catch(e => setError(errorText(e)))
       .finally(() => setBusy(false));
   }, [problemId, contestId, recordPage]);
-  useEffect(() => {
-    if (!isPending(result)) return;
-    let live = true;
-    const interval = setInterval(async () => {
+  usePoll(
+    async (signal, first) => {
+      if (first || !isPending(result)) return;
       try {
-        const next = await selfEvalApi("get", { id: result.id });
-        if (!live) return;
+        const next = await selfEvalApi("get", { id: result.id }, { signal });
+        if (signal.aborted) return;
         setResult(next);
         if (!isPending(next)) await refresh();
       } catch (e) {
-        if (live) setError(errorText(e));
+        if (!signal.aborted) setError(errorText(e));
       }
-    }, 3000);
-    return () => {
-      live = false;
-      clearInterval(interval);
-    };
-  }, [result?.id, result?.status]);
+    },
+    [result?.id, result?.status],
+    { intervalMs: isPending(result) ? 3000 : null }
+  );
   async function submit() {
     setBusy(true);
     setError("");
@@ -143,6 +143,7 @@ export default observer(function SelfEvalPanel({
               content={tr("刷新", "Refresh")}
             />
           </div>
+          {info.enabled && <CapacityHint role="SelfEval" />}
           {(!info.enabled || info.reason) && (
             <Message
               warning
@@ -305,7 +306,7 @@ export default observer(function SelfEvalPanel({
                         setBusy(true);
                         setError("");
                         try {
-                          await aiCall("start", { problemId, action: "testdata", count: aiCount });
+                          await startAiJob({ problemId, action: "testdata", count: aiCount });
                           setAiRefreshKey(x => x + 1);
                         } catch (e) {
                           setError(errorText(e));

@@ -41,7 +41,7 @@ test("locked problem lifecycle, cascades, counters and recoverable cleanup", {
   const access = new ProblemAccessService(db, privileges, permissions, { config: { preference: { security: {} } } });
   const locks = new ProblemLockService(repo("problem"), { lockReadWrite: async (_key, _mode, run) => run() });
   const problems = Object.assign(Object.create(ProblemService.prototype), {
-    connection: db, problemRepository: repo("problem"), problemJudgeInfoRepository: repo("problem_judge_info"),
+    connection: db, userPrivilegeService: privileges, problemRepository: repo("problem"), problemJudgeInfoRepository: repo("problem_judge_info"),
     problemSampleRepository: repo("problem_sample"), localizedContentService: { getMany: async items => items.map(() => "Title") }
   });
   const audit = new AuditService(repo("audit_log"));

@@ -4,6 +4,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { componentHarness } = require("./helpers/component-harness.cjs");
+const { aiModules } = require("./helpers/transport.cjs");
 
 const text = node =>
   node == null || typeof node === "boolean"
@@ -15,18 +16,10 @@ const text = node =>
         : text(node.props?.children);
 
 function deps(answers = {}, calls = []) {
-  return {
-    axios: {
-      post: async (url, body) => {
-        const method = url.replace(/^.*api\/ai\//, "");
-        calls.push({ method, body });
-        return { status: 200, data: answers[method] || {}, headers: {} };
-      },
-      isCancel: () => false
-    },
-    "@/utils/callApiWithFileUpload": { callApiWithFileUpload: async () => ({}) },
-    "@/utils/session": { noteSessionEnded() {}, responseRequestId() {}, sessionHeaders: () => ({}) }
-  };
+  return aiModules((method, body) => {
+    calls.push({ method, body });
+    return answers[method] || {};
+  });
 }
 const page = "pages/ai/AiTutorialBinding.tsx";
 const job = (tutorials, tutorialCorrection) => ({

@@ -1,7 +1,8 @@
 import React, { useState } from "react";
 import { Button, Checkbox, Form, Header, Label, Loader, Message, Pagination, Table } from "semantic-ui-react";
 import { defineRoute } from "@/AppRouter";
-import { Link, useLocalizer, usePoll } from "@/utils/hooks";
+import { observer } from "mobx-react";
+import { askForSession, Link, SessionAnswer, useLocalizer, usePoll, useSessionState } from "@/utils/hooks";
 import MarkdownContent from "@/markdown/MarkdownContent";
 import Explain from "@/components/Explain";
 import formatElapsed from "@/utils/formatElapsed";
@@ -22,18 +23,28 @@ import { SubmissionPreviewLink, SubmissionPreviewProvider } from "@/pages/submis
 import { ArchiveManifest, ArchiveProgress, downloadContestArchive } from "./contestArchive";
 import { VirtualParticipationPanel, virtualRunActive } from "./VirtualRun";
 
-export function ContestPage({ initial, tab }: { initial: any; tab: string }) {
+// Most contests fit on one page, where the browser's own search finds everybody
+const RANKS_PER_PAGE = 200;
+
+export const ContestPage = observer(function ContestPage({
+  id,
+  initial,
+  tab
+}: {
+  id: number;
+  initial: SessionAnswer<any>;
+  tab: string;
+}) {
   const localizeLanguage = useLocalizer("code_language");
-  const [detail, setDetail] = useState(initial),
-    [shown, setShown] = useState<{ query: string; data: any }>(null),
-    [error, setError] = useState(""),
+  const [detail, setDetail] = useSessionState<any>(initial),
+    [shown, setShown] = useSessionState<{ query: string; data: any }>(null);
+  const [error, setError] = useState(""),
     [page, setPage] = useState(1);
   const [userId, setUserId] = useState(""),
     [problemId, setProblemId] = useState("");
   // The standings with virtual runs too (after the contest; the server shows them by itself during the viewer's run)
   const [showVirtual, setShowVirtual] = useState(false);
-  const inVirtualRun = virtualRunActive(detail);
-  const id = detail.contest.id;
+  const inVirtualRun = !!detail && virtualRunActive(detail);
   const filter = { userId: Number(userId) || undefined, problemId: Number(problemId) || undefined };
   // What the tab, page and filters ask for. Rows are kept with the query that produced them, so an earlier query's
   // answer is never shown as the current one: while a new query loads, the last rows stay, dimmed.
@@ -45,21 +56,43 @@ export function ContestPage({ initial, tab }: { initial: any; tab: string }) {
   // shown again. Changing the tab, page or a filter aborts the request in flight, and its answer is dropped.
   usePoll(
     async (signal, first) => {
+      let nextDetail: any = null,
+        lost = false;
       try {
         // The first request for a query skips the contest's detail: the page has just loaded it, or only the query
         // changed
-        const nextDetail = first ? null : await callContest("detail", { id });
+        if (!first || !detail) {
+          lost = true;
+          nextDetail = await callContest("detail", { id }, { signal });
+          lost = false;
+        }
         const requestData = tab === "ranklist" && showVirtual ? { ...filter, virtual: true } : filter;
-        const next = tab === "overview" ? null : await callContest(tab, { id, page, data: requestData });
+        const paging = tab === "ranklist" ? { page, pageSize: RANKS_PER_PAGE } : { page };
+        const next =
+          tab === "overview" ? null : await callContest(tab, { id, ...paging, data: requestData }, { signal });
         if (signal.aborted) return;
+        // Fewer participants than when this page of the standings was opened
+        if (tab === "ranklist" && page > 1 && !next.rows.length) {
+          setPage(1);
+          return;
+        }
         if (nextDetail) setDetail(nextDetail);
         if (tab !== "overview") setShown({ query, data: next });
         setError("");
       } catch (e) {
-        if (!signal.aborted) setError(e.message);
+        if (signal.aborted) return;
+        // What the account may no longer see leaves the page at once
+        if (e.denied) {
+          setShown(null);
+          if (!lost && !nextDetail)
+            nextDetail = await callContest("detail", { id }, { signal }).catch((): null => null);
+          if (signal.aborted) return;
+          setDetail(nextDetail);
+        }
+        setError(e.message);
       }
     },
-    [id, tab, page, userId, problemId, showVirtual],
+    [id, tab, page, userId, problemId, showVirtual, appState.token],
     { intervalMs: 10000, hiddenIntervalMs: null }
   );
   async function exportCsv() {
@@ -91,6 +124,7 @@ export function ContestPage({ initial, tab }: { initial: any; tab: string }) {
   }
   const archiveProgress = archive.progress;
   const archiveResult = archive.result;
+  if (!detail) return error ? <Message negative role="alert" content={error} /> : <Loader active inline="centered" />;
   return (
     <ContestFrame detail={detail} tab={tab}>
       {error && <Message negative>{error}</Message>}
@@ -233,7 +267,10 @@ export function ContestPage({ initial, tab }: { initial: any; tab: string }) {
                   toggle
                   checked={showVirtual}
                   label={tr("显示虚拟参赛者", "Show virtual participants")}
-                  onChange={(_, v) => setShowVirtual(!!v.checked)}
+                  onChange={(_, v) => {
+                    setShowVirtual(!!v.checked);
+                    setPage(1);
+                  }}
                 />
               )}
               <Button
@@ -324,6 +361,23 @@ export function ContestPage({ initial, tab }: { initial: any; tab: string }) {
                   ))}
                 </Table.Body>
               </Table>
+            </div>
+          )}
+          {data?.total > RANKS_PER_PAGE && (
+            <div className={style.pagination}>
+              <p role="status">
+                {tr(
+                  `第 ${page} 页，共 ${Math.ceil(data.total / RANKS_PER_PAGE)} 页 · ${data.total} 人`,
+                  `Page ${page} of ${Math.ceil(data.total / RANKS_PER_PAGE)} · ${data.total} participants`
+                )}
+              </p>
+              <Pagination
+                firstItem={null}
+                lastItem={null}
+                activePage={page}
+                totalPages={Math.ceil(data.total / RANKS_PER_PAGE)}
+                onPageChange={(_, v) => setPage(Number(v.activePage))}
+              />
             </div>
           )}
           {data && !stale && !data.rows.length && <Message>{tr("暂无参赛记录", "No participants yet")}</Message>}
@@ -425,29 +479,17 @@ export function ContestPage({ initial, tab }: { initial: any; tab: string }) {
       )}
     </ContestFrame>
   );
+});
+async function openContest(req: { params: Record<string, string> }, tab: string) {
+  const id = Number(req.params.contestId);
+  const initial = await askForSession(() => callContest("detail", { id }));
+  return <ContestPage key={`${id}-${tab}`} id={id} initial={initial} tab={tab} />;
 }
-export const overview = defineRoute(async req => (
-  <ContestPage
-    key={`${req.params.contestId}-overview`}
-    initial={await callContest("detail", { id: Number(req.params.contestId) })}
-    tab="overview"
-  />
-));
-export const ranklist = defineRoute(async req => (
-  <ContestPage
-    key={`${req.params.contestId}-ranklist`}
-    initial={await callContest("detail", { id: Number(req.params.contestId) })}
-    tab="ranklist"
-  />
-));
+
+export const overview = defineRoute(req => openContest(req, "overview"));
+export const ranklist = defineRoute(req => openContest(req, "ranklist"));
 export const submissions = defineRoute(async req => (
-  <SubmissionPreviewProvider>
-    <ContestPage
-      key={`${req.params.contestId}-submissions`}
-      initial={await callContest("detail", { id: Number(req.params.contestId) })}
-      tab="submissions"
-    />
-  </SubmissionPreviewProvider>
+  <SubmissionPreviewProvider>{await openContest(req, "submissions")}</SubmissionPreviewProvider>
 ));
 
 export default { overview, ranklist, submissions };

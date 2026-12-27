@@ -1,11 +1,9 @@
-import axios from "axios";
-
 import { appState } from "./appState";
 import { makeToBeLocalizedText, ToBeLocalizedText } from "./locales";
 import type { CaptchaAction, CaptchaController, CaptchaResult } from "./utils/hooks/useCaptcha";
 import { ProofOfWorkAction, ProofOfWorkResult, solveProofOfWork } from "./utils/proofOfWork";
-import { confirmIdentity, needsReauthentication, REAUTHENTICATION_REQUIRED } from "./utils/reauthentication";
-import { noteSessionEnded, responseRequestId, sessionHeaders } from "./utils/session";
+import { REAUTHENTICATION_REQUIRED } from "./utils/reauthentication";
+import { ApiReply, describeFailure, errorCode, RequestOptions, send } from "./utils/transport";
 
 // Refusals that say more than their HTTP status: each has its own message (common.request_error.code)
 const CODED_REQUEST_ERRORS = new Set([
@@ -16,6 +14,7 @@ const CODED_REQUEST_ERRORS = new Set([
 ]);
 
 export interface ApiResponse<T> {
+  /** Only with a captcha, which the person can close, or with a `signal` */
   requestCancelled?: boolean;
   requestError?: ToBeLocalizedText;
   requestErrorStatus?: number;
@@ -24,7 +23,30 @@ export interface ApiResponse<T> {
   requestId?: string;
   /** The request never left this page: its captcha or proof of work couldn't be fetched. */
   requestNotSent?: boolean;
+  /** The change may have been made although nothing confirms it: sending it again could make it twice. */
+  requestUnconfirmed?: boolean;
+  /**
+   * For a failure that isn't the server's refusal (no usable answer, or an error inside the server): what to tell the
+   * person, as finished text in the site's current language, for code that has no localizer at hand
+   */
+  requestFailure?: string;
   response?: T;
+}
+
+// Failures that have a message for their HTTP status (common.request_error)
+const DESCRIBED_STATUSES = new Set([400, 401, 403, 404, 409, 413, 429, 500, 502, 503, 504]);
+
+/** What to tell the person about an answer that is an error, or about a missing one */
+function localizeFailure(reply: ApiReply, code: string): ToBeLocalizedText {
+  const { lost, status, requestId, unconfirmed } = reply;
+  if (lost || unconfirmed) return Object.assign(() => describeFailure(reply), { isToBeLocalizedText: true as true });
+  if (code === REAUTHENTICATION_REQUIRED)
+    return makeToBeLocalizedText("common.request_error.reauthentication_required");
+  if (CODED_REQUEST_ERRORS.has(code)) return makeToBeLocalizedText(`common.request_error.code.${code}`);
+  if (status >= 500 && requestId)
+    return makeToBeLocalizedText("common.request_error.server_error_with_id", { id: requestId });
+  if (DESCRIBED_STATUSES.has(status)) return makeToBeLocalizedText(`common.request_error.${status}`);
+  return makeToBeLocalizedText("common.request_error.unknown", { text: `HTTP ${status}` });
 }
 
 async function request<T>(
@@ -34,87 +56,31 @@ async function request<T>(
   body?: any,
   captchaResult?: CaptchaResult,
   proofOfWorkResult?: ProofOfWorkResult,
-  confirmed = false
+  options?: RequestOptions
 ): Promise<ApiResponse<T>> {
-  let response: any;
-  const { token } = appState;
-  try {
-    response = await axios(window.apiEndpoint + "api/" + path, {
-      method: method,
-      params: params,
-      data: body && JSON.stringify(body),
-      headers: {
-        "Content-Type": "application/json",
-        ...sessionHeaders(token),
-        ...(captchaResult ? { "X-Captcha-Result": JSON.stringify(captchaResult) } : {}),
-        ...(proofOfWorkResult ? { "X-Proof-Of-Work": JSON.stringify(proofOfWorkResult) } : {})
-      },
-      validateStatus: () => true
-    });
-  } catch (e) {
-    console.error(e);
-    return {
-      requestError: makeToBeLocalizedText("common.request_error.unknown", { text: e.message })
-    };
-  }
-
-  if (response.headers?.["x-session-ended"]) noteSessionEnded(token);
-
-  // A sensitive change refused for want of a recent password entry changed nothing: confirm and send it again.
-  // Captcha and proof-of-work answers are single-use, so those requests aren't repeated.
-  if (
-    !confirmed &&
-    !captchaResult &&
-    !proofOfWorkResult &&
-    needsReauthentication(response.data) &&
-    (await confirmIdentity())
-  )
-    return await request<T>(path, method, params, body, captchaResult, proofOfWorkResult, true);
-
-  if (![200, 201].includes(response.status)) {
-    try {
-      console.log("response.data:", response.data);
-    } catch (e) {
-      console.log("response:", response);
-    }
-
-    const requestId = responseRequestId(response.headers, response.data);
-    const errorDetails = {
-      requestErrorStatus: response.status,
-      requestErrorCode: typeof response.data?.error === "string" ? response.data.error : undefined,
-      requestId
-    };
-    if (errorDetails.requestErrorCode === REAUTHENTICATION_REQUIRED)
-      return {
-        ...errorDetails,
-        requestError: makeToBeLocalizedText("common.request_error.reauthentication_required")
-      };
-    if (CODED_REQUEST_ERRORS.has(errorDetails.requestErrorCode))
-      return {
-        ...errorDetails,
-        requestError: makeToBeLocalizedText(`common.request_error.code.${errorDetails.requestErrorCode}`)
-      };
-    if (response.status >= 500 && requestId)
-      return {
-        ...errorDetails,
-        requestError: makeToBeLocalizedText("common.request_error.server_error_with_id", { id: requestId })
-      };
-    if ([400, 401, 403, 429, 500, 502, 503, 504].includes(response.status))
-      return {
-        ...errorDetails,
-        requestError: makeToBeLocalizedText(`common.request_error.${response.status}`)
-      };
-
-    return {
-      ...errorDetails,
-      requestError: makeToBeLocalizedText("common.request_error.unknown", {
-        text: `${response.status} ${response.statusText}`
-      })
-    };
-  }
-
+  const reply = await send({
+    path,
+    method,
+    params,
+    body,
+    headers: {
+      ...(captchaResult ? { "X-Captcha-Result": JSON.stringify(captchaResult) } : {}),
+      ...(proofOfWorkResult ? { "X-Proof-Of-Work": JSON.stringify(proofOfWorkResult) } : {})
+    },
+    singleUse: !!(captchaResult || proofOfWorkResult),
+    signal: options?.signal,
+    timeoutMs: options?.timeoutMs
+  });
+  if (reply.lost === "cancelled") return { requestCancelled: true };
+  if (!reply.lost && [200, 201].includes(reply.status)) return { response: reply.data };
+  const code = errorCode(reply.data);
   return {
-    response: typeof response.data === "string" ? JSON.parse(response.data) : response.data
+    requestErrorStatus: reply.status,
+    requestErrorCode: code,
+    requestId: reply.requestId,
+    ...(reply.unconfirmed ? { requestUnconfirmed: true } : {}),
+    requestFailure: describeFailure(reply),
+    requestError: localizeFailure(reply, code)
   };
 }
 
@@ -130,20 +96,20 @@ type CaptchaActionFromOptions<Options extends PostApiOptions> = Options extends 
   ? Extract<Action, CaptchaAction>
   : never;
 
-type PostApiResponse<ResponseType, Options extends PostApiOptions> = Options extends {
-  captchaAction: CaptchaAction;
-}
-  ? ApiResponse<ResponseType>
-  : Omit<ApiResponse<ResponseType>, "requestCancelled">;
+type PlainApi<RequestType, ResponseType> = (
+  request: RequestType,
+  requestOptions?: RequestOptions
+) => Promise<ApiResponse<ResponseType>>;
 
 type PostApi<BodyType, ResponseType, Options extends PostApiOptions> = Options extends {
   captchaAction: CaptchaAction;
 }
   ? (
       requestBody: BodyType,
-      captcha: CaptchaController<CaptchaActionFromOptions<Options>>
-    ) => Promise<PostApiResponse<ResponseType, Options>>
-  : (requestBody: BodyType) => Promise<PostApiResponse<ResponseType, Options>>;
+      captcha: CaptchaController<CaptchaActionFromOptions<Options>>,
+      requestOptions?: RequestOptions
+    ) => Promise<ApiResponse<ResponseType>>
+  : PlainApi<BodyType, ResponseType>;
 
 class ProofOfWorkAcquisitionError extends Error {
   constructor(readonly requestError: ToBeLocalizedText) {
@@ -182,10 +148,9 @@ export function createPostApi<BodyType, ResponseType, Options extends PostApiOpt
 ): PostApi<BodyType, ResponseType, Options>;
 
 export function createPostApi<BodyType, ResponseType>(path: string, options: PostApiOptions) {
-  return async (
-    requestBody: BodyType,
-    captcha?: CaptchaController<CaptchaAction>
-  ): Promise<ApiResponse<ResponseType>> => {
+  return async (requestBody: BodyType, ...rest: unknown[]): Promise<ApiResponse<ResponseType>> => {
+    const captcha = options.captchaAction && (rest.shift() as CaptchaController<CaptchaAction>);
+    const requestOptions = rest[0] as RequestOptions;
     if (options.captchaAction && (!captcha || captcha.action !== options.captchaAction)) {
       throw new Error(`API ${path} requires captcha action ${options.captchaAction}`);
     }
@@ -195,7 +160,7 @@ export function createPostApi<BodyType, ResponseType>(path: string, options: Pos
       try {
         acquisition = await captcha.acquireToken();
       } catch (error) {
-        console.error("Captcha acquisition failed", error);
+        console.error("Captcha acquisition failed:", String(error));
         return {
           requestError: makeToBeLocalizedText("common.request_error.403"),
           requestNotSent: true
@@ -212,7 +177,7 @@ export function createPostApi<BodyType, ResponseType>(path: string, options: Pos
           proofOfWorkResult = await acquireProofOfWork(options.proofOfWorkAction);
         }
       } catch (error) {
-        console.error("Proof-of-work acquisition failed", error);
+        console.error("Proof-of-work acquisition failed:", String(error));
         if (error instanceof ProofOfWorkAcquisitionError)
           return { requestError: error.requestError, requestNotSent: true };
         throw error;
@@ -224,7 +189,8 @@ export function createPostApi<BodyType, ResponseType>(path: string, options: Pos
         null,
         requestBody,
         acquisition && acquisition.status === "success" ? acquisition.result : undefined,
-        proofOfWorkResult
+        proofOfWorkResult,
+        requestOptions
       );
     } finally {
       if (acquisition) acquisition.consume();
@@ -232,8 +198,7 @@ export function createPostApi<BodyType, ResponseType>(path: string, options: Pos
   };
 }
 
-export function createGetApi<QueryType, ResponseType>(path: string) {
-  return async (requestQuery: QueryType): Promise<ApiResponse<ResponseType>> => {
-    return await request<ResponseType>(path, "get", requestQuery, null);
-  };
+export function createGetApi<QueryType, ResponseType>(path: string): PlainApi<QueryType, ResponseType> {
+  return async (requestQuery: QueryType, requestOptions?: RequestOptions): Promise<ApiResponse<ResponseType>> =>
+    await request<ResponseType>(path, "get", requestQuery, null, undefined, undefined, requestOptions);
 }

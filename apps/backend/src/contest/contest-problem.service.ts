@@ -9,9 +9,10 @@ import { createHash } from "crypto";
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { InjectDataSource } from "@nestjs/typeorm";
 
-import { DataSource, EntityManager } from "typeorm";
+import { DataSource, EntityManager, In } from "typeorm";
 
 import { ContestEntity } from "./contest.entity";
+import { invalidateGrades } from "./contest-grade-generation";
 import { ContestProblemEntity } from "./contest-problem.entity";
 import { ContestAccessService } from "./contest-access.service";
 import { contestSubmissionsOpen } from "./contest-policy";
@@ -73,31 +74,35 @@ export class ContestProblemService {
     const repository = (snapshot ?? this.db).getRepository(ContestProblemEntity);
     const rows =
       view && "snapshot" in view
-        ? await slotsWithRevision(
-            view,
-            contestId,
-            repository
-              .createQueryBuilder("slot")
-              .where("slot.contestId = :contestId")
-              .orderBy("slot.position", "ASC")
-              .addOrderBy("slot.id", "ASC")
-          )
+        ? await slotsWithRevision(view, contestId)
         : await repository.find({ where: { contestId }, order: { position: "ASC", id: "ASC" } });
+    if (snapshot) {
+      const missing = rows.filter(p => !p.title);
+      for (let i = 0; i < missing.length; i += 256) {
+        const page = missing.slice(i, i + 256);
+        /* eslint-disable no-await-in-loop -- Batched fallback titles must stay in the authorized snapshot. */
+        const problems = await snapshot.find(ProblemEntity, {
+          where: { id: In(page.map(p => p.problemId)) },
+          select: { id: true, locales: true }
+        });
+        if (problems.length !== page.length) throw new NotFoundException();
+        const titles = await snapshot.find(LocalizedContentEntity, {
+          where: problems.map(p => ({ objectId: p.id, type: LocalizedContentType.ProblemTitle, locale: p.locales[0] })),
+          select: { objectId: true, data: true }
+        });
+        /* eslint-enable no-await-in-loop */
+        const byId = new Map(titles.map(row => [row.objectId, row.data]));
+        for (const slot of page) slot.title = byId.get(slot.problemId);
+      }
+      return rows.map(p => this.problemMeta(p));
+    }
     return await Promise.all(
       rows.map(async p => {
         const meta = this.problemMeta(p);
-        if (p.title) return meta;
-        const problem = snapshot ? await snapshot.findOneByOrFail(ProblemEntity, { id: p.problemId }) : await p.problem;
-        const locale = problem.locales[0];
-        meta.title = snapshot
-          ? (
-              await snapshot.findOneBy(LocalizedContentEntity, {
-                objectId: problem.id,
-                type: LocalizedContentType.ProblemTitle,
-                locale
-              })
-            )?.data
-          : await this.problems.getProblemLocalizedTitle(problem, locale);
+        if (!p.title) {
+          const problem = await p.problem;
+          meta.title = await this.problems.getProblemLocalizedTitle(problem, problem.locales[0]);
+        }
         return meta;
       })
     );
@@ -112,6 +117,7 @@ export class ContestProblemService {
         lock: { mode: "pessimistic_write" }
       });
       if (!contest) throw new NotFoundException();
+      await invalidateGrades(manager, id, true);
       return await change(manager);
     });
   }

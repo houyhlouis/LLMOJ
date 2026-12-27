@@ -8,6 +8,7 @@ const vm = require("node:vm");
 const { test } = require("node:test");
 const ts = require("typescript");
 const { componentHarness } = require("./helpers/component-harness.cjs");
+const { transportModules } = require("./helpers/transport.cjs");
 
 const src = path.join(__dirname, "../src");
 // Values from another realm (the modules under test), compared as plain data
@@ -411,20 +412,19 @@ test("F28: an upload can be cancelled while bytes are sent, but not while the se
   const statuses = [];
   let finishRequest;
   const calls = [];
+  const axios = {
+    CancelToken: { source: () => ({ token: {}, cancel() {} }) },
+    isCancel: () => false,
+    put: async () => ({ status: 200 }),
+    post: async () => ({ status: 200 })
+  };
   const upload = load(
     "utils/callApiWithFileUpload.ts",
     {
-      axios: {
-        __esModule: true,
-        default: {
-          CancelToken: { source: () => ({ token: {}, cancel() {} }) },
-          isCancel: () => false,
-          put: async () => ({ status: 200 }),
-          post: async () => ({ status: 200 })
-        }
-      }
+      axios: { __esModule: true, default: axios },
+      "@/utils/transport": transportModules({ axios, appState: { locale: "en_US" } }).modules["@/utils/transport"]
     },
-    { FormData: class FormData {}, setTimeout, clearTimeout }
+    { AbortController, FormData: class FormData {}, setTimeout, clearTimeout }
   );
   const options = {
     api: async request => {

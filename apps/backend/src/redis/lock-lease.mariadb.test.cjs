@@ -17,6 +17,7 @@ const { UserAuthEntity } = require("../auth/user-auth.entity.ts");
 const { ProblemEntity } = require("../problem/problem.entity.ts");
 const { ProblemJudgeInfoEntity } = require("../problem/problem-judge-info.entity.ts");
 const { ProblemSampleEntity } = require("../problem/problem-sample.entity.ts");
+const { ActiveTaskFileEntity } = require("../problem/active-task-file.entity.ts");
 const { ProblemLockService } = require("../problem/problem-lock.service.ts");
 const { ProblemTypeTraditionalService } = require("../problem-type/types/traditional/problem-type.service.ts");
 const { SubmissionEntity } = require("../submission/submission.entity.ts");
@@ -38,6 +39,7 @@ const entities = [
   ProblemEntity,
   ProblemJudgeInfoEntity,
   ProblemSampleEntity,
+  ActiveTaskFileEntity,
   SubmissionEntity,
   SubmissionDetailEntity,
   JudgeJobEntity,
@@ -180,6 +182,8 @@ function pendingSet(db, scope) {
 
 async function blockedUpdate(db, redis, locks) {
   const { scope, taskId } = await pendingSet(db, "lease-wait");
+  const pin = { taskId, uuid: randomUUID() };
+  await db.manager.insert(ActiveTaskFileEntity, pin);
   const sets = db.getRepository(SelfEvalSetEntity);
   const acquired = Promise.withResolvers();
   const finished = Promise.withResolvers();
@@ -241,11 +245,13 @@ async function blockedUpdate(db, redis, locks) {
   assert.equal(unchanged.status, "Pending");
   assert.equal(unchanged.taskId, taskId);
   assert.equal(unchanged.message, null);
+  assert.equal(await db.manager.countBy(ActiveTaskFileEntity, pin), 1);
   await selfEval.onTaskFailed(taskId, "retry");
   const retried = await sets.findOneByOrFail({ scope });
   assert.equal(retried.status, "SystemError");
   assert.equal(retried.taskId, null);
   assert.equal(retried.message, "retry");
+  assert.equal(await db.manager.countBy(ActiveTaskFileEntity, pin), 0);
 }
 
 async function replacedAtCommit(db, redis, { locks, queue }) {
@@ -334,6 +340,21 @@ if (process.argv[2] === "paused-holder" || process.argv[2] === "restarted-holder
     .finally(() => process.disconnect());
 } else {
   const test = require("node:test");
+  test("the lease fixture builds the snapshot release query for a failed self-evaluation", async () => {
+    const { releaseSnapshot } = require("../problem/active-task-file.ts");
+    const db = new DataSource({ type: "mariadb", database: "lease_metadata", entities });
+    await db.buildMetadatas();
+    const runner = db.createQueryRunner();
+    const taskId = randomUUID(), statements = [];
+    runner.query = async (sql, params) => {
+      statements.push([sql, params]);
+      return { affected: 1 };
+    };
+    await releaseSnapshot(runner.manager, taskId);
+    assert.equal(statements.length, 1);
+    assert.match(statements[0][0], /^DELETE FROM `active_task_file` WHERE `taskId` = \?/);
+    assert.deepEqual(statements[0][1], [taskId]);
+  });
   test(
     "owned leases with MariaDB and Redis",
     {

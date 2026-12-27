@@ -1,4 +1,4 @@
-import { Injectable } from "@nestjs/common";
+import { BadRequestException, ForbiddenException, Injectable } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 
 import { EntityManager, FindOptionsWhere, Like, Repository } from "typeorm";
@@ -9,6 +9,7 @@ import { AuditLogQueryResult } from "./audit-log-query-result.interface";
 
 import { logger } from "../logger";
 import { getCurrentRequest } from "../auth/auth.middleware";
+import { ListPage, listPage, trimPage } from "../user/list-page";
 import { UserEntity } from "../user/user.entity";
 import { Locale } from "../common/locale.type";
 import { escapeLike } from "../database/database.utils";
@@ -23,11 +24,28 @@ export interface AuditLogObject {
   id: number;
 }
 
-/**
- * An object type query handler will be used to query the object meta when a audit log related to
- * that object is queried. The handler should return a meta object to be sent to the client dierctly.
- */
-type AuditLogObjectTypeQueryHandler<T> = (objectId: number, locale: Locale, currentUser: UserEntity) => Promise<T>;
+type AuditLogObjectTypeQueryHandler<T> = (
+  ids: number[],
+  locale: Locale,
+  currentUser: UserEntity
+) => Promise<Map<number, T>>;
+interface AuditFilter {
+  from?: string;
+  until?: string;
+  detailId?: number;
+}
+
+const summaryFields: (keyof AuditLogEntity)[] = [
+  "id",
+  "userId",
+  "ip",
+  "time",
+  "action",
+  "firstObjectType",
+  "firstObjectId",
+  "secondObjectType",
+  "secondObjectId"
+];
 
 /** People can read their own audit history after their access to a problem ends. Older repair
  * and correction entries included source fingerprints. Keep their identity and action only. */
@@ -50,12 +68,7 @@ export class AuditService {
     private readonly auditLogRepository: Repository<AuditLogEntity>
   ) {}
 
-  /**
-   * Register a handler for an object type.
-   *
-   * An object type query handler will be used to query the object meta when a audit log related to
-   * that object is queried. The handler should return a meta object to be sent to the client dierctly.
-   */
+  /** Each handler applies current viewer permissions to one page of distinct IDs. */
   registerObjectTypeQueryHandler<T>(type: AuditLogObjectType, handler: AuditLogObjectTypeQueryHandler<T>): void {
     this.objectTypeQueryHandlers[type] = handler;
   }
@@ -156,7 +169,6 @@ export class AuditService {
     await repository.save(auditLog);
   }
 
-  // TODO: add time query
   async query(
     userId: number,
     actionQuery: string,
@@ -166,8 +178,10 @@ export class AuditService {
     locale: Locale,
     currentUser: UserEntity,
     skipCount: number,
-    takeCount: number
-  ): Promise<[results: AuditLogQueryResult[], count: number]> {
+    takeCount: number,
+    cursor?: string,
+    filter: AuditFilter = {}
+  ): Promise<ListPage<AuditLogQueryResult>> {
     const where: FindOptionsWhere<AuditLogEntity> = {};
     if (userId != null) where.userId = userId;
     if (actionQuery != null) where.action = Like(`${escapeLike(actionQuery)}%`);
@@ -175,38 +189,93 @@ export class AuditService {
     if (firstObjectId != null) where.firstObjectId = firstObjectId;
     if (secondObjectId != null) where.secondObjectId = secondObjectId;
 
-    const [results, count] = await this.auditLogRepository.findAndCount({
-      where,
-      skip: skipCount,
-      take: takeCount,
-      order: {
-        time: "DESC"
-      }
-    });
-
+    const { from, until, detailId } = filter;
+    if (detailId != null) {
+      if (!currentUser?.isAdmin) throw new ForbiddenException();
+      where.id = detailId;
+    }
+    if (from && until && +new Date(from) >= +new Date(until)) throw new BadRequestException();
+    const fields = detailId != null ? [...summaryFields, "details" as const] : summaryFields;
+    let results: AuditLogEntity[];
+    let count: number;
+    let nextCursor: string | null;
+    let previousCursor: string | null;
+    if (cursor == null && !from && !until) {
+      [results, count] = await this.auditLogRepository.findAndCount({
+        where,
+        select: fields,
+        skip: skipCount,
+        take: takeCount + 1,
+        order: { time: "DESC", id: "DESC" }
+      });
+      [nextCursor, previousCursor] = trimPage(results, "time", takeCount, skipCount > 0);
+    } else {
+      const query = this.auditLogRepository
+        .createQueryBuilder("a")
+        .select(fields.map(name => `a.${name}`))
+        .where(where);
+      if (from) query.andWhere("a.time >= :start", { start: new Date(from) });
+      if (until) query.andWhere("a.time < :end", { end: new Date(until) });
+      [results, count, nextCursor, previousCursor] = await listPage(query, "time", skipCount, takeCount, cursor);
+    }
+    const byType = new Map<AuditLogObjectType, Set<number>>();
+    const add = (type: AuditLogObjectType, id: number) => {
+      if (type && id != null) byType.set(type, (byType.get(type) ?? new Set()).add(id));
+    };
+    for (const row of results) {
+      add(row.firstObjectType, row.firstObjectId);
+      add(row.secondObjectType, row.secondObjectId);
+    }
+    const objects = new Map<AuditLogObjectType, Map<number, unknown>>();
+    await Promise.all(
+      [...byType].map(async ([type, ids]) => {
+        const read = this.objectTypeQueryHandlers[type];
+        if (read) objects.set(type, await read([...ids], locale, currentUser));
+      })
+    );
     return [
-      await Promise.all(
-        results.map<Promise<AuditLogQueryResult>>(async result => ({
-          userId: result.userId,
-          ip: result.ip,
-          time: result.time,
-          action: result.action,
-          firstObjectType: result.firstObjectType,
-          firstObjectId: result.firstObjectId,
-          firstObject:
-            result.firstObjectType in this.objectTypeQueryHandlers
-              ? await this.objectTypeQueryHandlers[result.firstObjectType](result.firstObjectId, locale, currentUser)
-              : null,
-          secondObjectType: result.secondObjectType,
-          secondObjectId: result.secondObjectId,
-          secondObject:
-            result.secondObjectType in this.objectTypeQueryHandlers
-              ? await this.objectTypeQueryHandlers[result.secondObjectType](result.secondObjectId, locale, currentUser)
-              : null,
-          details: visibleDetails(result)
-        }))
-      ),
-      count
+      results.map<AuditLogQueryResult>(row => {
+        const {
+          id,
+          userId: actorId,
+          ip: address,
+          time,
+          action,
+          firstObjectType,
+          firstObjectId: first,
+          secondObjectType,
+          secondObjectId: second
+        } = row;
+        const firstObject = objects.get(firstObjectType)?.get(first) ?? null;
+        const secondObject = objects.get(secondObjectType)?.get(second) ?? null;
+        const canViewDetails =
+          !!currentUser?.isAdmin && (!firstObjectType || !!firstObject) && (!secondObjectType || !!secondObject);
+        return {
+          id,
+          userId: actorId,
+          ip: address,
+          time,
+          action,
+          firstObjectType,
+          firstObjectId: first,
+          firstObject,
+          secondObjectType,
+          secondObjectId: second,
+          secondObject,
+          canViewDetails,
+          details:
+            detailId == null
+              ? row.action.startsWith("ai.")
+                ? visibleDetails(row)
+                : null
+              : canViewDetails
+                ? visibleDetails(row)
+                : null
+        };
+      }),
+      count,
+      nextCursor,
+      previousCursor
     ];
   }
 }

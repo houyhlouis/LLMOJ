@@ -139,17 +139,31 @@ export async function registerJudge(connection, key) {
 }
 
 export async function verifyJudgeSession(connection, redis, key) {
+  return (await readConnectedJudge(connection, redis, key)).id;
+}
+
+export async function readConnectedJudge(connection, redis, key) {
   const clients = await connection.query("SELECT id FROM judge_client WHERE `key` = ?", [key]);
   if (clients.length !== 1) {
     throw new ServiceBootstrapError("The configured judge client is not registered in the backend database.");
   }
   const id = positiveId(clients[0].id);
-  // Exact key format used by JudgeClientService.setJudgeClientOnlineSessionId.
-  const session = await redis.get(`judge-client-session-id:${id}`);
-  if (typeof session !== "string" || session.length === 0) {
-    throw new ServiceBootstrapError("The configured judge has not connected to the backend yet.");
+  // Match JudgeClientService.diagnosticStates, including older judges that announce no capabilities.
+  const [session, presence, announcement, revoked] = await redis.mget(
+    `judge-client-session-id:${id}`, `judge-client-last-seen:${id}`,
+    `judge-client-live-capabilities:${id}`, `judge-client-session-revoked:${id}`
+  );
+  try {
+    const last = JSON.parse(presence);
+    const live = JSON.parse(announcement);
+    const age = Date.now() - last?.seenAt;
+    if (session && revoked === "0" && last?.sessionId === session && live?.sessionId === session &&
+        Number.isSafeInteger(last.seenAt) && age >= 0 && age < 60000 && live.capabilities !== undefined)
+      return { id, capabilities: live.capabilities };
+  } catch {
+    // Incomplete state cannot establish a connection. Do not include Redis values in diagnostics.
   }
-  return id;
+  throw new ServiceBootstrapError("The configured judge has not connected to the backend yet.");
 }
 
 async function readConfigFile(filename, ownerOnly = false) {

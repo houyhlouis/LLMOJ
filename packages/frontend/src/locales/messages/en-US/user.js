@@ -11,6 +11,8 @@ return {
     github: "GitHub"
   },
   subway_graph: {
+    label: "Submissions on each day. Use the arrow keys to go from day to day.",
+    unavailable: "Activity is unavailable. Check the time zone.",
     start_of_week: "7",
     week: {
       1: "Mon",

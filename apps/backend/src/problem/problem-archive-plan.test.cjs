@@ -158,3 +158,19 @@ test("malformed draft weights retain diagnostics and return finite numbers after
     }
   }
 });
+
+test("1,000-case archive preflight resolves all inputs and answers independently of file order", {timeout:10000}, t=>{
+  const {ProblemArchivePlanService}=require("./problem-archive-plan.service.ts");
+  const service=Object.assign(Object.create(ProblemArchivePlanService.prototype),{types, config:judgeTypes().config});
+  const info=types.type("Traditional").getDefaultJudgeInfo();
+  const data={problem:{id:1,type:"Traditional"},files:[],unlimited:true,revision:"base",settings:{judgeInfo:info,submittable:true}};
+  const names=Array.from({length:1000},(_,i)=>[i+1+".in",i+1+".out"]).flat();
+  const rows=files(names).map(f=>({...f,archivePath:f.filename}));
+  const start=performance.now();
+  const proposal=service.proposal(data,{files:rows.reverse(),skippedFiles:[]},false);
+  assert.equal(proposal.pairs.pairs.length,1000);
+  for(const [i,pair] of proposal.pairs.pairs.entries())
+    assert.deepEqual(pair,{inputFile:i+1+".in",outputFile:i+1+".out"});
+  assert.equal(proposal.pairs.ambiguous.length,0);
+  t.diagnostic(JSON.stringify({cases:1000,files:rows.length,ms:performance.now()-start,reportBytes:Buffer.byteLength(JSON.stringify(proposal.report))}));
+});

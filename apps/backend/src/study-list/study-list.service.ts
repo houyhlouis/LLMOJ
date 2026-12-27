@@ -146,19 +146,11 @@ export class StudyListService {
     if (!list) return { error: "NOT_FOUND" };
     if (id && version !== list.version) return { error: "CHANGED" };
     const existingIds = new Set((list.items ?? []).map(item => item.problemId));
-    for (const item of changes.items) {
-      // Existing notes are the user's own data even if a problem was deleted or made private.
-      // Only newly added references need fresh problem-view authorization.
-      if (existingIds.has(item.problemId)) continue;
-      // eslint-disable-next-line no-await-in-loop -- Resolve access and parent checks before processing the next list.
-      const problem = await this.problems.findProblemById(item.problemId);
-      if (
-        !problem ||
-        problem.isArchived ||
-        // eslint-disable-next-line no-await-in-loop -- Check each new item before saving.
-        !(await this.problemAccess.userHasPermission(user, problem, ProblemPermissionType.View))
-      )
-        return { error: "PROBLEM_UNAVAILABLE" };
+    // Only new references need a grant. Existing notes survive deletion or revocation.
+    const added = changes.items.map(item => item.problemId).filter(problemId => !existingIds.has(problemId));
+    if (added.length) {
+      const problems = await this.problems.findProblemsByExistingIds(added, { fields: "references", visibleTo: user });
+      if (problems.some(problem => !problem || problem.isArchived)) return { error: "PROBLEM_UNAVAILABLE" };
     }
     // Archived items were omitted from the editor. Preserve them and their notes in their original positions.
     const items = [...changes.items];

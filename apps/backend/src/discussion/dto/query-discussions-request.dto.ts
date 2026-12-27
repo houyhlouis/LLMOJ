@@ -1,6 +1,6 @@
 import { ApiProperty } from "@nestjs/swagger";
 
-import { IsBoolean, IsEnum, IsInt, IsOptional, Length, Min } from "class-validator";
+import { IsBoolean, IsEnum, IsInt, IsOptional, IsString, Length, MaxLength, Min } from "class-validator";
 
 import { Locale } from "../../common/locale.type";
 import { DiscussionType } from "../discussion-type.enum";
@@ -42,10 +42,17 @@ export class QueryDiscussionsRequestDto {
   @IsOptional()
   titleOnly?: boolean;
 
-  @ApiProperty()
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  cursor?: string;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
   @IsInt()
   @Min(0)
-  skipCount: number;
+  skipCount?: number;
 
   @ApiProperty()
   @IsInt()

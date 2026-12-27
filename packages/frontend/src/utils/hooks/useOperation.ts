@@ -1,7 +1,7 @@
-import { useRef } from "react";
-import { v4 as uuid } from "uuid";
+import { useState } from "react";
 
 import { appState } from "@/appState";
+import { OperationKeys } from "../operationKey";
 
 /** What identifies one deliberate action in its requests */
 export interface OperationIdentity {
@@ -16,24 +16,21 @@ export interface OperationIdentity {
  * an error can't create a second record.
  */
 export function useOperation() {
-  const operation = useRef<{ id: string; content: string } | null>(null);
+  const [keys] = useState(() => new OperationKeys());
   return async function run<R extends object, T extends { operationId?: string }>(
     request: R,
     send: (request: R & OperationIdentity) => Promise<T>
   ) {
-    const expectedOwnerId = appState.currentUser?.id;
-    const content = JSON.stringify([expectedOwnerId, request]);
-    if (operation.current?.content !== content) operation.current = { id: uuid(), content };
-    const current = operation.current;
-    const result = await send({ ...request, operationId: current.id, expectedOwnerId });
+    const identity = keys.of(request) as OperationIdentity;
+    const result = await send({ ...request, ...identity });
     // An answer without the receipt, e.g. an empty one from a gateway, doesn't say that it's done
-    if (result?.operationId !== current.id)
+    if (result?.operationId !== identity.operationId)
       throw new Error(
         appState.locale === "zh_CN"
           ? "服务器的回复不完整，请重试。重试不会重复执行。"
           : "The server's answer was incomplete. Try again; it won't be done twice."
       );
-    if (operation.current === current) operation.current = null;
+    keys.done(identity.operationId);
     return result;
   };
 }

@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { OperationKeys } from "@/utils/operationKey";
 import { Button, Divider, Form, Header, Message, Table } from "semantic-ui-react";
 import { defineRoute, RouteError } from "@/AppRouter";
 import { useNavigationChecked, useLocalizer, Link } from "@/utils/hooks";
@@ -81,22 +82,26 @@ export function ContestEditPage({ detail }: { detail?: any }) {
   function changeOption(name: string, value: any) {
     setData({ ...data, ruleOptions: { ...data.ruleOptions, [name]: value } });
   }
+  const [keys] = useState(() => new OperationKeys());
   async function save() {
     setPending(true);
     setError("");
     try {
+      const contest = {
+        ...data,
+        startTime: timeToSend(data.startTime, detail?.contest.startTime),
+        endTime: timeToSend(data.endTime, detail?.contest.endTime),
+        adminIds: adminIds
+          .split(/[,，\s]+/)
+          .filter(Boolean)
+          .map(Number)
+      };
       const result = await callContest("save", {
         id: detail?.contest.id,
-        data: {
-          ...data,
-          startTime: timeToSend(data.startTime, detail?.contest.startTime),
-          endTime: timeToSend(data.endTime, detail?.contest.endTime),
-          adminIds: adminIds
-            .split(/[,，\s]+/)
-            .filter(Boolean)
-            .map(Number)
-        }
+        data: contest,
+        ...(detail ? {} : keys.of(contest))
       });
+      keys.done();
       await navigation.navigate(`/contest/${result.id}/edit`);
       navigation.refresh();
     } catch (e) {

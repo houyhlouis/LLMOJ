@@ -10,9 +10,10 @@ import api from "@/api";
 import { UserMeta } from "@/interfaces/UserMeta";
 import { useLocalizer, useNavigationChecked, Link } from "@/utils/hooks";
 import { appState } from "@/appState";
-import { Pagination } from "@/components/Pagination";
+import { hasMorePages, Pagination } from "@/components/Pagination";
 import UserLink from "@/components/UserLink";
 import UserSearch from "@/components/UserSearch";
+import { pageCursors, pageNeighbours, pageOf } from "@/utils/pageCursors";
 import { defineRoute, RouteError } from "@/AppRouter";
 import { makeToBeLocalizedText } from "@/locales";
 import { EmojiRenderer } from "@/components/EmojiRenderer";
@@ -25,30 +26,42 @@ enum SortBy {
   acceptedProblemCount = "acceptedProblemCount"
 }
 
-async function fetchData(sortBy: SortBy, currentPage: number): Promise<[UserMeta[], number]> {
+/** Users with the same value share a rank, also across pages. Older servers don't send it. */
+type RankedUser = UserMeta & { rank?: number };
+
+async function fetchData(sortBy: SortBy, page?: number) {
+  const list = ["users", sortBy];
   const { requestError, response } = await api.user.getUserList({
     sortBy,
-    skipCount: USERS_PER_PAGE * (currentPage - 1),
-    takeCount: USERS_PER_PAGE
+    skipCount: USERS_PER_PAGE * ((page ?? 1) - 1),
+    takeCount: USERS_PER_PAGE,
+    ...pageCursors.at(list, page)
   });
 
+  if (requestError || response.error) pageCursors.forget(list);
+  else pageCursors.learn(list, page, response);
   if (requestError) throw new RouteError(requestError, { showRefresh: true, showBack: true });
   else if (response.error) throw new RouteError(makeToBeLocalizedText(`users.error.${response.error}`));
 
-  return [response.userMetas, response.count];
+  return response;
 }
 
 interface UsersPageProps {
-  users: UserMeta[];
+  response: ApiTypes.GetUserListResponseDto;
   sortBy: SortBy;
   currentPage: number;
-  totalCount: number;
 }
 
 let UsersPage: React.FC<UsersPageProps> = props => {
   const _ = useLocalizer("users");
   const navigation = useNavigationChecked();
   const currentRoute = useCurrentRoute();
+  const users: RankedUser[] = props.response.userMetas;
+  const pages = {
+    totalCount: props.response.count,
+    itemsPerPage: USERS_PER_PAGE,
+    neighbours: pageNeighbours(props.response, users)
+  };
 
   useEffect(() => {
     appState.enterNewPage(_(".title"), "members");
@@ -116,10 +129,10 @@ let UsersPage: React.FC<UsersPageProps> = props => {
           </Table.Row>
         </Table.Header>
         <Table.Body>
-          {props.users.map((user, i) => (
+          {users.map((user, i) => (
             <Table.Row key={user.id}>
               <Table.Cell>
-                <strong>{(props.currentPage - 1) * USERS_PER_PAGE + i + 1}</strong>
+                <strong>{user.rank ?? (props.currentPage - 1) * USERS_PER_PAGE + i + 1}</strong>
               </Table.Cell>
               <Table.Cell>
                 <UserLink user={user} />
@@ -139,18 +152,15 @@ let UsersPage: React.FC<UsersPageProps> = props => {
           ))}
         </Table.Body>
       </Table>
-      {props.totalCount <= USERS_PER_PAGE ? null : (
+      {hasMorePages(pages) && (
         <div className={style.pagination}>
           <Pagination
-            totalCount={props.totalCount}
+            {...pages}
             currentPage={props.currentPage}
-            itemsPerPage={USERS_PER_PAGE}
-            pageUrl={page => ({
-              query: {
-                ...currentRoute.url.query,
-                page: page.toString()
-              }
-            })}
+            pageUrl={page => {
+              const { page: _page, ...query } = currentRoute.url.query;
+              return { query: page ? { ...query, page: page.toString() } : query };
+            }}
           />
         </div>
       )}
@@ -161,14 +171,11 @@ let UsersPage: React.FC<UsersPageProps> = props => {
 UsersPage = observer(UsersPage);
 
 export default defineRoute(async request => {
-  let page = parseInt(request.query.page) || 1;
-  if (page < 1) page = 1;
+  const page = pageOf(request.query.page);
 
   let sortBy = request.query.sortBy as SortBy;
   if (!(sortBy in SortBy))
     sortBy = appState.serverPreference.misc.sortUserByRating ? SortBy.rating : SortBy.acceptedProblemCount;
 
-  const [users, count] = await fetchData(sortBy, page);
-
-  return <UsersPage sortBy={sortBy} users={users} totalCount={count} currentPage={page} />;
+  return <UsersPage sortBy={sortBy} response={await fetchData(sortBy, page)} currentPage={page ?? 1} />;
 });

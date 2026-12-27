@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import CapacityHint from "@/components/CapacityHint";
 import { observer } from "mobx-react";
 import { Button, Form, Message, Modal } from "semantic-ui-react";
 import { appState } from "@/appState";
@@ -93,6 +94,7 @@ export default observer(function HackAction({ submissionId }: { submissionId: nu
                   onChange={(_, value) => setInputData(String(value.value))}
                 />
               </Form>
+              <CapacityHint role="Hack" />
             </>
           )}
         </Modal.Content>

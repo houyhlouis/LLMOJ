@@ -26,7 +26,7 @@ function contestPage(tab = "submissions") {
   const stub = name => ({ name });
   const h = componentHarness("pages/contest/ContestPage.tsx", {
     component: "ContestPage",
-    props: { initial: detail, tab },
+    props: { id: 7, initial: detail, tab },
     realHooks: ["usePoll"],
     globals: { document, AbortController },
     deps: {
@@ -159,4 +159,41 @@ test("an answer that arrives after the page is left changes nothing", async () =
   page.h.render();
   assert.deepEqual(page.rows(), [], "the late answer isn't shown");
   assert.equal(page.pending().length, 0, "and nothing new is asked for");
+});
+
+test("standings and submissions leave the page as soon as the account may no longer see them", async () => {
+  const refuse = async (page, request, denied) => {
+    request.settled = true;
+    request.reject(Object.assign(new Error("Refused"), { denied }));
+    await page.h.settle();
+  };
+  const message = page => page.h.all(node => node.type?.name === "Message").map(({ props }) => props.content);
+  const page = contestPage();
+  await page.h.settle();
+  await page.answer(page.pending()[0], submissions(1, 2));
+  // A lost connection keeps them
+  page.h.timers.shift()();
+  await page.h.settle();
+  await refuse(page, page.pending()[0], false);
+  assert.deepEqual(page.rows(), [1, 2]);
+  // Only this tab is refused: the contest stays, as this account may see it now
+  page.h.timers.shift()();
+  await page.h.settle();
+  await page.answer(page.pending()[0], { ...page.detail, manager: false });
+  await refuse(page, page.pending()[0], true);
+  assert.deepEqual(page.rows(), []);
+  assert.equal(page.h.all(node => node.type?.name === "ContestFrame").length, 1);
+  // The whole contest is
+  page.h.timers.shift()();
+  await page.h.settle();
+  await refuse(page, page.pending()[0], true);
+  assert.equal(page.h.all(node => node.type?.name === "ContestFrame").length, 0);
+  assert.deepEqual(message(page), ["Refused"]);
+  // And it's read again completely when the access returns
+  page.h.timers.shift()();
+  await page.h.settle();
+  assert.equal(page.pending()[0].action, "detail");
+  await page.answer(page.pending()[0], page.detail);
+  await page.answer(page.pending()[0], submissions(1));
+  assert.deepEqual(page.rows(), [1]);
 });

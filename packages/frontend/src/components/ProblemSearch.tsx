@@ -31,21 +31,23 @@ let ProblemSearch: React.FC<ProblemSearchProps> = props => {
       placeholder={props.placeholder || _(".placeholder")}
       noResultsMessage={_(".no_result")}
       onGetResultKey={result => result.meta.id}
-      onSearch={async input => {
+      onSearch={async (input, signal) => {
         const wildcardStart = input.startsWith("*");
         if (wildcardStart) input = input.substr(1);
         if (!input) return [];
 
-        const { requestError, response } = await api.problem.queryProblemSet(
+        const { requestCancelled, requestError, response } = await api.problem.queryProblemSet(
           Object.assign({ locale: appState.locale }, props.queryParameters, {
             keyword: input,
             keywordMatchesId: true,
             titleOnly: true,
             skipCount: 0,
             takeCount: SEARCH_PROBLEM_PREVIEW_LIST_LENGTH
-          })
+          }),
+          { signal }
         );
 
+        if (requestCancelled) return [];
         if (requestError) toast.error(requestError(_));
         else return response.result;
 
