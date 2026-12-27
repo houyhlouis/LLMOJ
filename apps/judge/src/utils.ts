@@ -8,6 +8,8 @@ import axios from "axios";
 import AgentKeepAlive from "agentkeepalive";
 import streamToString from "stream-to-string";
 
+import { startTransfer } from "./aiStorage";
+
 import * as fsNative from "./fsNative";
 import config from "./config";
 import { openRegularFile } from "./safeFile";
@@ -168,6 +170,7 @@ export async function uploadWithForm(form: UploadForm, data: Buffer, description
     Buffer.from(`\r\n--${boundary}--\r\n`)
   ]);
   for (let retry = config.downloadRetry - 1; retry >= 0; retry--) {
+    const sent = startTransfer("upload");
     try {
       // eslint-disable-next-line no-await-in-loop -- Retried in turn
       await axios.post(storageUrl(form.url), body, {
@@ -176,6 +179,7 @@ export async function uploadWithForm(form: UploadForm, data: Buffer, description
         maxContentLength: 1024 * 1024,
         timeout: config.downloadTimeout
       });
+      sent(data.length);
       return;
     } catch (e) {
       if (retry === 0) throw new Error(`Failed to upload ${description}: ${e}`, { cause: e });
@@ -195,6 +199,7 @@ export const download = (() => {
   return async (originalUrlString: string, destination: string, description: string, hashContent = false) => {
     const url = storageUrl(originalUrlString);
     for (let retry = config.downloadRetry - 1; retry >= 0; retry--) {
+      const received = startTransfer("download");
       const fileStream: fs.WriteStream = fs.createWriteStream(destination);
       const abortController = new AbortController();
 
@@ -217,6 +222,7 @@ export const download = (() => {
           clearTimeout(timeoutTimer);
         }
 
+        received(fileStream.bytesWritten);
         return hash?.digest("hex");
       } catch (e) {
         if (retry !== 0) continue;

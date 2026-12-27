@@ -1,13 +1,15 @@
 import fs from "fs";
 import path from "path";
 
-import { parseAiReceiptCounts } from "@libreoj/judge-protocol";
+import { parseAiExecutionRecord, parseAiReceiptCounts } from "@libreoj/judge-protocol";
 
 import winston from "winston";
 import type { AiExecutionProgress, AiRunFailure } from "@libreoj/judge-protocol";
 
 import { Task } from "..";
 
+import { uploadResults } from "../../aiBundle";
+import { withTransfers, transfers as storage } from "../../aiStorage";
 import { traceInvocation, judgeTelemetry, timed } from "../../aiTelemetry";
 import config from "../../config";
 import rpc from "../../rpc";
@@ -19,6 +21,7 @@ import { download, safelyJoinPath, uploadWithForm } from "../../utils";
 export interface AiExecutionExtraInfo {
   // As the local AI runner gets it
   request: Request;
+  resultBundle?: 1;
   // The stored files the request's sample files are, by name
   sampleFiles?: { name: string; uuid: string }[];
   // Each replay file's task-signed download URL, expected size and content hash
@@ -87,12 +90,13 @@ async function uploadEvidence(
  * the files they generated to where the server says. The server then checks and publishes them.
  */
 export default async function onAiExecution(task: Task<AiExecutionExtraInfo, AiExecutionProgress>) {
-  return await traceInvocation(() => executeTask(task));
+  return await withTransfers(() => traceInvocation(() => executeTask(task)));
 }
 
 async function executeTask(task: Task<AiExecutionExtraInfo, AiExecutionProgress>) {
   let work: string;
   let evidence: string;
+  let complete: Record<string, unknown> = null;
   try {
     const { request, sampleFiles = [] } = task.extraInfo;
     validate(request);
@@ -127,6 +131,8 @@ async function executeTask(task: Task<AiExecutionExtraInfo, AiExecutionProgress>
         names.map(name => stored.get(name)),
         request.sampleSnapshot ? hashes : task.fileHashes
       );
+      if (storage().download.requests)
+        task.reportProgressRaw({ finished: false, telemetry: judgeTelemetry(), storage: structuredClone(storage()) });
       return new Map(names.map(name => [name, getFile(stored.get(name))]));
     };
     if (!request.sampleSnapshot) {
@@ -165,7 +171,8 @@ async function executeTask(task: Task<AiExecutionExtraInfo, AiExecutionProgress>
         throw new Error(`The kept file ${transfer.name} isn't what the server recorded`);
     }
 
-    let complete: Record<string, unknown> = null;
+    if (transfers.length && storage().download.requests)
+      task.reportProgressRaw({ finished: false, telemetry: judgeTelemetry(), storage: structuredClone(storage()) });
     await runGeneration(
       request,
       event => {
@@ -200,6 +207,50 @@ async function executeTask(task: Task<AiExecutionExtraInfo, AiExecutionProgress>
     delete result.directory;
     delete result.files;
 
+    if (generated.length && task.extraInfo.resultBundle === 1) {
+      if (!generated.every(isGeneratedFile)) throw new Error("Unexpected generated file");
+      const attemptId = parseAiExecutionRecord(result.execution)?.attemptId;
+      if (!attemptId || !request.operationKey) throw new Error("Invalid assignment");
+      const packed = await uploadResults(
+        { taskId: task.taskId, jobId: request.jobId, operationKey: request.operationKey, attemptId },
+        directory,
+        generated as string[],
+        async files => {
+          rpc.ensureNotCanceled(task.taskId);
+          const targets = await rpc.requestUploads({ taskId: task.taskId, files });
+          if (
+            !Array.isArray(targets) ||
+            targets.length !== files.length ||
+            targets.some((target, i) => target?.name !== files[i].name)
+          )
+            throw new Error("The server refused to take the generated files");
+          const byName = new Map(targets.map(target => [target.name, target]));
+          return async (data, name) => {
+            rpc.ensureNotCanceled(task.taskId);
+            await timed("upload", () => uploadWithForm(byName.get(name), data, "generated result"), data.length);
+            if (storage().upload.requests % 32 === 0 && storage().upload.requests)
+              task.reportProgressRaw({
+                finished: false,
+                telemetry: judgeTelemetry(),
+                storage: structuredClone(storage())
+              });
+          };
+        },
+        () => rpc.ensureNotCanceled(task.taskId)
+      );
+      rpc.ensureNotCanceled(task.taskId);
+      if (storage().upload.requests)
+        task.reportProgressRaw({ finished: false, telemetry: judgeTelemetry(), storage: structuredClone(storage()) });
+      task.reportProgressRaw({
+        finished: true,
+        status: "Complete",
+        telemetry: judgeTelemetry(),
+        storage: storage(),
+        result,
+        ...packed
+      });
+      return;
+    }
     const files: AiExecutionProgress["files"] = [];
     for (const name of generated) {
       if (!isGeneratedFile(name)) throw new Error("Unexpected generated file");
@@ -236,7 +287,14 @@ async function executeTask(task: Task<AiExecutionExtraInfo, AiExecutionProgress>
       );
     }
     rpc.ensureNotCanceled(task.taskId);
-    task.reportProgressRaw({ finished: true, telemetry: judgeTelemetry(), status: "Complete", result, files });
+    task.reportProgressRaw({
+      finished: true,
+      telemetry: judgeTelemetry(),
+      storage: storage(),
+      status: "Complete",
+      result,
+      files
+    });
   } catch (error) {
     if (error instanceof CanceledError || rpc.isCanceled(task.taskId)) throw new CanceledError();
     // Only static transport refusal messages can leave the evidence channel.
@@ -255,9 +313,13 @@ async function executeTask(task: Task<AiExecutionExtraInfo, AiExecutionProgress>
       : "AI execution failed";
     winston.error(`AI execution task ${task.taskId} failed: ${message}`);
     const failure: AiRunFailure = error?.failure ? await uploadEvidence(task, error.failure, evidence) : null;
+    // A transfer can also fail after the runner has finished its programs.
+    const partialExecution = parseAiExecutionRecord(error?.partialExecution || complete?.execution);
     task.reportProgressRaw({
       finished: true,
       status: "Failed",
+      storage: storage(),
+      ...(partialExecution?.builds && { partialExecution }),
       telemetry: judgeTelemetry(),
       message,
       candidateFailure: task.extraInfo?.request?.operation === "validate-reference" && error?.candidateFailure === true,

@@ -199,6 +199,10 @@ export function routingFailure(observation: AiFailureObservation): AiFailureObse
       ? { execution: { status: execution.status, termination: execution.termination } }
       : {}),
     ...(search ? { search: { attempts: 0, budget: 0, stoppedBy: search.stoppedBy } } : {}),
+    ...(kind === "insufficient_case_capacity" &&
+      /^Subtask \d+, \d+ distinct inputs in \d+ draws$/.test(observation.subject) && {
+        subject: "Validator exploration reached its bound"
+      }),
     summary: "AI execution failed",
     artifacts: []
   };

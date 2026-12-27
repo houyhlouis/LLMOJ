@@ -12,6 +12,7 @@ import { auditSchema, applySchema, SchemaCompatibilityError } from '../upgrade-s
 import { JOB_SESSION_STATE_SQL } from '../job-session-state-schema.mjs';
 import { CONTEST_REJUDGE_SQL } from '../contest-rejudge-schema.mjs';
 import { PROBLEM_ARCHIVE_PLAN_SQL } from '../problem-archive-plan-schema.mjs';
+import { AI_RECEIPT_SQL } from '../ai-execution-schema.mjs';
 import { AI_MEASUREMENTS_SQL } from '../ai-measurements-schema.mjs';
 import { JUDGING_SQL, JUDGING_TRIGGERS } from '../judging-schema.mjs';
 import { PROBLEM_AUTHORING_SQL } from '../problem-authoring-schema.mjs';
@@ -24,7 +25,7 @@ const backend = createRequire(path.join(root, 'apps/backend/package.json'));
 const original = 'efd20690c1b68b8207629aca13a087bb8b9b067f';
 const tree = 'cb8d5281d72d8cbb27813f8eb1d23e42c124e440';
 const adjacent = [...JOB_SESSION_STATE_SQL, ...CONTEST_REJUDGE_SQL, ...PROBLEM_ARCHIVE_PLAN_SQL, ...PROBLEM_ARCHIVE_UPLOAD_SQL];
-const required = [...adjacent, ...REVIEW_PUBLICATION_SQL, ...AI_MEASUREMENTS_SQL, ...SUBMISSION_INTEGRITY_SQL, ...PROBLEM_AUTHORING_SQL, ...JUDGING_SQL, ...JUDGING_TRIGGERS];
+const required = [...adjacent, ...REVIEW_PUBLICATION_SQL, ...AI_MEASUREMENTS_SQL, ...AI_RECEIPT_SQL, ...SUBMISSION_INTEGRITY_SQL, ...PROBLEM_AUTHORING_SQL, ...JUDGING_SQL, ...JUDGING_TRIGGERS];
 const tables = required.flatMap(sql => /^CREATE TABLE /.test(sql) ? [sql.split('\x60')[1]] : []);
 const sha = text => createHash('sha256').update(text).digest('hex');
 
@@ -215,6 +216,8 @@ export async function rehearseAuditedUpgrade({ clone, caseRun, mysql }) {
         assert.deepEqual([...applied.queries].sort(), expected);
         assert.deepEqual((await applySchema(ds)).queries, []);
         assert.deepEqual((await auditSchema(ds)).queries, []);
+        assert.deepEqual(await ds.query('SELECT * FROM ai_verification_receipt'), []);
+        assert.deepEqual(await ds.query('SELECT * FROM ai_dataset_seed'), []);
         assert(plan.queries.includes('ALTER TABLE `judge_job` ADD `requirements` varchar(255) NULL, ALGORITHM=INSTANT'));
         assert.deepEqual(await ds.query('SELECT state,requirements FROM judge_job WHERE taskId=?', [job]),
           [{state:'Queued', requirements:null}]);

@@ -53,6 +53,7 @@ export class AiReplayService {
     observation: AiObservationView | AiObservationEntity["observation"]
   ) {
     return replayPlan(observation, {
+      seeded: !!job.state.dataset || !!job.state.datasetRevision,
       customChecker: !!job.state.plan?.needsSpj,
       protocol: problemType === ProblemType.Interaction || problemType === ProblemType.Communication
     });

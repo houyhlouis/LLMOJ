@@ -1,0 +1,193 @@
+import crypto from "crypto";
+import fs from "fs";
+import path from "path";
+
+import {
+  AI_EXECUTION_PROTOCOL_VERSION,
+  aiAbiProbe,
+  aiBuildSubject,
+  aiContractDigest,
+  type AiBuildReport,
+  type AiRuntimeIdentity
+} from "@libreoj/judge-protocol";
+
+import { buildKey, JobBuilds } from "./aiCheckpoint";
+import { roleProfile } from "./aiProfile";
+import type { Request } from "./aiRunner";
+import { timed } from "./aiTelemetry";
+import { currentCancelScope, runInTurn } from "./cancelScope";
+
+const digest = (data: Buffer) => crypto.createHash("sha256").update(data).digest("hex");
+
+export function validateBuildPolicy(request: Request) {
+  const policy = request.buildReceipts;
+  if (policy === undefined) return;
+  if (
+    policy?.version !== 1 ||
+    !request.operationKey ||
+    !request.profiles ||
+    Object.keys(policy).some(key => !["version", "admission", "challenges"].includes(key))
+  )
+    throw new Error("Invalid build policy");
+  const { replay } = request;
+  if (
+    policy.admission !== undefined &&
+    (policy.admission !== true ||
+      request.operation !== "replay" ||
+      replay?.check !== "compile" ||
+      replay.repeat !== 1 ||
+      Object.keys(replay.programs || {}).length !== 1 ||
+      Object.keys(replay.files || {}).length !== 0)
+  )
+    throw new Error("Invalid build admission");
+  const { challenges } = policy;
+  if (
+    challenges !== undefined &&
+    (request.operation !== "qualify" ||
+      !Array.isArray(challenges) ||
+      challenges.length !== request.quality?.challenges?.length ||
+      new Set(challenges).size !== challenges.length ||
+      challenges.some(index => !Number.isInteger(index) || index < 0 || index >= 4))
+  )
+    throw new Error("Invalid challenge roles");
+}
+
+// Different remote assignments can need the same job's binary concurrently.
+// A waiter checks the file itself. A failed or canceled owner cannot poison it.
+const pending = new Map<string, Promise<void>>();
+function serialized<T>(key: string, work: () => Promise<T>) {
+  const enqueue = (run: () => Promise<T | void>) => {
+    const result = (pending.get(key) || Promise.resolve()).then(run);
+    const clear = () => {
+      if (pending.get(key) === turn) pending.delete(key);
+    };
+    const turn = result.then(clear, clear);
+    pending.set(key, turn);
+    return result;
+  };
+  const scope = currentCancelScope();
+  return scope ? runInTurn(enqueue, scope, work) : (enqueue(work) as Promise<T>);
+}
+
+export type AiCompiler = (
+  testlib: Buffer,
+  record: (result: { time: number; memory: number }) => void
+) => Promise<Buffer>;
+
+/** One operation's builds. The job store holds binaries, never an assertion from the backend. */
+export class AiBuilds extends JobBuilds {
+  readonly report?: AiBuildReport;
+  private publication?: AiBuildReport;
+
+  private constructor(
+    private readonly request: Request,
+    private readonly runtime: AiRuntimeIdentity,
+    private readonly testlib: Buffer
+  ) {
+    super(request.jobId, !!request.buildReceipts || !!request.buildDependencies || request.sharedQualification === 1);
+    if (request.buildReceipts)
+      this.report = {
+        version: 1,
+        operationKey: request.operationKey,
+        testlib: testlib ? digest(testlib) : null,
+        items: []
+      };
+  }
+
+  static async create(request: Request, runtime: AiRuntimeIdentity) {
+    // Hash and install the same bytes even across a concurrent installation change.
+    const testlib = Object.values(request.profiles.roles).some(profile => profile.testlib)
+      ? await fs.promises.readFile(path.resolve(__dirname, "../vendor/testlib/testlib.h"))
+      : null;
+    return new AiBuilds(request, runtime, testlib);
+  }
+
+  // The publication checks use the same captured testlib and runtime.
+  companion(request: Request) {
+    const companion = new AiBuilds(request, this.runtime, this.testlib);
+    this.publication = companion.report;
+    return companion;
+  }
+
+  // Each AiChecks retains its own executable map throughout the run.
+  // Combine the independent builds only in the outgoing report.
+  completedReport(): AiBuildReport {
+    if (!this.publication) return this.report;
+    const items = [...this.report.items];
+    for (const role of ["make", "validator"]) {
+      const item = this.publication.items.find(entry => entry.role === role);
+      if (item) items.push({ ...item, selfEval: true });
+    }
+    return { ...this.report, items };
+  }
+
+  async prepare(name: string, source: string, compile: AiCompiler, install: (binary: Buffer) => Promise<void>) {
+    const { request, report, runtime } = this;
+    const profile = roleProfile(request.profiles, name);
+    const subject =
+      report && aiBuildSubject(request, name, source, runtime, AI_EXECUTION_PROTOCOL_VERSION, report.testlib);
+    const key = subject
+      ? aiContractDigest(subject)
+      : buildKey(
+          {
+            source,
+            options: profile.compileAndRunOptions,
+            testlib: profile.testlib,
+            extraSources: profile.extraSources
+              ? {
+                  ...request.extraSourceFiles,
+                  ...(name === "std" && request.graderCode && request.taskContract
+                    ? { "__abi.cpp": aiAbiProbe(request.taskContract.interface) }
+                    : {})
+                }
+              : null,
+            grader: name === "std" ? request.graderCode || null : null,
+            runtime
+          },
+          this.verified || profile.wholeProgram || profile.selfEvalLinkFlags
+            ? { role: name, profile, contract: AI_EXECUTION_PROTOCOL_VERSION }
+            : undefined
+        );
+    const diagnostic =
+      request.operation === "replay" && request.replay.check === "compile" && !request.buildReceipts?.admission;
+    const work = async () => {
+      const kept = diagnostic ? null : await this.take(key);
+      let binary = kept;
+      let binaryDigest: string;
+      let steps = 0;
+      let time = 0;
+      let memoryBytes = 0;
+      try {
+        if (kept) await timed("reusedBuild", () => install(kept));
+        else {
+          await timed("freshBuild", async () => {
+            binary = await compile(this.testlib, result => {
+              if (steps === 0) this.fresh++;
+              steps++;
+              time += result.time;
+              memoryBytes = Math.max(memoryBytes, result.memory);
+            });
+            await install(binary);
+            if (!diagnostic) await this.keep(key, binary);
+          });
+        }
+      } finally {
+        if (report && (kept || steps)) {
+          binaryDigest = binary ? digest(binary) : null;
+          report.items.push({
+            role: subject.role,
+            key,
+            binary: binaryDigest,
+            reused: !!kept,
+            steps,
+            timeMs: time / 1e6,
+            memoryBytes
+          });
+        }
+      }
+      // Downstream evidence also depends on the actual executable bytes.
+      return report ? aiContractDigest({ key, binary: binaryDigest }) : key;
+    };
+    return diagnostic ? await work() : await serialized(request.jobId.toLowerCase() + key, work);
+  }
+}

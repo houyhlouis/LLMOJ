@@ -97,3 +97,27 @@ test('the command prints counts only', () => {
   assert.equal(invalid.status, 1);
   assert.equal(invalid.stdout, '');
 });
+
+test('a private dataset backup authenticates its owner and revision with its separate service key', async t => {
+  const {admitDataset}=require(path.join(root,'apps/backend/src/ai/ai-dataset.ts'));
+  const original=process.env.HYHOJ_AI_STATE_DIR;
+  const state=fs.mkdtempSync(path.join(os.tmpdir(),'synthetic-data-'));
+  process.env.HYHOJ_AI_STATE_DIR=state;
+  t.after(()=>{
+    if(original===undefined)delete process.env.HYHOJ_AI_STATE_DIR;
+    else process.env.HYHOJ_AI_STATE_DIR=original;
+    fs.rmSync(state,{recursive:true,force:true});
+  });
+  const job={id:randomBytes(16).toString("hex"),ownerId:7,runToken:randomBytes(16).toString("hex"),
+    input:{features:{datasetSeeds:1}},state:{workflow:{contract:{available:[{datasetSeeds:1}]}}}};
+  let row;
+  const manager={findOneBy:async()=>null,update:async()=>({affected:1}),exists:async()=>false,
+    insert:async(_,record)=>{row=record;}};
+  await admitDataset({transaction:(_,work)=>work(manager)},job,async()=>({id:7}));
+  const item={...row,value:row.ciphertext.toString("hex")};
+  const datasetKey=path.join(state,'dataset-v1.key');
+  const result=checkKeys({datasetKey,dataset:[item,{...item,ownerId:9},{...item,datasetRevision:3}]});
+  assert.deepEqual(result.dataset,{key:'ok',checked:3,failed:2});
+  assert.equal(checkKeys({datasetKey:keyFile('wrong-service.key',randomBytes(32)),dataset:[item]}).dataset.failed,1);
+  assert.equal(checkKeys({datasetKey:path.join(state,'absent'),dataset:[item]}).dataset.key,'missing');
+});

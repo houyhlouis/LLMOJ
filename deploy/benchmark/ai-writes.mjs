@@ -86,8 +86,8 @@ async function fixture(db) {
     }
   };
   const queue = new JudgeQueueService(connection, { getClient: () => ({}) }, { histogram: () => ({}), gauge: () => ({}) });
-  // Registers the production AiExecution progress writer with the queue.
-  new AiExecutionService(connection, {}, queue);
+  // Registers the production AiExecution progress writer with the queue, as Nest does once the module is there.
+  new AiExecutionService(connection, {}, queue).onModuleInit();
   const executions = connection.getRepository(AiExecutionEntity);
   db.prepare('INSERT INTO judge_job (taskId,type,state,leaseOwner,fence) VALUES (?,?,?,?,?)')
     .run(task.taskId, task.type, 'Leased', lease.connectionId, lease.fence);

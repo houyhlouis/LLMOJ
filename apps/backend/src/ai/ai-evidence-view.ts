@@ -66,6 +66,9 @@ function visibleBlocking(blocking?: AiBlockingReason, proposal?: AiPlanProposal)
       return {
         kind: blocking.kind,
         role: safeRole(blocking.role),
+        ...(["Qualification baseline failed", "Validator exploration reached its bound"].includes(blocking.subject) && {
+          subject: blocking.subject
+        }),
         failureKind: AI_FAILURE_KINDS.find(kind => kind === blocking.failureKind) || "unclassified",
         observationId: blocking.observationId,
         replay: ["passed", "failed", "untested", "unstable"].includes(blocking.replay) ? blocking.replay : "pending"

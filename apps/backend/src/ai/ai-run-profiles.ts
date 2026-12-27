@@ -7,7 +7,8 @@ export function aiRunProfiles(
   problemType: ProblemType,
   judgeInfo: unknown,
   plan: { timeLimitMs: number; memoryLimitMiB: number; needsSpj?: boolean },
-  stdFileIo: AiProfileInput["fileIo"]
+  stdFileIo: AiProfileInput["fileIo"],
+  wholeProgram = false
 ) {
   const profiles = resolveAiProfiles({
     problemType: problemType as AiProfileInput["problemType"],
@@ -17,7 +18,11 @@ export function aiRunProfiles(
     fileIo: stdFileIo,
     checker: !!plan.needsSpj
   });
-  const { generator, std } = profiles.roles;
+  const { generator, validator, std } = profiles.roles;
+  if (wholeProgram) {
+    generator.wholeProgram = true;
+    validator.wholeProgram = true;
+  }
   return {
     profiles,
     timeLimitMs: generator.timeLimitMs,

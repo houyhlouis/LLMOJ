@@ -22,7 +22,8 @@ export function observeStorage(request, response, port, promotion, sizes = new M
   const bytes = Number.isSafeInteger(size) && size >= 0 ? size : null;
   if (request.method === "HEAD" && temporary && bytes != null) sizes.set(target.pathname, bytes);
   if (request.method === "GET") {
-    const digestRead = manifest || (promotion && /\/files\//.test(name) && !/\/\d+\.(?:in|out)$/.test(name));
+    const digestRead =
+      manifest || (promotion && /\/files\//.test(name) && !/\/(?:\d+\.(?:in|out)|results-v1\.bundle)$/.test(name));
     return { leg: digestRead ? "readback" : "download", bytes };
   }
   if (request.method === "PUT") {
@@ -57,8 +58,8 @@ export function subscriber(record, stop) {
       record({
         completed: true,
         attemptId: uuid(attemptId) ? attemptId : null,
-        uploadCount: files.length,
-        uploadBytes: files.reduce((total, f) => total + Number(f.size), 0)
+        uploadCount: row.result.storage?.upload?.requests ?? files.length,
+        uploadBytes: row.result.storage?.upload?.bytes ?? files.reduce((total, f) => total + Number(f.size), 0)
       });
     }
     if (table === "ai_response_checkpoint" && row.lifecycle === "pending") return pauseAt("model");

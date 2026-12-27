@@ -14,6 +14,7 @@ import { getExtraSourceFiles } from "../submission/common";
 import { JudgeInfoTraditional, SubmissionContentTraditional } from "../submission/traditional";
 import getLanguage from "../../languages";
 import { runTaskQueued } from "../../taskQueue";
+import { caseInputPipe } from "../../posixUtils";
 import {
   CpuAffinityStrategy,
   runSandbox,
@@ -55,9 +56,10 @@ export async function runProgram(
   timeLimit: number,
   memoryLimit: number,
   fileIo?: JudgeInfoTraditional["fileIo"],
-  parameters: string[] = []
+  parameters: string[] = [],
+  privateCase = false
 ): Promise<ProgramResult> {
-  return await runTaskQueued({ memory: memoryLimit }, async directory => {
+  return await runTaskQueued({ memory: memoryLimit }, async (directory, disposer) => {
     const working: MappedPath = { outside: safelyJoinPath(directory, "working"), inside: SANDBOX_INSIDE_PATH_WORKING };
     const temp = safelyJoinPath(directory, "temp");
     await fsNative.ensureDir(working.outside);
@@ -65,44 +67,50 @@ export async function runProgram(
     const input = safelyJoinPath(working, fileIo?.inputFilename || "hack-input");
     const output = safelyJoinPath(working, fileIo?.outputFilename || "hack-output");
     const stderr = safelyJoinPath(working, "hack-stderr");
-    await fs.promises.writeFile(input.outside, inputData);
-    const result = await runSandbox(taskId, {
-      ...getLanguage(content.language).run({
-        binaryDirectoryInside: SANDBOX_INSIDE_PATH_BINARY,
-        workingDirectoryInside: working.inside,
-        compileAndRunOptions: content.compileAndRunOptions,
+    if (!privateCase) await fs.promises.writeFile(input.outside, inputData);
+    const inputPath = fileIo ? null : input.inside;
+    try {
+      const result = await runSandbox(taskId, {
+        ...getLanguage(content.language).run({
+          binaryDirectoryInside: SANDBOX_INSIDE_PATH_BINARY,
+          workingDirectoryInside: working.inside,
+          compileAndRunOptions: content.compileAndRunOptions,
+          time: timeLimit,
+          memory: memoryLimit,
+          stdinFile: privateCase ? caseInputPipe(disposer, inputData) : inputPath,
+          stdoutFile: fileIo ? null : output.inside,
+          stderrFile: privateCase ? "/dev/null" : stderr.inside,
+          parameters,
+          compileResultExtraInfo: compiled.extraInfo
+        }),
         time: timeLimit,
-        memory: memoryLimit,
-        stdinFile: fileIo ? null : input.inside,
-        stdoutFile: fileIo ? null : output.inside,
-        stderrFile: stderr.inside,
-        parameters,
-        compileResultExtraInfo: compiled.extraInfo
-      }),
-      time: timeLimit,
-      memory: memoryLimit * 1024 * 1024,
-      workingDirectory: working.inside,
-      tempDirectoryOutside: temp,
-      extraMounts: [
-        { mappedPath: { outside: compiled.binaryDirectory, inside: SANDBOX_INSIDE_PATH_BINARY }, readOnly: true },
-        { mappedPath: working, readOnly: false }
-      ],
-      cpuAffinity: CpuAffinityStrategy.UserProgram
-    });
-    const outputMeta = await fs.promises.lstat(output.outside).catch(() => null);
-    const missingOutput = !outputMeta?.isFile();
-    const size = missingOutput ? 0 : (await fs.promises.stat(output.outside)).size;
-    const outputExceeded =
-      size > serverSideConfig.limit.outputSize ||
-      (await fsNative.calcSize(working.outside)) - Buffer.byteLength(inputData) > serverSideConfig.limit.outputSize;
-    return {
-      status: result.status,
-      output: missingOutput || outputExceeded ? Buffer.alloc(0) : await fs.promises.readFile(output.outside),
-      timeUsed: result.time / 1e6,
-      memoryUsed: result.memory / 1024,
-      outputExceeded,
-      missingOutput
-    };
+        memory: memoryLimit * 1024 * 1024,
+        workingDirectory: working.inside,
+        tempDirectoryOutside: temp,
+        extraMounts: [
+          { mappedPath: { outside: compiled.binaryDirectory, inside: SANDBOX_INSIDE_PATH_BINARY }, readOnly: true },
+          { mappedPath: working, readOnly: false }
+        ],
+        cpuAffinity: CpuAffinityStrategy.UserProgram
+      });
+      const outputMeta = await fs.promises.lstat(output.outside).catch(() => null);
+      const missingOutput = !outputMeta?.isFile();
+      const size = missingOutput ? 0 : (await fs.promises.stat(output.outside)).size;
+      const outputExceeded =
+        size > serverSideConfig.limit.outputSize ||
+        (await fsNative.calcSize(working.outside)) - (privateCase ? 0 : Buffer.byteLength(inputData)) >
+          serverSideConfig.limit.outputSize;
+      return {
+        status: result.status,
+        output: missingOutput || outputExceeded ? Buffer.alloc(0) : await fs.promises.readFile(output.outside),
+        timeUsed: result.time / 1e6,
+        memoryUsed: result.memory / 1024,
+        outputExceeded,
+        missingOutput
+      };
+    } finally {
+      if (privateCase) await fsNative.emptyDir(directory);
+    }
   });
 }
 

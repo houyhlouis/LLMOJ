@@ -165,7 +165,7 @@ sudo bash /opt/LLMOJ/deploy/upgrade.sh --prefix /opt/LLMOJ \
 
   切换失败触发自动回滚时（包括仅更新锁文件的依赖升级），原本在升级前已停止或被屏蔽的服务仍保持停止状态。
 
-保持 `LIBREOJ_SCHEMA_SYNC=0` 时，新增的 `problem_active_data` 表、`submission.judgePriority`、`submission.judgePriorityTaskId` 与 `judge_job.requirements` 列（已有队列使用 `ALGORITHM=INSTANT` 就地添加；请先应用升级再启动新版后端）以及十个失效触发器会在回滚后安全保留：旧写入方会忽略这些新增结构（启动检查将 `requirements` 归为 `extra`，旧代码插入 `NULL` 并在按列名更新任务时保留原值），但其写入仍会使指针失效。不要开启旧版自动结构同步或删除触发器。再次升级时请使用新版本的升级器（旧版升级器会把这些触发器视为自定义结构而拒绝）；补装缺失触发器前会先使所有现有指针行失效，再重新启用命中。
+保持 `LIBREOJ_SCHEMA_SYNC=0` 时，新增的 `problem_active_data`、`ai_verification_receipt` 与 `ai_dataset_seed` 表、`submission.judgePriority`、`submission.judgePriorityTaskId` 与 `judge_job.requirements` 列（已有队列使用 `ALGORITHM=INSTANT` 就地添加；请先应用升级再启动新版后端）以及十个失效触发器会在回滚后安全保留：旧写入方会忽略这些新增结构（启动检查将 `requirements` 归为 `extra`，旧代码插入 `NULL` 并在按列名更新任务时保留原值），但其写入仍会使指针失效。回滚后端前先让依赖新执行特性的 AI 任务排空，在所有提供服务的后端保留 `data/ai/dataset-v1.key`，并保留增量表、AI 状态目录和对象文件。不要开启旧版自动结构同步或删除触发器。再次升级时请使用新版本的升级器（旧版升级器会把这些触发器视为自定义结构而拒绝）；补装缺失触发器前会先使所有现有指针行失效，再重新启用命中。
 
 ## Redis 锁
 

@@ -1,10 +1,10 @@
 import { createHash } from "crypto";
 import { EventEmitter } from "events";
 
-import { Inject, Injectable, OnModuleDestroy, OnModuleInit, Optional } from "@nestjs/common";
+import { Inject, Injectable, OnApplicationBootstrap, OnModuleDestroy, OnModuleInit, Optional } from "@nestjs/common";
 import { InjectDataSource } from "@nestjs/typeorm";
 
-import { DataSource, EntityManager } from "typeorm";
+import { DataSource, EntityManager, Raw } from "typeorm";
 import { Redis } from "ioredis";
 
 import {
@@ -24,6 +24,7 @@ import {
 } from "./judge-task-service.interface";
 import { JudgeTaskProgress } from "./judge-task-progress.interface";
 import { JudgeJobAttemptEntity, JudgeJobAttemptOutcome, JudgeJobEntity, JudgeJobState } from "./judge-job.entity";
+import { preparedAiRequirements, selfEvalRequirements } from "./ai-requirements";
 import { taskArchitectures } from "./judge-architecture";
 
 import { logger } from "../logger";
@@ -225,7 +226,7 @@ type ReleaseOutcome =
  * queued again: a task is judged at least once, and its result is accepted once.
  */
 @Injectable()
-export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
+export class JudgeQueueService implements OnModuleInit, OnApplicationBootstrap, OnModuleDestroy {
   private readonly redis: Redis;
 
   private readonly redisForSubscribe: Redis;
@@ -328,8 +329,17 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
   );
 
   async onModuleInit(): Promise<void> {
-    this.redisForSubscribe.on("message", () => this.signalJobs());
+    // AI completions share the channel. Only a job notification invalidates
+    // a consumer's empty selection and wakes it for another database read.
+    this.redisForSubscribe.on("message", (channel: string, message: string) => {
+      if (channel === REDIS_CHANNEL_JOBS_AVAILABLE && message === "1") this.signalJobs();
+    });
     await this.redisForSubscribe.subscribe(REDIS_CHANNEL_JOBS_AVAILABLE);
+  }
+
+  async onApplicationBootstrap(): Promise<void> {
+    // Migration filters by registered task type. Wait for all modules to
+    // register their resolved services, before the first client can connect.
     await this.migrateLegacyQueue();
     this.reconcileTimer = setInterval(() => {
       this.reconcile().catch(e => logger.error(`Failed to reconcile the judge queue: ${e}`));
@@ -583,14 +593,15 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
       return null;
     }
 
-    // Only judge clients that leave some architectures to others look into the task
-    const architectures = skip.length ? taskArchitectures(task.extraInfo) : [];
-    const unbuildable = architectures.filter(architecture => skip.includes(architecture));
-    if (unbuildable.length) {
-      logger.verbose(
-        `Leased judge task ${taskInfo}, but it needs ${unbuildable.join(", ")}-bit programs, which other judge ` +
-          `clients build; queued again for them`
-      );
+    // Jobs from earlier backends may not declare all their requirements.
+    const required = skip.length ? taskArchitectures(task.extraInfo) : [];
+    if (job.type === JudgeTaskType.AiExecution && skip.length)
+      required.push(...preparedAiRequirements(task.extraInfo, skip));
+    if (job.type === JudgeTaskType.SelfEvalPrepare && skip.length)
+      required.push(...selfEvalRequirements(task.extraInfo));
+    const missing = required.filter(name => skip.includes(name));
+    if (missing.length) {
+      logger.verbose(`Requeuing ${taskInfo} for a client with ${missing.join(", ")}`);
       const queued = await this.endLease(
         this.connection.manager,
         job.taskId,
@@ -600,7 +611,7 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
         JudgeJobAttemptOutcome.Incompatible,
         {
           availableAt: () => "NOW(3)",
-          requirements: jobRequirements([...(job.requirements?.split(",") ?? []), ...architectures])
+          requirements: jobRequirements([...(job.requirements?.split(",") ?? []), ...required])
         }
       );
       if (queued) this.notifyJobsAvailable();
@@ -675,9 +686,12 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
     connectionId: string,
     state: JudgeJobState,
     outcome: JudgeJobAttemptOutcome = state as unknown as JudgeJobAttemptOutcome,
-    changes: Record<string, unknown> = {}
+    changes: Record<string, unknown> = {},
+    expiredAt?: Date
   ): Promise<boolean> {
     const terminal = state !== JudgeJobState.Queued;
+    const expiry =
+      outcome === JudgeJobAttemptOutcome.Expired ? " AND leaseUntil = :expiredAt AND leaseUntil <= NOW(3)" : "";
     const { affected } = await manager
       .createQueryBuilder()
       .update(JudgeJobEntity)
@@ -688,11 +702,14 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
         ...(terminal ? { finishedAt: () => "NOW(3)" } : {}),
         ...changes
       })
-      .where("taskId = :taskId AND fence = :fence AND state = :leased AND leaseOwner = :connectionId", {
+      // Compare the deadline in the same write that ends the attempt. A stale
+      // reconciliation scan must not queue or permanently fail a renewed lease.
+      .where(`taskId = :taskId AND fence = :fence AND state = :leased AND leaseOwner = :connectionId${expiry}`, {
         taskId,
         fence,
         leased: JudgeJobState.Leased,
-        connectionId
+        connectionId,
+        expiredAt
       })
       .execute();
     if (affected !== 1) return false;
@@ -713,7 +730,13 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
    * Queues a leased job again after its lease ended without a result. Does nothing if the lease isn't current any
    * more, e.g. because the job has finished.
    */
-  async release(taskId: string, fence: number, connectionId: string, outcome: ReleaseOutcome): Promise<void> {
+  async release(
+    taskId: string,
+    fence: number,
+    connectionId: string,
+    outcome: ReleaseOutcome,
+    expiredAt?: Date
+  ): Promise<void> {
     if (outcome === JudgeJobAttemptOutcome.NotPrepared) {
       // A conditional write waits for an uncertain COMMIT. A plain read could see the old queued row.
       const returned = await this.connection.transaction("READ COMMITTED", manager =>
@@ -732,14 +755,28 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
     const unfinishedLeases = Number(job.unfinishedLeases) + (outcome === JudgeJobAttemptOutcome.Incompatible ? 0 : 1);
     if (unfinishedLeases >= MAX_UNFINISHED_LEASES) {
       logger.error(`Judging task ${taskId} was interrupted ${unfinishedLeases} times, giving up`);
-      await this.fail(taskId, `Judging was interrupted ${unfinishedLeases} times`, { fence, connectionId, outcome });
+      await this.fail(taskId, `Judging was interrupted ${unfinishedLeases} times`, {
+        fence,
+        connectionId,
+        outcome,
+        expiredAt
+      });
       return;
     }
     const released = await this.connection.transaction("READ COMMITTED", manager =>
-      this.endLease(manager, taskId, fence, connectionId, JudgeJobState.Queued, outcome, {
-        unfinishedLeases,
-        availableAt: () => "NOW(3)"
-      })
+      this.endLease(
+        manager,
+        taskId,
+        fence,
+        connectionId,
+        JudgeJobState.Queued,
+        outcome,
+        {
+          unfinishedLeases,
+          availableAt: () => "NOW(3)"
+        },
+        expiredAt
+      )
     );
     if (released) {
       logger.log(`Judge task ${taskId} is queued again (${outcome})`);
@@ -770,14 +807,23 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
   private async fail(
     taskId: string,
     message: string,
-    lease: { fence: number; connectionId: string; outcome: JudgeJobAttemptOutcome }
+    lease: { fence: number; connectionId: string; outcome: JudgeJobAttemptOutcome; expiredAt?: Date }
   ): Promise<void> {
     const failed = await this.connection.transaction(
       "READ COMMITTED",
       async manager =>
-        await this.endLease(manager, taskId, lease.fence, lease.connectionId, JudgeJobState.Failed, lease.outcome, {
-          lastError: message
-        })
+        await this.endLease(
+          manager,
+          taskId,
+          lease.fence,
+          lease.connectionId,
+          JudgeJobState.Failed,
+          lease.outcome,
+          {
+            lastError: message
+          },
+          lease.expiredAt
+        )
     );
     if (failed) await this.notifyTaskFailed(taskId, message);
   }
@@ -960,6 +1006,7 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
           taskId,
           leaseOwner: connectionId,
           fence,
+          leaseUntil: Raw(column => `${column} > NOW(3)`),
           state: JudgeJobState.Leased
         }))
       )
@@ -987,14 +1034,15 @@ export class JudgeQueueService implements OnModuleInit, OnModuleDestroy {
   async reconcile(force = false): Promise<void> {
     if (!force && !(await this.isReconcileTurn())) return;
 
-    const expired: { taskId: string; fence: number; leaseOwner: string }[] = await this.connection.query(
-      "SELECT taskId, fence, leaseOwner FROM judge_job WHERE state = ? AND leaseUntil < NOW(3) LIMIT 1000",
-      [JudgeJobState.Leased]
-    );
+    const expired: { taskId: string; fence: number; leaseOwner: string; leaseUntil: Date }[] =
+      await this.connection.query(
+        "SELECT taskId, fence, leaseOwner, leaseUntil FROM judge_job WHERE state = ? AND leaseUntil <= NOW(3) LIMIT 1000",
+        [JudgeJobState.Leased]
+      );
     /* eslint-disable no-await-in-loop */
     for (const job of expired) {
       logger.warn(`The lease of judge task ${job.taskId} (fence ${job.fence}) expired`);
-      await this.release(job.taskId, Number(job.fence), job.leaseOwner, JudgeJobAttemptOutcome.Expired);
+      await this.release(job.taskId, Number(job.fence), job.leaseOwner, JudgeJobAttemptOutcome.Expired, job.leaseUntil);
     }
     /* eslint-enable no-await-in-loop */
 

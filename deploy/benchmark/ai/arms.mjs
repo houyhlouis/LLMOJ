@@ -14,7 +14,19 @@ export const digest = data => createHash("sha256").update(data).digest("hex");
 export { identifyTree };
 
 // Add a checkout preset only when that backend supports and captures its engine.
-const checkoutArms = { current: {} };
+const checkoutArms = {
+  current: {},
+  execution: {
+    LLMOJ_AI_BUILD_RECEIPTS: "1",
+    LLMOJ_AI_WHOLE_PROGRAM: "1",
+    LLMOJ_AI_VERIFICATION_RECEIPTS: "1",
+    LLMOJ_AI_SHARED_QUALIFICATION: "1",
+    LLMOJ_AI_DEVELOPMENT_CASES: "16",
+    LLMOJ_AI_RESULT_BUNDLE: "1",
+    LLMOJ_AI_REMOTE_PROMOTION: "1",
+    LLMOJ_AI_DATASET_SEEDS: "1"
+  }
+};
 
 export function settingsFor(arm, identity, variant = "B0") {
   if (Object.hasOwn(frozen.arms, arm)) {

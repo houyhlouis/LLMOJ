@@ -111,7 +111,7 @@ export interface AiWorkflowState {
     source: string;
     qualification?: string;
   }[];
-  compiled: Record<string, { source: string; interface?: string; profiles: string; at: string }>;
+  compiled: Record<string, { source: string; interface?: string; profiles: string; at: string; receiptId?: string }>;
   regressions: {
     observationId: string;
     role: string;

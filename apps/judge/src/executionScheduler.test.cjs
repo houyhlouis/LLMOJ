@@ -320,3 +320,172 @@ test("compiler peaks retain their own limits separately from worst utilization a
   assert.equal(stats.compilerLimitAtPeakBytes, 2048 * mib);
   assert.equal(stats.compilerMaxLimitRatio, 1);
 });
+
+for (const workClass of ["ordinary", "live_contest", "verification"])
+  test("long AI streams leave a continuously busy official slot for " + workClass, async () => {
+    let now = 0;
+    const s = new ExecutionScheduler(2, 1024, 1, 512, () => now);
+    const log = [];
+    const each = { ai: true, memory: 512 };
+    const first = await s.acquire(each);
+    const second = request(s, each, log, "second");
+    const third = request(s, each, log, "third");
+    const work = [];
+    const duration = 500;
+    const count = 2 * (Math.ceil(AGING_MS / duration) + MAX_BYPASSES + 1);
+    for (let i = 0; i < count; i++) work.push(request(s, { memory: 512, workClass }, log, i));
+    for (let i = 0; i < count; i++) {
+      await flush();
+      assert.ok(work[i].release, "official work starts as soon as its own previous job finishes");
+      assert.equal(s.status.freeSlots, 0);
+      assert.equal(s.status.runningAi, 1);
+      assert.equal(s.snapshot().classes[workClass].maxWaitMs, i * duration);
+      if (i === count / 2) {
+        first();
+        await flush();
+        assert.ok(second.release);
+        assert.equal(third.release, null);
+      }
+      now += duration;
+      work[i].release();
+    }
+    assert.equal(s.snapshot().classes.background.bypassed, 0);
+    assert.equal(s.snapshot().classes.background.protectedStarts, 1);
+    second.release();
+    await flush();
+    assert.ok(third.release);
+    third.release();
+    assert.equal(s.status.freeMemory, 1024);
+    assert.equal(s.status.waiting, 0);
+  });
+
+test("an AI-only memory wait consumes no bypasses, then an aged head gets the released memory", async () => {
+  for (const aged of [false, true]) {
+    let now = 0;
+    const s = new ExecutionScheduler(4, 1024, 3, 384, () => now);
+    const log = [];
+    const running = await s.acquire({ ai: true, memory: 512 });
+    const waiting = request(s, { ai: true, memory: 384 }, log, "waiting");
+    if (aged) now = AGING_MS;
+    const younger = aged && request(s, { ai: true, workClass: "verification", memory: 128 }, log, "younger");
+    for (let i = 0; i < MAX_BYPASSES * 3; i++) {
+      const task = request(s, { workClass: i % 2 ? "ordinary" : "live_contest", memory: 384 }, log, i);
+      await flush();
+      assert.ok(task.release);
+      assert.equal(waiting.release, null);
+      if (aged) assert.equal(younger.release, null);
+      task.release();
+    }
+    assert.equal(s.snapshot().classes.background.bypassed, 0);
+    running();
+    await flush();
+    assert.ok(waiting.release);
+    assert.equal(s.snapshot().classes.background.protectedStarts, Number(aged));
+    if (aged) {
+      assert.deepEqual(log.slice(-2), ["waiting", "younger"]);
+      younger.release();
+    }
+    waiting.release();
+    assert.equal(s.status.freeSlots, 4);
+  }
+});
+
+test("official pressure still drains for protected shared-memory and exclusive requests", async () => {
+  for (const memory of [512, 513]) {
+    let now = 0;
+    const s = new ExecutionScheduler(3, 1024, 2, 512, () => now);
+    const log = [];
+    const running = await s.acquire({ memory: 640 });
+    const ai = request(s, { ai: true, memory }, log, "ai");
+    now = AGING_MS;
+    const live = request(s, { workClass: "live_contest", memory: 128 }, log, "live");
+    await flush();
+    assert.deepEqual(log, []);
+    running();
+    await flush();
+    assert.equal(log[0], "ai");
+    assert.equal(s.snapshot().classes.background.protectedStarts, 1);
+    assert.equal(s.snapshot().classes.background.exclusiveStarts, Number(memory > 512));
+    assert.equal(!!live.release, memory === 512);
+    ai.release();
+    await flush();
+    live.release();
+    assert.equal(s.status.freeSlots, 3);
+  }
+});
+
+test("continuous live arrivals yield to every class on a single slot and on a reserved judge", async () => {
+  for (const slots of [1, 2]) {
+    const s = new ExecutionScheduler(slots, 1024, 1, 512, () => 0);
+    const initial = await s.acquire({memory: 1025});
+    const log = [];
+    const reservations = [{workClass:"ordinary"}, {workClass:"verification"},
+      {workClass:"verification", ai:true}, {workClass:"background", ai:true}];
+    const queued = reservations.map((value, i) => request(s, {...value,memory:128}, log, "other-" + i));
+    const live = Array.from({length: 4 * MAX_BYPASSES}, (_,i) =>
+      request(s, {workClass:"live_contest", memory: 128}, log, i));
+    initial();
+    const finished = new Set();
+    while (finished.size < live.length + queued.length) {
+      await flush();
+      const ready = [...queued, ...live].filter(item => item.release && !finished.has(item));
+      assert.ok(ready.length, "no idle deadlock");
+      for (const item of ready) {
+        finished.add(item);
+        item.release();
+      }
+    }
+    assert.deepEqual(log.slice(0, MAX_BYPASSES), Array.from({length:MAX_BYPASSES}, (_,i)=>i));
+    for (const entry of queued) assert.ok(log.includes(entry.name) && log.indexOf(entry.name) <= 2 * MAX_BYPASSES + queued.length);
+    assert.equal(s.status.freeSlots, slots);
+  }
+});
+
+test("a returned AI share goes to the older waiter before a newer AI verification", async () => {
+  const s = new ExecutionScheduler(2, 1024, 1, 512, () => 0);
+  const running = await s.acquire({ai: true, memory: 512});
+  const log = [];
+  const ordinary = await s.acquire({workClass: "ordinary", memory: 512});
+  const first = request(s, {ai: true, memory: 512}, log, "first");
+  const later = request(s, {ai: true, workClass: "verification", memory: 512}, log, "later");
+  running();
+  await flush();
+  assert.deepEqual(log, ["first"]);
+  first.release();
+  await flush();
+  assert.deepEqual(log, ["first", "later"]);
+  assert.equal(s.snapshot().classes.background.bypassed, 0);
+  assert.equal(s.snapshot().classes.background.protectedStarts, 0);
+  ordinary();
+  later.release();
+});
+
+for (const workClass of ["live_contest", "ordinary", "verification"]) {
+  test("a returned AI share preserves " + workClass + " priority after a shared-memory wait", async () => {
+    let now = 0;
+    const s = new ExecutionScheduler(3, 1024, 1, 512, () => now);
+    const log = [];
+    const ai = await s.acquire({ ai: true, memory: 128 });
+    const keep = await s.acquire({ memory: 128 });
+    const busy = await s.acquire({ memory: 768 });
+    const waiting = request(s, { ai: true, memory: 512 }, log, "ai");
+    now++;
+    ai();
+    await flush();
+    const official = request(s, { workClass, memory: 768 }, log, "official");
+    await flush();
+    assert.deepEqual(log, []);
+    now++;
+    busy();
+    await flush();
+    assert.deepEqual(log, ["official"]);
+    assert.equal(s.snapshot().classes[workClass].protectedStarts, 0);
+    assert.equal(s.snapshot().classes.background.bypassed, 1);
+    official.release();
+    await flush();
+    assert.deepEqual(log, ["official", "ai"]);
+    waiting.release();
+    keep();
+    assert.equal(s.status.freeMemory, 1024);
+  });
+}

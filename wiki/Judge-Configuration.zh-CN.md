@@ -99,7 +99,7 @@ node deploy/score-inventory.mjs --config /path/to/backend.yaml > score-inventory
 - 评测机同时最多从站点领取 `taskConsumingThreads` 份提交或任务。多消费线程评测机至少保留一个线程给正式工作，同时将 `AiExecution` 任务和优先级 4 的影子提交合并计数。
 - 编译、运行测试点和本机 AI 检查共用评测槽。一个测试点预留同时运行的各程序的内存：传统题取程序与自定义校验器内存限制中较大者；交互题为程序加交互器（如果校验器的更大则用校验器的）；通信题为程序加管理器（它的两次运行先后进行，不会相加）。未设置的限制依次取测试点、子任务、题目的设置，与程序实际运行时相同。一次编译预留估算值 512 MiB（这只是调度估算值，不是强制上限；编译器亲和性沙箱的峰值、上限、超估算次数和内存失败次数会记录并导出到监控指标），其他工作预留 256 MiB。
 - 工作按服务端指定的权威类别分为四类：**进行中比赛**（`live_contest`，优先级 0 的提交）、**普通**（`ordinary`，优先级 1 的练习提交）、**验证**（`verification`，重测/低优先级提交、Hack 和自测；AI 验证预留使用独立的 FIFO 队列，不会阻塞正式验证队列），以及**后台**（`background`，`AiExecution` 任务和优先级 4 的影子提交）。未触发防饿死时，各队列按 `live_contest`、`ordinary`、正式 `verification`、AI `verification`、`background` 的顺序启动，同类内先进先出。
-- 调度器只检查这 5 条队列的队头。为避免饿死，一旦有 8 个更新的预留已启动（`MAX_BYPASSES = 8`）或最老队头已等待至少 5,000 毫秒（`AGING_MS = 5000`），就会停止后续插队，直到该队头得以运行或被取消。这限制的是插队次数与等待，而不是正在运行程序的实际耗时。不支持抢占或跨评测机迁移。
+- 调度器只检查这 5 条队列的队头。仅针对 AI 自身上限的等待（等待 `aiExecutionSlots` 或 `memoryBudget − officialMemoryReserve`）不计入正式准入和被插队统计：普通提交不会排在仅等待自身配额的 AI 工作后面。共享内存释放时，进行中比赛、普通与正式验证工作保持优先；较早等待的 AI 请求只在 AI 请求之间优先使用归还的 AI 配额。为避免饿死，一旦有 8 个更新的预留已启动（`MAX_BYPASSES = 8`）或最老队头已等待至少 5,000 毫秒（`AGING_MS = 5000`），就会停止后续插队，直到该队头得以运行或被取消（老化的 AI 队头只排空更新的 AI 工作，不会空置正式评测槽）。这限制的是插队次数与等待，而不是正在运行程序的实际耗时。不支持抢占或跨评测机迁移。
 - 并发的 AI 与后台预留同时受 `aiExecutionSlots` 和 `memoryBudget − officialMemoryReserve` 限制；正式工作可用满 `memoryBudget`。单槽位评测机上，`officialMemoryReserve` 为 `0`，`aiExecutionSlots` 为 `1`。
 - 需要超过全部 `memoryBudget` 的工作——或需要超过 `memoryBudget − officialMemoryReserve` 的 AI/后台工作——需要所有评测槽空闲（独占静默窗口），单独占用整个 `memoryBudget`，并阻塞哪怕声明 0 内存的预留。持续有新工作到达时，受保护的队头会排空评测机以形成该窗口。
 - 取消会移除等待中的工作；清理失败时工作目录与内存预留都会归还。

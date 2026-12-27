@@ -24,8 +24,11 @@ export const NATIVE_SUITES = [
       "a checker that runs too long, writes too much or crashes fails the check and is reaped",
       "a process the checker left behind holding standard error doesn't keep the check waiting",
       "a checker that can't be started rejects, and nothing is signalled",
+      'a batch which runs out of time mid-comparison defers exactly once to isolation',
       'checker arguments', 'required native: the checker program judges as testlib reports',
-      'required native: checks leave no descriptors or processes behind'
+      'required native: checks leave no descriptors or processes behind',
+      "required native: regeneration preserves the ordinary judge's comparison and verdicts",
+      'required native: bounded comparison batches equal the isolated checker, including messages and scores'
     ],
     optionalCases: ['optional (prlimit): a check without descriptors rejects and cleans up'] },
   { file: 'apps/judge/src/checkers/score.test.cjs', requiredCases: [
@@ -61,6 +64,8 @@ export const SUITE_EXCLUSIONS = {
   'apps/backend/src/ai/ai-browser.test.mjs': 'Host acceptance with Playwright, a disposable backend, a fixture user and a mock provider.',
   'apps/backend/src/ai/ai-integration.test.mjs': 'Host acceptance with a disposable backend, database, sandbox runner and mock provider.',
   'apps/backend/src/ai/ai-lifecycle.test.mjs': 'Host acceptance using the disposable AI integration fixture and its completed job.',
+  'apps/backend/src/ai/ai-completion.fixture.cjs': 'Nest context for local and cross-process completion tests.',
+  'apps/backend/src/ai/ai-runner-contract.fixture.cjs': 'Runner with isolated native adapters for contract and physical invocation tests.',
   'apps/backend/src/ai/ai-prompt-replay.fixture.cjs': 'Versioned offline workflow recorder shared by the prompt and retry suites.',
   'apps/backend/src/ai/ai-attachment.fixture.cjs': 'Signed upload and storage fixture for attachment review and registration tests.',
   'apps/backend/src/archive/zip.fixture.cjs': 'Local ZIP writer for safe archive extraction, import and package tests.',

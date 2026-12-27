@@ -144,6 +144,7 @@ class VerificationFixture(unittest.TestCase):
         self.objects = []
         self.legacy = False
         self.ai = 0
+        self.datasets = 0
         self.batches = []
         self.wrong = False
         self.storage_env = 'fixture'
@@ -167,6 +168,13 @@ class VerificationFixture(unittest.TestCase):
                 return [[str(sum(row[1] is None for row in self.objects))]]
             if query.startswith('SELECT uuid, sha256'):
                 return [row for row in self.objects if row[1] is not None]
+            if query.startswith('SELECT COUNT(*) FROM ai_dataset_seed'):
+                return [['0' if 'retiredAt' in query else str(self.datasets)]]
+            if query.startswith('SELECT id, jobId, ownerId, datasetRevision'):
+                start = re.search(r"id > '(\d+)'", query)
+                last = int(start[1]) if start else 0
+                return [[str(n).zfill(36), 'job', '12', '3', '1', '1', 'FA'*60]
+                        for n in range(last + 1, last + 1 + int(query.split()[-1]))]
             if query.startswith('SELECT COUNT(*) FROM ai_configuration'):
                 return [[str(self.ai)]]
             if query.startswith('SELECT userId, encrypted'):
@@ -181,14 +189,18 @@ class VerificationFixture(unittest.TestCase):
             verifier.storage = Store()
         def node(args, input, **kwargs):
             request = json.loads(input)
-            values = request['ai']
+            purpose = 'dataset' if 'dataset' in request else 'ai'
+            values = request[purpose]
             self.batches.append(values)
-            return subprocess.CompletedProcess(args, 0, json.dumps({'ai': {'key': 'ok', 'checked': len(values), 'failed': 0}}))
+            return subprocess.CompletedProcess(args, 0, json.dumps({purpose: {'key': 'ok', 'checked': len(values), 'failed': 0}}))
         output = io.StringIO()
+        tables = {'file', 'ai_configuration'}
+        if self.datasets:
+            tables.add('ai_dataset_seed')
         with contextlib.ExitStack() as stack:
             for item in (patch.object(v.os, 'geteuid', return_value=0 if root else 1000), patch.object(v.os, 'umask'),
                          patch.object(v.signal, 'signal'), patch.object(v.Verifier, 'start_database'),
-                         patch.object(v.Verifier, 'tables', lambda verifier: setattr(verifier, 'table_names', {'file', 'ai_configuration'})),
+                         patch.object(v.Verifier, 'tables', lambda verifier: setattr(verifier, 'table_names', tables)),
                          patch.object(v.Verifier, 'rows', side_effect=rows), patch.object(v.subprocess, 'run', side_effect=node),
                          patch.object(v.shutil, 'which', return_value='/test/node' if helper else None)):
                 stack.enter_context(item)
@@ -205,6 +217,16 @@ class CoverageTests(VerificationFixture):
         self.assertEqual((code, result['status']), (0, 'complete'))
         self.assertEqual(result['objects'], {'seen': 0, 'hashed': 0, 'hashless': 0, 'unchecked': 0})
         self.assertEqual(result['keys'], {name: {'total': 0, 'checked': 0, 'failed': 0} for name in ('ai', 'twoFactor')})
+
+    def test_dataset_key_covers_every_encrypted_row_in_strict_mode(self):
+        self.datasets = 102
+        code, result = self.run_cli('--strict')
+        self.assertEqual((code, result['status']), (0, 'complete'))
+        self.assertEqual(result['keys']['dataset'], dict(total=102, checked=102, failed=0))
+        self.assertEqual([len(batch) for batch in self.batches], [100, 2])
+        self.assertEqual(self.batches[-1][-1], dict(id='102'.zfill(36), jobId='job', ownerId=12,
+                                                  datasetRevision=3, keyVersion=1, policyVersion=1, value='FA'*60))
+        self.assertNotIn('FA'*60, json.dumps(result))
 
     def test_unavailable_minio_and_explicit_shallow_checks_report_partial(self):
         self.objects = [('one', 'hash', 9)]

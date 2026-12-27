@@ -63,12 +63,13 @@ test("sum fixtures produce legal differential inputs and reject a plausible wron
     const running = runFile(path.join(directory, name), args.map(String), {
       encoding: "utf8", timeout: 5000, maxBuffer: 16384, cwd: directory
     });
-    // A generator never reads its input, so it can exit before this write
+    // A program can exit before the final write is acknowledged.
     running.child.stdin.on("error", error => {
       if (error.code !== "EPIPE") throw error;
     });
     running.child.stdin.end(input);
-    return (await running).stdout.trim();
+    const {stdout}=await running;
+    return name==="make" || name==="small" ? stdout : stdout.trim();
   };
   const legal = (input, subtask) => {
     const tokens = input.trim().split(/\s+/);
@@ -83,16 +84,24 @@ test("sum fixtures produce legal differential inputs and reject a plausible wron
       assert(!Object.entries(sources).some(([other, code]) => other !== name && source === code), "verification sources must be distinct");
       const filename = path.join(directory, `${name}.cpp`);
       fs.writeFileSync(filename, source);
-      await runFile("g++", ["-std=c++17", "-O2", filename, "-o", path.join(directory, name)], {
+      await runFile("g++", ["-std=c++17", "-O2", "-I",path.resolve(__dirname,"../../../judge/vendor/testlib"),filename, "-o", path.join(directory, name)], {
         encoding: "utf8", timeout: 30000, cwd: directory
       });
     }
+    const generate = async (name,subtask,seed,redraw=0) => {
+      const value=require("node:crypto").createHash("sha256").update([name,subtask,seed,redraw].join("/")).digest("hex");
+      const run=()=>execute(name,subtask+" "+seed+" "+value+" "+redraw+"\n",[subtask,seed]);
+      const result=await run();
+      assert.equal(await run(),result);
+      return result;
+    };
     for (const name of ["std", "oracle", "alternative", "challenge"])
       assert.equal(await execute(name, "1 2\n"), "3", "every candidate passes the official sample");
+    assert.notEqual(await generate("make",2,17),await generate("make",2,17,1));
     let challengeSmallAccepted = 0;
     for (let index = 0; index < 64; index++) {
       const subtask = index % 2 + 1, seed = Math.floor(index / 2) + 1;
-      const input = await execute("small", "", [subtask, seed]), expected = legal(input, subtask);
+      const input = await generate("small",subtask,seed), expected = legal(input, subtask);
       for (const name of ["std", "oracle", "alternative"])
         assert.equal(await execute(name, input), expected, `${name} differential case ${subtask}/${seed}`);
       if (subtask === 2 && (await execute("challenge", input)) === expected) challengeSmallAccepted++;
@@ -100,7 +109,7 @@ test("sum fixtures produce legal differential inputs and reject a plausible wron
     assert(challengeSmallAccepted > 0, "the wrong candidate still solves legal small cases in its applicable subtask");
     const witnesses = [];
     for (const subtask of [1, 2]) for (const seed of [1, 2, 3]) {
-      const input = await execute("make", "", [subtask, seed]), expected = legal(input, subtask);
+      const input = await generate("make",subtask,seed), expected = legal(input, subtask);
       for (const name of ["std", "oracle", "alternative"])
         assert.equal(await execute(name, input), expected, `${name} full case ${subtask}/${seed}`);
       const accepted = (await execute("challenge", input)) === expected;

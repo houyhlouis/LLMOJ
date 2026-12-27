@@ -13,6 +13,7 @@ import { JudgeTaskType, SelfEvalProgress, SubmissionStatus } from "@libreoj/judg
 import { SelfEvalEntity, SelfEvalQuotaEntity, SelfEvalSetEntity } from "./self-eval.entity";
 import { SelfEvalRequestDto } from "./self-eval-request.dto";
 
+import { selfEvalRequirements } from "../judge/ai-requirements";
 import { judgeTaskFiles } from "../judge/judge-task-files";
 
 import { UserEntity } from "../user/user.entity";
@@ -281,7 +282,16 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
         const [raw, submittable] = await this.problems.getProblemJudgeInfo(problem);
         const current = raw as ProblemJudgeInfoTraditional;
         const previous = current.selfEval;
+        const sameGenerator = previous?.generatorSha256 === hashes[0];
+        const limits = {
+          ...(sameGenerator && previous.limits?.generator && { generator: previous.limits.generator }),
+          ...(previous?.validatorFile &&
+            previous.validatorSha256 &&
+            previous.limits?.validator && { validator: previous.limits.validator })
+        };
         current.selfEval = {
+          ...(sameGenerator && previous.caseValueVersion && { caseValueVersion: previous.caseValueVersion }),
+          ...(Object.keys(limits).length && { limits }),
           generatorFile: names[0],
           standardFile: names[1],
           generatorSha256: hashes[0],
@@ -290,9 +300,7 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
           ...(previous?.validatorFile && previous.validatorSha256
             ? {
                 validatorFile: previous.validatorFile,
-                validatorSha256: previous.validatorSha256,
-                // The kept validator's limits; the new generator has none but the problem's
-                ...(previous.limits?.validator ? { limits: { validator: previous.limits.validator } } : {})
+                validatorSha256: previous.validatorSha256
               }
             : {}),
           ...(request.standardFileIo ? { standardFileIo: request.standardFileIo } : {})
@@ -368,7 +376,13 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
           });
         }
         // Repair a missing legacy job without replacing a live lease or resetting its fence.
-        await this.queue.enqueue(taskId, JudgeTaskType.SelfEvalPrepare, JudgeTaskPriorityType.Medium, manager);
+        await this.queue.enqueue(
+          taskId,
+          JudgeTaskType.SelfEvalPrepare,
+          JudgeTaskPriorityType.Medium,
+          manager,
+          selfEvalRequirements({ judgeInfo: ctx.judgeInfo })
+        );
       });
       this.queue.notifyJobsAvailable();
       return { ok: true };

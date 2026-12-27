@@ -319,6 +319,9 @@ test("formal self-evaluation recipes reject missing sources, malformed hashes an
         recipe.validatorSha256 = "bad";
       },
       recipe => {
+        recipe.caseValueVersion = 2;
+      },
+      recipe => {
         recipe.subtaskIds = [99];
       },
       recipe => {
@@ -352,7 +355,9 @@ test("formal self-evaluation recipes reject missing sources, malformed hashes an
     assert.deepEqual(manual.selfEval.limits, { generator: { timeLimit: 5000, memoryLimit: 512 } });
     const extra = structuredClone(state.active);
     extra.selfEval.limits.generator.note = "dropped";
+    extra.selfEval.caseValueVersion = 1;
     problemType.validateAndFilterJudgeInfo(extra, files, true);
+    assert.equal(extra.selfEval.caseValueVersion, 1);
     assert.deepEqual(extra.selfEval.limits.generator, { timeLimit: 5000, memoryLimit: 512 });
   });
 });

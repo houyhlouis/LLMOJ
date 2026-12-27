@@ -41,9 +41,9 @@ test('private fixed prediction sets and contest-wide quotas (real MariaDB)', {sk
     const queue = Object.assign(Object.create(JudgeQueueService.prototype), {
       connection: db,
       notifyJobsAvailable() { notified++; },
-      async enqueue(taskId, type, priority, manager) {
+      async enqueue(taskId, type, priority, manager, requirements) {
         assert.equal(manager.queryRunner.isTransactionActive, true);
-        await JudgeQueueService.prototype.enqueue.call(this, taskId, type, priority, manager);
+        await JudgeQueueService.prototype.enqueue.call(this, taskId, type, priority, manager, requirements);
         if (interrupt) throw new Error('interrupted after enqueue');
       }
     });
@@ -60,6 +60,7 @@ test('private fixed prediction sets and contest-wide quotas (real MariaDB)', {sk
     let ids;
     await t.test('fixed set admission rolls back with the job and repeating preparation preserves the lease', async () => {
       const ctx = contexts(3);
+      ctx.judgeInfo.selfEval.caseValueVersion = 1;
       const sets = db.getRepository(SelfEvalSetEntity);
       const prepare = () => service.prepareContext(ctx, user, true);
       interrupt = true;
@@ -70,6 +71,8 @@ test('private fixed prediction sets and contest-wide quotas (real MariaDB)', {sk
       await prepare();
       const first = await sets.findOneByOrFail({scope: ctx.scope});
       const job = await jobs.findOneByOrFail({taskId: first.taskId});
+      assert.equal(job.requirements, "ai:datasetSeeds:1");
+      assert.equal(first.snapshot.judgeInfo.selfEval.caseValueVersion, 1);
       assert.deepEqual([first.status, job.type, job.state, notified], ['Pending', 'SelfEvalPrepare', 'Queued', 1]);
       await jobs.update(job.taskId, {state: 'Leased', leaseOwner: 'worker', fence: 8});
       await prepare();

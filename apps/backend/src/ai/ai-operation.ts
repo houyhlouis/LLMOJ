@@ -42,6 +42,8 @@ export function aiOperationKey(jobId: string, request: RunnerRequest): string {
       // The UUIDs in sampleFiles already identify immutable stored bytes. A replacement claim
       // must still be able to attach to an old run, even if its local snapshot was lost.
       sampleSnapshot: undefined,
+      confirmedAttempts: undefined,
+      confirmedDraws: undefined,
       operationKey: undefined
     }
   });

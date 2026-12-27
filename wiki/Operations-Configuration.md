@@ -196,7 +196,7 @@ Both are safe while the site is running. Use `--prefix` for another installation
 - `config/admin-credentials.json` records the first administrator's password; changing the file doesn't change the account.
 - `config/install-state.json` records the original installation options and progress, not later changes such as resizing.
 - `config/install-complete.json` is written once (`root:root`, mode `0600`) when a full (`all`) or web-only (`web`) installation finishes, recording the initial options, architecture, sandbox `rootfsId` (`null` on a `web`-only installation), `treeSha256`, `sourceRepository` and `sourceCommit`. Standalone remote judges (configured with `deploy/configure-judge.py`, not the installer) have no `config/install-complete.json`. Upgrades and rollbacks never rewrite this file; to read the server's currently active verified commit on either an `all` or a `web` installation, run `sudo /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/active-revision.mjs --prefix /opt/LLMOJ --json` (see [Upgrading](Upgrade.md#release-manifest) and [Remote judges](Remote-Judge.md)).
-- The AI state directory holds the AI master key and `two-factor.key`. They decrypt users' AI keys (`ai_configuration.encrypted`) and authenticator secrets (`user_two_factor`) in the database, so a database backup is only usable with the matching keys. To move the directory, see [AI environment](AI-Environment.md).
+- The AI state directory holds the AI master key, `two-factor.key` and `dataset-v1.key`. They decrypt users' AI keys (`ai_configuration.encrypted`), authenticator secrets (`user_two_factor`) and per-job private dataset roots (`ai_dataset_seed.ciphertext`) in the database, so a database backup is only usable with the matching keys (include a custom `HYHOJ_AI_STATE_DIR` explicitly, along with `ai_verification_receipt`, `ai_dataset_seed` and stored objects). Superseded dataset revisions wait at least 90 days and stay pinned while referenced; retiring one clears `ciphertext` and sets `retiredAt` as an identity tombstone. To move the directory, see [AI environment](AI-Environment.md).
 
 Don't change the owner of the whole installation directory recursively: the sandbox image and judge directories need specific owners and mounts.
 
@@ -266,16 +266,16 @@ sudo bash /opt/LLMOJ/deploy/verify-backup.sh --strict /opt/LLMOJ/backups/libreoj
 3. it starts a separate MariaDB on that copy of the database, without network access and on its own socket, checks for orphan database trigger `DEFINER`s, and runs `CHECK TABLE` on every table;
 4. it checks that each file the database lists is in the backup's object storage;
 5. it starts a temporary MinIO on that copy of the storage (on the local interface only, as an unprivileged user) and reads every file whose content hash the database records, comparing the hash and the size. If the temporary MinIO does not finish starting (`XMinioServerNotInitialized` persists after retries), file contents count as unread (a warning and `partial` result; exit code `1` with `--strict`), and the backup is not reported as damaged. `--no-contents` skips this read; files without a recorded hash (`sha256 IS NULL`, or backups from before content hashes) count as `hashless` and `unchecked`;
-6. it tries `data/ai/master.key` and `data/ai/two-factor.key` on the saved AI settings (`ai_configuration.encrypted`) and authenticator secrets (`user_two_factor.totpSecret`) they protect: by default it samples up to 20 encrypted rows per key, and with `--strict` it checks every encrypted row in batches of 100;
+6. it tries `data/ai/master.key`, `data/ai/two-factor.key` and (when `ai_dataset_seed` exists) `data/ai/dataset-v1.key` on the saved AI settings (`ai_configuration.encrypted`), authenticator secrets (`user_two_factor.totpSecret`) and private dataset roots (`ai_dataset_seed.ciphertext`) they protect: it rejects inconsistent dataset tombstones where `(ciphertext IS NULL) <> (retiredAt IS NOT NULL)` (`Inconsistent private dataset records`), samples up to 20 encrypted rows per key by default, and checks every encrypted row in batches of 100 with `--strict` (verifying `policyVersion`, `keyVersion`, length and AES-256-GCM AAD through `deploy/backup-keys.mjs`);
 7. it stops the temporary servers and deletes the copy. `--keep` keeps the copy for inspection; delete it afterwards, because it holds secrets.
 
 Every run ends with a status of `complete`, `partial` or `failed`:
 
-- `complete`: no errors or warnings, every stored file in the database was content-checked (`objects.unchecked == 0`; an empty `file` table needs no MinIO reader), and every encrypted AI and two-factor row was decrypted (`checked == total` with `0` failed; empty tables need no key checker).
+- `complete`: no errors or warnings, every stored file in the database was content-checked (`objects.unchecked == 0`; an empty `file` table needs no MinIO reader), and every encrypted AI, two-factor and dataset row was decrypted (`checked == total` with `0` failed; empty tables need no key checker).
 - `partial`: no restore-blocking failure was found, but coverage was incomplete or a warning occurred — for example shallow mode sampled 20 of more than 20 encrypted rows, `--no-contents` skipped reading hashed files, legacy files had no recorded `sha256`, `.sha256` was missing, or MinIO or the Node.js key checker wasn't available.
-- `failed`: the archive, configuration, database tables, stored files or encryption keys failed a check.
+- `failed`: the archive, configuration, database tables, stored files or encryption keys failed a check (including missing `dataset-v1.key` or inconsistent `ai_dataset_seed` tombstones).
 
-`--json` prints `{status, objects: {seen, hashed, hashless, unchecked}, keys: {ai, twoFactor}, checks: [{level, message}]}` without any file contents or secrets. Exit codes depend on whether `--strict` is set:
+`--json` prints `{status, objects: {seen, hashed, hashless, unchecked}, keys: {ai, twoFactor, dataset?}, checks: [{level, message}]}` without any file contents or secrets (`dataset` is included when `ai_dataset_seed` exists). Exit codes depend on whether `--strict` is set:
 
 | Exit code | Default (shallow) | `--strict` |
 | --- | --- | --- |
@@ -315,6 +315,7 @@ The last line brings back what backups leave out: the judge's directories, tempo
 sudo chown -R mysql:mysql data/mariadb data/mariadb-init
 sudo chown -R redis:redis data/redis
 sudo chown -R libreoj:libreoj data/minio data/ai data/ai-sample-inputs data/backend-archives
+sudo chmod 0600 data/ai/dataset-v1.key # if present; restore to the backend owner before dispatch
 sudo chgrp libreoj config/backend.yaml
 sudo chgrp mysql config/mariadb.cnf
 sudo chgrp redis config/redis.conf

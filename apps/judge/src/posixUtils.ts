@@ -1,3 +1,5 @@
+import fs from "fs";
+
 import bindings from "bindings";
 
 const posixUtils = bindings("posix");
@@ -54,6 +56,17 @@ export function createPipe(disposer: Disposer): Pipe {
     read: new FileDescriptor(pipe.read, disposer),
     write: new FileDescriptor(pipe.write, disposer)
   };
+}
+
+/** Only a short, fixed-format case assignment fits here. One write into
+ * an empty pipe cannot block on a generator that has not started yet. */
+export function caseInputPipe(disposer: Disposer, data: string | Buffer) {
+  const input = Buffer.isBuffer(data) ? data : Buffer.from(data);
+  if (input.length > 128) throw new Error("Invalid generator input");
+  const pipe = createPipe(disposer);
+  if (fs.writeSync(pipe.write.fd, input) !== input.length) throw new Error("Incomplete generator input");
+  pipe.write.close();
+  return pipe.read;
 }
 
 export function createSharedMemory(size: number, disposer: Disposer): FileDescriptor {

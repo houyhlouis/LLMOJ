@@ -5,6 +5,8 @@ import { AI_JUDGE_TIMINGS, parseAiJudgeTelemetry } from "@libreoj/judge-protocol
 
 import { operationRole } from "./role";
 
+import { transferStarted } from "../ai-storage-meter";
+
 export const MILESTONES = [
   "privateDraft",
   "compiledSolution",
@@ -269,10 +271,16 @@ export async function storageLeg<T>(
   bytes?: number | ((result: T) => number),
   attempt = 1
 ): Promise<T> {
-  if (!currentSpan()) return await work();
-  return await measure(kind, { logicalId: logicalId(key), attempt, retry: Number(attempt > 1) }, async span => {
+  const received = transferStarted(kind);
+  const meter = async () => {
     const result = await work();
     const size = typeof bytes === "function" ? bytes(result) : bytes;
+    received(size);
+    return { result, size };
+  };
+  if (!currentSpan()) return (await meter()).result;
+  return await measure(kind, { logicalId: logicalId(key), attempt, retry: Number(attempt > 1) }, async span => {
+    const { result, size } = await meter();
     if (Number.isSafeInteger(size) && size >= 0) span.bytes = size;
     return result;
   });

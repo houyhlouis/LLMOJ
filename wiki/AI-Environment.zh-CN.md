@@ -10,7 +10,7 @@
 
 | 变量 | 读取者 | 默认值 | 用途 |
 | --- | --- | --- | --- |
-| `HYHOJ_AI_STATE_DIR` | 后端 | `/opt/LLMOJ/data/ai` | 存放 `master.key`（以及 `two-factor.key`）。只要数据库中还有用它加密的配置，就绝不能删除或替换该密钥 |
+| `HYHOJ_AI_STATE_DIR` | 后端 | `/opt/LLMOJ/data/ai` | 存放 `master.key`、`two-factor.key` 和 `dataset-v1.key`。只要数据库中还有用它们加密的数据，就绝不能删除或替换密钥 |
 | `HYHOJ_AI_GENERATED_DIR` | 后端 | `/opt/LLMOJ/data/ai-generated` | 后端读取 AI 任务结果的目录。必须与本机 `judge.yaml` 中的 `aiGeneratedDirectory` 一致 |
 | `HYHOJ_AI_SAMPLE_INPUTS_DIR` | 后端和评测机 | `/opt/LLMOJ/data/ai-sample-inputs` | 交给 AI 任务的私有样例和输入文件。两个服务必须使用同一个目录 |
 | `HYHOJ_AI_RUNNER_SOCKET` | 后端 | `/opt/LLMOJ/data/judge/ai-runner.sock` | 本机 AI 任务的 socket。必须与本机 `judge.yaml` 中的 `aiRunnerSocket` 一致 |
@@ -37,8 +37,13 @@
 | `LLMOJ_AI_CALIBRATION_SHORTLIST` | `0`（关闭） | 按分数段检索候选短名单进行难度校准的试验开关（与 `LLMOJ_AI_COMPACT_CALIBRATION` 相互独立） |
 | `LLMOJ_AI_BOUNDED_SOURCE_REVIEWS` | `1`（开启） | 在固定 UTF-8 字节预算内对原题核对片段排序去重，并记录否定判定的证据摘要 |
 | `LLMOJ_AI_SOURCE_REVIEW_BYTES` | `49152` | 单次原题核对（含系统指令）的 UTF-8 字节预算（`8192`～`131072`，超出范围时回退为 `49152`） |
+| `LLMOJ_AI_WHOLE_PROGRAM` | `1`（开启） | 使用 `-fwhole-program` 编译独立的 AI GCC `testlib.h` 数据生成器与输入校验器，并在传统题发布前执行不带 `-fwhole-program` 的纯链接检查（`-O0 -D__OPTIMIZE__=1 -U__NO_INLINE__ -D_FORTIFY_SOURCE=3`；需要评测机声明 `wholeProgram` 与 `selfEvalProbe`）。入队时设为 `0` 可保留原有编译选项 |
+| `LLMOJ_AI_BUILD_RECEIPTS` | `1`（开启） | 编译准入返回绑定源码、依赖、头文件、ABI、选项、角色和运行环境的不可变构建凭据（`ai_verification_receipt`）。设为 `0` 时保持无构建凭据的旧版行为 |
 | `LLMOJ_AI_DEPENDENCY_RECEIPTS` | `0`（关闭） | 仅重生成标程（`std`）时通过可核验的依赖凭据复用兼容的独立质量验证程序（需要 `LLMOJ_AI_DISPATCH_IDENTITY=1`） |
-| `LLMOJ_AI_SHARED_QUALIFICATION` | `0`（关闭） | 在兼容运行器上对传统题内置校验器任务试点单次共享预检所有错误与过慢候选程序，并对超时/超内存证据做二次确认（需要 `LLMOJ_AI_DISPATCH_IDENTITY=1`；生产开启前请先在隔离硬件与真实服务商上验证） |
+| `LLMOJ_AI_VERIFICATION_RECEIPTS` | `1`（开启） | 按不可变输入和执行身份复用已确认的正确性观测，绝不复用时间、内存、受保护样例或独立的 64 组最终验证（需要 `LLMOJ_AI_DISPATCH_IDENTITY=1` 和构建凭据）。设为 `0` 时保持旧版行为 |
+| `LLMOJ_AI_SHARED_QUALIFICATION` | `1`（开启） | 在兼容运行器上对传统题在一次共享预检操作中验证错误与过慢候选程序，并对超时/超内存证据做二次确认（需要 `LLMOJ_AI_DISPATCH_IDENTITY=1`）。设为 `0` 时改回逐个预检 |
+| `LLMOJ_AI_DEVELOPMENT_CASES` | `16` | 不同的合法开发阶段抽样数（`16`～`64`；非整数或越界时回退为 `16`）。每子任务至少 2 组的下限可能会提高预算 |
+| `LLMOJ_AI_DATASET_SEEDS` | `1`（开启） | 开启每个任务独立的确定性私有数据集根种子（`ai_dataset_seed`，由 `dataset-v1.key` 加密）和无熵的 `testlib` `registerGen` v1 生成器规则。灰度期间设为 `0` 可为新任务保留旧版随机熵策略 |
 
 ### 测试数据发布与审核开关
 
@@ -48,9 +53,10 @@
 | --- | --- | --- |
 | `LLMOJ_AI_TESTDATA_MANIFEST` | `1`（开启） | 开启私有暂存的 AI 测试数据清单（`ai_testdata_manifest`）、候选审核接口以及每 10 分钟一次的清单清理。设为 `0` 时以 `AI_MANIFEST_DISABLED` 拒绝新的 AI 测试数据任务、关闭候选审核接口并冻结暂存对象，已安装的题目正式数据不受影响 |
 | `LLMOJ_AI_CANDIDATE_PREVIEW` | `0`（关闭） | 单任务选项 **生成的测试数据** 选择 **按站点设置**（省略 `candidatePreview`）时的站点默认值：`0` 为通过验证后直接启用，`1` 为默认等待任务所有者审核并运行私有影子分数对比（见 [AI](AI.zh-CN.md#审核生成的测试数据)） |
-| `LLMOJ_AI_REMOTE_PROMOTION` | `0`（关闭） | 可选开启将远程评测机生成的测试点直接服务端复制晋升为私有清单对象（`1` 开启；`0` 或未设置保持后端下载后再重新上传）。依赖 `LLMOJ_AI_TESTDATA_MANIFEST=1`；见下文 |
+| `LLMOJ_AI_RESULT_BUNDLE` | 默认开启 | 启用构建凭据时，在下发阶段把远程 AI 结果文件打包为一个签名的 16 MiB `results-v1.bundle`（最多 12 MiB 数据、10,000 个成员、单成员 1 MiB）；更大或超出的对象保持独立以便服务端复制。设为 `0` 关闭打包；旧版评测机保持逐个上传 |
+| `LLMOJ_AI_REMOTE_PROMOTION` | 默认开启 | 通过对象存储服务端条件复制把符合条件的独立完整远程生成测试点直接晋升为私有清单对象（不支持复制时回退为下载再上传）。设为 `0` 关闭服务端复制。依赖 `LLMOJ_AI_TESTDATA_MANIFEST=1`；见下文 |
 
-**开启与关闭 `LLMOJ_AI_REMOTE_PROMOTION`。** 在经由评测队列运行 AI 程序的站点上（`--role web` 或 `LLMOJ_AI_EXECUTION=judges`），设置 `LLMOJ_AI_REMOTE_PROMOTION=1` 后，后端会把远程评测机上传到临时目标且符合条件的测试点文件，通过对象存储的服务端条件复制直接晋升到预留的私有清单 UUID 中，并读回核验每个封存目标对象的大小和 SHA-256，同时照常执行权限、题目基线、整套配额以及历史版本 UUID 引用检查（保证已绑定旧版本的提交和 Hack 字节不变）。开启前请先升级判题协议包、配套远程评测机和后端，保持 `LLMOJ_AI_TESTDATA_MANIFEST=1`，在所有后端工作进程上一致设置 `LLMOJ_AI_REMOTE_PROMOTION=1` 并重启 `libreoj-backend`。如需关闭，在所有后端工作进程上将 `LLMOJ_AI_REMOTE_PROMOTION` 设回 `0`（或移除该变量）并重启 `libreoj-backend`：收集流程会立即回退为常规的下载再上传路径，此前已封存的清单和已锁定的数据版本在两种模式下都照常可用。若要降级程序二进制到更早版本，请先排空活动准入、预留、上传、AI 运行尝试和待审核候选。
+**开启与关闭 `LLMOJ_AI_REMOTE_PROMOTION`。** 在经由评测队列运行 AI 程序的站点上（`--role web` 或 `LLMOJ_AI_EXECUTION=judges`），除非设为 `0`，否则 `LLMOJ_AI_REMOTE_PROMOTION` 默认开启：后端会把远程评测机上传到临时目标且符合条件的独立完整测试点文件，通过对象存储的服务端条件复制直接晋升到预留的私有清单 UUID 中，并在存储鉴权下读回核验每个封存目标对象的大小和 SHA-256，同时照常执行权限、题目基线、整套配额以及历史版本 UUID 引用检查（保证已绑定旧版本的提交和 Hack 字节不变）。如果存储不支持条件复制，收集流程会回退为下载再上传。如需关闭，请在所有后端工作进程上设置 `LLMOJ_AI_REMOTE_PROMOTION=0` 并重启 `libreoj-backend`：收集流程会改用下载再上传，此前已封存的清单和已锁定的数据版本在两种模式下都照常可用。若要降级程序二进制到更早版本，请先排空活动准入、预留、上传、AI 运行尝试和待审核候选。
 
 ## 耗时追踪与价格表
 
@@ -75,6 +81,7 @@ AI 任务会把结构化耗时记录写入 `ai_job_event`，把纯数字用量�
 | `data/ai` | `libreoj:libreoj`，`0700` | 后端启动时会检查所有者并收紧权限 |
 | `data/ai/master.key` | 后端用户，`0600` | 只有一个链接的 32 字节普通文件；拒绝符号链接。如果已有加密配置但密钥缺失，后端不会启动 |
 | `data/ai/two-factor.key` | 后端用户，`0600` | 规则相同。用于加密[两步验证](Two-Factor-Sign-In.zh-CN.md)的身份验证器密钥，首次需要时创建。如果有用户设置了身份验证器，缺失的密钥永远不会被替换，他们的验证码将无法使用 |
+| `data/ai/dataset-v1.key` | 后端用户，`0600` | 规则相同。用于加密 `ai_dataset_seed` 中各任务、各修订版的私有数据集根种子（AES-256-GCM 绑定密钥版本、策略版本、所有者、任务、修订版和行 UUID）。所有提供服务的后端必须共享同一把受保护的密钥；请将其纳入备份，并在依赖种子或恢复窗口期内保留 |
 | `data/ai-generated` | 评测机账号和后端的组（`libreoj-judge:libreoj`），`2750` | 由本机 AI 任务写入，它以评测机的无特权账号运行；评测机启动时由 root 沙箱启动器准备该目录。set-group-ID 位让新文件属于后端的组（`aiRunnerGid`），后端因此可以读取。必须是真实目录，不能是链接 |
 | `data/ai-sample-inputs` | `libreoj:libreoj`，`0700` | 由后端写入；AI 任务读取前会检查路径、所有者和大小 |
 | `data/judge/ai-runner.sock` | `root:libreoj`，`0660` | 其所属组为 `judge.yaml` 中的 `aiRunnerGid`。这是本机 socket，不是网络端口 |
@@ -128,7 +135,11 @@ sudo systemctl is-active libreoj-backend.service
 | 搜索与 MCP | 每个请求 60 秒（MCP 的初始化、列出工具和调用是分开的请求） |
 | 断线恢复 | 每 2 秒轮询一次，出错后逐步放慢到 10 秒；每次轮询 30 秒；连续 120 秒无法连接，或请求开始 30 分钟后放弃 |
 | 任务 | 全站同时运行 8 个；每位用户运行中和排队中最多 100 个；每位用户同时运行 1～8 个（默认 3 个）；每道题同时一个。本机 AI 任务接受 8 个请求，同时运行 3 个流程，并共用评测槽 |
-| AI 任务 socket | 请求最大 16 MiB；后端最多缓存 1048576 个字符的回复；最多 32 个连接，30 秒内没有请求即关闭 |
+| AI 任务 socket | 持久化的请求最大 16 MiB（本机带种子下发帧最大 32 MiB；远程套接字信封最大 64 MiB）；终态验证证据上限 48 MiB（远程超过 4 MiB 的正文转存临时存储并附带大小与 SHA-256 指针）；最多 32 个连接，30 秒内没有请求即关闭 |
+| 结果打包 | `results-v1.bundle` 最大 16 MiB（12 MiB 数据加清单尾注），最多 10,000 个成员、单成员 1 MiB；更大或超出的对象单独上传 |
+| 封闭值域探测 | 成员与全部探测共用最多 4,096 次校验器调用上限，最多 1,000 个成员、每输入 4,096 字节和 128 个记号（`validator-neighbours-v1`）；每个短记号（含看似数字的词）均在每位尝试完整可打印 ASCII 字符（`!`～`~`） |
+| 数据集种子保留 | 被替代的数据集修订版至少保留 90 天（`expiresAt`），只要仍被活动任务、执行、清单或观察记录引用就继续保留，退役后留作身份墓碑（`ciphertext = NULL`，写入 `retiredAt`） |
+| 远程完成唤醒 | Redis 频道 `judge-jobs-available`（`ai-finished:<taskId>`），配合带抖动的 4.5–5.5 秒轮询回退 |
 | AI 任务输出与磁盘 | 每个输出文件 16 MiB，每个样例输入 256 MiB（最多 1,000 对样例、总计 8 GiB；单次运行尝试内准备一份不可变的已校验样例快照供候选验证与正式生成复用，运行中受读取租约保护，闲置满 1 天后由每 10 分钟一次的清理回收）；生成时需要 2 GiB 空闲磁盘空间 |
 | 生成进度写库 | 可被替代的中间计数更新在 250 毫秒窗口内合并（最多 1 个活动写入加最多 32 个阶段的最新计数）；阶段切换及最终完成或失败立即刷写 |
 | 测试数据检查 | 至少 64 组小数据（AI 任务接受 64～1000 组）、一个另外的解法（接受 1～3 个）、1～4 个挑战程序，以及最多 16 次额外的反例构造（接受 32 次） |

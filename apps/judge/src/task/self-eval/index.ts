@@ -1,7 +1,15 @@
 import fs from "fs";
-import { createHash } from "crypto";
+import { createHash, randomBytes } from "crypto";
 
-import { scorePrediction, SelfEvalCase, SelfEvalProgress, SubmissionStatus } from "@libreoj/judge-protocol";
+import {
+  AI_DEFAULT_COMPILE_OPTIONS,
+  caseStdin,
+  containsCaseValue,
+  scorePrediction,
+  SelfEvalCase,
+  SelfEvalProgress,
+  SubmissionStatus
+} from "@libreoj/judge-protocol";
 import { SandboxStatus } from "simple-sandbox";
 import winston from "winston";
 
@@ -23,6 +31,7 @@ import { isOmittableString } from "../../omittableString";
 
 interface Recipe {
   generatorFile: string;
+  caseValueVersion?: 1;
   standardFile: string;
   validatorFile?: string;
   generatorSha256: string;
@@ -41,7 +50,7 @@ interface ExtraInfo {
   cases?: SelfEvalCase[];
   content?: SubmissionContentTraditional;
 }
-const options = { compiler: "g++", std: "c++17", O: "2", m: "64" };
+const options = AI_DEFAULT_COMPILE_OPTIONS;
 
 export async function onSelfEvalPrepare(task: Task<ExtraInfo, SelfEvalProgress>) {
   const compiled: CompileResultSuccess[] = [];
@@ -80,22 +89,25 @@ export async function onSelfEvalPrepare(task: Task<ExtraInfo, SelfEvalProgress>)
       const seed =
         1 + (parseInt(createHash("sha256").update(`${scope}:${subtask}`).digest("hex").slice(0, 8), 16) % 1000000000);
       const content = { language: "cpp", code: "", compileAndRunOptions: options };
-      // Exactly the formal generator interface: stdin and argv both receive subtask/seed.
+      // Prediction sets have their own private bytes. They never open a formal dataset.
+      const prediction = recipe.caseValueVersion === 1 ? randomBytes(32).toString("hex") : null;
       // eslint-disable-next-line no-await-in-loop
       const generated = await runProgram(
         task.taskId,
         content,
         programs[0],
-        `${subtask} ${seed}\n`,
+        prediction ? caseStdin(subtask, seed, prediction, 0) : `${subtask} ${seed}\n`,
         recipe.limits?.generator?.timeLimit ?? Math.max(1000, judgeInfo.timeLimit),
         recipe.limits?.generator?.memoryLimit ?? Math.max(128, judgeInfo.memoryLimit),
         undefined,
-        [String(subtask), String(seed)]
+        [String(subtask), String(seed)],
+        !!prediction
       );
       if (
         generated.status !== SandboxStatus.OK ||
         generated.outputExceeded ||
         generated.missingOutput ||
+        (prediction && containsCaseValue(Buffer.from(generated.output), prediction)) ||
         generated.output.length > 4 * 1048576
       )
         throw new ConfigurationError("The formal generator did not produce a bounded input");

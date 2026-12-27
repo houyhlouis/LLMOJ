@@ -102,6 +102,7 @@ export class RPC {
             protocolVersion: JUDGE_PROTOCOL_VERSION,
             exactSubmissionScoring: true,
             executionScheduling: 1,
+            aiCleanupAck: 1,
             aiCapabilities: AI_RUNNER_CAPABILITIES,
             aiQualityPolicyVersions: [AI_QUALITY_POLICY_VERSION],
             aiReceiptVersions: [AI_RECEIPT_VERSION],

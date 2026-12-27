@@ -85,7 +85,7 @@ test('real metadata: mature legacy upgrade, new-schema no-op, preserved data, re
     }
     // Dropping problem_data_version also removes its UPDATE trigger.
     const versionGuards = JUDGING_TRIGGERS.filter(sql => sql.includes(' ON problem_data_version '));
-    assert.equal(legacy.queries.length, 49 + versionGuards.length);
+    assert.equal(legacy.queries.length, 48 + AI_EXECUTION_SQL.length + versionGuards.length);
     for (const sql of versionGuards) assert(legacy.queries.includes(sql));
     // The judge queue and data version tables are created with their runtime column
     const runtimeAdditions = RUNTIME_IDENTITY_SQL.filter(sql => !/`(judge_job_attempt|submission_result_history)`/.test(sql));

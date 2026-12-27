@@ -29,6 +29,9 @@ String.prototype.format ||= function format(...args) {
 };
 require("@nestjs/common").Logger.overrideLogger(false);
 const { DataSource } = require("typeorm");
+const { AiVerificationReceiptEntity } = require("./ai-verification-receipt.entity.ts");
+const { AiDatasetSeedEntity } = require("./ai-dataset-seed.entity.ts");
+const { AiJobEntity } = require("./ai.entity.ts");
 const { AiExecutionEntity } = require("./ai-execution.entity.ts");
 const { AiExecutionService, aiExecutionBudget } = require("./ai-execution.service.ts");
 const { JudgeQueueService } = require("../judge/judge-queue.service.ts");
@@ -48,7 +51,8 @@ const configPath = process.env.LLMOJ_OPERATIONS_TEST_DB_CONFIG;
 const skip = !configPath && "needs LLMOJ_OPERATIONS_TEST_DB_CONFIG";
 const sha256 = data => crypto.createHash("sha256").update(data).digest("hex");
 const until = async (condition, what) => {
-  for (let i = 0; i < 400; i++) {
+  // A progress-only update may wait for the slow, jittered fallback poll.
+  for (let i = 0; i < (what.includes("progress") ? 700 : 400); i++) {
     const value = await condition();
     if (value) return value;
     await new Promise(resolve => setTimeout(resolve, 10));
@@ -56,9 +60,15 @@ const until = async (condition, what) => {
   throw new Error(`timed out waiting for ${what}`);
 };
 
+const localRedis = {
+  takeTurn: async () => true,
+  getClient: () => ({ on() {}, subscribe: async () => {}, publish: async () => {}, disconnect() {} })
+};
+
 async function fixture(t, durableQueue = false, recordEvents = false) {
   const { database } = JSON.parse(fs.readFileSync(configPath, "utf8")).services;
   const entities = durableQueue ? [AiExecutionEntity, JudgeJobEntity, JudgeJobAttemptEntity] : [AiExecutionEntity];
+  entities.push(AiVerificationReceiptEntity,AiDatasetSeedEntity,AiJobEntity);
   if (recordEvents) entities.push(AiJobEventEntity);
   const ds = new DataSource({ ...database, entities, synchronize: true, dropSchema: true, logging: false });
   await ds.initialize();
@@ -116,7 +126,9 @@ async function fixture(t, durableQueue = false, recordEvents = false) {
     notifyJobsAvailable() {}
   };
   const gateway = { canceled: [], notifyCancellation: taskId => gateway.canceled.push(taskId) };
-  const service = new AiExecutionService(ds, files, queue, gateway, { takeTurn: async () => true });
+  const service = new AiExecutionService(ds, files, queue, gateway, localRedis);
+  service.onModuleInit();
+  t.after(() => service.onModuleDestroy());
   const row = async taskId => await ds.getRepository(AiExecutionEntity).findOneBy({ taskId });
   return { ds, service, objects, modified, queue, gateway, row, tmp, files, notifications, metrics };
 }
@@ -210,7 +222,9 @@ test("a fresh backend measures the second queue interval from the durable requeu
   await restarted.initialize();
   t.after(() => restarted.destroy());
   const next = new JudgeQueueService(restarted, notifications, metrics);
-  new AiExecutionService(restarted, files, next, gateway, { takeTurn: async () => true });
+  const resumed = new AiExecutionService(restarted, files, next, gateway, localRedis);
+  resumed.onModuleInit();
+  t.after(() => resumed.onModuleDestroy());
   // The turns are counted per kind of judge: this one takes AI tasks, on every architecture
   const kind = JSON.stringify([["AiExecution"], [], false]);
   next.agingTurns.set(kind, 4);
@@ -813,10 +827,11 @@ test("the local runner is used where it is; each job keeps its mode until it's c
     { type: "progress", phase: "compile-make", completed: 0, total: 1 },
     { type: "complete", directory: "/opt/LLMOJ/data/ai-generated/b", files: ["1.in", "1.out"], requestHash: request.jobId }
   ];
+  const protocol = require("@libreoj/judge-protocol");
+  let announced = protocol.AI_RUNNER_CAPABILITIES;
   const server = net.createServer(socket => {
-      const protocol = require("@libreoj/judge-protocol");
       socket.write(JSON.stringify({ type: "capabilities", protocolVersion: protocol.AI_EXECUTION_PROTOCOL_VERSION,
-        aiCapabilities: protocol.AI_RUNNER_CAPABILITIES, aiQualityPolicyVersions: [protocol.AI_QUALITY_POLICY_VERSION], aiReceiptVersions: [protocol.AI_RECEIPT_VERSION] }) + "\n");
+        aiCapabilities: announced, aiQualityPolicyVersions: [protocol.AI_QUALITY_POLICY_VERSION], aiReceiptVersions: [protocol.AI_RECEIPT_VERSION] }) + "\n");
     let buffer = "";
     socket.on("data", chunk => {
       buffer += chunk;
@@ -848,6 +863,13 @@ test("the local runner is used where it is; each job keeps its mode until it's c
   assert.deepEqual(received[0].sampleFiles, [{ inputFile: "1.in", outputFile: "1.out" }], "only names, as before");
   assert.deepEqual(progress, [{ type: "progress", phase: "compile-make", completed: 0, total: 1 }]);
   assert.deepEqual(message.files, ["1.in", "1.out"]);
+
+  announced = { ...protocol.AI_RUNNER_CAPABILITIES, buildReceipts: undefined };
+  await assert.rejects(
+    service.run(job, { ...request("b"), buildReceipts: { version: 1 } }, async () => {}, async () => {}),
+    error => error.code === "AI_CAPABILITY_UNSUPPORTED"
+  );
+  assert.equal(received.length, 1, "no unsupported request bytes were sent");
 
   reply = () => [{ type: "error", message: "Reference solution failed sample 1", candidateFailure: true }];
   await assert.rejects(service.run(job, request("b"), async () => {}, async () => {}), error => {
@@ -896,4 +918,129 @@ test("for a run on a judge machine, hidden samples are sent as the stored files 
     /HIDDEN_SAMPLE_FILE_MISSING/
   );
   assert.deepEqual(await service.prepareSampleFiles(job, {}, snapshot([])), { files: [] });
+});
+
+test("older consumers leave admission for a compatible worker and collection stores immutable receipts", { skip }, async t => {
+  const { ds, service, queue } = await fixture(t, true);
+  const protocol = require("@libreoj/judge-protocol");
+  const { resolveAiProfiles } = require("./ai-judging-contract.ts");
+  const { executionReceipts, storeExecutionReceipts } = require("./ai-execution-receipts.ts");
+  const jobId = crypto.randomUUID();
+  const profiles = resolveAiProfiles({ problemType: "Traditional", judgeInfo: {}, timeLimitMs: 2000, memoryLimitMiB: 256 });
+  const source = "int main(){}";
+  const replay = {
+    operation: "replay", jobId, cases: [], profiles, buildReceipts: { version: 1, admission: true },
+    replay: { check: "compile", role: "std", files: {}, repeat: 1, programs: { std: source } }
+  };
+  const operationKey = aiOperationKey(jobId, { ...replay, transfers: [] });
+  const taskId = await service.dispatch(jobId, operationKey, "replay",
+    Buffer.from(JSON.stringify({ ...replay, operationKey })), [], []);
+  const old = { connectionId: "older-worker", judgeClientId: 1 };
+  for (let i = 0; i < 2; i++)
+    assert.equal(await queue.claim(old, ["AiExecution"], { skipRequirements: ["ai:buildReceipts:1"] }), null);
+  const attempts = await ds.manager.findBy(JudgeJobAttemptEntity, { taskId });
+  assert.deepEqual(attempts, []);
+  assert.equal((await ds.manager.findOneByOrFail(JudgeJobEntity,{taskId})).requirements,"ai:buildReceipts:1");
+  const worker = { connectionId: "current-worker", judgeClientId: 2 };
+  const { task, fence } = await queue.claim(worker, ["AiExecution"]);
+  assert.equal(task.taskId, taskId);
+  assert.equal(task.extraInfo.request.operationKey, operationKey);
+  assert.equal(fence, 1);
+
+  const runtime = { judgeProgram: sha256("judge"), sandboxImage: sha256("image"), arch: "x64", environment: sha256("cpu") };
+  const testlib = sha256("testlib");
+  const subject = protocol.aiBuildSubject(replay, "std", source, runtime, AI_EXECUTION_PROTOCOL_VERSION, testlib);
+  const item = { role: "std", key: protocol.aiContractDigest(subject), binary: sha256("binary"), reused: false,
+    steps: 1, timeMs: 1.5, memoryBytes: 24000 };
+  const result = {
+    validation: { profiles: protocol.aiContractDigest(profiles) }, replay: { runs: [{ outcome: "passed", summary: "" }] },
+    execution: executionRecord({ runtime, builds: { version: 1, operationKey, testlib, items: [item] },
+      work: { freshBuilds: 1, freshSeeds: 0 } })
+  };
+  const rows = executionReceipts(replay, operationKey, result);
+  await storeExecutionReceipts(ds.manager, rows);
+  await storeExecutionReceipts(ds.manager, executionReceipts(replay, operationKey, result));
+  assert.equal(await ds.manager.countBy(AiVerificationReceiptEntity, { jobId }), 2);
+  const lookup = () => ds.manager.findOneByOrFail(AiVerificationReceiptEntity, { jobId, kind: "build", subjectDigest: item.key });
+  assert.equal((await lookup()).summary.item.timeMs, 1.5);
+  item.timeMs++;
+  await assert.rejects(storeExecutionReceipts(ds.manager, executionReceipts(replay, operationKey, result)),
+    error => error.code === "INVALID_SANDBOX_RESPONSE");
+  assert.equal((await lookup()).summary.item.timeMs, 1.5);
+});
+
+test(
+  "a shared runner persists check receipts atomically and verifies prior successes from the database",
+  { skip },
+  async t => {
+    const { ds } = await fixture(t, true);
+    const { admissionFixture } = require("./ai-runner-contract.fixture.cjs");
+    const { job, workflow, qualify, calls } = admissionFixture(t, true);
+    workflow.execution.connection = ds;
+    const receipts = ds.getRepository(AiVerificationReceiptEntity);
+    await qualify([0, 1]);
+    const first = calls.events.filter(e => e.type === "complete").at(-1).execution;
+    const completed = await receipts.findBy({ jobId: job.id, attemptId: first.attemptId });
+    const credits = new Set(completed.filter(row => row.summary.credit).map(row => row.id));
+    assert.equal(credits.size, 9 + 64 * 11);
+    await qualify([0, 1]);
+    const second = calls.events.filter(e => e.type === "complete").at(-1).execution;
+    const repeated = await receipts.findBy({ jobId: job.id, attemptId: second.attemptId });
+    assert.deepEqual(
+      new Set(repeated.filter(row => row.summary.observation).map(row => row.summary.observation)),
+      credits
+    );
+    assert.equal(repeated.filter(row => row.summary.credit).length, 0);
+    const { storeExecutionReceipts } = require("./ai-execution-receipts.ts");
+    await storeExecutionReceipts(ds.manager, repeated);
+    assert.equal(await receipts.countBy({ jobId: job.id }), completed.length + repeated.length);
+  }
+);
+
+test("concurrent admissions and delivery after restart bind an encrypted row to one fenced revision", { skip }, async t=>{
+  const {ds,tmp,service,gateway,objects}=await fixture(t,true);
+  const {admitDataset,drawValues}=require("./ai-dataset.ts");
+  const {AI_RUNNER_CAPABILITIES}=require("@libreoj/judge-protocol");
+  const before=process.env.HYHOJ_AI_STATE_DIR;
+  process.env.HYHOJ_AI_STATE_DIR=tmp;
+  t.after(()=>{
+    if(before===undefined)delete process.env.HYHOJ_AI_STATE_DIR;
+    else process.env.HYHOJ_AI_STATE_DIR=before;
+  });
+  const job={id:crypto.randomUUID(),ownerId:5,status:"running",action:"testdata",runToken:crypto.randomUUID(),
+    input:{count:1,features:{datasetSeeds:1}},state:{workflow:{contract:{available:[AI_RUNNER_CAPABILITIES]}}}};
+  await ds.manager.insert(AiJobEntity,job);
+  const admit=attempt=>admitDataset(ds,attempt,async manager=>{
+    const row=await manager.findOneOrFail(AiJobEntity,{where:{id:job.id},lock:{mode:"pessimistic_write"}});
+    if(row.runToken!==attempt.runToken)throw new AiError("JOB_LEASE_LOST");
+    return {id:row.ownerId};
+  });
+  await assert.rejects(admit({...job,runToken:crypto.randomUUID()}),/JOB_LEASE_LOST/);
+  assert.equal(await ds.manager.count(AiDatasetSeedEntity),0);
+  const attempts=[structuredClone(job),structuredClone(job)];
+  await Promise.all(attempts.map(admit));
+  const restored=await ds.manager.findOneByOrFail(AiJobEntity,{id:job.id});
+  assert.deepEqual(attempts.map(a=>a.state.dataset),[restored.state.dataset,restored.state.dataset]);
+  assert.equal(await ds.manager.count(AiDatasetSeedEntity),1);
+  const wire={...request(job.id),sampleFiles:[],dataset:restored.state.dataset};
+  const expected=await drawValues(ds.manager,wire);
+  const operationKey=aiOperationKey(job.id,wire);
+  const task=await service.dispatch(job.id,operationKey,"generate",Buffer.from(JSON.stringify({...wire,operationKey})),[]);
+  assert.equal([...objects.values()].some(data=>data.includes("caseValues")),false);
+  assert.equal((await ds.manager.findOneByOrFail(JudgeJobEntity,{taskId:task})).requirements,"ai:datasetSeeds:1");
+  gateway.availableAiCapabilities=async()=>[{...AI_RUNNER_CAPABILITIES,datasetSeeds:undefined},AI_RUNNER_CAPABILITIES];
+  for(let i=0;i<2;i++){
+    const delivery=await service.getTaskToBeSentToJudgeByTaskId(task,4);
+    assert.deepEqual(delivery.extraInfo.request.caseValues,expected.caseValues);
+  }
+  const progress={finished:false,storage:require("@libreoj/judge-protocol").storageCounts(),
+    telemetry:{version:1,attemptId:crypto.randomUUID(),startedAt:1,series:[]}};
+  progress.storage.download={requests:2,bytes:64};
+  for(let i=0;i<2;i++)await ds.transaction(manager=>service.onTaskProgress(task,progress,undefined,manager));
+  progress.storage.upload={requests:1,bytes:8};
+  assert.equal(await service.onTaskProgress(task,{...progress,finished:true,status:"Failed"}),true);
+  const transfers=await ds.manager.findBy(AiVerificationReceiptEntity,{jobId:job.id,kind:"storage"});
+  assert.equal(transfers.length,2);
+  assert.equal(transfers.reduce((n,t)=>n+t.summary.counts.download.requests,0),2);
+  assert.equal(transfers.reduce((n,t)=>n+t.summary.counts.upload.bytes,0),8);
 });

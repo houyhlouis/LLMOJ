@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createRequire } from "node:module";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { problems, problem } from "./fixtures/index.mjs";
 import { frames, responder, answerFor } from "./provider.mjs";
@@ -22,6 +25,9 @@ function request(adapter, prompt) {
 }
 
 test("every pilot problem drives the production quality prompts and task contract up to final judge dispatch", async () => {
+  const previous=process.env.HYHOJ_AI_STATE_DIR;
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),"ai-provider-"));
+  process.env.HYHOJ_AI_STATE_DIR=root;
   const saved = provider.generateText;
   try {
     for (const fixture of problems) {
@@ -37,11 +43,14 @@ test("every pilot problem drives the production quality prompts and task contrac
         judgeInfo: { ...fixture.judgeInfo, subtasks: null }
       };
       const job = {
-        id: randomUUID(),
+        id: randomUUID(),ownerId:1,runToken:randomUUID(),
         input: { count: 10, features: aiJobFeatures({}) },
         state: { completed: [], communicationMode: fixture.communicationMode },
         progress: 0
       };
+      const manager={findOneBy:async()=>null,insert:async()=>{},update:async()=>({affected:1}),exists:async()=>false};
+      svc.services.workflow.db.transaction=async(_,work)=>work(manager);
+      svc.assertJob=async()=>({id:1});
       delete svc.services.workflow.ensureTaskContract;
       svc.execution = { availableCapabilities: async () => [AI_RUNNER_CAPABILITIES], mode: () => "local" };
       svc.checkpoint = async (job, step, progress) => Object.assign(job, { step, progress });
@@ -62,6 +71,8 @@ test("every pilot problem drives the production quality prompts and task contrac
       await assert.rejects(svc.testdata(job, { id: 1 }, target, config, snapshot, 0, 100), /DISPATCH_RECORDED/);
       assert.match(job.state.allocationBaseline, /^[a-f0-9]{64}$/);
       assert.equal(job.state.allocationReview, undefined);
+      assert.match(final.makeCode,/registerGen/);
+      assert.doesNotMatch(final.makeCode,/random_device/);
       assert.equal(final.stdCode, fixture.programs.std.trim(), fixture.id);
       if (fixture.type === "Traditional") {
         assert.deepEqual(
@@ -78,6 +89,9 @@ test("every pilot problem drives the production quality prompts and task contrac
       if (fixture.programs.checker) assert.equal(final.checkerCode, fixture.programs.checker.trim());
     }
   } finally {
+    if(previous===undefined) delete process.env.HYHOJ_AI_STATE_DIR;
+    else process.env.HYHOJ_AI_STATE_DIR=previous;
+    fs.rmSync(root,{recursive:true,force:true});
     provider.generateText = saved;
   }
 });

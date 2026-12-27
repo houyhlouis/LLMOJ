@@ -19,12 +19,17 @@ export const sumQualityPlan = {
   }]
 };
 
-export const sumMakeCode = String.raw`#include <iostream>
-#include <random>
+export const sumMakeCode = String.raw`#include "testlib.h"
+#include <iostream>
 #include <string>
 int main(int argc, char** argv) {
   if (argc < 3) return 1;
-  int subtask = std::stoi(argv[1]), index = std::stoi(argv[2]);
+  std::string value;
+  int subtask, index, redraw;
+  if (!(std::cin >> subtask >> index >> value >> redraw)) return 1;
+  char* args[] = {argv[0], value.data()};
+  registerGen(2, args, 1);
+  if (redraw) index = 10 + redraw;
   if ((subtask != 1 && subtask != 2) || index < 1) return 1;
   long long bound = subtask == 1 ? 10 : 1000000000LL, a, b;
   if (index == 1) { a = -bound; b = 0; }
@@ -32,9 +37,7 @@ int main(int argc, char** argv) {
   else if (index == 3) { a = -bound; b = -bound; }
   else if (index == 4) { a = bound; b = -bound; }
   else {
-    std::random_device rd; const auto seed = rd(); std::mt19937_64 rnd(seed);
-    std::uniform_int_distribution<long long> choose(-bound, bound);
-    a = choose(rnd); b = choose(rnd);
+    a = rnd.next(-bound,bound); b = rnd.next(-bound,bound);
   }
   std::cout << a << ' ' << b << '\n';
 }`;
@@ -46,12 +49,17 @@ int main() {
   std::cout << a + b << '\n';
 }`;
 
-export const sumSmallMakeCode = String.raw`#include <iostream>
-#include <random>
+export const sumSmallMakeCode = String.raw`#include "testlib.h"
+#include <iostream>
 #include <string>
 int main(int argc, char** argv) {
   if (argc < 3) return 1;
-  int subtask = std::stoi(argv[1]), index = std::stoi(argv[2]);
+  std::string value;
+  int subtask, index, redraw;
+  if (!(std::cin >> subtask >> index >> value >> redraw)) return 1;
+  char* args[] = {argv[0], value.data()};
+  registerGen(2, args, 1);
+  if (redraw) index = 10 + redraw;
   if ((subtask != 1 && subtask != 2) || index < 1) return 1;
   long long bound = subtask == 1 ? 10 : 1000000000LL, a, b;
   switch (index) {
@@ -64,9 +72,7 @@ int main(int argc, char** argv) {
     case 7: a = -1; b = 1; break;
     case 8: a = bound; b = -1; break;
     default: {
-      std::random_device rd; const auto seed = rd(); std::mt19937_64 rnd(seed);
-      std::uniform_int_distribution<long long> choose(-bound, bound);
-      a = choose(rnd); b = choose(rnd);
+      a = rnd.next(-bound,bound); b = rnd.next(-bound,bound);
     }
   }
   std::cout << a << ' ' << b << '\n';

@@ -71,7 +71,9 @@ function simulatedResult(api, request) {
 async function workflow(api, options, prepare) {
   const features = api.aiJobFeatures({
     LLMOJ_AI_CALIBRATION_SHORTLIST: options.shortlist ? "1" : "0",
-    LLMOJ_AI_SHARED_QUALIFICATION: options.shared ? "1" : "0"
+    LLMOJ_AI_SHARED_QUALIFICATION: options.shared ? "1" : "0",
+    LLMOJ_AI_VERIFICATION_RECEIPTS: "0",
+    LLMOJ_AI_DATASET_SEEDS:"0"
   });
   const { svc, job, quality, plan, source } = api.generationFixture("10", features);
   const { workflow } = svc.services;
@@ -211,7 +213,11 @@ async function workflow(api, options, prepare) {
     replay: async (_job, request) => {
       assert.equal(request.replay.check, "compile");
       compiles.push(request.replay.role);
-      return { ...simulatedResult(api, request), replay: { runs: [{ outcome: "passed" }] } };
+      return {
+        ...simulatedResult(api, request),
+        ...(request.buildReceipts?.admission && { buildReceiptId: randomUUID() }),
+        replay: { runs: [{ outcome: "passed" }] }
+      };
     },
     run: async (_job, request) => {
       judgeCalls.push(request.operation || "generate");
@@ -427,12 +433,197 @@ async function replay(tree) {
   };
 }
 
-module.exports = { replay, workflow, load };
+// Run real admissions, individual or shared qualification and a fresh final
+// delivery. Count calls at the native boundary, independently of telemetry.
+async function physical(tree, counts = [1, 2, 3], beforeBatch = false, development = 16) {
+  const ai = createRequire(path.resolve(tree, "apps/backend/src/ai/ai-runner-contract.fixture.cjs"));
+  const { admissionFixture, provisionDataset, source } = ai("./ai-runner-contract.fixture.cjs");
+  const { bindSampleOrigins } = ai("./ai-sample-origin.ts");
+  const { sharedQualification } = ai("./ai-qualification.ts");
+  const { createHash } = require("node:crypto");
+  const results = [];
+  for (const targets of counts)
+    for (const arm of beforeBatch ? ["individual", "shared"] : ["legacy", "individual", "shared", "filtered", "seeded"]) {
+      const shared = !["legacy","individual"].includes(arm), legacy = arm === "legacy";
+      const cleanup = [];
+      try {
+        const fixture = admissionFixture(
+          { after: fn => cleanup.push(fn) },
+          true
+        );
+        const {calls,job,request,workflow,admit,qualify,rows,layout}=fixture;
+        calls.beforeBatch = beforeBatch;
+        if (beforeBatch) calls.slots = 1;
+        job.input.features = ai("./ai-job-options.ts").aiJobFeatures({
+          LLMOJ_AI_DEVELOPMENT_CASES:String(development),
+          LLMOJ_AI_WHOLE_PROGRAM:arm === "seeded" ? "1" : "0",
+          LLMOJ_AI_VERIFICATION_RECEIPTS: legacy ? "0" : "1",
+          LLMOJ_AI_BUILD_RECEIPTS: legacy ? "0" : "1",
+          LLMOJ_AI_SHARED_QUALIFICATION: shared ? "1" : "0"
+        });
+        if (!["filtered","seeded"].includes(arm)) delete job.input.features.developmentCases;
+        else Object.assign(request,ai("./ai-qualification.ts").verificationPolicy(job));
+        if (arm === "seeded") {
+          await provisionDataset({after:fn=>cleanup.push(fn)},fixture);
+          ai("./ai-execution-receipts.ts").buildPolicy(job);
+          request.profiles.roles.generator.wholeProgram = true;
+          request.profiles.roles.validator.wholeProgram = true;
+        }
+        if (legacy) {
+          delete job.state.buildReceiptVersion;
+          delete job.state.verificationVersion;
+          delete request.buildReceipts;
+          delete request.verification;
+        }
+        assert.equal(sharedQualification(job, true), shared);
+        const challenges = request.quality.challenges;
+        if (targets === 1) challenges.pop();
+        if (targets === 3) challenges.push({ ...challenges[0], id: "third", code: source("third") });
+        const ordinals = challenges.map((_, i) => i);
+        // One visible sample, plus an independently protected stored pair which
+        // cannot be satisfied by any previous run, even on the warm worker.
+        const files = [{ inputFile: "1.in", outputFile: "1.out", inputUuid: randomUUID(), outputUuid: randomUUID() }];
+        const snapshot = { id: randomUUID(), hashes: {}, protectedInputs: ["1.in"] };
+        for (const [name, text] of Object.entries({ "1.in": "3\n", "1.out": "6\n" })) {
+          snapshot.hashes[name] = createHash("sha256").update(text).digest("hex");
+          fs.writeFileSync(path.join(layout.sampleDirectory, "s-" + snapshot.id + "-" + name), text);
+        }
+        bindSampleOrigins(snapshot, new Map([["1.in", "protected_holdout"]]));
+        layout.openSample = async name => fs.openSync(path.join(layout.sampleDirectory, name), "r");
+        workflow.prepareSampleFiles = async () => ({ files, snapshot });
+        const admissions = {
+          make: request.makeCode,
+          validator: request.validatorCode,
+          std: request.stdCode,
+          "quality-small-make": request.quality.smallMakeCode,
+          "quality-oracle": request.quality.oracleCode,
+          "quality-alt-0": request.quality.alternatives[0].code,
+          ...Object.fromEntries(challenges.map((challenge, i) => ["quality-challenge-" + i, challenge.code]))
+        };
+        for (const cache of ["cold", "warm"]) {
+          const start = rows.size;
+          calls.executed.length = calls.compiled.length = calls.checker = calls.inProcess = calls.copies.length = calls.requests.length = 0;
+          for (const [role, code] of Object.entries(admissions)) await admit(role, code);
+          if (shared) await qualify(ordinals);
+          else for (const i of ordinals) await qualify(i);
+          const result = await workflow.runSandbox(
+            job,
+            {
+              ...request,
+              ...(shared && { sharedQualification: 1 }),
+              sampleFiles: files,
+              sampleSnapshot: snapshot,
+              // The final delivery must run again, as opposed to recollection.
+              referenceRetryRevision: cache === "cold" ? 1 : 2
+            },
+            empty
+          );
+          assert.equal(result.operation.result, "new");
+          const operations = [...rows.values()].slice(start).filter(row => row.kind === "operation");
+          const total = key => operations.reduce((n, o) => n + (o.summary.counters[key] || 0), 0);
+          const programs = calls.executed.length,
+            comparisons = calls.checker + calls.inProcess,
+            compilerCalls = calls.compiled.length;
+          const generated = calls.executed.filter(name => name === "make" || name === "quality-small-make").length;
+          const links = result.execution.builds?.items.filter(item => item.selfEval) || [];
+          assert.equal(links.length, arm === "seeded" ? 2 : 0);
+          const reproductions = total("reproductions");
+          const witnesses = generated - reproductions;
+          const copies = calls.copies.length, bytes = calls.copies.reduce((sum, item) => sum + item.bytes, 0);
+          const copied = kind => calls.copies.filter(item => item.kind === kind).length;
+          if (legacy) {
+            assert.equal(operations.length, 0);
+            assert.equal(calls.inProcess, 0);
+            assert.ok(calls.requests.every(r => !r.verification && !r.buildReceipts && !r.sharedQualification));
+          } else {
+            assert.deepEqual(
+              [programs, comparisons, compilerCalls, witnesses, calls.checker],
+              ["programLaunches", "comparisons", "compilerSteps", "generatedWitnesses", "isolatedComparisons"].map(total)
+            );
+            assert.equal(compilerCalls, cache === "cold" ? targets + 6 + (arm === "seeded" ? 2 : 0) : 0);
+            if (beforeBatch) assert.equal(calls.inProcess, 0);
+            else for (const field of ["copies", "bytes", "builds", "inputs", "comparisons"]) {
+              const fromReceipts = operations.reduce((n, o) => n + (o.summary.preparation?.[field] || 0), 0);
+              assert.equal(fromReceipts, field === "copies" ? copies : field === "bytes" ? bytes : copied(field), field);
+            }
+          }
+          assert.equal(result.corpus.length, 5);
+          assert.equal(result.validation.quality.challengesKilled, targets);
+          results.push({
+            targets,
+            arm,
+            beforeBatch,
+            ...(job.input.features.developmentCases && {development:job.input.features.developmentCases}),
+            shared,
+            cache,
+            programs,
+            comparisons,
+            isolatedComparisons: calls.checker,
+            launches: programs + calls.checker,
+            copies, bytes,
+            buildsStaged: copied("builds"), inputsStaged: copied("inputs"), comparisonFiles: copied("comparisons"),
+            witnesses, reproductions, publicationLinks: links.length,
+            compilerCalls,
+            finalCases: result.corpus.length,
+            kills: result.validation.quality.challengesKilled
+          });
+        }
+      } finally {
+        for (const release of cleanup.reverse()) await release();
+      }
+    }
+  return results;
+}
+
+async function transfers(tree) {
+  const ai=createRequire(path.resolve(tree,"apps/backend/src/ai/ai-transfer.fixture.cjs"));
+  const {deliveryFixture}=ai("./ai-transfer.fixture.cjs");
+  const {AiExecutionService}=ai("./ai-execution.service.ts");
+  const storage=[];
+  for (const mode of ["local","remote","failover"]) for (const updated of [false,true]) {
+    const fixture=await deliveryFixture({mode,updated,large:true});
+    try {
+      await fixture.send();
+      await fixture.receive();
+      await fixture.publish();
+      await fixture.finish();
+      assert.equal(fixture.links.length,10);
+      storage.push({mode,updated,...fixture.totals()});
+    } finally {await fixture.dispose();}
+  }
+  // Replay the wait loop on a virtual clock with a 28.7 s operation,
+  // using the old interval as a control. Count only actual repository
+  // reads and report ownership callbacks independently of their policy.
+  const waiting=[];
+  const now=Date.now;
+  try {
+    for(const mode of ["one-second","notification","lost"]) {
+      let time=0,reads=0,checks=0;
+      Date.now=()=>time;
+      const service=Object.create(AiExecutionService.prototype);
+      service.connection={getRepository:()=>({findOneBy:async()=>{
+        reads++;
+        return {state:time>=28700?"Complete":"Running"};
+      }})};
+      service.completionHints={register:()=>({dispose(){},async wait(){
+        time+=mode==="one-second"?1000:5000;
+        if(mode==="notification")time=Math.min(28700,time);
+      }})};
+      await service.waitFor(randomUUID(),{cases:[]},undefined,async()=>{checks++;},empty,empty);
+      waiting.push({mode,reads,checks,time});
+    }
+  } finally {Date.now=now;}
+  return {waiting,storage};
+}
+
+module.exports = { replay, workflow, load, physical,transfers };
 if (require.main === module) {
-  const { values } = parseArgs({ options: { tree: { type: "string", default: path.resolve(__dirname, "../../..") } } });
+  const { values } = parseArgs({
+    options: { tree: { type: "string", default: path.resolve(__dirname, "../../..") }, physical: { type: "boolean" }, transfers:{type:"boolean"},"development-cases":{type:"string"}, "before-batch": { type: "boolean" } }
+  });
   // Set the same optional-source policy for every checkout tested in this process.
   process.env.LLMOJ_AI_REQUIRE_VERIFIED_PROVENANCE = "0";
-  replay(path.resolve(values.tree))
+  (values.transfers?transfers(path.resolve(values.tree)):values.physical ? physical(path.resolve(values.tree), undefined, !!values["before-batch"],Number(values["development-cases"]||16)) : replay(path.resolve(values.tree)))
     .then(report => console.log(JSON.stringify(report, null, 2)))
     .catch(error => {
       console.error(error);

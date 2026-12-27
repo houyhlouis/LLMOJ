@@ -11,6 +11,7 @@ import {
   AI_PROFILE_LIMITS,
   AI_PROFILE_VERSION,
   aiContractDigest,
+  selfEvalProfiles,
   isAiCompileOptions,
   type AiCompileOptions,
   type AiExecutionProfiles,
@@ -191,7 +192,12 @@ const sameOptions = (a: AiCompileOptions, b: unknown) =>
  * with, the way the judge reads those settings: the differences, none if they agree. A checker with no limits of its own
  * gets the problem's; an interactor or manager gets at least the problem's time limit.
  */
-export function profileDifferences(profiles: AiExecutionProfiles, judgeInfo: any, problemType: string): string[] {
+export function profileDifferences(
+  profiles: AiExecutionProfiles,
+  judgeInfo: any,
+  problemType: string,
+  ordinaryDigest?: string
+): string[] {
   const differences: string[] = [];
   const { roles } = profiles;
   const time = judgeInfo.timeLimit;
@@ -232,6 +238,11 @@ export function profileDifferences(profiles: AiExecutionProfiles, judgeInfo: any
   }
   const recipe = judgeInfo.selfEval;
   if (recipe) {
+    if (
+      (roles.generator?.wholeProgram || roles.validator?.wholeProgram) &&
+      ordinaryDigest !== aiContractDigest(selfEvalProfiles(profiles))
+    )
+      differences.push("Self Eval compilation");
     const io = recipe.standardFileIo;
     const expected = roles.std?.fileIo;
     if (io?.inputFilename !== expected?.inputFilename || io?.outputFilename !== expected?.outputFilename)

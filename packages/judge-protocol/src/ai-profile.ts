@@ -63,10 +63,17 @@ const CPP_STANDARDS = [
 const OPTIMIZATIONS = ["0", "1", "2", "3", "fast"];
 const ARCHITECTURES = ["64", "32"];
 
+// Match the pinned Ubuntu g++ preprocessor at -O2 while keeping unused
+// functions visible to the linker. Callers cannot choose additional flags.
+const SELF_EVAL_LINK_FLAGS = Object.freeze(["-D__OPTIMIZE__=1", "-U__NO_INLINE__", "-D_FORTIFY_SOURCE=3"] as const);
+
 /** How one role's programs are compiled and run. */
 export interface AiRoleProfile {
   language: "cpp";
   compileAndRunOptions: AiCompileOptions;
+  // Only standalone GCC generators and validators use -fwhole-program.
+  wholeProgram?: true;
+  selfEvalLinkFlags?: typeof SELF_EVAL_LINK_FLAGS;
   timeLimitMs: number;
   memoryLimitMiB: number;
   cpu: AiCpuClass;
@@ -84,6 +91,41 @@ export interface AiRoleProfile {
 export interface AiExecutionProfiles {
   version: typeof AI_PROFILE_VERSION;
   roles: Partial<Record<AiProfileRole, AiRoleProfile>>;
+}
+
+/** Link the published helpers without eliminating unused functions. Only
+ * optimization differs from the ordinary Self Eval compiler options. */
+export function selfEvalProfiles(profiles: AiExecutionProfiles): AiExecutionProfiles {
+  const roles = { ...profiles.roles };
+  for (const role of ["generator", "validator"] as const) {
+    const source = roles[role];
+    if (!source) throw new Error("Missing Self Eval helper profile");
+    roles[role] = {
+      language: "cpp",
+      compileAndRunOptions: { ...AI_DEFAULT_COMPILE_OPTIONS, O: "0" },
+      selfEvalLinkFlags: SELF_EVAL_LINK_FLAGS,
+      timeLimitMs: source.timeLimitMs,
+      memoryLimitMiB: source.memoryLimitMiB,
+      cpu: "UserProgram",
+      testlib: true,
+      extraSources: false,
+      origin: "ai"
+    };
+  }
+  return { version: profiles.version, roles };
+}
+
+export function needsSelfEvalProbe(request: {
+  problemType?: string;
+  operation?: string;
+  profiles?: AiExecutionProfiles;
+}) {
+  const roles = request.profiles?.roles;
+  return (
+    request.problemType === "Traditional" &&
+    (request.operation || "generate") === "generate" &&
+    !!(roles?.generator?.wholeProgram || roles?.validator?.wholeProgram)
+  );
 }
 
 export const AI_PROFILE_LIMITS = { timeLimitMs: 60000, memoryLimitMiB: 4096, sharedMemorySize: 1024 } as const;
@@ -115,6 +157,8 @@ function parseRoleProfile(value: unknown): AiRoleProfile | null {
     !hasOnly(value, [
       "language",
       "compileAndRunOptions",
+      "wholeProgram",
+      "selfEvalLinkFlags",
       "timeLimitMs",
       "memoryLimitMiB",
       "cpu",
@@ -126,6 +170,22 @@ function parseRoleProfile(value: unknown): AiRoleProfile | null {
     ]) ||
     value.language !== "cpp" ||
     !isAiCompileOptions(value.compileAndRunOptions) ||
+    (value.wholeProgram !== undefined &&
+      (value.wholeProgram !== true ||
+        value.compileAndRunOptions.compiler !== "g++" ||
+        value.extraSources ||
+        value.origin !== "ai" ||
+        value.fileIo !== undefined)) ||
+    (value.selfEvalLinkFlags !== undefined &&
+      (!Array.isArray(value.selfEvalLinkFlags) ||
+        value.selfEvalLinkFlags.length !== SELF_EVAL_LINK_FLAGS.length ||
+        value.selfEvalLinkFlags.some((flag, i) => flag !== SELF_EVAL_LINK_FLAGS[i]) ||
+        value.wholeProgram !== undefined ||
+        value.compileAndRunOptions.compiler !== "g++" ||
+        value.compileAndRunOptions.O !== "0" ||
+        value.extraSources ||
+        value.origin !== "ai" ||
+        value.fileIo !== undefined)) ||
     !isWithin(value.timeLimitMs, AI_PROFILE_LIMITS.timeLimitMs) ||
     !isWithin(value.memoryLimitMiB, AI_PROFILE_LIMITS.memoryLimitMiB) ||
     !(AI_CPU_CLASSES as readonly unknown[]).includes(value.cpu) ||
@@ -151,6 +211,8 @@ function parseRoleProfile(value: unknown): AiRoleProfile | null {
   return {
     language: "cpp",
     compileAndRunOptions: { compiler: options.compiler, std: options.std, O: options.O, m: options.m },
+    ...(value.wholeProgram === true && { wholeProgram: true as const }),
+    ...(value.selfEvalLinkFlags !== undefined && { selfEvalLinkFlags: SELF_EVAL_LINK_FLAGS }),
     timeLimitMs: value.timeLimitMs as number,
     memoryLimitMiB: value.memoryLimitMiB as number,
     cpu: value.cpu as AiCpuClass,
@@ -170,7 +232,11 @@ export function parseAiExecutionProfiles(value: unknown): AiExecutionProfiles | 
   for (const role of AI_PROFILE_ROLES) {
     if (value.roles[role] === undefined) continue;
     const profile = parseRoleProfile(value.roles[role]);
-    if (!profile) return null;
+    if (
+      !profile ||
+      ((profile.wholeProgram || profile.selfEvalLinkFlags) && role !== "generator" && role !== "validator")
+    )
+      return null;
     roles[role] = profile;
   }
   return { version: AI_PROFILE_VERSION, roles };

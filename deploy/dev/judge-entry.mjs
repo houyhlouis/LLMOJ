@@ -148,7 +148,11 @@ if (import.meta.main) {
     const storage = await storageRelay(socketPath, minioPort, account.gid, verifyMinio);
     const program = {
       worker: "judge-sampler.mjs",
-      args: [socketPath, String(minioPort), ...(sample ? [path.join(dir, "judge-output", "scheduler")] : [])]
+      args: [
+        socketPath,
+        String(minioPort),
+        ...(sample ? [path.join(dir, "judge-output", "scheduler"), String(sample)] : [])
+      ]
     };
     const rootfsId = fs.readFileSync(path.join(dir, "image/etc/libreoj-rootfs-id"), "utf8").trim();
     const verify = socket => verifyBackend(dir, uid, port, process.env.LLMOJ_DEV_STACK_ID, "/proc", socket);

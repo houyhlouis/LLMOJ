@@ -835,6 +835,9 @@ for (const fault of ["stalled", "failing"])
     const { AiExecutionService } = require("./ai-execution.service.ts");
     const { AiTestdataManifestService } = require("./ai-testdata-manifest.service.ts");
     const { AiJobEntity } = require("./ai.entity.ts");
+    // A suspended event loop cannot expire the writer deadline and mask a
+    // dependency on the stalled telemetry connection.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const waiting = Promise.withResolvers(),
       entered = Promise.withResolvers();
     const { db, closed } = writerDouble(t, async sql => {
@@ -856,7 +859,9 @@ for (const fault of ["stalled", "failing"])
     const within = work =>
       Promise.race([
         work,
-        new Promise((_, reject) => setTimeout(() => reject(Error("application blocked on telemetry")), 300).unref())
+        // Every application dependency is an in-memory double. The writer
+        // starts next turn and must still be waiting when work finishes.
+        new Promise((_, reject) => setImmediate(() => setImmediate(() => reject(Error("application blocked on telemetry")))))
       ]);
     let executed = false,
       stopped = false,
@@ -1158,7 +1163,7 @@ test("two delivered leases count late work without accepting stale results or du
   const events = [],
     clients = new Map();
   t.mock.method(traceWriter, "write", async row => events.push(row));
-  const queueSeconds = [];
+  const queueSeconds = [], transfers = [];
   const record = { ...taskMeta, fence: 0, priority: 0, createdAt: new Date(), availableAt: new Date() };
   const db = {
     hasMetadata: () => true,
@@ -1170,6 +1175,8 @@ test("two delivered leases count late work without accepting stale results or du
     },
     transaction: async (_, fn) =>
       fn({
+        findOne: async () => execution,
+        insert: async (_, rows) => transfers.push(...rows),
         update: async (_type, _where, changes) => {
           Object.assign(execution, changes);
           return { affected: 1 };
@@ -1268,6 +1275,7 @@ test("two delivered leases count late work without accepting stale results or du
   const second = report(1);
   assert.equal(await winner(second), true);
   assert.equal(await winner(second), true);
+  assert.equal(transfers.length, 1);
   assert.equal(execution.result.fence, 2);
   assert.equal(execution.result.leaseCount, 2);
   const job = {

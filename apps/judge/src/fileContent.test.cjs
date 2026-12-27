@@ -181,6 +181,7 @@ test("a retried storage download hashes only the complete successful stream", as
     return { data: Readable.from(chunks()) };
   };
   const { download } = load("utils.ts", {
+    "./aiStorage":load("aiStorage.ts",{}),
     axios: { __esModule: true, default: request },
     "./config": { __esModule: true, default: { downloadRetry: 2, downloadTimeout: 1000 } },
     "./safeFile": {}, "./fsNative": {}

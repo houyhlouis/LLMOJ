@@ -51,9 +51,23 @@ export function decryptsTwoFactorSecret(key, userId, value) {
   return decrypts(key, iv, tag, ciphertext, Buffer.from(`user_two_factor:${userId}`));
 }
 
+export function decryptsDataset(key, row) {
+  if (row.policyVersion !== 1 || row.keyVersion !== 1 || !/^[0-9a-f]{120}$/i.test(row.value)) return false;
+  const bytes = Buffer.from(row.value, 'hex');
+  const aad = Buffer.concat(['llmoj.root', row.keyVersion, row.ownerId, row.jobId, row.datasetRevision, row.id, row.policyVersion]
+    .map(value => {
+      const part = Buffer.from(String(value));
+      const length = Buffer.alloc(4);
+      length.writeUInt32BE(part.length);
+      return Buffer.concat([length, part]);
+    }));
+  return decrypts(key, bytes.subarray(0, 12), bytes.subarray(12, 28), bytes.subarray(28), aad);
+}
+
 export function checkKeys(request) {
   const result = {};
   for (const [name, file, values, check] of [
+    ...(request.dataset ? [['dataset', request.datasetKey, request.dataset, decryptsDataset]] : []),
     ['ai', request.aiKey, request.ai ?? [], (key, value) => decryptsAiConfiguration(key, value)],
     ['twoFactor', request.twoFactorKey, request.twoFactor ?? [], (key, item) => decryptsTwoFactorSecret(key, item.userId, item.value)]
   ]) {

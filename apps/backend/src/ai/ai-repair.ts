@@ -227,6 +227,9 @@ export function routeAiFailure(failure: AiRoutedFailure, context: AiRepairContex
       return { action: "retry" };
     case "budget_exhausted":
       return { action: "review", reason: "BUDGET", roles: [] };
+    case "generator_not_reproducible":
+    case "generator_too_narrow":
+      return repair(role === "quality-small-make" ? role : "make");
     case "insufficient_case_capacity":
       return { action: "review", reason: "CAPACITY", roles: [] };
     case "oracle_domain_exceeded":
@@ -451,7 +454,12 @@ const CONTRACTS: Record<string, string> = {
     "a deliberately imperfect attempted solution for the quality gate: it implements the target below exactly, a realistic wrong or slow solution that passes the official samples and some small legal cases. Keep its defect: never make it correct, and never add sleeps, crashes, constant answers or hardcoded samples."
 };
 
-export function repairContract(role: string, task?: AiTaskContract): string {
+export const deterministicGenerator =
+  'Read the third whitespace-separated token on stdin into std::string value after subtask and case index. It is a private 64-character case value. Read a fourth token, the nonnegative redraw ordinal. On redraws vary the input within the same legal family to avoid duplicate bytes, even on early indices. Include "testlib.h" first. Use char* args[] = {argv[0], value.data()}; registerGen(2,args,1); exactly once. Use testlib rnd.next(lo,hi) for ALL random choices, including Fisher-Yates shuffles. Do not use any other entropy, clock, addresses, platform-specific iteration order or RNG. Identical arguments and case value must produce byte-identical output. Never print or log the value.';
+
+export function repairContract(role: string, task?: AiTaskContract, seeded = false): string {
+  if (seeded && ["make", "quality-small-make"].includes(role))
+    return CONTRACTS[role].split("Random choices use")[0] + deterministicGenerator;
   if (role === "std" && task && task.mode !== "batch") {
     if (task.interface.functions.length)
       return `std.cpp, contestant-owned callbacks only, NO main and no grader-owned definitions. Exact interface: ${JSON.stringify(task.interface)}. Lifetime: ${task.lifetime}. Permitted information: ${JSON.stringify(task.roles)}. Framing: ${task.framing}. Scoring: ${JSON.stringify(task.scoring)}. Do not replace this API with a standalone stdin/stdout program.`;

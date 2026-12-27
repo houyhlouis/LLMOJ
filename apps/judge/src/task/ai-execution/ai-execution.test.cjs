@@ -78,7 +78,8 @@ function fixture(t, generation, options = {}) {
       type: "AiExecution",
       fileHashes: { "aaaaaaaa-0000-4000-8000-000000000001": sha256("5 6\n") },
       extraInfo,
-      reportProgressRaw: ({ telemetry, ...progress }) => {
+      reportProgressRaw: ({ telemetry, storage, ...progress }) => {
+        if (storage) assert.ok(require("@libreoj/judge-protocol").validStorage(storage));
         if (progress.finished) {
           calls.telemetry = require("@libreoj/judge-protocol").parseAiJudgeTelemetry(telemetry);
           assert.ok(calls.telemetry);

@@ -6,14 +6,22 @@
  */
 import crypto from "crypto";
 
-import { AI_MALFORMED_OUTPUT } from "@libreoj/judge-protocol";
+import { AI_MALFORMED_OUTPUT, type AiCheckBasis } from "@libreoj/judge-protocol";
 
+import { developmentChecks, developmentRuns, inParallelGroup, type DevelopmentCheck } from "./aiBatch";
 import { timed, startTiming } from "./aiTelemetry";
 import { describe, detailsOf, FailureDetails, reclassify, within } from "./aiFailure";
 
 export interface QualityCase {
   subtask: number;
   seed: number;
+}
+
+interface DifferentialInput extends QualityCase {
+  caseIndex: number;
+  subject: string;
+  details: FailureDetails;
+  input: Buffer;
 }
 
 export interface QualityRequest {
@@ -86,11 +94,26 @@ const sha256 = (data: Buffer) => crypto.createHash("sha256").update(data).digest
 export interface QualityEnvironment {
   execute: (name: string, input: QualityData, parameters?: string[]) => Promise<Buffer>;
   validate: (input: QualityData, subtask: number, seed: number, label: string) => Promise<void>;
-  compare: (input: QualityData, actual: QualityData, expected: QualityData, label: string) => Promise<void>;
+  compare: (
+    input: QualityData,
+    actual: QualityData,
+    expected: QualityData,
+    label: string,
+    role: string,
+    basis: AiCheckBasis
+  ) => Promise<void>;
   checkCanceled: () => void;
   progress: (phase: string, completed: number, total: number) => void;
   customChecker: boolean;
   confirmResource?: boolean;
+  confirmation?: (work: () => Promise<void>) => Promise<void>;
+  developmentSlots?: number;
+  developmentCases?: number;
+  independent?: boolean;
+  separateCandidates?: boolean;
+  disjoint?: boolean;
+  exhaustive?: ReadonlySet<number>;
+  singletons?: ReadonlySet<number>;
   verifySample?: (name: string, input: QualityData, expected: QualityData, label: string) => Promise<void>;
 }
 
@@ -103,10 +126,20 @@ export function qualitySources(quality: QualityRequest): [string, string][] {
   ];
 }
 
-export function validateQuality(quality: QualityRequest, cases: QualityCase[], stdCode: string, preflight = false) {
+export function validateQuality(
+  quality: QualityRequest,
+  cases: QualityCase[],
+  stdCode: string,
+  preflight = false,
+  exhaustive = new Set<number>()
+) {
   if (!quality || quality.version !== 1) throw new Error("Traditional generation requires quality verification v1");
   const subtasks = new Set(cases.map(testcase => testcase.subtask));
-  if (!Array.isArray(quality.fuzzCases) || quality.fuzzCases.length < 64 || quality.fuzzCases.length > 1000)
+  if (
+    !Array.isArray(quality.fuzzCases) ||
+    (subtasks.size === exhaustive.size ? quality.fuzzCases.length !== 0 : quality.fuzzCases.length < 64) ||
+    quality.fuzzCases.length > 1000
+  )
     throw new Error("Quality verification requires 64–1000 small differential cases");
   const fuzzSubtasks = new Set<number>();
   const fuzzKeys = new Set<string>();
@@ -115,6 +148,7 @@ export function validateQuality(quality: QualityRequest, cases: QualityCase[], s
       !testcase ||
       !Number.isSafeInteger(testcase.subtask) ||
       !subtasks.has(testcase.subtask) ||
+      exhaustive.has(testcase.subtask) ||
       !Number.isSafeInteger(testcase.seed) ||
       testcase.seed < 0 ||
       testcase.seed > 2147483647
@@ -125,7 +159,7 @@ export function validateQuality(quality: QualityRequest, cases: QualityCase[], s
     fuzzKeys.add(key);
     fuzzSubtasks.add(testcase.subtask);
   }
-  if ([...subtasks].some(subtask => !fuzzSubtasks.has(subtask)))
+  if ([...subtasks].some(subtask => !exhaustive.has(subtask) && !fuzzSubtasks.has(subtask)))
     throw new Error("Small differential cases must cover every subtask");
   if (!Array.isArray(quality.alternatives) || quality.alternatives.length < 1 || quality.alternatives.length > 3)
     throw new Error("Quality verification requires 1–3 alternative correct solutions");
@@ -195,7 +229,7 @@ function verdictOf(error: unknown): QualityVerdict | null {
 }
 
 export class AiQuality {
-  private fuzzPassed = 0;
+  fuzzPassed = 0;
 
   private readonly fuzzInputs = new Set<string>();
 
@@ -213,6 +247,8 @@ export class AiQuality {
   private readonly replacedCases = new Set<number>();
 
   private readonly replacements: QualityReplacement[] = [];
+
+  private readonly samplePassed = new Set<number>();
 
   private readonly smallPassed = new Map<number, Set<number>>();
 
@@ -243,6 +279,8 @@ export class AiQuality {
     private readonly environment: QualityEnvironment
   ) {}
 
+  readonly rejected = new Set<string>();
+
   readonly baselines: {
     id: string;
     sample: number;
@@ -253,7 +291,10 @@ export class AiQuality {
   private async confirmResource(verdict: QualityVerdict, candidate: string, rerun: () => Promise<void>) {
     if (!this.environment.confirmResource || (verdict !== "TLE" && verdict !== "MLE")) return;
     this.environment.checkCanceled();
-    await timed("confirmation", () => this.repeatResource(verdict, candidate, rerun));
+    const repeat = () => this.repeatResource(verdict, candidate, rerun);
+    await timed("confirmation", () =>
+      this.environment.confirmation ? this.environment.confirmation(repeat) : repeat()
+    );
   }
 
   private async repeatResource(verdict: QualityVerdict, candidate: string, rerun: () => Promise<void>) {
@@ -283,7 +324,7 @@ export class AiQuality {
           if (this.environment.verifySample) await this.environment.verifySample(name, input, expected, label);
           else {
             const actual = await this.environment.execute(name, input);
-            await this.environment.compare(input, actual, expected, label);
+            await this.environment.compare(input, actual, expected, label, name, "official_sample");
           }
         }
       );
@@ -293,10 +334,12 @@ export class AiQuality {
     }
     for (const [index, challenge] of this.request.challenges.entries()) {
       this.environment.checkCanceled();
+      if (this.environment.separateCandidates && this.baselines.some(b => b.id === challenge.id)) continue;
       const run = async () =>
         await verify(`quality-challenge-${index}`, `challenge ${challenge.id} sample ${number}`, challenge.id);
       try {
         await run();
+        this.samplePassed.add(index);
       } catch (error) {
         if (!verdictOf(error)) throw error;
         if (preflight) {
@@ -315,30 +358,68 @@ export class AiQuality {
 
   async runDifferential(baselines: ReadonlySet<string> = new Set()) {
     const checkedCheckerSubtasks = new Set<number>();
-    for (const [caseIndex, testcase] of this.request.fuzzCases.entries()) {
+    const { developmentCases } = this.environment;
+    const minimum = developmentCases
+      ? Math.max(developmentCases, 2 * new Set(this.request.fuzzCases.map(c => c.subtask)).size)
+      : this.request.fuzzCases.length;
+    for (let caseIndex = 0; caseIndex < this.request.fuzzCases.length; caseIndex++) {
+      const testcase = this.request.fuzzCases[caseIndex];
       this.environment.checkCanceled();
-      const { subtask, seed } = testcase;
-      const subject = `differential case ${caseIndex + 1}`;
-      await within(
-        {
-          phase: "quality-differential",
-          subject,
-          subtask,
-          scenarioIndex: seed,
-          caseOrigin: "protected_holdout",
-          classification: "hidden-test"
-        },
-        () =>
-          timed("differential", () =>
-            this.differentialCase(caseIndex, subtask, seed, subject, checkedCheckerSubtasks, baselines)
+      const { subtask } = testcase;
+      const omitted = new Set(baselines);
+      if (caseIndex >= minimum) {
+        for (const [index, challenge] of this.request.challenges.entries())
+          if (
+            challenge.kind !== "wrong" ||
+            !challenge.subtasks.includes(subtask) ||
+            this.rejected.has(challenge.id) ||
+            this.smallPassed.get(index)?.has(subtask)
           )
-      );
-      this.fuzzPassed++;
-      this.environment.progress("quality-differential", this.fuzzPassed, this.request.fuzzCases.length);
+            omitted.add(challenge.id);
+        if (omitted.size === this.request.challenges.length) continue;
+      }
+      // While a candidate still needs a first pass, the next experiment
+      // depends on this result. Once fixed, group the mandatory final inputs.
+      const independent =
+        this.environment.independent &&
+        !this.environment.customChecker &&
+        this.request.challenges.every(
+          (c, index) =>
+            c.kind !== "wrong" ||
+            c.subtasks.every(id => this.environment.exhaustive?.has(id) || this.smallPassed.get(index)?.has(id))
+        );
+      const width = independent ? Math.max(1, Math.min(4, this.environment.developmentSlots || 1)) : 1;
+      const end = Math.min(this.request.fuzzCases.length, caseIndex + width);
+      const inputs: DifferentialInput[] = [];
+      const timings: ReturnType<typeof startTiming>[] = [];
+      let failed = true;
+      try {
+        // Membership, collision handling, redraws and reproduction decisions
+        // use the original draw order. No speculative generator launches.
+        for (let i = caseIndex; i < end; i++) {
+          timings.push(startTiming("differential"));
+          inputs.push(await this.differentialInput(i));
+        }
+        await this.differentialGroup(inputs, checkedCheckerSubtasks, omitted);
+        failed = false;
+      } finally {
+        for (const stop of timings) stop(failed);
+      }
+      caseIndex = end - 1;
+      for (let i = 0; i < inputs.length; i++) {
+        this.fuzzPassed++;
+        this.environment.progress("quality-differential", this.fuzzPassed, Math.max(minimum, this.fuzzPassed));
+      }
     }
     for (const [index, challenge] of this.request.challenges.entries()) {
       if (baselines.has(challenge.id)) continue;
-      const missing = challenge.subtasks.filter(subtask => !this.smallPassed.get(index)?.has(subtask));
+      const missing = challenge.subtasks.filter(
+        subtask => !this.environment.exhaustive?.has(subtask) && !this.smallPassed.get(index)?.has(subtask)
+      );
+      if (missing.length && this.environment.separateCandidates) {
+        this.rejected.add(challenge.id);
+        continue;
+      }
       if (missing.length)
         throw describe(
           new Error(`Challenge ${challenge.id} has no passing small case in subtasks ${missing.join(", ")}`),
@@ -353,49 +434,225 @@ export class AiQuality {
     }
   }
 
-  private async differentialCase(
-    caseIndex: number,
-    subtask: number,
-    seed: number,
-    subject: string,
+  private async differentialInput(caseIndex: number): Promise<DifferentialInput> {
+    this.environment.checkCanceled();
+    const { subtask, seed } = this.request.fuzzCases[caseIndex];
+    const subject = `differential case ${caseIndex + 1}`;
+    const details: FailureDetails = {
+      phase: "quality-differential",
+      subject,
+      subtask,
+      scenarioIndex: seed,
+      caseOrigin: "protected_holdout",
+      classification: "hidden-test"
+    };
+    return await within(details, async () => {
+      const input = await this.environment.execute("quality-small-make", Buffer.from(`${subtask} ${seed}\n`), [
+        String(subtask),
+        String(seed)
+      ]);
+      // Small cases only: an input too large for an exact brute force is refused before anything runs on it
+      const domainBytes = Math.min(
+        DIFFERENTIAL_INPUT_BYTES,
+        this.request.oracleDomain?.maxBytes || DIFFERENTIAL_INPUT_BYTES
+      );
+      if (input.length > domainBytes)
+        throw outsideOracleDomain(
+          `small-make.cpp wrote a differential input of ${input.length} bytes, more than the ${domainBytes} bytes the declared small domain allows`,
+          null,
+          subtask,
+          seed,
+          input
+        );
+      return { caseIndex, subtask, seed, subject, details, input };
+    });
+  }
+
+  private async differentialGroup(
+    inputs: DifferentialInput[],
     checkedCheckerSubtasks: Set<number>,
     baselines: ReadonlySet<string>
   ) {
-    const input = await this.environment.execute("quality-small-make", Buffer.from(`${subtask} ${seed}\n`), [
-      String(subtask),
-      String(seed)
-    ]);
-    // Small cases only: an input too large for an exact brute force is refused before anything runs on it
-    const domainBytes = Math.min(
-      DIFFERENTIAL_INPUT_BYTES,
-      this.request.oracleDomain?.maxBytes || DIFFERENTIAL_INPUT_BYTES
+    const capacity = this.environment.developmentSlots || 1;
+    await developmentRuns(
+      inputs.map(
+        ({ details, input, subtask, seed, subject }) =>
+          () =>
+            within(details, () => this.environment.validate(input, subtask, seed, subject))
+      ),
+      capacity
     );
-    if (input.length > domainBytes)
-      throw outsideOracleDomain(
-        `small-make.cpp wrote a differential input of ${input.length} bytes, more than the ${domainBytes} bytes the declared small domain allows`,
-        null,
-        subtask,
-        seed,
-        input
-      );
-    await this.environment.validate(input, subtask, seed, subject);
-    const digest = sha256(input);
-    if (!this.fuzzInputs.has(digest)) startTiming("distinctInput")();
-    this.fuzzInputs.add(digest);
+    for (const { input } of inputs) {
+      const digest = sha256(input);
+      if (!this.fuzzInputs.has(digest)) startTiming("distinctInput")();
+      this.fuzzInputs.add(digest);
+    }
     this.environment.checkCanceled();
-    const expected = await within(
-      { role: "quality-oracle", expectedBasis: "candidate_oracle", data: { input } },
-      async () => {
-        // A timeout alone establishes no domain violation: retain oracle attribution for review/replay.
-        const output = await this.environment.execute("quality-oracle", input);
-        await this.environment.compare(input, output, output, `oracle differential case ${caseIndex + 1}`);
-        return output;
-      }
+    const expected = await developmentRuns(
+      inputs.map(
+        ({ details, input }) =>
+          () =>
+            within({ ...details, role: "quality-oracle", expectedBasis: "candidate_oracle", data: { input } }, () =>
+              this.environment.execute("quality-oracle", input)
+            )
+      ),
+      capacity
     );
+    const references: DevelopmentCheck[] = [];
+    const candidates: DevelopmentCheck[] = [];
+    for (const [i, entry] of inputs.entries()) {
+      const { caseIndex, subtask, input, details } = entry;
+      const output = expected[i];
+      await within(
+        { ...details, role: "quality-oracle", expectedBasis: "candidate_oracle", data: { input } },
+        async () => {
+          await this.environment.compare(
+            input,
+            output,
+            output,
+            `oracle differential case ${caseIndex + 1}`,
+            "quality-oracle",
+            "candidate_oracle"
+          );
+          await this.probeChecker(input, output, subtask, checkedCheckerSubtasks);
+        }
+      );
+      const bound =
+        (work: DevelopmentCheck): DevelopmentCheck =>
+        async () => {
+          const compare = await within(details, work);
+          return () => within(details, compare);
+        };
+      references.push(...this.referenceChecks(entry, output).map(bound));
+      candidates.push(...this.candidateChecks(entry, output, baselines).map(bound));
+    }
+    await developmentChecks(references, capacity);
+    await developmentChecks(candidates, capacity);
+  }
+
+  private referenceChecks({ input, caseIndex }: DifferentialInput, expected: Buffer): DevelopmentCheck[] {
+    const references = [
+      { role: "std", label: `standard differential case ${caseIndex + 1}`, candidate: undefined },
+      ...this.request.alternatives.map((alternative, index) => ({
+        role: `quality-alt-${index}`,
+        label: `alternative ${alternative.id} differential case ${caseIndex + 1}`,
+        candidate: alternative.id
+      }))
+    ];
+    return references.map(({ role, label, candidate }) => async () => {
+      this.environment.checkCanceled();
+      const info: FailureDetails = { role, candidate, expectedBasis: "candidate_oracle", data: { input, expected } };
+      const actual = await within(info, () => this.environment.execute(role, input));
+      return () =>
+        within(info, () => this.environment.compare(input, actual, expected, label, role, "candidate_oracle"));
+    });
+  }
+
+  private candidateChecks(
+    { input, caseIndex, subtask, subject, seed }: DifferentialInput,
+    expected: Buffer,
+    baselines: ReadonlySet<string>
+  ) {
+    const candidates: DevelopmentCheck[] = [];
+    for (const [index, challenge] of this.request.challenges.entries()) {
+      // A wrong challenge runs until it passed a small case of the subtask and failed one (the counterexample that
+      // may be promoted, see nextCandidate); small cases are cheap
+      if (
+        baselines.has(challenge.id) ||
+        this.rejected.has(challenge.id) ||
+        !challenge.subtasks.includes(subtask) ||
+        (this.environment.independent && challenge.kind === "wrong" && this.smallPassed.get(index)?.has(subtask)) ||
+        (!this.environment.disjoint &&
+          challenge.kind === "wrong" &&
+          this.smallPassed.get(index)?.has(subtask) &&
+          this.smallCounterexamples.has(index))
+      )
+        continue;
+      this.environment.checkCanceled();
+      const role = `quality-challenge-${index}`;
+      candidates.push(async () => {
+        this.environment.checkCanceled();
+        let actual: Buffer;
+        let failure: unknown;
+        try {
+          actual = await this.environment.execute(role, input);
+        } catch (error) {
+          if (!verdictOf(error) || (inParallelGroup() && ["TLE", "MLE"].includes(verdictOf(error)))) throw error;
+          failure = error;
+        }
+        return async () => {
+          try {
+            if (failure) throw failure;
+            await this.environment.compare(
+              input,
+              actual,
+              expected,
+              `challenge ${challenge.id} differential preflight`,
+              role,
+              "candidate_oracle"
+            );
+            if (!this.smallPassed.has(index)) this.smallPassed.set(index, new Set());
+            this.smallPassed.get(index).add(subtask);
+          } catch (error) {
+            // Small-case failures establish no exported adversarial evidence; infrastructure failure remains fatal.
+            if (!verdictOf(error)) throw error;
+            if (challenge.kind === "slow" && this.environment.separateCandidates) {
+              this.rejected.add(challenge.id);
+              return;
+            }
+            if (challenge.kind === "slow")
+              throw reclassify(
+                new Error(`Slow challenge ${challenge.id} failed small differential case ${caseIndex + 1}`),
+                error,
+                { kind: "invalid_challenge", role, candidate: challenge.id, data: { input, expected } }
+              );
+            // Kept as evidence in case it survives the exported cases, and to try as a final case then: it's legal for this
+            // subtask, and the reference solution and every alternative agreed with the oracle on it
+            if (!this.smallCounterexamples.has(index)) {
+              if (!this.environment.disjoint && input.length <= MAX_COUNTEREXAMPLE)
+                this.promotable.set(index, { input, subtask, seed });
+              const details = detailsOf(error) || {};
+              this.smallCounterexamples.set(index, {
+                ...details,
+                kind: details.kind || "solver_disagreement",
+                relation: "small_counterexample",
+                phase: "quality-differential",
+                role,
+                candidate: challenge.id,
+                subject,
+                subtask,
+                scenarioIndex: seed,
+                verdict: verdictOf(error),
+                expectedBasis: "candidate_oracle",
+                caseOrigin: "protected_holdout",
+                classification: "hidden-test",
+                data: {
+                  ...details.data,
+                  input: bounded(input),
+                  expected: bounded(expected),
+                  ...(actual ? { actual: bounded(actual) } : {})
+                }
+              });
+            }
+          }
+        };
+      });
+    }
+    return candidates;
+  }
+
+  private async probeChecker(input: Buffer, expected: Buffer, subtask: number, checkedCheckerSubtasks: Set<number>) {
     if (this.environment.customChecker && !checkedCheckerSubtasks.has(subtask)) {
       const malformed = Buffer.from(AI_MALFORMED_OUTPUT);
       try {
-        await this.environment.compare(input, malformed, expected, `malformed checker probe for subtask ${subtask}`);
+        await this.environment.compare(
+          input,
+          malformed,
+          expected,
+          `malformed checker probe for subtask ${subtask}`,
+          "checker",
+          "checker_probe"
+        );
         throw describe(new Error(`Checker accepted malformed output for subtask ${subtask}`), {
           kind: "checker_failure",
           role: "checker",
@@ -406,93 +663,40 @@ export class AiQuality {
       }
       checkedCheckerSubtasks.add(subtask);
     }
-    await within({ role: "std", expectedBasis: "candidate_oracle", data: { input, expected } }, async () => {
-      const standard = await this.environment.execute("std", input);
-      await this.environment.compare(input, standard, expected, `standard differential case ${caseIndex + 1}`);
-    });
-    for (const [index, alternative] of this.request.alternatives.entries()) {
-      this.environment.checkCanceled();
-      await within(
-        {
-          role: `quality-alt-${index}`,
-          candidate: alternative.id,
-          expectedBasis: "candidate_oracle",
-          data: { input, expected }
-        },
-        async () => {
-          const actual = await this.environment.execute(`quality-alt-${index}`, input);
-          await this.environment.compare(
-            input,
-            actual,
-            expected,
-            `alternative ${alternative.id} differential case ${caseIndex + 1}`
-          );
-        }
-      );
-    }
-    for (const [index, challenge] of this.request.challenges.entries()) {
-      // A wrong challenge runs until it passed a small case of the subtask and failed one (the counterexample that
-      // may be promoted, see nextCandidate); small cases are cheap
-      if (
-        baselines.has(challenge.id) ||
-        !challenge.subtasks.includes(subtask) ||
-        (challenge.kind === "wrong" &&
-          this.smallPassed.get(index)?.has(subtask) &&
-          this.smallCounterexamples.has(index))
-      )
-        continue;
-      this.environment.checkCanceled();
-      const role = `quality-challenge-${index}`;
-      let actual: Buffer;
-      try {
-        actual = await this.environment.execute(role, input);
-        await this.environment.compare(input, actual, expected, `challenge ${challenge.id} differential preflight`);
-        if (!this.smallPassed.has(index)) this.smallPassed.set(index, new Set());
-        this.smallPassed.get(index).add(subtask);
-      } catch (error) {
-        // Small-case failures establish no exported adversarial evidence; infrastructure failure remains fatal.
-        if (!verdictOf(error)) throw error;
-        if (challenge.kind === "slow")
-          throw reclassify(
-            new Error(`Slow challenge ${challenge.id} failed small differential case ${caseIndex + 1}`),
-            error,
-            { kind: "invalid_challenge", role, candidate: challenge.id, data: { input, expected } }
-          );
-        // Kept as evidence in case it survives the exported cases, and to try as a final case then: it's legal for this
-        // subtask, and the reference solution and every alternative agreed with the oracle on it
-        if (!this.smallCounterexamples.has(index)) {
-          if (input.length <= MAX_COUNTEREXAMPLE) this.promotable.set(index, { input, subtask, seed });
-          const details = detailsOf(error) || {};
-          this.smallCounterexamples.set(index, {
-            ...details,
-            kind: details.kind || "solver_disagreement",
-            relation: "small_counterexample",
-            phase: "quality-differential",
-            role,
-            candidate: challenge.id,
-            subject,
-            subtask,
-            scenarioIndex: seed,
-            verdict: verdictOf(error),
-            expectedBasis: "candidate_oracle",
-            caseOrigin: "protected_holdout",
-            classification: "hidden-test",
-            data: {
-              ...details.data,
-              input: bounded(input),
-              expected: bounded(expected),
-              ...(actual ? { actual: bounded(actual) } : {})
-            }
-          });
-        }
-      }
-    }
   }
 
-  async checkCorrect(input: QualityData, answer: QualityData, subtask: number, label: string) {
+  private readonly enumerated = new Set<number>();
+
+  async checkEnumeration(input: Buffer, answer: Buffer, subtask: number, seed: number) {
+    return await within({ role: "quality-oracle", expectedBasis: "candidate_oracle", data: { input } }, async () => {
+      const oracle = await this.environment.execute("quality-oracle", input);
+      await this.environment.compare(
+        input,
+        oracle,
+        oracle,
+        `oracle enumeration ${seed}`,
+        "quality-oracle",
+        "candidate_oracle"
+      );
+      await this.probeChecker(input, oracle, subtask, this.enumerated);
+      await within({ role: "std", data: { input, expected: oracle } }, async () => {
+        await this.environment.compare(
+          input,
+          answer,
+          oracle,
+          `standard enumeration ${seed}`,
+          "std",
+          "candidate_oracle"
+        );
+      });
+      return oracle;
+    });
+  }
+
+  async checkCorrect(input: QualityData, answer: QualityData, subtask: number, label: string, oracle?: Buffer) {
     this.environment.checkCanceled();
     await within({ role: "std", expectedBasis: "reference_output" }, async () => {
-      await this.environment.compare(input, answer, answer, `${label} standard output`);
+      await this.environment.compare(input, answer, answer, `${label} standard output`, "std", "reference_output");
     });
     for (const [index, alternative] of this.request.alternatives.entries()) {
       this.environment.checkCanceled();
@@ -505,11 +709,22 @@ export class AiQuality {
         },
         async () => {
           const actual = await this.environment.execute(`quality-alt-${index}`, input);
+          if (oracle)
+            await this.environment.compare(
+              input,
+              actual,
+              oracle,
+              `${label} alternative ${alternative.id}`,
+              `quality-alt-${index}`,
+              "candidate_oracle"
+            );
           await this.environment.compare(
             input,
             actual,
             answer,
-            `${label} alternative ${alternative.id} (subtask ${subtask})`
+            `${label} alternative ${alternative.id} (subtask ${subtask})`,
+            `quality-alt-${index}`,
+            "reference_output"
           );
         }
       );
@@ -523,18 +738,45 @@ export class AiQuality {
   async findKills(input: QualityData, answer: QualityData, subtask: number, all = false): Promise<QualityRow> {
     const row: QualityRow = { killed: [], passed: [] };
     for (const [index, challenge] of this.request.challenges.entries()) {
-      if ((!all && this.killed.has(index)) || !challenge.subtasks.includes(subtask)) continue;
+      if (
+        (!all && !this.environment.exhaustive?.has(subtask) && this.killed.has(index)) ||
+        !challenge.subtasks.includes(subtask)
+      )
+        continue;
       this.environment.checkCanceled();
       const run = async () => {
         const actual = await this.environment.execute(`quality-challenge-${index}`, input);
-        await this.environment.compare(input, actual, answer, `challenge ${challenge.id}`);
+        await this.environment.compare(
+          input,
+          actual,
+          answer,
+          `challenge ${challenge.id}`,
+          `quality-challenge-${index}`,
+          "reference_output"
+        );
       };
       try {
         await run();
         row.passed.push(index);
+        if (this.environment.exhaustive?.has(subtask)) {
+          if (!this.smallPassed.has(index)) this.smallPassed.set(index, new Set());
+          this.smallPassed.get(index).add(subtask);
+        }
       } catch (error) {
         const verdict = verdictOf(error);
         if (!verdict) throw error;
+        if (challenge.kind === "slow" && this.environment.exhaustive?.has(subtask))
+          throw reclassify(
+            new Error(`Slow challenge ${challenge.id} failed a small enumerated case (${verdict})`),
+            error,
+            {
+              kind: "invalid_challenge",
+              role: `quality-challenge-${index}`,
+              candidate: challenge.id,
+              expectedBasis: "reference_output",
+              data: { input, expected: answer }
+            }
+          );
         if (challenge.kind === "slow" && verdict !== "TLE" && verdict !== "MLE")
           throw reclassify(
             new Error(`Slow challenge ${challenge.id} is incorrect on a full case (${verdict}); expected TLE or MLE`),
@@ -564,7 +806,11 @@ export class AiQuality {
 
   // The minimum and maximum cases (case indices 1 and 2) are never replaced
   private replaceable(cases: QualityCase[], index: number, subtask: number) {
-    return cases[index].subtask === subtask && (cases[index].seed > 2 || this.replacedCases.has(index));
+    return (
+      !this.environment.exhaustive?.has(subtask) &&
+      cases[index].subtask === subtask &&
+      (cases[index].seed > 2 || this.replacedCases.has(index))
+    );
   }
 
   // The challenges a final case is the rejecting case of
@@ -673,6 +919,26 @@ export class AiQuality {
   }
 
   result(): QualityResult {
+    for (const [index, challenge] of this.request.challenges.entries())
+      if (
+        challenge.subtasks.some(
+          subtask =>
+            this.environment.exhaustive?.has(subtask) &&
+            !this.smallPassed.get(index)?.has(subtask) &&
+            // A singleton cannot both kill and accept a wrong candidate. It still
+            // needs an actual pass elsewhere and a witnessed exported failure.
+            !(
+              challenge.kind === "wrong" &&
+              this.environment.singletons?.has(subtask) &&
+              (this.samplePassed.has(index) || this.smallPassed.get(index)?.size)
+            )
+        )
+      )
+        throw describe(new Error("Challenge has no passing case in the complete domain"), {
+          kind: "invalid_challenge",
+          candidate: challenge.id,
+          role: `quality-challenge-${index}`
+        });
     const surviving = this.request.challenges.flatMap((challenge, index) => (this.killed.has(index) ? [] : [index]));
     if (surviving.length)
       throw describe(

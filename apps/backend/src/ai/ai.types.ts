@@ -1,4 +1,4 @@
-import type { AiFailureObservation } from "@libreoj/judge-protocol";
+import type { AiFailureObservation, AiFiniteDomain } from "@libreoj/judge-protocol";
 
 export interface LlmConfiguration {
   type: "chat" | "responses" | "anthropic";
@@ -70,6 +70,8 @@ export class AiError extends Error {
     providerMessageOmitted?: boolean;
   };
   candidateFailure?: boolean;
+  discoveredDomain?: AiFiniteDomain;
+  generatorFeedback?: string;
 
   // The kept observation of the run failure this is (see AiEvidenceService)
   observationId?: string;

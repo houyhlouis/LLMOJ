@@ -113,6 +113,7 @@ function fixture({ runs = [], replays = [], state = jobState(), privileges } = {
     const failure = { fatal: true, summary: "It failed", artifacts: [], ...next };
     const error = new AiError("SANDBOX_GENERATION_FAILED", failure.summary);
     error.failure = failure;
+    error.generatorFeedback = next.generatorFeedback;
     error.observationId = id;
     rows.set(id, {
       id,
@@ -505,9 +506,13 @@ test("a standard and an oracle that disagree stop for the owner, who chooses whi
   f.job.status = "running";
   assert.deepEqual(f.job.state.repair.pending, { role: "std", observationId: thrown.observationId });
   assert.equal(f.job.state.repair.review, undefined);
+  // The targeted observation can also be present in the retained regression list.
+  const obligations = require("./ai-workflow-state.ts").workflowState(f.job.state).regressions;
+  obligations.push({observationId:thrown.observationId,role:"std",kind:"solver_disagreement",replay:"pending"});
   const prompts = await withModel(program("std fixed"), async () => {
     await f.ownerRepair();
   });
+  assert.equal(obligations.at(-1).replay,"passed");
   assert.equal(prompts.length, 1);
   assert.match(prompts[0], /Repair ONLY std\.cpp/);
   assert.match(prompts[0], /"protected":true/);
@@ -669,4 +674,16 @@ test("the scripted benchmark repairs the generator once without any independent 
   assert(prompts[0].includes("validator_rejection") && prompts[0].includes("validator.cpp"));
   assert(!JSON.stringify([prompts,f.log.audits]).includes(marker));
   assert(!f.job.state.repair.revisions[0].diff);
+});
+
+test("a narrow generator receives confirmed coverage feedback without any protected summary or diagnostics", async () => {
+  const marker = crypto.randomUUID();
+  const generatorFeedback = 'Generator too narrow for subtask 1. It made 1 distinct inputs in 9 draws. One legal input never generated was "2".';
+  const f = fixture({runs:[{kind:"generator_too_narrow", role:"quality-small-make", phase:"quality-differential",
+    caseOrigin:"protected_holdout", subtask:1, scenarioIndex:8, summary:marker, generatorFeedback}]});
+  const prompts = await withModel(program("small generator fixed"), async () => assert.equal((await f.run()).ok, true));
+  assert.equal(prompts.length,1);
+  assert.ok(prompts[0].includes(generatorFeedback));
+  assert.ok(!prompts[0].includes(marker));
+  assert.deepEqual(changedPrograms(...f.log.runs),["quality-small-make"]);
 });

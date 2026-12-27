@@ -64,6 +64,23 @@ function challenge(fixture, prompt) {
   return fixture.wrong[index].source;
 }
 
+// Keep the original scripted response for old prompts. A seeded job
+// explicitly supplies the new generator interface, including a redraw index.
+function caseGenerator(source) {
+  const body=source.replace(/std::random_device rd;[\s\S]*?auto draw = .*?; };/,
+    "auto draw = [&](ll lo, ll hi) { return rnd.next(lo, hi); };")
+    .replace("const int subtask = atoi(argv[1]), k = atoi(argv[2]);", `
+    int taskNumber, scenario, redraw;
+    string caseValue;
+    if (!(cin >> taskNumber >> scenario >> caseValue >> redraw)) return 1;
+    char* args[] = {argv[0], caseValue.data()};
+    registerGen(2, args, 1);
+    const int subtask = taskNumber, k = redraw ? 10000 + redraw : scenario;`)
+    .replace("shuffle(bits.begin(),bits.end(),rnd)", "::shuffle(bits.begin(),bits.end())");
+  if(!body.includes("registerGen(") || body.includes("random_device")) throw new Error("MISSING_SEEDED_GENERATOR");
+  return '#include "testlib.h"\n'+body;
+}
+
 export function answerFor(fixture, prompt) {
   const program = prompt.match(/^(?:Generate|Repair) ONLY ([\w-]+)\.cpp/);
   if (program) {
@@ -71,7 +88,8 @@ export function answerFor(fixture, prompt) {
     const source = name === "challenge" ? challenge(fixture, prompt) : fixture.programs[name];
     if (!Object.hasOwn(fixture.programs, name) && name !== "challenge") throw new Error("UNKNOWN_PROGRAM");
     if (typeof source !== "string" || !source) throw new Error("MISSING_PROGRAM");
-    return { role: name, value: source };
+    const seeded = ["make","small-make"].includes(name) && prompt.includes("private 64-character case value");
+    return { role: name, value: seeded ? caseGenerator(source) : source };
   }
   const locale = prompt.match(/^Translate the statement into (zh_CN|en_US)/)?.[1];
   if (locale) return { role: "translate", value: fixture.translation[locale] };

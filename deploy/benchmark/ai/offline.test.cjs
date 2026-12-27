@@ -95,3 +95,14 @@ test("actual all-pass differential loops count comparison callbacks and preserve
   assert.deepEqual(comparisons[2].boundaries, { planned: 7, alsoInFinalCases: 7 });
   assert.ok(comparisons.every(row => row.commonDifferentialIndices === (row.shared ? 0 : 64)));
 });
+
+test("the offline kit counts durable reads and completed storage legs on each delivery",async()=>{
+  const {waiting,storage}=await require("./offline.cjs").transfers(path.resolve(__dirname,"../../.."));
+  assert.deepEqual(waiting.map(row=>[row.reads,row.time]),[[30,29000],[7,28700],[7,30000]]);
+  assert.deepEqual(storage.map(row=>[row.mode,row.updated,row.upload.requests,row.download.requests,row.copy.requests,row.readback.requests]),[
+    ["local",false,10,0,0,10],["local",true,10,0,0,10],
+    ["remote",false,21,11,0,10],["remote",true,12,2,1,10],
+    ["failover",false,31,12,0,10],["failover",true,14,3,1,10]
+  ]);
+  assert.ok(storage.every(row=>row.readback.bytes===1048577+9*32));
+});

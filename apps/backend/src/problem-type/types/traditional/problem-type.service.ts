@@ -115,6 +115,7 @@ export class ProblemTypeTraditionalService implements ProblemTypeServiceInterfac
       if (
         !recipe ||
         typeof recipe !== "object" ||
+        (recipe.caseValueVersion !== undefined && recipe.caseValueVersion !== 1) ||
         ![recipe.generatorFile, recipe.standardFile].every(name => typeof name === "string" && names.has(name)) ||
         ![recipe.generatorSha256, recipe.standardSha256].every(
           hash => typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash)
@@ -171,6 +172,7 @@ export class ProblemTypeTraditionalService implements ProblemTypeServiceInterfac
       }
       restrictProperties(recipe, [
         "generatorFile",
+        "caseValueVersion",
         "standardFile",
         "validatorFile",
         "generatorSha256",

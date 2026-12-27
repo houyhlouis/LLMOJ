@@ -4,6 +4,7 @@ import path from "node:path";
 import os from "node:os";
 import { parseArgs } from "node:util";
 import { setTimeout as pause } from "node:timers/promises";
+import { executionCounts } from "../../dev/judge-sampler.mjs";
 import { withStack, stackFailure } from "../../dev/benchmark-stack.mjs";
 import { ownershipPort } from "../../dev/ownership.mjs";
 import { judgeOptions, validateStack } from "../../dev/judge.mjs";
@@ -14,7 +15,7 @@ import { verifyRuntime } from "./build.mjs";
 import { startProvider, scriptedModel, failureKinds, timingOptions } from "./provider.mjs";
 import { client, configure, prepareJob, scopeOf, startJob, waitJob } from "./site.mjs";
 import { evaluate } from "./evaluate.mjs";
-import { collect, observationStart } from "./collect.mjs";
+import { collect, observationStart, receiptTotals } from "./collect.mjs";
 import { reconcile, tracedCount, judgeWorkKnown } from "./reconcile.mjs";
 
 const root = path.resolve(import.meta.dirname, "../../..");
@@ -259,11 +260,18 @@ export async function runJob(stack, api, fixture, plan, provider, result) {
   result.phase = "prepare";
   const params = await prepareJob(api, fixture, plan);
   const offset = observationStart(stack.dir);
+  const sample = path.join(stack.dir, "judge-output", "scheduler");
+  const before = plan.aiBenchmark && executionCounts(sample);
   result.host = { start: hostSample() };
   const started = performance.now();
   const marker = path.join(stack.dir, "interrupted");
   const tick = async () => {
     stack.signal.throwIfAborted();
+    if (plan.aiBenchmark === "failover" && !result.interrupted && executionCounts(sample, before).kills === 1) {
+      result.interrupted = "worker";
+      const replacement = await stack.restartJudge();
+      await verifyRuntime(api, replacement, result, stack.dir, { signal: stack.signal });
+    }
     if (plan.interrupt && !result.interrupted && fs.existsSync(marker)) {
       if (fs.readFileSync(marker, "utf8") !== plan.interrupt) throw new Error("UNEXPECTED_INTERRUPT");
       result.interrupted = plan.interrupt;
@@ -291,6 +299,7 @@ export async function runJob(stack, api, fixture, plan, provider, result) {
     result.completed = job.status === "completed";
   } finally {
     result.elapsedMs = Math.round(performance.now() - started);
+    if (before) result.physical = executionCounts(sample, before);
     result.host.end = hostSample();
     result.providerLog = plan.liveFile ? null : provider.log;
     if (!plan.liveFile) Object.assign(result, scriptedUsage(provider.log, plan.adapter));
@@ -301,11 +310,17 @@ export async function runJob(stack, api, fixture, plan, provider, result) {
       Object.assign(result, measuredWork(result.measurements, !!plan.liveFile));
       if (job && !result.completed) result.failure = detail.errorCode || "JOB_FAILED";
       Object.assign(result, await collect(stack, result.jobId, plan.execution, offset));
+      if (plan.aiBenchmark) result.receipts = await receiptTotals(stack, result.jobId);
       result.phase = "workflow";
     }
   }
   if (!result.completed) return;
   if (plan.interrupt && (!result.interrupted || result.attempts < 2)) throw new Error("MISSED_INTERRUPT");
+  if (
+    plan.aiBenchmark === "failover" &&
+    (result.interrupted !== "worker" || !result.judgeOperations?.some(op => op.attempts.length > 1))
+  )
+    throw new Error("MISSED_FAILOVER");
   if (result.activations !== 1) throw new Error("ACTIVATION_COUNT");
   if (plan.track === "T7" && !provider.log.some(row => row.injected === "broken"))
     throw new Error("FAULT_NOT_INJECTED");
@@ -320,6 +335,12 @@ export async function runJob(stack, api, fixture, plan, provider, result) {
     plan.timeoutMs,
     stack.assertOwnership
   );
+  if (plan.aiBenchmark) {
+    const quality = job.result.testdataQuality || {};
+    result.quality.targets = quality.challengeCount ?? null;
+    result.quality.killed = quality.challengesKilled ?? null;
+    result.quality.distinctDifferential = quality.fuzzDistinct ?? null;
+  }
   result.verified =
     result.quality.verified &&
     result.quality.cases >= plan.count &&

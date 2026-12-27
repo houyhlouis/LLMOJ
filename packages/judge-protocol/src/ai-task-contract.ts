@@ -23,6 +23,14 @@ export interface AiRunnerCapabilities {
   scoring: string[];
   compileLink: boolean;
   qualification: boolean;
+  buildReceipts?: 1;
+  verificationReceipts?: 1;
+  datasetSeeds?: 1;
+  generatorReplay?: 1;
+  wholeProgram?: 1;
+  selfEvalProbe?: 1;
+  resultBundle?: 1;
+  filteredQualification?: 1;
   sharedQualification?: 1;
   holdoutExclusion?: 1;
   protectedSamples?: 1;
@@ -36,6 +44,14 @@ export const AI_RUNNER_CAPABILITIES: AiRunnerCapabilities = {
   scoring: ["case:binary"],
   compileLink: true,
   qualification: true,
+  buildReceipts: 1,
+  verificationReceipts: 1,
+  datasetSeeds: 1,
+  generatorReplay: 1,
+  wholeProgram: 1,
+  selfEvalProbe: 1,
+  resultBundle: 1,
+  filteredQualification: 1,
   sharedQualification: 1,
   holdoutExclusion: 1,
   protectedSamples: 1,

@@ -357,6 +357,35 @@ const signal = series({
   complexity: "Count adjacent swaps in insertion sort on descending arrivals"
 });
 
+// The paired workload exercises a standalone testlib validator on both builds.
+// Read whole tokens to accept legal decimal spellings and reject joined numbers.
+signal.validator = cpp`#include "testlib.h"
+#include <charconv>
+
+int number(int low, int high) {
+    std::string token = inf.readToken();
+    const char *first = token.data(), *last = first + token.size();
+    if (first != last && *first == '+') {
+        ++first;
+        ensure(first != last && *first != '-');
+    }
+    int value = 0;
+    auto result = std::from_chars(first, last, value);
+    ensure(result.ec == std::errc() && result.ptr == last && low <= value && value <= high);
+    return value;
+}
+
+int main() {
+    registerValidation();
+    inf.strict = false;
+    int n = number(1, 150000);
+    for (int i = 0; i < n; ++i) number(0, 1000000000);
+    inf.skipBlanks();
+    inf.readEof();
+    return 0;
+}
+`;
+
 const summit = series({
   id: "summit",
   locales: ["en_US", "zh_CN"],

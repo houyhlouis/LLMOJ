@@ -338,6 +338,7 @@ export class AiEvidenceService {
     const observation: Omit<StoredAiObservation, "attemptId"> & { attemptId?: string } = { ...row.observation };
     delete observation.attemptId;
     delete observation.sourceHashes;
+    delete observation.generatorDraw;
     return {
       ...observation,
       id: row.id,

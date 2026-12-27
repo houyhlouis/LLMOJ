@@ -196,7 +196,7 @@ sudo bash /opt/LLMOJ/deploy/rebuild-statistics.sh --apply
 - `config/admin-credentials.json` 记录第一个管理员的密码；修改这个文件不会改变账号密码。
 - `config/install-state.json` 记录最初的安装参数和进度，不记录扩缩容等之后的修改。
 - `config/install-complete.json` 在完整站点（`all`）或仅网站（`web`）安装完成时写入一次（`root:root`，权限 `0600`），记录初始安装参数、服务器架构、沙箱 `rootfsId`（`web` 仅网站安装为 `null`）、`treeSha256`、`sourceRepository` 和 `sourceCommit`。独立的远程评测机（用 `deploy/configure-judge.py` 配置，不运行安装器）没有 `config/install-complete.json`。升级和回滚永远不会重写该文件；无论 `all` 还是 `web` 安装，要读取服务器当前生效的已验证提交，请运行 `sudo /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/active-revision.mjs --prefix /opt/LLMOJ --json`（见[升级](Upgrade.zh-CN.md#发布清单)和[远程评测机](Remote-Judge.zh-CN.md)）。
-- AI 状态目录中保存 AI 主密钥和 `two-factor.key`。它们用于解密数据库中用户的 AI 密钥（`ai_configuration.encrypted`）和身份验证器密钥（`user_two_factor`），因此数据库备份必须配合对应的密钥才能使用。移动该目录请见 [AI 环境](AI-Environment.zh-CN.md)。
+- AI 状态目录中保存 AI 主密钥、`two-factor.key` 和 `dataset-v1.key`。它们用于解密数据库中用户的 AI 密钥（`ai_configuration.encrypted`）、身份验证器密钥（`user_two_factor`）和每个任务的私有数据集根种子（`ai_dataset_seed.ciphertext`），因此数据库备份必须配合对应的密钥才能使用（自定义了 `HYHOJ_AI_STATE_DIR` 时请显式纳入备份，并同时保留 `ai_verification_receipt`、`ai_dataset_seed` 与对象文件）。被替代的数据集修订版至少保留 90 天，只要仍被引用就继续保留；退役时清空 `ciphertext` 并写入 `retiredAt` 作为身份墓碑。移动该目录请见 [AI 环境](AI-Environment.zh-CN.md)。
 
 不要递归修改整个安装目录的所有者：沙箱镜像和评测目录需要特定的所有者和挂载。
 
@@ -266,16 +266,16 @@ sudo bash /opt/LLMOJ/deploy/verify-backup.zh-CN.sh --strict /opt/LLMOJ/backups/l
 3. 在该数据库副本上启动一个独立的 MariaDB（不联网、使用自己的套接字），检查是否存在孤儿数据库触发器 `DEFINER`，并对每张数据表运行 `CHECK TABLE`；
 4. 检查数据库列出的每个文件都在备份的对象存储中；
 5. 在该存储副本上启动一个临时 MinIO（只监听本机接口，以无特权用户运行），读取数据库记录了内容哈希的每个文件，比较哈希和大小。如果临时 MinIO 未能完成启动（重试后仍返回 `XMinioServerNotInitialized`），文件内容计为未读取（给出警告并返回 `partial`，加 `--strict` 时退出码为 `1`），不会将备份判为损坏。`--no-contents` 跳过内容读取；未记录哈希的文件（`sha256 IS NULL`，或早于内容哈希机制的备份）计入 `hashless` 和 `unchecked`；
-6. 用 `data/ai/master.key` 和 `data/ai/two-factor.key` 尝试解密它们保护的已保存 AI 设置（`ai_configuration.encrypted`）和验证器密钥（`user_two_factor.totpSecret`）：默认每把密钥最多抽样检查 20 行，`--strict` 则以每批 100 行检查全部加密记录；
+6. 用 `data/ai/master.key`、`data/ai/two-factor.key` 以及（当 `ai_dataset_seed` 表存在时）`data/ai/dataset-v1.key` 尝试解密它们保护的已保存 AI 设置（`ai_configuration.encrypted`）、验证器密钥（`user_two_factor.totpSecret`）和私有数据集根种子（`ai_dataset_seed.ciphertext`）：如果发现 `(ciphertext IS NULL) <> (retiredAt IS NOT NULL)` 的不一致墓碑记录会立即失败（`私有数据集记录不一致`）；默认每把密钥最多抽样检查 20 行，`--strict` 则以每批 100 行检查全部加密记录（经 `deploy/backup-keys.mjs` 校验 `policyVersion`、`keyVersion`、长度及 AES-256-GCM AAD）；
 7. 停止临时服务并删除副本。`--keep` 保留副本以便检查；用完后请删除，因为其中含有密钥。
 
 每次验证的结果状态为 `complete`、`partial` 或 `failed` 之一：
 
-- `complete`：没有任何错误或警告，数据库列出的所有文件都完成了内容哈希核对（`objects.unchecked == 0`；空的 `file` 表无需启动 MinIO），且所有 AI 与两步验证加密记录都成功解密（`checked == total` 且 `failed == 0`；空表无需密钥检查器）。
+- `complete`：没有任何错误或警告，数据库列出的所有文件都完成了内容哈希核对（`objects.unchecked == 0`；空的 `file` 表无需启动 MinIO），且所有 AI、两步验证和数据集加密记录都成功解密（`checked == total` 且 `failed == 0`；空表无需密钥检查器）。
 - `partial`：未发现阻碍恢复的损坏，但覆盖不完整或有警告——例如默认浅层模式在超过 20 行加密记录时只抽检了 20 行、`--no-contents` 跳过了内容读取、旧文件没有记录 `sha256`、缺少 `.sha256` 校验文件，或缺少 MinIO / Node.js 密钥检查工具。
-- `failed`：归档、配置、数据表、存储文件或加密密钥未通过检查。
+- `failed`：归档、配置、数据表、存储文件或加密密钥未通过检查（包括缺少 `dataset-v1.key` 或 `ai_dataset_seed` 墓碑不一致）。
 
-`--json` 输出 `{status, objects: {seen, hashed, hashless, unchecked}, keys: {ai, twoFactor}, checks: [{level, message}]}`，不含任何文件内容或密钥。退出码取决于是否启用 `--strict`：
+`--json` 输出 `{status, objects: {seen, hashed, hashless, unchecked}, keys: {ai, twoFactor, dataset?}, checks: [{level, message}]}`，不含任何文件内容或密钥（存在 `ai_dataset_seed` 表时包含 `dataset`）。退出码取决于是否启用 `--strict`：
 
 | 退出码 | 默认（浅层） | `--strict` |
 | --- | --- | --- |
@@ -315,6 +315,7 @@ for name in judge tmp nginx ai-generated; do if [ -e "data.before-restore/$name"
 sudo chown -R mysql:mysql data/mariadb data/mariadb-init
 sudo chown -R redis:redis data/redis
 sudo chown -R libreoj:libreoj data/minio data/ai data/ai-sample-inputs data/backend-archives
+sudo chmod 0600 data/ai/dataset-v1.key # 如存在；派发任务前须恢复给后端用户
 sudo chgrp libreoj config/backend.yaml
 sudo chgrp mysql config/mariadb.cnf
 sudo chgrp redis config/redis.conf

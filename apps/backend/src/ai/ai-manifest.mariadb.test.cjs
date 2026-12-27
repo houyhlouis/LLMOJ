@@ -644,7 +644,13 @@ test("attempt-scoped AI publication and review on MariaDB", {
         const active=await f.inspect();
         assert.equal(active.comparisons.running,1);
         assert.equal(active.comparisons.status,"running");
-        await queue.release(taskId,fence,owner.connectionId,"Expired");
+        const jobs=repo(JudgeJobEntity);
+        assert.equal((await jobs.update({taskId,fence,state:"Leased"},{leaseUntil:()=> "NOW(3) - INTERVAL 1 SECOND"})).affected,1);
+        const {leaseUntil}=await jobs.findOneByOrFail({taskId});
+        await queue.release(taskId,fence,owner.connectionId,"Expired",leaseUntil);
+        const released=await jobs.findOneByOrFail({taskId});
+        assert.equal(released.state,fence===5?"Failed":"Queued");
+        assert.equal(released.fence,fence);
       }
       assert.equal((await repo(JudgeJobEntity).findOneByOrFail({taskId})).state,"Failed");
       assert.equal(await repo(JudgeJobAttemptEntity).countBy({taskId,outcome:"Expired"}),5);

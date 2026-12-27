@@ -133,7 +133,10 @@ async function fixture(t, mode = "judges") {
   const gateway = { canceled: [], notifyCancellation: taskId => gateway.canceled.push(taskId) };
   const evidence = new AiEvidenceService(ds, files);
   // A backend: what restarting it makes anew
-  const backend = () => new AiExecutionService(ds, files, queue, gateway, { takeTurn: async () => true }, evidence);
+  const backend = () => new AiExecutionService(ds, files, queue, gateway, {
+    takeTurn: async () => true,
+    getClient: () => ({ on() {}, subscribe: async () => {}, publish: async () => {}, disconnect() {} })
+  }, evidence);
   const jobs = ds.getRepository(AiJobEntity);
   const job = async (values = {}) =>
     await jobs.save({
@@ -353,26 +356,36 @@ test(
     await after.onTaskProgress(next.taskId, { finished: true, status: "Failed", message: "again" });
     await retried.catch(() => {});
 
-    // A job that never runs again: the cleanup records it before removing the old run
+    // A live waiter consumes the immediate notification. Its real run token
+    // identifies the owner independently of the judge's attempt UUID.
     const other = await job();
-    const run = after.run(
-      other,
-      request(other.id),
-      async () => {},
-      async () => {}
+    const run = after.run(other, request(other.id), async () => {}, async () => {});
+    const live = await until(() => queue.enqueued[2], "another task");
+    await after.getTaskToBeSentToJudgeByTaskId(live.taskId, 1);
+    const rejected = assert.rejects(run, error => error.observationId === observationId(live.taskId, 0));
+    await judgeFails(after, files, live.taskId, runFailure(live.taskId));
+    await rejected;
+    assert.deepEqual(
+      (await observations(other.id)).map(row => [row.runToken, row.observation.attemptId, row.evidence]),
+      [[other.runToken, live.taskId, "stored"]]
     );
-    const lost = await until(() => queue.enqueued[2], "another task");
-    await after.getTaskToBeSentToJudgeByTaskId(lost.taskId, 1);
-    run.catch(() => {});
-    await ds.getRepository(AiExecutionEntity).update({ taskId: lost.taskId }, { state: "Running" });
-    await judgeFails(after, files, lost.taskId, runFailure(lost.taskId));
-    await ds.getRepository(AiExecutionEntity).update({ taskId: lost.taskId }, { state: "Failed" });
+
+    // With no waiter, cleanup knows the task UUID but cannot attribute the
+    // failure to a job run. Older null tokens are historical too.
+    const orphan = await job();
+    const lost = await after.dispatch(orphan.id, "1".repeat(64), "generate",
+      Buffer.from(JSON.stringify(request(orphan.id))), []);
+    await after.getTaskToBeSentToJudgeByTaskId(lost, 1);
+    await judgeFails(after, files, lost, runFailure(lost));
     await after.sweep(Date.now() + 2 * 60 * 60 * 1000);
     assert.deepEqual(
-      (await observations(other.id)).map(row => [row.runToken, row.evidence]),
-      [[null, "stored"]]
+      (await observations(orphan.id)).map(row => [row.runToken, row.observation.attemptId, row.evidence]),
+      [[null, lost, "stored"]]
     );
-    assert.equal(await ds.getRepository(AiExecutionEntity).findOneBy({ taskId: lost.taskId }), null);
+    const failed = { ...orphan, status: "failed" };
+    assert.equal((await after.evidence.list(failed))[0].current, false);
+    assert.equal((await after.evidence.summaries([failed])).get(orphan.id).failure, undefined);
+    assert.equal(await ds.getRepository(AiExecutionEntity).findOneBy({ taskId: lost }), null);
   }
 );
 

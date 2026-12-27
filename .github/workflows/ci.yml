@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       baseline:
-        description: Compare judging with this commit instead of running the tests, e.g. 965f1b4
+        description: Compare judging and AI execution with this commit instead of running the tests, e.g. 965f1b4
         type: string
         default: ''
 
@@ -102,27 +102,36 @@ jobs:
         id: build-minio
         if: steps.minio-cache.outputs.cache-hit != 'true'
         run: bash deploy/test/build-minio.sh "$LLMOJ_MINIO_BINARY"
+      # The groups don't need each other: one that fails keeps none of the others from telling what it finds
+      - name: Everything the test groups need is there
+        id: ready
+        run: node --version
       # The suites are listed in deploy/test/run-tests.mjs, which `pnpm test` runs locally
       - name: Run test-data generation regressions
         id: ai
         run: node deploy/test/run-tests.mjs --ci ai
       - name: Run judge data-validation regressions
         id: judge
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: node deploy/test/run-tests.mjs --ci judge
       - name: Run community and moderation regressions
         id: community
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         timeout-minutes: 15
         run: python3 -B deploy/test/with-service-fixture.py registration -- node deploy/test/run-tests.mjs --ci backend
       - name: Run page regressions
         id: pages
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         timeout-minutes: 15
         run: node deploy/test/run-tests.mjs --ci frontend
       - name: Run deployment regressions and root-owned fixtures
         id: deploy
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         timeout-minutes: 20
         run: python3 -B deploy/test/with-service-fixture.py admin -- node deploy/test/run-tests.mjs --ci deploy
       - name: Check Wiki export and navigation
         id: wiki
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: node deploy/test/run-tests.mjs --ci wiki
 
       - name: Record missing Code test evidence
@@ -143,6 +152,7 @@ jobs:
             ${{ steps.minio.outcome }} Identify the pinned MinIO build
             ${{ steps.minio-cache.outcome }} Cache the pinned MinIO executable
             ${{ steps.build-minio.outcome }} Build the installer MinIO with its verified Go toolchain
+            ${{ steps.ready.outcome }} Everything the test groups need is there
             ${{ steps.ai.outcome }} Run test-data generation regressions
             ${{ steps.judge.outcome }} Run judge data-validation regressions
             ${{ steps.community.outcome }} Run community and moderation regressions
@@ -316,7 +326,13 @@ jobs:
           else
             output=$(mktemp -d "$RUNNER_TEMP/llmoj-rootfs.XXXXXXXX")
           fi
-          OUTPUT_DIRECTORY="$output" bash deploy/sandbox/build.sh build
+          # The recipe downloads pinned archives from several servers, and now and then one of them answers with an
+          # error. Docker keeps the layers that are done.
+          for attempt in 1 2 3; do
+            if OUTPUT_DIRECTORY="$output" bash deploy/sandbox/build.sh build; then break; fi
+            [ "$attempt" -lt 3 ] || exit 1
+            sleep 60
+          done
           mkdir -p runtime/sandbox-archives
           mv "$output"/rootfs-*.tar.gz{,.sha256} runtime/sandbox-archives/
       - name: Verify and stage the rootfs in an isolated mount namespace
@@ -384,16 +400,20 @@ jobs:
         # At 80 a second the machine itself can't keep up with both the load and AI jobs
         rate: [10, 20, 40]
     steps:
-      - uses: actions/checkout@v4
+      - &benchmark-setup-1
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
           submodules: recursive
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - &benchmark-setup-2
+        uses: pnpm/action-setup@v4
+      - &benchmark-setup-3
+        uses: actions/setup-node@v4
         with:
           node-version-file: .node-version
           cache: pnpm
-      - name: Check out the version to compare with
+      - &benchmark-setup-4
+        name: Check out the version to compare with
         env:
           BASELINE: ${{ inputs.baseline }}
         run: |
@@ -403,7 +423,8 @@ jobs:
           git -C "$RUNNER_TEMP/baseline" submodule update --init --recursive
           pnpm install --frozen-lockfile
           pnpm --dir "$RUNNER_TEMP/baseline" install --frozen-lockfile
-      - name: Install the services and add two accounts for the judges
+      - &benchmark-setup-5
+        name: Install the services and add two accounts for the judges
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -411,7 +432,8 @@ jobs:
           # Not whichever number is free: that can be the one of the sandbox user inside the image
           sudo useradd --system --uid 761 --user-group --no-create-home --shell /usr/sbin/nologin llmoj-dev-judge
           sudo useradd --system --uid 762 --user-group --no-create-home --shell /usr/sbin/nologin llmoj-dev-base
-      - name: Identify the pinned MinIO build and the sandbox recipe
+      - &benchmark-setup-6
+        name: Identify the pinned MinIO build and the sandbox recipe
         id: pinned
         run: |
           set -euo pipefail
@@ -421,26 +443,31 @@ jobs:
           rootfs=$(bash deploy/sandbox/build.sh plan | sed -n 's/^ROOTFS_ID=//p')
           [[ "$rootfs" =~ ^[0-9a-f]{64}$ ]]
           echo "rootfs=$rootfs" >> "$GITHUB_OUTPUT"
-      - id: minio-cache
+      - &benchmark-setup-7
+        id: minio-cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/llmoj-minio/minio
           key: minio-${{ runner.os }}-${{ runner.arch }}-${{ steps.pinned.outputs.minio }}-${{ hashFiles('deploy/minio-source.sh', 'deploy/test/build-minio.sh') }}
-      - if: steps.minio-cache.outputs.cache-hit != 'true'
+      - &benchmark-setup-8
+        if: steps.minio-cache.outputs.cache-hit != 'true'
         run: bash deploy/test/build-minio.sh "$LLMOJ_MINIO_BINARY"
       # The runs of main keep a tested image. Without one, start them first: building it takes longer than measuring.
-      - uses: actions/cache/restore@v4
+      - &benchmark-setup-9
+        uses: actions/cache/restore@v4
         with:
           path: runtime/sandbox-archives
           key: native-rootfs-v1-amd64-${{ steps.pinned.outputs.rootfs }}
           fail-on-cache-miss: true
-      - name: Stage the sandbox image
+      - &benchmark-setup-10
+        name: Stage the sandbox image
         run: |
           sudo -n env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD" \
             LIBREOJ_X32_SUPPORTED=0 unshare --net --mount --propagation private -- \
             bash deploy/sandbox/build.sh stage "$PWD/runtime/sandbox-archives/rootfs-${{ steps.pinned.outputs.rootfs }}.tar.gz"
           rm -rf runtime/sandbox-archives
-      - name: Build both versions
+      - &benchmark-setup-11
+        name: Build both versions
         run: |
           set -euo pipefail
           for arm in base current; do
@@ -473,4 +500,45 @@ jobs:
         with:
           name: judging-${{ matrix.execution }}-${{ matrix.rate }}
           path: ${{ runner.temp }}/results
+          if-no-files-found: error
+
+  ai-benchmark:
+    name: AI execution benchmark (${{ matrix.scenario }})
+    if: ${{ inputs.baseline }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [cold-local, warm-local, cold-remote, warm-remote, failover]
+    steps:
+      - *benchmark-setup-1
+      - *benchmark-setup-2
+      - *benchmark-setup-3
+      - *benchmark-setup-4
+      - *benchmark-setup-5
+      - *benchmark-setup-6
+      - *benchmark-setup-7
+      - *benchmark-setup-8
+      - *benchmark-setup-9
+      - *benchmark-setup-10
+      - *benchmark-setup-11
+      - name: Measure scripted generation and verify the installed data
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          set -euo pipefail
+          stacks=$(mktemp -d /var/tmp/llmoj-ai-XXXXXXXX)
+          chmod 0711 "$stacks"
+          mkdir "$RUNNER_TEMP/results"
+          timeout --kill-after=45s 22m node deploy/benchmark/ai/execution.mjs \
+            --baseline "$RUNNER_TEMP/baseline" --baseline-build "$RUNNER_TEMP/base" --baseline-account llmoj-dev-base \
+            --tree "$PWD" --build "$RUNNER_TEMP/current" --account llmoj-dev-judge \
+            --rootfs "$(realpath runtime/sandbox-rootfs)" --dir "$stacks" --base-port 28840 \
+            --scenario "$SCENARIO" --out "$RUNNER_TEMP/results/$SCENARIO.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: ai-execution-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/results/*.json
           if-no-files-found: error

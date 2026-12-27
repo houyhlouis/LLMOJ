@@ -7,6 +7,8 @@
  */
 import { TextDecoder } from "util";
 
+import { validGeneratorDraw, type AiGeneratorDraw } from "./ai-dataset";
+
 export const AI_FAILURE_KINDS = [
   // A program didn't compile
   "compile_error",
@@ -26,6 +28,8 @@ export const AI_FAILURE_KINDS = [
   "challenge_survived",
   // An adversarial input was found but no case could be replaced with it
   "insufficient_case_capacity",
+  "generator_too_narrow",
+  "generator_not_reproducible",
   // A differential input is outside the brute-force oracle's small domain: larger than the small-case limit, or the
   // oracle ran out of time or memory on it. The small-case generator's fault, never evidence against a solution
   "oracle_domain_exceeded",
@@ -146,9 +150,11 @@ export interface AiFailureObservation {
   // What was being checked, e.g. "sample 2" or "case 3 (subtask 1, case index 3)"
   subject?: string;
   subtask?: number;
-  // The case index a generator was run with. It's not a seed: generators draw fresh randomness each time, so only
-  // the kept input reproduces a failure.
   scenarioIndex?: number;
+  // Only for private replay of a generator invocation. Never store its stdin.
+  generatorDraw?: AiGeneratorDraw;
+  // The published helper was being checked for unresolved symbols at -O0.
+  selfEvalLink?: true;
   verdict?: AiFailureVerdict;
   expectedBasis?: AiExpectedBasis;
   execution?: AiExecutionMeasure;
@@ -460,6 +466,12 @@ function parseObservation(value: unknown, index: number): AiFailureObservation {
     ...optional(value, "candidate", candidate => text(candidate, 64)),
     ...optional(value, "subject", subject => text(subject, AI_EVIDENCE_LIMITS.label)),
     ...optional(value, "subtask", subtask => (isCount(subtask, 1000) ? subtask : null)),
+    ...optional(value, "selfEvalLink", marker =>
+      marker === true && value.kind === "compile_error" && (value.role === "make" || value.role === "validator")
+        ? (true as const)
+        : null
+    ),
+    ...optional(value, "generatorDraw", draw => (validGeneratorDraw(draw, value.role) ? draw : null)),
     ...optional(value, "scenarioIndex", scenario => (isCount(scenario, 2 ** 31) ? scenario : null)),
     ...optional(value, "verdict", verdict => oneOf(verdict, AI_FAILURE_VERDICTS)),
     ...optional(value, "expectedBasis", basis => oneOf(basis, AI_EXPECTED_BASES)),

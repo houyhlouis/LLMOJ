@@ -33,7 +33,7 @@ function burst(alternating = "quality-adversarial") {
   return events;
 }
 
-function local(t, report, checkJob = async () => {}) {
+function local(t, report, checkJob = async () => {}, verified = false) {
   const socket = Object.assign(new EventEmitter(), {
     setEncoding: encoding => assert.equal(encoding, "utf8"),
     write: line => {
@@ -50,7 +50,7 @@ function local(t, report, checkJob = async () => {}) {
   const controller = new AbortController();
   const service = Object.create(AiExecutionService.prototype);
   const job = { id: "generation" };
-  const request = { operation: "generate", jobId: job.id, cases: [] };
+  const request = { operation: "generate", jobId: job.id, cases: [], ...(verified && { verification: { version: 1 } }) };
   const run = withAiRuntime({ jobId: job.id, signal: controller.signal }, () =>
     service.runLocal(job, request, report, checkJob)
   );
@@ -233,7 +233,8 @@ function remote(write) {
   const connect = fence => {
     const emitted = [];
     const client = { id: "worker-" + fence, connected: true, emit: (...args) => emitted.push(args) };
-    const assignment = { task: taskMeta, fence, judgeRuntimeId: 5 };
+    // This legacy worker never promises a separate cleanup callback.
+    const assignment = { task: taskMeta, fence, judgeRuntimeId: 5, waitForCleanupAck: false };
     gateway.mapTaskIdToSocket.set(taskMeta.taskId, client);
     gateway.mapSessionIdToJudgeClient.set(client.id, {
       assignedTasks: new Map([[taskMeta.taskId, assignment]])
@@ -280,6 +281,7 @@ for (const final of [
     await result;
     assert.equal(acknowledged, true);
     assert.equal(assignment.finished, true);
+    assert.equal(assignment.cleanupWatchdog, undefined);
     assert.equal(await send(events[0]), false, "a counter never follows completion");
     assert.equal(await send(final), true, "a retried result still reaches the durable idempotence check");
     assert.deepEqual(writes.slice(-2), [final, final]);
@@ -356,4 +358,32 @@ test("lost ownership while polling a terminal leaves it uncollected for the new 
     /JOB_LEASE_LOST/
   );
   assert.deepEqual(seen, [{ type: "progress", ...counter("generate", 20, 20) }]);
+});
+
+test("the local receiver scans only arriving bytes and joins one terminal frame across UTF-8 splits", async t => {
+  const { socket, run } = local(t, async () => {}, undefined, true);
+  const output = "界".repeat(800000);
+  const bytes = Buffer.from(JSON.stringify({ type: "complete", output }) + "\n");
+  const scan = Buffer.prototype.indexOf;
+  let scans = 0;
+  const spied = t.mock.method(Buffer.prototype, "indexOf", function (what, start, ...rest) {
+    if (what === 10) scans += this.length - (start || 0);
+    return scan.call(this, what, start, ...rest);
+  });
+  for (let i = 0; i < bytes.length; i += 1021) socket.emit("data", bytes.subarray(i, i + 1021));
+  spied.mock.restore();
+  assert.equal(scans, bytes.length);
+  assert.equal((await run).output, output);
+});
+
+test("both frame directions bound bytes per line even for fragmented multi-byte input", async t => {
+  const { socket, run } = local(t, async () => {});
+  socket.emit("data", Buffer.from("界".repeat(350000)));
+  await assert.rejects(run, /INVALID_SANDBOX_RESPONSE/);
+  assert.equal(socket.destroyed, true);
+  const reader = new protocol.AiFrames();
+  const read = chunk => [...reader.read(chunk, () => 6)];
+  assert.deepEqual(read(Buffer.from("界")), []);
+  assert.deepEqual(read(Buffer.from("界\n123456\nq")), ["界界", "123456"]);
+  assert.throws(() => read(Buffer.from("界界")), /size limit/);
 });

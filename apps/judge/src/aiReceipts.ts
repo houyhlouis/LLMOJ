@@ -7,6 +7,7 @@ import {
   AI_QUALITY_POLICY_VERSION,
   AI_RECEIPT_VERSION,
   aiContractDigest,
+  type AiCheck,
   type AiExecutionMeasure,
   type AiRuntimeIdentity
 } from "@libreoj/judge-protocol";
@@ -37,10 +38,21 @@ export interface ReceiptCounts {
   fresh: number;
   reusedTiming: number;
 }
+interface Confirmation {
+  origin: AiCheck["origin"];
+  confirmed: ReadonlySet<string>;
+}
 export class AiReceipts {
   readonly counts: ReceiptCounts = { executions: 0, comparisons: 0, legality: 0, fresh: 0, reusedTiming: 0 };
 
-  private bytes: number = null;
+  private bytes = 0;
+  private inventory: Promise<void>;
+
+  private async measureDirectory() {
+    const names = await fs.promises.readdir(this.directory).catch((): string[] => []);
+    for (const name of names)
+      this.bytes += (await fs.promises.lstat(path.join(this.directory, name)).catch(() => ({ size: 0 }))).size;
+  }
 
   private readonly directory: string;
 
@@ -52,7 +64,8 @@ export class AiReceipts {
   async run(
     inputs: ReceiptInputs,
     fresh: boolean,
-    work: () => Promise<{ output: Buffer; measure?: AiExecutionMeasure }>
+    work: () => Promise<{ output: Buffer; measure?: AiExecutionMeasure; retain?: boolean }>,
+    confirmation?: Confirmation
   ) {
     const key = receiptKey(inputs);
     const filename = path.join(this.directory, key);
@@ -70,6 +83,11 @@ export class AiReceipts {
             receipt.qualityPolicy === AI_QUALITY_POLICY_VERSION &&
             receipt.key === key &&
             receipt.hash === digest(output) &&
+            (!confirmation ||
+              (confirmation.confirmed.has(receipt.origin?.attempt) &&
+                Number.isSafeInteger(receipt.origin.ordinal) &&
+                receipt.origin.ordinal >= 0 &&
+                receipt.seal === aiContractDigest({ key, origin: receipt.origin, hash: receipt.hash }))) &&
             output.length <= MAX_OUTPUT
           ) {
             startTiming("receiptHit")();
@@ -79,7 +97,12 @@ export class AiReceipts {
             if (receipt.measure) this.counts.reusedTiming++;
             const now = new Date();
             await fs.promises.utimes(this.directory, now, now);
-            return { output, measure: receipt.measure as AiExecutionMeasure | undefined, timing: "reused" as const };
+            return {
+              output,
+              measure: confirmation ? undefined : (receipt.measure as AiExecutionMeasure | undefined),
+              timing: "reused" as const,
+              origin: receipt.origin as AiCheck["origin"]
+            };
           }
         }
       } catch {
@@ -90,12 +113,9 @@ export class AiReceipts {
     }
     const result = await work();
     this.counts.fresh++;
-    if (this.bytes == null) {
-      const names = await fs.promises.readdir(this.directory).catch((): string[] => []);
-      this.bytes = 0;
-      for (const name of names)
-        this.bytes += (await fs.promises.lstat(path.join(this.directory, name)).catch(() => ({ size: 0 }))).size;
-    }
+    if (fresh || result.retain === false) return { ...result, timing: "fresh" as const };
+    this.inventory ??= this.measureDirectory();
+    await this.inventory;
     if (result.output.length <= MAX_OUTPUT && this.bytes + result.output.length <= LIMIT) {
       try {
         await fs.promises.mkdir(this.directory, { recursive: true, mode: 0o700 });
@@ -107,14 +127,25 @@ export class AiReceipts {
             key,
             hash: digest(result.output),
             output: result.output.toString("base64"),
-            measure: result.measure,
+            ...(confirmation
+              ? {
+                  origin: confirmation.origin,
+                  seal: aiContractDigest({ key, origin: confirmation.origin, hash: digest(result.output) })
+                }
+              : { measure: result.measure }),
             at: new Date().toISOString()
           });
+          // Reserve the serialized bytes before another role can commit its output.
+          const size = Buffer.byteLength(contents);
+          if (this.bytes + size > LIMIT) return { ...result, timing: "fresh" as const };
+          this.bytes += size;
           const temporary = `${filename}.${crypto.randomUUID()}`;
           try {
             await fs.promises.writeFile(temporary, contents, { mode: 0o400, flag: "wx" });
             await fs.promises.rename(temporary, filename);
-            this.bytes += Buffer.byteLength(contents);
+          } catch (error) {
+            this.bytes -= size;
+            throw error;
           } finally {
             await fs.promises.rm(temporary, { force: true });
           }

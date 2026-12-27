@@ -130,6 +130,7 @@ Doctor only reads. Each section below names doctor's message, what it means, and
 - **"can't be decrypted"**: import the private key the backup was encrypted for on the machine that verifies.
 - **"files are missing from storage"** or **"differ from their recorded content hash"**: the site's storage was already damaged when the backup was made, or the copy was. Check the site's own storage with a new backup; restore the missing files from an older backup that has them.
 - **"data/ai/master.key doesn't decrypt"**: the key file doesn't belong to this database. Saved AI settings in a restored site would be unreadable. Find the matching key; users would otherwise have to enter their keys again.
+- **"data/ai/dataset-v1.key"** or **"Inconsistent private dataset records"**: `dataset-v1.key` is missing or doesn't decrypt `ai_dataset_seed.ciphertext`, or a row violates `(ciphertext IS NULL) <> (retiredAt IS NOT NULL)`. Restore the matching `dataset-v1.key` (mode `0600`, owned by the backend user) before dispatching AI jobs; investigate inconsistent database rows rather than overwriting them blindly.
 
 ## Upgrades
 

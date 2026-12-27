@@ -318,7 +318,9 @@ export async function withStack(options, work) {
       ownership
     );
     await startBackend();
-    runner = await judge("start", { ...plan, sample: options.seed !== undefined });
+    const startRunner = () =>
+      judge("start", { ...plan, sample: options.seed !== undefined, aiBenchmark: options.aiBenchmark });
+    runner = await startRunner();
     await phase(
       "JUDGE_START_FAILED",
       () => ready(backend, record, metricsUrls[0], true, signal),
@@ -348,6 +350,17 @@ export async function withStack(options, work) {
         assertOwnership,
         ownership,
         restartBackend,
+        async restartJudge() {
+          if (options.aiBenchmark !== "failover" || options.execution !== "judges")
+            throw new Error("UNEXPECTED_FAILOVER");
+          signal.throwIfAborted();
+          assertOwnership();
+          await judge("stop", plan);
+          await options.verifyBuild?.();
+          runner = await startRunner();
+          assertOwnership();
+          return runner;
+        },
         runner,
         signal,
         ordinary,

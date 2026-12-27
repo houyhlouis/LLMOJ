@@ -70,6 +70,7 @@ const { JudgeGateway, aiExecutionLimit } = load("judge.gateway.ts", {
   },
   "./judge-runtime.service": judgeRuntimeModule,
   "./judge-architecture": judgeArchitectureModule,
+  "./ai-requirements": load("ai-requirements.ts", {}),
   "./judge-task-files": require("./judge-task-files.ts"),
   "./judge-execution-metrics": require("./judge-execution-metrics.ts"),
   "../logger": { logger: gatewayLogger },
@@ -747,7 +748,7 @@ test("judge clients that can't run AI programs with their execution profiles are
 test("while a contest runs, judge machines keep the policy's task threads for its submissions", async () => {
   const { gateway, queue, claimOptions, contest, connect } = fixture();
   gateway.judgePolicyService = { current: async () => ({ contestReservedThreads: 1, agingMinutes: 30 }) };
-  const options = liveContestOnly => ({ liveContestOnly, agingSeconds: 1800 });
+  const options = liveContestOnly => ({ liveContestOnly, agingSeconds: 1800, skipRequirements: ["ai:datasetSeeds:1"] });
   const a = await connect(1);
   await gateway.onCapabilities(a.client, capabilities({ consumerThreads: 3 }));
   contest.running = true;
@@ -777,7 +778,7 @@ test("while a contest runs, judge machines keep the policy's task threads for it
   queue.push(submissionTask("practice-5", []), submissionTask("practice-6", []));
   await gateway.onConsumeTask(c.client, 0);
   await gateway.onConsumeTask(legacy.client, 0);
-  assert.deepEqual(claimOptions, [options(false), options(false), options(false), options(false)]);
+  assert.deepEqual(claimOptions, [options(false), options(false), options(false), { liveContestOnly: false, agingSeconds: 1800 }]);
 });
 
 async function consumeThreeThreads({ gateway, queue }, { client, emitted }, nextArrival) {
@@ -1009,6 +1010,45 @@ test("three concurrent consumers admit one AI lease and two ordinary leases", as
   assert.deepEqual(leases, ["ai-1", "practice-1", "practice-2"]);
 });
 
+test("cancellation frees the AI slot at worker acknowledgement even without final progress", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { gateway, connect, claims, queue, claimOptions, released } = fixture();
+  const { client, emitted } = await connect(1);
+  await gateway.onCapabilities(client, capabilities({
+    protocolVersion: protocol.AI_EXECUTION_PROTOCOL_VERSION,
+    aiCapabilities: protocol.AI_RUNNER_CAPABILITIES,
+    taskTypes: ["Submission", "AiExecution"],
+    consumerThreads: 2, aiExecutionSlots: 1
+  }));
+  queue.push(aiTask("stopping"));
+  await gateway.onConsumeTask(client, 0);
+  const acknowledge = emitted.find(([event]) => event === "task")[3];
+  gateway.onCancelTask("stopping");
+  assert.deepEqual(emitted.at(-1), ["cancel", "stopping"]);
+  const state = gateway.mapSessionIdToJudgeClient.get(client.id);
+  let waiting;
+  const asleep = new Promise(resolve => { waiting = resolve; });
+  gateway.judgeQueueService.waitForJobs = async (_, signal) => {
+    waiting();
+    await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+  };
+  const next = gateway.onConsumeTask(client, 1);
+  await asleep;
+  assert.ok(!claims.at(-1)[1].includes("AiExecution"));
+  assert.equal(claimOptions.at(-1).excludeBackground, true);
+  queue.push(aiTask("next"));
+  acknowledge();
+  await next;
+  assert.ok(claims.at(-1)[1].includes("AiExecution"));
+  assert.ok(!claimOptions.at(-1).excludeBackground);
+  assert.ok(state.assignedTasks.has("next"));
+  assert.deepEqual(released, []);
+  t.mock.timers.tick(10000);
+  await new Promise(setImmediate);
+  assert.deepEqual(released, [["stopping", 1, client.id, "Abandoned"]]);
+  assert.ok(!state.assignedTasks.get("next").finished);
+});
+
 test("judge clients that build no 32-bit programs leave those tasks to ones that do, while the site has any", async () => {
   const { gateway, queue, claimOptions, stored, connect } = fixture();
   let fleet = ["64", "32"];
@@ -1028,14 +1068,14 @@ test("judge clients that build no 32-bit programs leave those tasks to ones that
   await gateway.onCapabilities(arm.client, capabilities({ protocolVersion: 5, architectures: ["64", "x32", 64] }));
   assert.deepEqual(stored.at(-1), [1, capabilities({ protocolVersion: 5, architectures: ["64"] })]);
   gateway.judgeQueueService.waitForJobs = async () => {
-    assert.deepEqual(claimOptions, [{ skipRequirements: ["32"] }]);
+    assert.deepEqual(claimOptions, [{ skipRequirements: ["32", "ai:datasetSeeds:1"] }]);
     queue.push(submissionTask("task-1", []));
   };
   await gateway.onConsumeTask(arm.client, 0);
-  assert.deepEqual(claimOptions.at(-1), { skipRequirements: ["32"] });
+  assert.deepEqual(claimOptions.at(-1), { skipRequirements: ["32", "ai:datasetSeeds:1"] });
   // With no judge client that builds them, it's sent them too
   fleet = ["64"];
-  assert.deepEqual(await consume(arm, "task-2"), {});
+  assert.deepEqual(await consume(arm, "task-2"), { skipRequirements: ["ai:datasetSeeds:1"] });
 
   // x86-64 ones build everything: nothing to skip, and the site's judge clients aren't even read
   fleet = ["64", "32"];
@@ -1043,22 +1083,22 @@ test("judge clients that build no 32-bit programs leave those tasks to ones that
   const x86 = await connect(2);
   await gateway.onCapabilities(x86.client, capabilities({ protocolVersion: 5, architectures: ["32", "64"] }));
   assert.deepEqual(stored.at(-1), [2, capabilities({ protocolVersion: 5, architectures: ["64", "32"] })]);
-  assert.deepEqual(await consume(x86, "task-3"), {});
+  assert.deepEqual(await consume(x86, "task-3"), { skipRequirements: ["ai:datasetSeeds:1"] });
   const legacy = await connect(3);
   await gateway.onCapabilities(legacy.client, capabilities({ protocolVersion: 4, runtime: runtime() }));
-  assert.deepEqual(await consume(legacy, "task-4"), {});
+  assert.deepEqual(await consume(legacy, "task-4"), { skipRequirements: ["ai:datasetSeeds:1"] });
   assert.equal(fleetReads, reads);
 
   // An older judge client on arm64 is known by its runtime; an invalid announcement of architectures is left out
   const oldArm = await connect(4);
   await gateway.onCapabilities(oldArm.client, capabilities({ protocolVersion: 4, runtime: runtime({ arch: "arm64" }), architectures: "64" }));
   assert.deepEqual(stored.at(-1), [4, capabilities({ protocolVersion: 4, runtime: runtime({ arch: "arm64" }) })]);
-  assert.deepEqual(await consume(oldArm, "task-5"), { skipRequirements: ["32"] });
+  assert.deepEqual(await consume(oldArm, "task-5"), { skipRequirements: ["32", "ai:datasetSeeds:1"] });
 
   // Together with the live contest policy
   gateway.judgePolicyService = { current: async () => ({ contestReservedThreads: 0, agingMinutes: 30 }) };
-  assert.deepEqual(await consume(arm, "task-6"), { skipRequirements: ["32"], liveContestOnly: false, agingSeconds: 1800 });
-  assert.deepEqual(await consume(x86, "task-7"), { liveContestOnly: false, agingSeconds: 1800 });
+  assert.deepEqual(await consume(arm, "task-6"), { skipRequirements: ["32", "ai:datasetSeeds:1"], liveContestOnly: false, agingSeconds: 1800 });
+  assert.deepEqual(await consume(x86, "task-7"), { skipRequirements: ["ai:datasetSeeds:1"], liveContestOnly: false, agingSeconds: 1800 });
 });
 
 test("admission caps a fourth simultaneous request and releases capacity after confirmed final progress", async () => {
@@ -1091,6 +1131,7 @@ test("a stale acknowledgement cannot release or unroute a re-leased assignment o
   oldAck();
   const active = f.gateway.mapSessionIdToJudgeClient.get(judge.client.id).assignedTasks.get("repeat");
   assert.equal(active.fence, 2);
+  assert.ok(!active.finished);
   assert.equal(f.gateway.mapTaskIdToSocket.get("repeat"), judge.client);
   assert.deepEqual(f.released, []);
 });
@@ -1254,3 +1295,204 @@ test("gateway metrics pair assignments with negotiated, bounded, expiring execut
   await f.gateway.handleDisconnect(client);
   assert.deepEqual(read("assigned_tasks"), []);
 });
+
+test("a protocol 9 consumer without the build capability still takes legacy AI work", async () => {
+  const { gateway, queue, claims, claimOptions, connect } = fixture();
+  for (const version of [undefined, 2, 1]) {
+    const { client } = await connect(claims.length + 1);
+    const features = { ...protocol.AI_RUNNER_CAPABILITIES, buildReceipts: version };
+    await gateway.onCapabilities(client, capabilities({
+      protocolVersion: 9, aiCapabilities: features, taskTypes: ["Submission", "AiExecution"]
+    }));
+    queue.push(aiTask("legacy-" + version));
+    await gateway.onConsumeTask(client, 0);
+    assert.ok(claims.at(-1)[1].includes("AiExecution"));
+    assert.equal(!!claimOptions.at(-1).skipRequirements?.includes("ai:buildReceipts:1"), version !== 1);
+  }
+});
+
+test("a single-thread judge independently negotiates seeded Self Eval preparation", async () => {
+  const { gateway, queue, claimOptions, connect } = fixture();
+  for (const enabled of [false, true]) {
+    const judge = await connect(enabled ? 2 : 1);
+    await gateway.onCapabilities(judge.client, capabilities({
+      consumerThreads: 1, taskTypes: ["Submission", "SelfEvalPrepare"],
+      aiCapabilities: { ...protocol.AI_RUNNER_CAPABILITIES, datasetSeeds: enabled ? 1 : undefined }
+    }));
+    queue.push(submissionTask("prepare-" + enabled, []));
+    await gateway.onConsumeTask(judge.client, 0);
+    assert.deepEqual(claimOptions.at(-1).skipRequirements || [], enabled ? [] : ["ai:datasetSeeds:1"]);
+  }
+});
+
+test("a waiting AI preparation cannot hold the official consumer or the connection claim chain", async () => {
+  const f = fixture();
+  const judge = await f.connect(1);
+  await f.gateway.onCapabilities(judge.client, capabilities({
+    protocolVersion: protocol.AI_EXECUTION_PROTOCOL_VERSION,
+    aiCapabilities: protocol.AI_RUNNER_CAPABILITIES,
+    taskTypes: ["Submission", "AiExecution"],
+    consumerThreads: 2, executionSlots: 2, aiExecutionSlots: 1
+  }));
+  const preparing = Promise.withResolvers(), release = Promise.withResolvers();
+  let calls = 0;
+  f.gateway.judgeQueueService.select = async (owner, types, { excludeBackground }) => {
+    calls++;
+    assert.equal(types.includes("AiExecution"), calls === 1);
+    assert.equal(!!excludeBackground, calls !== 1);
+    assert.ok(types.includes("Submission"));
+    return { job: calls === 1 ? aiTask("waiting") : submissionTask("ready", []), owner, fence: 1 };
+  };
+  f.gateway.judgeQueueService.prepare = async ({ job, fence }) => {
+    if (job.taskId === "waiting") {
+      preparing.resolve();
+      await release.promise;
+    }
+    return { task: job, fence };
+  };
+  const blocked = f.gateway.onConsumeTask(judge.client, 0);
+  await preparing.promise;
+  const state = f.gateway.mapSessionIdToJudgeClient.get(judge.client.id);
+  try {
+    await f.gateway.onConsumeTask(judge.client, 1);
+    assert.deepEqual([...state.assignedTasks.keys()], ["ready"]);
+    assert.equal(state.preparing.size, 1);
+  } finally {
+    release.resolve();
+    await blocked;
+  }
+  assert.deepEqual([...state.assignedTasks.keys()], ["ready", "waiting"]);
+});
+
+test("a stored terminal AI result bounds cleanup even when the worker stays connected", async t => {
+  const f = fixture();
+  const { client, emitted } = await f.connect(1);
+  await f.gateway.onCapabilities(client, capabilities({
+    protocolVersion: protocol.AI_EXECUTION_PROTOCOL_VERSION, aiCapabilities: protocol.AI_RUNNER_CAPABILITIES, aiCleanupAck: 1,
+    taskTypes: ["Submission", "AiExecution"], consumerThreads: 2, executionSlots: 2, aiExecutionSlots: 1
+  }));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const limit = 5 * 60 * 1000;
+  const meta = { taskId: "cleaning", type: "AiExecution" };
+  f.queue.push(aiTask(meta.taskId));
+  await f.gateway.onConsumeTask(client, 0);
+  const stored = Promise.withResolvers();
+  const committing = Promise.withResolvers();
+  f.gateway.judgeQueueService.onTaskProgress = async () => {
+    committing.resolve();
+    return stored.promise;
+  };
+  const report = () => f.gateway.onProgress(client, { taskMeta: meta, progress: {
+    finished: true, status: "Complete", result: {}, files: []
+  } });
+  const pending = report();
+  await committing.promise;
+  t.mock.timers.tick(limit);
+  assert.equal(client.connected, true, "no watchdog before the commit");
+  stored.resolve(true);
+  assert.equal(await pending, true);
+  t.mock.timers.tick(limit - 1);
+  await f.gateway.renewLeases();
+  assert.equal(await report(), true, "a duplicate result cannot extend the deadline");
+  assert.equal(client.connected, true);
+  const state = f.gateway.mapSessionIdToJudgeClient.get(client.id);
+  assert.equal(!!state.assignedTasks.get(meta.taskId).finished, false);
+  let disconnecting;
+  const disconnect = client.disconnect;
+  client.disconnect = force => {
+    assert.equal(force, true);
+    disconnect();
+    disconnecting = f.gateway.handleDisconnect(client);
+  };
+  t.mock.timers.tick(1);
+  assert.equal(client.disconnected, true);
+  await disconnecting;
+  assert.ok(!f.gateway.mapSessionIdToJudgeClient.has(client.id));
+  assert.deepEqual(f.released, [[meta.taskId, 1, client.id, "Disconnected"]]);
+  // A late callback from this connection cannot consume its successor's capacity.
+  emitted.find(([event]) => event === "task")[3]();
+});
+
+test("an AI cleanup acknowledgement or a newer fence disarms the disconnect watchdog", async t => {
+  const f = fixture();
+  const { client, emitted } = await f.connect(1);
+  await f.gateway.onCapabilities(client, capabilities({
+    protocolVersion: protocol.AI_EXECUTION_PROTOCOL_VERSION, aiCapabilities: protocol.AI_RUNNER_CAPABILITIES, aiCleanupAck: 1,
+    taskTypes: ["Submission", "AiExecution"], consumerThreads: 3, executionSlots: 3, aiExecutionSlots: 2
+  }));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const id of ["acknowledged", "replaced"]) {
+    f.queue.push(aiTask(id));
+    await f.gateway.onConsumeTask(client, 0);
+    await f.gateway.onProgress(client, {taskMeta:{type:"AiExecution",taskId:id},progress:{finished:true,status:"Failed"}});
+    if (id === "acknowledged") emitted.find(([event])=>event==="task")[3]();
+    else {
+      f.queue.push(aiTask(id));
+      await f.gateway.onConsumeTask(client, 1);
+    }
+  }
+  t.mock.timers.tick(6 * 60 * 1000);
+  assert.equal(client.connected, true);
+  assert.equal(f.gateway.mapSessionIdToJudgeClient.get(client.id).assignedTasks.get("replaced").fence, 3);
+});
+
+test("a legacy AI worker keeps the terminal ACK without an assignment callback or cleanup deadline", async t => {
+  const f = fixture();
+  const { client } = await f.connect(1);
+  const announce = aiCleanupAck => f.gateway.onCapabilities(client, capabilities({
+    protocolVersion: 9, aiCapabilities: protocol.AI_RUNNER_CAPABILITIES, aiCleanupAck, taskTypes: ["Submission", "AiExecution"],
+    consumerThreads: 2, executionSlots: 2, aiExecutionSlots: 1
+  }));
+  await announce(undefined);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const state = f.gateway.mapSessionIdToJudgeClient.get(client.id);
+  const taskId = "legacy-cleanup";
+  f.queue.push(aiTask(taskId));
+  await f.gateway.onConsumeTask(client, 0);
+  // A later announcement cannot change the contract of an existing assignment.
+  await announce(1);
+  const stored = await f.gateway.onProgress(client, {
+    taskMeta: {taskId, type:"AiExecution"},
+    progress: {finished:true,status:"Complete",result:{},files:[]}
+  });
+  assert.equal(stored, true);
+  assert.equal(state.assignedTasks.get(taskId).finished, true);
+  t.mock.timers.tick(10 * 60 * 1000);
+  assert.equal(client.connected, true);
+  f.queue.push(aiTask("next-ai"));
+  await f.gateway.onConsumeTask(client, 1);
+  assert.equal(f.claims.at(-1)[1].includes("AiExecution"), true);
+});
+
+for (const reason of ["canceled", "expired"]) {
+  test("a rejected terminal AI report bounds cleanup after " + reason + " work", async t => {
+    const f = fixture();
+    const { client } = await f.connect(1);
+    await f.gateway.onCapabilities(client, capabilities({
+      protocolVersion: protocol.AI_EXECUTION_PROTOCOL_VERSION, aiCapabilities: protocol.AI_RUNNER_CAPABILITIES,
+      aiCleanupAck: 1, taskTypes: ["Submission", "AiExecution"], consumerThreads: 2,
+      executionSlots: 2, aiExecutionSlots: 1
+    }));
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const taskMeta = { taskId: reason, type: "AiExecution" };
+    f.queue.push(aiTask(taskMeta.taskId));
+    await f.gateway.onConsumeTask(client, 0);
+    let terminals = 0;
+    f.gateway.judgeQueueService.onTaskProgress = async (_task, _lease, progress) => {
+      if (progress.finished) terminals++;
+      return !progress.finished;
+    };
+    const send = progress => f.gateway.onProgress(client, { taskMeta, progress });
+    assert.equal(await send({ finished: false, phase: "generate", completed: 1, total: 5 }), true);
+    if (reason === "canceled") f.gateway.onCancelTask(taskMeta.taskId);
+    const terminal = { finished: true, status: "Failed", message: "stopped" };
+    assert.equal(await send(terminal), false);
+    assert.equal(terminals, reason === "canceled" ? 0 : 1, "canceled counters bypass the SQL result write");
+    t.mock.timers.tick(5 * 60 * 1000 - 1);
+    assert.equal(client.connected, true);
+    await f.gateway.renewLeases();
+    assert.equal(await send(terminal), false);
+    t.mock.timers.tick(1);
+    assert.equal(client.disconnected, true);
+  });
+}

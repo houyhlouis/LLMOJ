@@ -38,7 +38,7 @@ When it finishes, the generated programs appear in the configuration and you cli
 - Runs refused for invalid input, missing permission, missing data or failed preparation don't count.
 - Each account can have at most three runs waiting at once, and simultaneous requests can't go over the limit.
 - A set has at most 20 subtasks, with one generated test for each configured subtask. Each input and each expected output may be up to 4 MiB, and the whole set up to 16 MiB.
-- make.cpp and the validator run with the time and memory limits AI generation checked them with (5 seconds and 512 MiB); entered by hand, with the problem's limits, at least 1 second and 128 MiB. std.cpp runs with the problem's limits.
+- make.cpp and the validator run with the time and memory limits AI generation checked them with (5 seconds and 512 MiB); entered by hand, with the problem's limits, at least 1 second and 128 MiB. std.cpp runs with the problem's limits. When AI generation uses `-fwhole-program` on standalone GCC helpers (`LLMOJ_AI_WHOLE_PROGRAM=1`), it also runs a pure link check before publication: `make.cpp` and `validator.cpp` are each compiled once without `-fwhole-program`, with `-O0` and the preprocessor macros of an optimized build (`-D__OPTIMIZE__=1 -U__NO_INLINE__ -D_FORTIFY_SOURCE=3`), and nothing is run (the 4 MiB limit applies here, when Self Eval prepares its set). Preparation of deterministic AI-generated sets pins `ai:datasetSeeds:1` (`selfEval.caseValueVersion === 1`); saving unchanged generator bytes preserves it, while replacing with manual source restores the manual contract.
 
 These limits are LLMOJ settings, not the rules of any particular NOI event. Passing Self Eval doesn't guarantee full marks in official judging.
 

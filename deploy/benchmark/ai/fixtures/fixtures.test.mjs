@@ -253,3 +253,167 @@ test("g++ validates the standard, testlib, interactive and two-process fixtures"
     assert.ok(row.outputTests >= 5);
   }
 });
+
+function selfEvalLinkFlags(role) {
+  const require = createRequire(path.resolve(import.meta.dirname, "../../../../apps/backend/package.json"));
+  const { selfEvalProfiles } = require("@libreoj/judge-protocol");
+  const { resolveAiProfiles } = require("./dist/ai/ai-judging-contract.js");
+  const profiles = resolveAiProfiles({
+    problemType: "Traditional",
+    judgeInfo: {},
+    timeLimitMs: 1000,
+    memoryLimitMiB: 128
+  });
+  const helper = selfEvalProfiles(profiles).roles[role];
+  return ["-O" + helper.compileAndRunOptions.O, ...(helper.selfEvalLinkFlags || [])];
+}
+
+test("seeded scripted generators reproduce byte digests across independent testlib processes", async t => {
+  const { answerFor } = await import("../provider.mjs");
+  const { deriveCase } = await import("../../../../apps/backend/dist/ai/ai-dataset.js");
+  const { createHash } = await import("node:crypto");
+  const { spawnSync } = await import("node:child_process");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "llmoj-seeded-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const testlib = path.resolve(import.meta.dirname, "../../../../apps/judge/vendor/testlib");
+  const digests = [];
+  const compile = (file, flags = []) => {
+    const result = spawnSync(
+      "g++",
+      [
+        "-std=c++17",
+        "-DONLINE_JUDGE",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-result",
+        ...(process.arch === "x64" ? ["-m64"] : []),
+        ...flags,
+        "-I",
+        testlib,
+        file + ".cpp",
+        "-o",
+        file
+      ],
+      {
+        cwd: dir,
+        timeout: 60000
+      }
+    );
+    assert.equal(result.status, 0, result.stderr?.toString().slice(0, 500));
+  };
+  const validator = path.join(dir, "validator");
+  const fixture = problem("signal");
+  assert.match(fixture.programs.validator, /registerValidation\(/);
+  fs.writeFileSync(validator + ".cpp", fixture.programs.validator);
+  compile(validator, ["-O2", "-fwhole-program"]);
+  const publishedValidator = validator + "-published";
+  fs.copyFileSync(validator + ".cpp", publishedValidator + ".cpp");
+  compile(publishedValidator, selfEvalLinkFlags("validator"));
+  const validate = input => {
+    const filename = path.join(dir, "input");
+    fs.writeFileSync(filename, input);
+    const fd = fs.openSync(filename, "r");
+    try {
+      return spawnSync(validator, ["1", "1"], {
+        stdio: [fd, "pipe", "pipe"],
+        timeout: 3000,
+        killSignal: "SIGKILL"
+      }).status;
+    } finally {
+      fs.closeSync(fd);
+    }
+  };
+  for (const legal of fixture.legal) assert.equal(validate(legal), 0);
+  for (const illegal of fixture.illegal) assert.equal(validate(illegal), 3);
+  for (const [role, purpose] of [
+    ["small-make", "holdout"],
+    ["make", "final"]
+  ]) {
+    const file = path.join(dir, role);
+    const code = answerFor(
+      problem("signal"),
+      "Generate ONLY " + role + ".cpp with private 64-character case value"
+    ).value;
+    fs.writeFileSync(file + ".cpp", code);
+    compile(file, ["-O2", "-fwhole-program"]);
+    const published = file + "-published";
+    if (role === "make") {
+      fs.writeFileSync(published + ".cpp", code);
+      compile(published, selfEvalLinkFlags("generator"));
+    }
+    for (const ordinal of [0, 1]) {
+      const value = deriveCase(Buffer.alloc(32), purpose, 1, 6, ordinal);
+      const run = () => {
+        const result = spawnSync(file, ["1", "6"], {
+          input: "1 6 " + value + " " + ordinal + "\n",
+          cwd: dir,
+          maxBuffer: 4 * 1024 * 1024,
+          timeout: 5000
+        });
+        assert.equal(result.status, 0, role);
+        assert.ok(result.stdout.length > 0 && !result.stdout.includes(value));
+        return createHash("sha256").update(result.stdout).digest("hex");
+      };
+      const output = run();
+      assert.equal(run(), output);
+      digests.push(output);
+    }
+  }
+  assert.equal(new Set(digests).size, 4);
+  // Compare both scenario and redraw outputs with the same public x86-64 vectors on every host.
+  assert.equal(
+    createHash("sha256").update(digests.join("")).digest("hex"),
+    "eb47f190e5a68f6a6ff5d3dee95ce07caf0be4f69c265d62a8e21ed593dab8ea"
+  );
+  t.diagnostic(JSON.stringify({ arch: process.arch, outputDigests: digests }));
+});
+
+test("a successful whole-program build alone cannot certify a Self Eval helper", async t => {
+  const { spawnSync } = await import("node:child_process");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "llmoj-helper-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = guard =>
+    fs.writeFileSync(
+      path.join(dir, "main.cpp"),
+      ["#if " + guard, "extern void missing(); void unused() { missing(); }", "#endif", "int main() {}"].join("\n")
+    );
+  const build = flags =>
+    spawnSync(
+      "g++",
+      [
+        "-std=c++17",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-result",
+        "-DONLINE_JUDGE",
+        ...(process.arch === "x64" ? ["-m64"] : []),
+        ...flags,
+        "main.cpp",
+        "-o",
+        "helper"
+      ],
+      { cwd: dir, timeout: 30000 }
+    );
+  const link = selfEvalLinkFlags("generator");
+  assert.deepEqual(link, selfEvalLinkFlags("validator"));
+  const macros = spawnSync("g++", ["-std=c++17", "-O2", "-dM", "-E", "-x", "c++", "/dev/null"], { timeout: 30000 });
+  assert.equal(macros.status, 0);
+  const fortify = /^#define _FORTIFY_SOURCE (\d+)$/m.exec(macros.stdout.toString());
+  const guards = ["1", "defined(__OPTIMIZE__) && __OPTIMIZE__ == 1", "!defined(__NO_INLINE__)"];
+  if (fortify) guards.push("_FORTIFY_SOURCE == " + fortify[1]);
+  for (const guard of guards) {
+    source(guard);
+    assert.equal(build(["-O2", "-fwhole-program"]).status, 0, guard);
+    for (const flags of [link, ["-O2"]]) {
+      const linked = build(flags);
+      assert.notEqual(linked.status, 0, guard);
+      assert.match(linked.stderr.toString(), /missing/);
+    }
+    source("!(" + guard + ")");
+    for (const flags of [link, ["-O2"]]) assert.equal(build(flags).status, 0, guard);
+  }
+});

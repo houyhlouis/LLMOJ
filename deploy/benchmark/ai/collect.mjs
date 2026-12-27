@@ -146,3 +146,46 @@ export async function collect(stack, id, execution, offset) {
         }
   };
 }
+
+// Extract numeric counters only. Keep all source, sample and private input
+// material in the disposable database, including on a failed measurement.
+export async function receiptTotals(stack, id) {
+  const [schema] = await stack.query(
+    "SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='ai_verification_receipt'"
+  );
+  if (!Number(schema.n)) return null;
+  const rows = await stack.query(
+    "SELECT kind, JSON_EXTRACT(summary,'$.counts') AS legs, JSON_EXTRACT(summary,'$.counters') AS work FROM ai_verification_receipt WHERE jobId=? AND kind IN ('operation','storage')",
+    [id]
+  );
+  const storage = Object.fromEntries(
+    ["upload", "download", "copy", "readback"].map(leg => [leg, { requests: 0, bytes: 0 }])
+  );
+  const work = {
+    compilerSteps: 0,
+    programLaunches: 0,
+    isolatedComparisons: 0,
+    comparisons: 0,
+    generatedWitnesses: 0,
+    reproductions: 0
+  };
+  const add = (total, counts) => {
+    for (const k of Object.keys(total)) {
+      const n = counts?.[k] ?? 0;
+      if (!Number.isSafeInteger(n) || n < 0 || !Number.isSafeInteger(total[k] + n))
+        throw new Error("BAD_RECEIPT_COUNT");
+      total[k] += n;
+    }
+  };
+  let operations = 0;
+  for (const row of rows) {
+    if (row.kind === "storage") {
+      const counts = json(row.legs);
+      for (const leg of Object.keys(storage)) add(storage[leg], counts[leg]);
+    } else {
+      operations++;
+      add(work, json(row.work));
+    }
+  }
+  return { operations, work, storage };
+}

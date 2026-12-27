@@ -52,7 +52,6 @@ function options(t, overrides = {}) {
         "tokens"
       ),
       comparison: { type: "tokens", caseSensitive: true },
-      measures: new Map([["std", { status: "OK", exitCode: 0, timeMs: 3.5, memoryBytes: 1048576 }]]),
       ...overrides
     }
   };
@@ -68,6 +67,7 @@ test("a failure keeps its exact bytes, a preview, where outputs differ and the p
     kind: "solver_disagreement",
     verdict: "WA",
     subject: "sample 1",
+    execution: { status: "OK", exitCode: 0, timeMs: 3.5, memoryBytes: 1048576 },
     data: { input: { path: sample }, actual: Buffer.from("6\r\n"), expected: Buffer.from("7\n") }
   });
   await within({ phase: "validate-samples", role: "std", caseOrigin: "public_example", classification: "public", expectedBasis: "official_sample" }, async () => {
@@ -330,4 +330,21 @@ test("previews escape control characters and show binary data as hex; difference
     unit: "token", index: 3, expectedLine: 1, actual: "", expected: "3"
   });
   assert.deepEqual(firstDifference(Buffer.from([1, 2, 3]), Buffer.from([1, 2, 4]), { type: "binary" }).index, 2);
+});
+
+test("wrapping a private generator failure cannot restore diagnostics, input, subject or preview", async t => {
+  const { shared, options: o } = options(t);
+  const marker = crypto.randomBytes(32).toString("hex");
+  const data = { diagnostics: Buffer.from(marker), input: Buffer.from("1 7 " + marker + " 3\n") };
+  const generatorDraw = { dataset: {id: crypto.randomUUID(), version: 1}, ordinal: 3, purpose: "final" };
+  const error = describe(new Error(marker), {
+    kind: "output_limit", role: "make", subtask: 1, scenarioIndex: 7, generatorDraw, data
+  });
+  describe(error, { data, subject: marker });
+  assert.equal(detailsOf(error).data, undefined);
+  const failure = parseAiRunFailure(await keepFailure(error, "generate", o));
+  assert.deepEqual(failure.observations[0].generatorDraw, generatorDraw);
+  assert.deepEqual(failure.observations[0].artifacts, []);
+  assert.equal(JSON.stringify(failure).includes(marker), false);
+  assert.deepEqual(shared, []);
 });

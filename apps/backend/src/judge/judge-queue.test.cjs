@@ -123,10 +123,15 @@ test("a notification during a poll cannot be lost before a consumer sleeps", { t
   });
   const queue = new JudgeQueueService({}, { getClient: () => redis }, metrics());
   await queue.onModuleInit();
+  await queue.onApplicationBootstrap();
   const before = queue.availabilityVersion;
   queue.notifyJobsAvailable();
   await queue.waitForJobs(before);
   const remote = queue.waitForJobs();
+  const afterEnqueue = queue.availabilityVersion;
+  redis.emit("message", "judge-jobs-available", "ai-finished:" + crypto.randomUUID());
+  assert.equal(queue.availabilityVersion, afterEnqueue, "an AI result cannot grant a selection turn");
+  assert.equal(queue.jobsAvailable.listenerCount("available"), 1);
   redis.emit("message", "judge-jobs-available", "1");
   await remote;
   const capacity = new AbortController();
@@ -903,6 +908,7 @@ test(
       queue.registerTaskType("Submission", tasks);
       queue.registerTaskType("Hack", tasks);
       await queue.onModuleInit();
+      await queue.onApplicationBootstrap();
       instances.push(queue);
       return Object.assign(queue, { observed: metric.observed });
     };
@@ -1038,7 +1044,8 @@ test(
     assert.equal(claimed.task.taskId, raced);
     const originalProgress = tasks.onTaskProgress;
     tasks.onTaskProgress = async (taskId, progress, completion) => {
-      await a.release(taskId, claimed.fence, "socket-1", "Expired");
+      await ds.query("UPDATE judge_job SET leaseUntil = NOW(3) - INTERVAL 1 SECOND WHERE taskId = ?", [taskId]);
+      await a.release(taskId, claimed.fence, "socket-1", "Expired", (await job(taskId)).leaseUntil);
       return await originalProgress(taskId, progress, completion);
     };
     assert.equal(await report(a, raced, claimed, 1, result("Accepted")), false);
@@ -1071,12 +1078,10 @@ test(
     claimed = await a.claim(owner(7));
     assert.equal(claimed.task.taskId, crashed);
     assert.equal((await a.claim(owner(7))).task.taskId, orphan);
-    await ds.query("UPDATE judge_job SET leaseUntil = NOW(3) - INTERVAL 1 SECOND WHERE taskId IN (?)", [
-      [crashed, orphan]
-    ]);
+    await ds.query("UPDATE judge_job SET leaseUntil = NOW(3) - INTERVAL 1 SECOND WHERE taskId = ?", [orphan]);
     await a.renewLeases([
       { taskId: crashed, connectionId: "socket-7", fence: claimed.fence },
-      { taskId: orphan, connectionId: "socket-7", fence: 0 }
+      { taskId: orphan, connectionId: "socket-7", fence: 1 }
     ]);
     await b.reconcile(true);
     assert.equal((await job(crashed)).state, "Leased", "a renewed lease stays");
@@ -1339,6 +1344,7 @@ test(
       priorityType:Math.round(tasks.active.get(taskId))||0,extraInfo:{}});
     queue.registerTaskType("Submission", tasks);
     await queue.onModuleInit();
+    await queue.onApplicationBootstrap();
     t.after(() => queue.onModuleDestroy());
     const owner = { connectionId: "socket-1", judgeClientId: 1 };
     const add = async (name, priority, minutesAgo = 0) => {
@@ -1527,6 +1533,7 @@ test(
     const queue = new JudgeQueueService(ds, redisService, metric);
     queue.registerTaskType("Submission", tasks);
     await queue.onModuleInit();
+    await queue.onApplicationBootstrap();
     t.after(() => queue.onModuleDestroy());
     const names = new Map();
     let priority = 1;
@@ -1589,3 +1596,183 @@ test(
     assert.equal(await incompatible(), 13);
   }
 );
+
+test("AI requirements route before leasing, with fenced rediscovery for older queued requests", async t => {
+  const { aiRequirements, skippedAiRequirements } = require("./ai-requirements.ts");
+  const { AI_RUNNER_CAPABILITIES } = require("@libreoj/judge-protocol");
+  const { queue, add, job, stats, prepared, backend } = waitingJobs(t);
+  const request = { dataset: {}, buildReceipts: {}, verification: { developmentCases: 16 },
+    profiles: {roles: {generator: {wholeProgram:true}, validator: {wholeProgram:true}}}, selfEvalProbe: 1,
+    sharedQualification: 1, holdoutExclusion: {} };
+  const required = aiRequirements(request).sort();
+  assert.deepEqual(required, ["buildReceipts","datasetSeeds","filteredQualification","holdoutExclusion",
+    "protectedSamples","selfEvalProbe","sharedQualification","verificationReceipts","wholeProgram"].map(k => "ai:"+k+":1"));
+  assert.ok(("32," + required.join(",")).length <= 255);
+  add("known", 4, 0, required.join(","), "AiExecution");
+  const claim = (q, caps) => q.claim({connectionId:"peer",judgeClientId:1},["AiExecution"],
+    { skipRequirements: skippedAiRequirements(caps) });
+  for (const name of required)
+    assert.equal(await claim(queue, {...AI_RUNNER_CAPABILITIES,[name.split(":")[1]]:undefined}),null);
+  assert.equal(stats.leases,0);
+  add("carried",4,1,null,"AiExecution");
+  queue.taskServices.set("AiExecution", {
+    getTaskToBeSentToJudgeByTaskId: async (taskId,priority) => ({type:"AiExecution",taskId,priority,priorityType:4,
+      extraInfo:{request:taskId==="legacy"?{}:request,resultBundle:1}})
+  });
+  assert.equal(await claim(queue,{}),null);
+  assert.equal(job("carried").requirements,required.join(","));
+  assert.equal(await claim(backend(),{}),null);
+  assert.equal(stats.leases,1);
+  assert.equal(prepared.size,0);
+  add("legacy",4,2,null,"AiExecution");
+  assert.deepEqual((await claim(queue,{})).task.extraInfo,{request:{}});
+  assert.equal((await claim(queue,AI_RUNNER_CAPABILITIES)).task.taskId,"known");
+  assert.equal((await claim(queue,AI_RUNNER_CAPABILITIES)).task.taskId,"carried");
+});
+
+test("only a judge supporting case values may prepare a seeded prediction set, including a legacy row", async t => {
+  const { queue, add, job, stats } = waitingJobs(t);
+  const type = "SelfEvalPrepare";
+  queue.registerTaskType(type, {
+    async getTaskToBeSentToJudgeByTaskId(taskId, priority) {
+      const selfEval = taskId === "manual" ? {} : { caseValueVersion: 1 };
+      return { taskId, type, priority, priorityType: 2, extraInfo: { judgeInfo: { selfEval } } };
+    }
+  });
+  const claim = skipRequirements => queue.claim({ connectionId: "predict", judgeClientId: 7 }, [type], { skipRequirements });
+  const skip = ["ai:datasetSeeds:1"];
+  add("current", 2, 1, skip[0], type);
+  assert.equal(await claim(skip), null);
+  assert.equal(stats.leases, 0);
+  add("missing", 2, 2, null, type);
+  assert.equal(await claim(skip), null);
+  assert.equal(job("missing").requirements, skip[0]);
+  assert.equal(job("missing").unfinishedLeases, 0);
+  add("manual", 2, 3, null, type);
+  assert.equal((await claim(skip)).task.taskId, "manual");
+  assert.equal((await claim([])).task.taskId, "current");
+  assert.equal((await claim([])).task.taskId, "missing");
+});
+
+test("expired preparations cannot renew and stale expiry never requeues or fails a changed deadline", async t => {
+  const { queue, rows, add, job, advance } = waitingJobs(t);
+  const db = new DataSource({ type: "mariadb", database: "queue_expiration", entities: [JudgeJobEntity] });
+  await db.buildMetadatas();
+  const runner = db.createQueryRunner();
+  runner.query = async (sql, args) => {
+    const update = sql.replace("NOW(3) + INTERVAL 90 SECOND", "NOW(3) + 90000");
+    return { affected: rows.prepare(update).run(...args).changes, records: [] };
+  };
+  queue.connection.createQueryBuilder = () => db.createQueryBuilder(runner);
+  delete queue.endLease;
+  const ended = [], failed = [], leases = [];
+  queue.endAttempt = async (_, taskId) => ended.push(taskId);
+  queue.notifyTaskFailed = async taskId => failed.push(taskId);
+  rows.exec("ALTER TABLE judge_job ADD COLUMN finishedAt; ALTER TABLE judge_job ADD COLUMN lastError");
+  queue.recoverActiveTasks = queue.deleteOldJobs = async () => {};
+  for (const taskId of ["requeue", "fail", "expired", "alive"]) {
+    add(taskId, 1, 1);
+    const owner = { connectionId: "one", judgeClientId: 1 };
+    const lease = await queue.select(owner, ["Submission"]);
+    assert.equal(lease.job.taskId, taskId);
+    leases.push({ taskId, connectionId: owner.connectionId, fence: lease.fence });
+  }
+  rows.exec("UPDATE judge_job SET unfinishedLeases = 4 WHERE taskId='fail'");
+  rows.exec("UPDATE judge_job SET leaseUntil = leaseUntil + 1 WHERE taskId='alive'");
+  advance(90000);
+  await queue.renewLeases(leases);
+  assert.equal(job("alive").leaseUntil, 2180000);
+  assert.equal(job("expired").leaseUntil, 2090000);
+  const scanned = Promise.withResolvers(), proceed = Promise.withResolvers();
+  const query = queue.connection.query;
+  queue.connection.query = async (sql, args) => {
+    const result = await query(sql, args);
+    if (sql.includes("leaseUntil FROM judge_job")) {
+      scanned.resolve();
+      await proceed.promise;
+    }
+    return result;
+  };
+  const reconciliation = queue.reconcile(true);
+  await scanned.promise;
+  // An older backend could still renew while reconciliation is paused.
+  rows.exec("UPDATE judge_job SET leaseUntil = leaseUntil + 500 WHERE taskId IN ('requeue','fail')");
+  // The changed deadlines have expired too. Only a new scan may end them.
+  advance(501);
+  proceed.resolve();
+  await reconciliation;
+  assert.deepEqual(ended, ["expired"]);
+  assert.deepEqual(failed, []);
+  assert.deepEqual(["requeue", "fail", "expired", "alive"].map(id => job(id).state), ["Leased", "Leased", "Queued", "Leased"]);
+  await queue.reconcile(true);
+  assert.deepEqual(failed, ["fail"]);
+  assert.deepEqual(["requeue", "fail", "alive"].map(id => job(id).state), ["Queued", "Failed", "Leased"]);
+});
+
+test("legacy jobs migrate after all module registrations and before accepting work", async () => {
+  const ids = ["Submission", "AiExecution"].map(type => ({ type, taskId: crypto.randomUUID() }));
+  const operations = [];
+  const redis = Object.assign(new EventEmitter(), {
+    subscribe: async () => {}, disconnect() {},
+    zrange: async () => ids.flatMap(job => [JSON.stringify(job), "2"]),
+    del: async () => operations.push("removed")
+  });
+  const queue = new JudgeQueueService({}, { getClient: () => redis }, metrics());
+  queue.enqueue = async (taskId, type, priority) => operations.push({ type, taskId, priority });
+  try {
+    await queue.onModuleInit();
+    assert.deepEqual(operations, []);
+    for (const { type } of ids) queue.registerTaskType(type, {});
+    await queue.onApplicationBootstrap();
+    assert.deepEqual(operations, [...ids.map(job => ({ ...job, priority: 2 })), "removed"]);
+  } finally {
+    queue.onModuleDestroy();
+  }
+});
+
+for (const priority of [0, 1]) test("a committed AI result awaiting worker acknowledgement leaves a consumer for priority " + priority, async t => {
+  const { queue, add, job, rows } = waitingJobs(t);
+  add("first-ai", 4, 1, null, "AiExecution");
+  add("next-ai", 4, 2, null, "AiExecution");
+  const workers = waitingConsumers(queue, 0, { consumerThreads: 2, executionSlots: 2, aiCleanupAck: 1 });
+  const { client, gateway, sent, consume } = workers;
+  const callbacks = new Map();
+  client.emit = (name, thread, task, done) => {
+    if (name !== "task") return;
+    callbacks.set(task.taskId, { thread, done });
+    sent.push(task.taskId);
+  };
+  queue.onTaskProgress = async ({taskId}, lease) => {
+    const result = rows.prepare("UPDATE judge_job SET state='Finished' WHERE taskId=? AND state='Leased' AND fence=? AND leaseOwner=?")
+      .run(taskId, lease.fence, lease.connectionId);
+    return result.changes === 1;
+  };
+  try {
+    consume();
+    consume();
+    await idle();
+    assert.deepEqual(sent, ["first-ai"]);
+    // The worker has sent its final frame. It is still cleaning up its files
+    // and cannot acknowledge the assignment or start another consume loop.
+    const report = () => gateway.onProgress(client, {
+      taskMeta: { taskId: "first-ai", type: "AiExecution" },
+      progress: { finished: true, status: "Complete", result: {}, files: [] }
+    });
+    assert.equal(await report(), true);
+    assert.equal(job("first-ai").state, "Finished");
+    await idle();
+    add("official", priority, 3);
+    queue.notifyJobsAvailable();
+    await idle();
+    assert.equal(job("official").state, "Leased");
+    assert.equal(job("next-ai").state, "Queued");
+    assert.deepEqual(sent, ["first-ai", "official"]);
+    assert.equal(callbacks.get("official").thread, 1);
+    callbacks.get("first-ai").done();
+    await gateway.onConsumeTask(client, 0);
+    assert.deepEqual(sent, ["first-ai", "official", "next-ai"]);
+    assert.equal(callbacks.get("next-ai").thread, 0);
+  } finally {
+    await workers.stop();
+  }
+});

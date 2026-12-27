@@ -115,7 +115,7 @@ test("durable contest rejudge batches on MariaDB", {
   let queries = 0;
   db.subscribers.push({beforeQuery() {queries++;}});
   const queue = Object.assign(Object.create(JudgeQueueService.prototype), {
-    connection:db,taskServices:new Map(), taskArchitectures:new Map(), agingTurns:new Map(),
+    connection:db,taskServices:new Map(), agingTurns:new Map(),
     metricJudgeTaskQueueTime:{observe(){}}, notifyJobsAvailable(){}
   });
   const config = {config:{resourceLimit:{problemSamplesToRun:2},preference:{serverSideOnly:{dynamicTaskPriority:false}}}};

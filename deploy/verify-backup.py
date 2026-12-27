@@ -549,11 +549,20 @@ class Verifier:
         node = str(node) if os.access(node, os.X_OK) else shutil.which('node')
         helper = Path(__file__).resolve().parent/'backup-keys.mjs'
         key_files = {'aiKey': str(self.directory/'data/ai/master.key'),
+                     'datasetKey': str(self.directory/'data/ai/dataset-v1.key'),
                      'twoFactorKey': str(self.directory/'data/ai/two-factor.key')}
         for name, table, column, label, file in (
+            ('dataset', 'ai_dataset_seed', 'ciphertext', say('private datasets', '私有数据集'), 'dataset-v1.key'),
             ('ai', 'ai_configuration', 'encrypted', say('saved AI settings', '保存的 AI 设置'), 'master.key'),
             ('twoFactor', 'user_two_factor', 'totpSecret', say('authenticator secrets', '验证器密钥'), 'two-factor.key')
         ):
+            if name == 'dataset':
+                if table not in self.table_names:
+                    continue
+                self.result.keys[name] = KeyCoverage()
+                invalid = self.rows('SELECT COUNT(*) FROM ai_dataset_seed WHERE (ciphertext IS NULL) <> (retiredAt IS NOT NULL)')
+                if int(invalid[0][0]):
+                    self.add(FAIL, say('Inconsistent private dataset records', '私有数据集记录不一致'))
             coverage = self.result.keys[name]
             selection = f'FROM {table} WHERE {column} IS NOT NULL'
             coverage.total = int(self.rows(f'SELECT COUNT(*) {selection}')[0][0]) if table in self.table_names else 0
@@ -570,13 +579,25 @@ class Verifier:
             key_status = 'ok'
             while coverage.checked < limit:
                 size = min(100, limit - coverage.checked)
-                where = '' if after is None else f' AND userId > {after}'
-                rows = self.rows(f'SELECT userId, {column} {selection}{where} ORDER BY userId LIMIT {size}')
+                if name == 'dataset':
+                    where = '' if after is None else f" AND id > '{after}'"
+                    rows = self.rows('SELECT id, jobId, ownerId, datasetRevision, policyVersion, keyVersion, '
+                                     f'HEX(ciphertext) {selection}{where} ORDER BY id LIMIT {size}')
+                else:
+                    where = '' if after is None else f' AND userId > {after}'
+                    rows = self.rows(f'SELECT userId, {column} {selection}{where} ORDER BY userId LIMIT {size}')
                 if len(rows) != size:
                     raise Refused(say('The key-check row count changed', '密钥检查的记录数发生变化'))
-                after = int(rows[-1][0])
-                values = [row[1] for row in rows] if name == 'ai' else [
-                    {'userId': int(row[0]), 'value': row[1]} for row in rows]
+                if name == 'dataset':
+                    after = rows[-1][0]
+                    if not re.fullmatch(r'[a-fA-F0-9-]{36}', after):
+                        raise Refused(say('Invalid dataset identifier', '数据集标识符无效'))
+                    values = [dict(id=r[0], jobId=r[1], ownerId=int(r[2]), datasetRevision=int(r[3]),
+                                   policyVersion=int(r[4]), keyVersion=int(r[5]), value=r[6]) for r in rows]
+                else:
+                    after = int(rows[-1][0])
+                    values = [row[1] for row in rows] if name == 'ai' else [
+                        {'userId': int(row[0]), 'value': row[1]} for row in rows]
                 result = subprocess.run([node, str(helper)], input=json.dumps({**key_files, name: values}),
                                         capture_output=True, text=True, timeout=120)
                 try:

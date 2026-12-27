@@ -13,8 +13,9 @@ import { hashLocalFile } from "../file/file.service";
 import { ProblemFileType } from "../problem/problem-file.entity";
 
 // Only the backend can supply this map. A worker's result is untrusted JSON.
+export const VERIFIED_FILES = Symbol("AI verified result members");
 export const PROMOTIONS = Symbol("AI generated case transfers");
-export const promotionEnabled = () => process.env.LLMOJ_AI_REMOTE_PROMOTION === "1";
+export const promotionEnabled = () => process.env.LLMOJ_AI_REMOTE_PROMOTION !== "0";
 
 export interface Promotion {
   taskId: string;
@@ -27,14 +28,24 @@ export type PromotedCase = Promotion & { size: number; sha256: string };
 /** Bind the reported corpus to the complete set of expected sides. For remote promotion these
  * remain claims until stage() checks every SHA-256 on its sealed, private copy. */
 export async function caseSources(
-  result: { files: string[]; [PROMOTIONS]?: Map<string, PromotedCase> },
+  result: {
+    files: string[];
+    [PROMOTIONS]?: Map<string, PromotedCase>;
+    [VERIFIED_FILES]?: Map<string, { sha256: string; size: number }>;
+  },
   directory: string,
   count: number,
   prefix: string
 ) {
   const names = new Set(result.files);
   const promotions = result[PROMOTIONS];
-  if (promotions && promotions.size !== 2 * count) throw new AiError("INCOMPLETE_TESTDATA");
+  const verified = result[VERIFIED_FILES];
+  if (
+    promotions &&
+    promotions.size + [...(verified?.keys() || [])].filter(name => /^[1-9]\d{0,3}\.(in|out)$/.test(name)).length !==
+      2 * count
+  )
+    throw new AiError("INCOMPLETE_TESTDATA");
   const sources: PublicationSource[] = [];
   const hashes = new Map<string, { size: number; sha256: string }>();
   let totalSize = 0;
@@ -44,7 +55,7 @@ export async function caseSources(
       let data: string | PromotedCase;
       let sha256: string;
       let size: number;
-      if (promotions) {
+      if (promotions?.has(name)) {
         data = promotions.get(name);
         if (!data) throw new AiError("INCOMPLETE_TESTDATA");
         ({ sha256, size } = data);
@@ -55,8 +66,12 @@ export async function caseSources(
         if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 16 * 1024 * 1024)
           throw new AiError("INVALID_SANDBOX_FILE");
         size = stat.size;
+        const member = verified?.get(name);
+        if (member && member.size !== size) throw new AiError("INVALID_SANDBOX_FILE");
+        // The bundle reader already authenticated these bytes. Publication
+        // also checks the destination against this digest after upload.
         // eslint-disable-next-line no-await-in-loop -- One digest stream at a time.
-        sha256 = await hashLocalFile(data);
+        sha256 = member?.sha256 || (await hashLocalFile(data));
       }
       totalSize += size;
       if (totalSize > 8 * 1024 * 1024 * 1024) throw new AiError("TESTDATA_TOO_LARGE");
@@ -64,6 +79,7 @@ export async function caseSources(
       sources.push({ type: ProblemFileType.TestData, filename: prefix + name, data, size, sha256 });
     }
   }
+  if (promotions && [...promotions.keys()].some(name => !hashes.has(name))) throw new AiError("INCOMPLETE_TESTDATA");
   return { sources, hashes, totalSize };
 }
 

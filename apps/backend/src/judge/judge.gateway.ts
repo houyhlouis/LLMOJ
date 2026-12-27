@@ -36,6 +36,7 @@ import {
   JudgeUploadTarget
 } from "@libreoj/judge-protocol";
 
+import { seededPreparation, skippedAiRequirements } from "./ai-requirements";
 import { collectTaskFileUuids } from "./judge-task-files";
 import { JudgeClientChange, JudgeClientService, REDIS_CHANNEL_JUDGE_CLIENT_CHANGED } from "./judge-client.service";
 
@@ -73,6 +74,8 @@ import { SOCKET_IO_MAX_MESSAGE_SIZE } from "../socket-io.constants";
 interface JudgeTaskAssignment extends LeasedJudgeTask {
   finished?: boolean;
   aiProgress?: AiProgressWindow;
+  waitForCleanupAck?: boolean;
+  cleanupWatchdog?: ReturnType<typeof setTimeout>;
   // What it's judged with, recorded with its result
   judgeRuntimeId: number;
 }
@@ -125,6 +128,10 @@ const REDIS_CHANNEL_CANCEL_TASK = "cancel-task";
 // may send it a moment after, so an acknowledged task stays assigned to its client for a short while. A lease still
 // held after that ended without a result, and its job is queued again.
 const ACKNOWLEDGED_TASK_GRACE_TIME = 10 * 1000;
+
+// The worker sent its terminal report. Allow five minutes to unlink
+// local scratch files, well beyond the worker's two-minute result timeout.
+const AI_CLEANUP_TIMEOUT = 5 * 60 * 1000;
 
 const MAX_FILES_PER_REQUEST = 10000;
 
@@ -195,6 +202,8 @@ function parseCapabilities(value: unknown): JudgeClientCapabilities {
     protocolVersion: capabilities.protocolVersion,
     ...(capabilities.protocolVersion >= 9 &&
       capabilities.executionScheduling === 1 && { executionScheduling: 1 as const }),
+    ...(capabilities.protocolVersion >= AI_EXECUTION_PROTOCOL_VERSION &&
+      capabilities.aiCleanupAck === 1 && { aiCleanupAck: 1 as const }),
     ...(capabilities.exactSubmissionScoring === true && { exactSubmissionScoring: true as const }),
     ...(currentRunnerCapabilities(capabilities.aiCapabilities) ? { aiCapabilities: capabilities.aiCapabilities } : {}),
     ...(Array.isArray(capabilities.aiQualityPolicyVersions)
@@ -477,7 +486,10 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
 
     this.mapSessionIdToJudgeClient.delete(client.id);
     state.capacity?.abort();
-    for (const assignment of state.assignedTasks.values()) assignment.aiProgress?.cancel();
+    for (const assignment of state.assignedTasks.values()) {
+      if (assignment.cleanupWatchdog) clearTimeout(assignment.cleanupWatchdog);
+      assignment.aiProgress?.cancel();
+    }
 
     // Another "connect" may be fired before the disconnect event
     // So directly call "disconnectJudgeClient" will disconnect the newly connected client
@@ -682,6 +694,13 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
    */
   private async claimOptions(state: JudgeClientState, active: LeaseClass[]): Promise<JudgeClaimOptions> {
     const skipRequirements = await this.skippedArchitectures(state);
+    if (aiExecutionLimit(state.capabilities) > 0)
+      skipRequirements.push(...skippedAiRequirements(state.capabilities.aiCapabilities));
+    else if (
+      state.capabilities?.taskTypes?.includes(JudgeTaskType.SelfEvalPrepare) &&
+      state.capabilities.aiCapabilities?.datasetSeeds !== 1
+    )
+      skipRequirements.push(seededPreparation);
     const threads = state.capabilities?.consumerThreads ?? 0;
     const background = active.filter(task => judgeWorkClass(task) === "background").length;
     const limits = {
@@ -754,7 +773,14 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
         state.assignedTasks.get(task.taskId)?.fence > fence
       )
         return false;
-      assignment = { ...ready, judgeRuntimeId: owner.judgeRuntimeId };
+      assignment = {
+        ...ready,
+        judgeRuntimeId: owner.judgeRuntimeId,
+        // Pin the worker's promise at assignment, even across later announcements.
+        ...(task.type === JudgeTaskType.AiExecution && capabilities?.aiCleanupAck === 1 && { waitForCleanupAck: true })
+      };
+      const previousWatchdog = state.assignedTasks.get(task.taskId)?.cleanupWatchdog;
+      if (previousWatchdog) clearTimeout(previousWatchdog);
       state.assignedTasks.set(task.taskId, assignment);
       this.mapTaskIdToSocket.set(task.taskId, client);
       client.emit("task", threadId, payload, () => this.onTaskAcknowledged(client, state, assignment));
@@ -876,6 +902,13 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
     logger.verbose(
       `Judge client ${client.id} (${state.judgeClient.name}) acknowledged task { taskId: ${task.taskId}, type: ${task.type} }`
     );
+    if (assignment.cleanupWatchdog) clearTimeout(assignment.cleanupWatchdog);
+    // AI work and cancellations release their consumer here. Keep the
+    // assignment through the grace period for late progress from old clients.
+    if (!assignment.finished) {
+      assignment.finished = true;
+      state.capacity?.abort();
+    }
     if (this.mapTaskIdToSocket.get(task.taskId) === client) this.mapTaskIdToSocket.delete(task.taskId);
     setTimeout(async () => {
       if (state.assignedTasks.get(task.taskId) !== assignment) return;
@@ -886,8 +919,6 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
         await this.releaseForClient(client, state, task.taskId, { fence, outcome: JudgeJobAttemptOutcome.Abandoned });
       } catch (e) {
         logJudgeLockFailure(`Failed to release judge task ${task.taskId}`, e);
-      } finally {
-        if (!assignment.finished) state.capacity?.abort();
       }
     }, ACKNOWLEDGED_TASK_GRACE_TIME).unref();
   }
@@ -940,22 +971,41 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
         return accepted;
       });
       if (value.finished !== true) return await assignment.aiProgress.push(value);
-      // A worker can have spent resources even if the buffered progress or
-      // fenced completion below has since been superseded by another lease.
-      assignment.observation?.report?.(value);
-      if (!(await assignment.aiProgress.finish())) return false;
     }
-    // Only the server's assignment contains the pinned settings, including the contest overlay.
-    const notCanceled = await this.judgeQueueService.onTaskProgress(assignment.task, lease, message.progress);
-    // Keep the assignment for idempotent final acknowledgements, but its durable lease has ended.
-    if (!assignment.finished && isFinalProgress(message.progress)) {
-      assignment.finished = true;
-      state.capacity?.abort();
+    try {
+      if (type === JudgeTaskType.AiExecution) {
+        // A worker can have spent resources even if the buffered progress or
+        // fenced completion below has since been superseded by another lease.
+        assignment.observation?.report?.(message.progress as AiExecutionProgress);
+        if (!(await assignment.aiProgress.finish())) return false;
+      }
+      // Only the server's assignment contains the pinned settings, including the contest overlay.
+      const notCanceled = await this.judgeQueueService.onTaskProgress(assignment.task, lease, message.progress);
+      if (!assignment.waitForCleanupAck && !assignment.finished && isFinalProgress(message.progress)) {
+        assignment.finished = true;
+        state.capacity?.abort();
+      }
+      if (!notCanceled) {
+        logger.log(`Emitting cancel event for task ${taskId} from judge client ${client.id}`);
+        client.emit("cancel", taskId);
+      }
+      return notCanceled;
+    } finally {
+      // Interim AI counters return above. Even if cancellation prevented the
+      // terminal write, the worker still has to finish cleanup and acknowledge.
+      if (assignment.waitForCleanupAck && !assignment.cleanupWatchdog) {
+        const current = () =>
+          client.connected &&
+          this.mapSessionIdToJudgeClient.get(client.id) === state &&
+          state.assignedTasks.get(taskId) === assignment &&
+          !assignment.finished;
+        if (current())
+          assignment.cleanupWatchdog = setTimeout(() => {
+            if (!current()) return;
+            logger.warn(`Disconnecting judge client ${client.id} after AI cleanup timed out for task ${taskId}`);
+            client.disconnect(true);
+          }, AI_CLEANUP_TIMEOUT).unref();
+      }
     }
-    if (!notCanceled) {
-      logger.log(`Emitting cancel event for task ${message.taskMeta.taskId}`);
-      client.emit("cancel", message.taskMeta.taskId);
-    }
-    return notCanceled;
   }
 }

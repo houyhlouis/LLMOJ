@@ -72,7 +72,7 @@
 
 ## 轮询读取、AI 进度写库与新旧构建对比
 
-AI 任务队列扫描和 500 毫秒一次的运行中任务心跳只读取轻量列（`id`、`ownerId`、`problemId`、`status`、`runToken`），仅在持有咨询锁并成功抢占任务后才加载体积较大的 `input`、`state` 和 `timeline` JSON 列（例如题面图片）。AI 程序生成期间，可被替代的中间计数更新在 250 毫秒窗口内合并（最多 1 个活动写入加最多 32 个阶段的最新计数），阶段切换与最终完成或失败则立即刷写。单次运行尝试内，样例输入只准备并校验一次不可变快照供候选验证和正式生成复用；开启 `LLMOJ_AI_REMOTE_PROMOTION=1` 时还可将符合条件的远程生成文件通过服务端条件复制直接晋升为私有清单对象。
+AI 任务队列扫描和 500 毫秒一次的运行中任务心跳只读取轻量列（`id`、`ownerId`、`problemId`、`status`、`runToken`），仅在持有咨询锁并成功抢占任务后才加载体积较大的 `input`、`state` 和 `timeline` JSON 列（例如题面图片）。AI 程序生成期间，可被替代的中间计数更新在 250 毫秒窗口内合并（最多 1 个活动写入加最多 32 个阶段的最新计数），阶段切换与最终完成或失败则立即刷写。单次运行尝试内，样例输入只准备并校验一次不可变快照供候选验证和正式生成复用；`LLMOJ_AI_REMOTE_PROMOTION` 默认开启（设为 `0` 关闭），可将符合条件的独立完整远程生成文件通过服务端条件复制直接晋升为私有清单对象。
 
 `deploy/benchmark/compare.mjs`（`node deploy/benchmark/compare.mjs [--seed 1] [--mariadb] [--live PLAN.json]`）在确定性合成夹具上并排比较审计基线版本（`efd20690c1b68b8207629aca13a087bb8b9b067f`）与当前构建：
 
@@ -145,7 +145,8 @@ done
 | `deploy/benchmark/ai/arms.mjs` | 根据 `arms.json` 中冻结的对照臂生成带随机种子、成对打乱顺序的 JSONL 试验计划（`--base-tree`、`--base-build`、`--tree`、`--build`、`--stack-root`、`--output-dir`、`--account`、`--rootfs`、`--seed`、`--repetitions`、`--track`、`--timing`、`--time-scale`、`--base-port`） |
 | `deploy/benchmark/ai/reconcile.mjs` | 交叉核对独立的服务商日志、用量账本、耗时追踪、评测操作、存储传输与检查点记录，将 `measured` 与 `unknown`（缺失或数值不一致）分开报告。仅在追踪完整时，未出现的附加事件才记为 0 |
 | `deploy/benchmark/ai/compare.mjs` | 配对比较 JSON 结果（`--baseline`、`--candidate`、可选 `--capacity`），报告完成率、开销、尾延迟、配对差值，以及 2,000 次按题目聚类的自助法置信区间（少于两道题时为未知）。失败或未核验的配对会扣留延迟门禁判定。只有当每个匹配负载组至少有 5 次重复且无未匹配行时，`principalSample` 才为 `true` |
-| `deploy/benchmark/ai/offline.cjs` | 不启动数据库、评测机或服务商，离线重放工作流回调与序列化状态字节数 |
+| `deploy/benchmark/ai/offline.cjs` | 不启动数据库、评测机或服务商，离线重放工作流回调与序列化状态字节数（`--physical`、`--before-batch`、`--transfers`） |
+| `deploy/benchmark/ai/execution.mjs` | 在全新的一次性测试栈上按 `cold-local`、`warm-local`、`cold-remote`、`warm-remote` 和 `failover` 场景并排对比两个版本的 AI 执行（模拟 `fast` 服务商、`signal`、`T4`、10 组数据、3 槽位、2,048 MiB、2 个 AI 槽位、基础端口 `28840`） |
 | `deploy/benchmark/ai/fixtures/check.mjs` | 编译并校验仓库内置的 12 道基准题夹具（`ledger`、`pairs`、`weave`、`cairns`、`signal`、`summit`、`interval`、`transit`、`ferry`、`reservoir`、`lantern`、`relay`，覆盖传统题、SPJ、子任务、交互题与通信题 grader） |
 | `deploy/benchmark/judge-load.mjs` | 在同一套全新测试栈上对比**无并发 AI 任务**与**有并发 AI 任务**时的普通页面访问与真实编译提交（`--dir`、`--rootfs`、`--account`、`--base-port`、`--slots`、`--memory-mib`、`--ai-slots`、`--execution local\|judges`、`--rate`、`--seconds`、`--submissions`、`--jobs`、`--contest`、`--timing fast\|realistic`、`--time-scale N`、`--out FILE`，以及用于绑定已核验快照的 `--tree`、`--build`、`--arm`、`--variant`、`--adapter`）；也可传入 `--baseline`、`--baseline-build`、`--baseline-account` 和 `--pairs` 并排比较两个版本，并用 `--merge` 合并兼容结果。输出页面、提交、判题结果、队列、事件循环延迟、cgroup CPU/内存及调度槽位采样；单栈模式将 `submitP95Ratio` 与目标 `1.05` 比较（`withinTarget: null` 表示缺少数据或 AI 运行未完整重叠，绝不视为通过） |
 | `deploy/benchmark/judge-comparison.mjs` | 供 `judge-load.mjs` 成对双版本对比使用的统计配对与判定模块：生成交替的 `AB`/`BA` 窗口计划，读取入队直方图增量（`libreoj_request_sql_*`、连接池等待与事务耗时），并计算整窗口自助法置信区间与判定结论 |
@@ -166,7 +167,7 @@ done
 
 ### 在 GitHub Actions 上启动
 
-通过手动触发工作流并传入基线提交启动（设置 `baseline` 后，CI 只运行 `judging-benchmark` 矩阵，而不运行常规测试作业）：
+通过手动触发工作流并传入基线提交启动（设置 `baseline` 后，CI 运行 `judging-benchmark` 与 `ai-benchmark`，而不运行常规测试作业）：
 
 ```bash
 gh workflow run ci.yml --ref BRANCH -f baseline=COMMIT
@@ -218,3 +219,44 @@ node deploy/benchmark/judge-load.mjs \
 | `undecided` | 其余情况——包括配对数少于 8、延迟样本少于 100、基线非正、测量不完整、存在错误或尾部不稳定。 |
 
 当满足 `stablePercentile` 且观测变化与相对区间上限均不超过 `+5%` 时，`submitWithinTarget` 为 `true`；当 `verdict` 为 `worse` 时为 `false`；其余为 `null`。2 ms 容差**仅适用于队列等待 p95**：满足 `stablePercentile` 且相对上限不超过 `+5%` 或绝对上限严格低于 `2 ms` 时，`queueWithinTarget` 为 `true`；当 `verdict` 为 `worse` 时为 `false`；其余为 `null`。入队路由同时报告 `libreoj_request_sql_queries`、`libreoj_request_sql_seconds`（仅统计超过 1 ms 的查询）、`libreoj_submission_admission_pool_wait_seconds` 与 `libreoj_submission_admission_transaction_seconds` 的窗口均值差；缺少基线指标时相对判定为 `undecided`。解读结论前请先核查 `runs[].complete` 和 `summary.*.errors`。
+
+## AI 执行配对对比
+
+`deploy/benchmark/ai/execution.mjs`（以及 `.github/workflows/ci.yml` 中可选的 `ai-benchmark` 作业）在全新的一次性测试栈上按 5 个场景对比基线与当前构建。目前尚未产出实测数据。
+
+### 在 GitHub Actions 上启动
+
+带 `-f baseline=COMMIT` 触发 `ci.yml` 会与 `judging-benchmark` 并行启动 `ai-benchmark`：
+
+```bash
+gh workflow run ci.yml --ref BRANCH -f baseline=COMMIT
+```
+
+- **前提条件：** 已缓存的 amd64 沙箱镜像（`native-rootfs-v1-amd64-<rootfs>`）。
+- **矩阵：** `scenario` 为 `cold-local`、`warm-local`、`cold-remote`、`warm-remote` 与 `failover`（双方在 `signal` 上均使用 `testlib` 校验器——其冻结摘要已变化，只应比较夹具身份一致的结果——`T4`、10 组数据、3 槽位、2,048 MiB、2 个 AI 槽位、模拟 `fast` 服务商；`remote` 设置 `LLMOJ_AI_EXECUTION=judges`，当前臂默认开启包含 `LLMOJ_AI_WHOLE_PROGRAM` 在内的执行开关）。
+- **超时：** 作业上限 55 分钟、外层命令超时 22 分钟（`--kill-after=45s`）、单臂上限 9 分钟（`540,000 ms`）、工作流上限 5 分钟（`--timeout-ms 300000`）。
+- **产物：** 下载 `ai-execution-<scenario>`，内含 `<scenario>.json`，仅记录构建身份、设置、计数与校验结果。
+
+### 在自己的机器上运行
+
+需使用干净检出、两个空闲且 UID 不同于 `999` 的无登录评测账号（工作流使用 `761` 和 `762`）、只读沙箱镜像、`LLMOJ_MINIO_BINARY` 以及有效的 `sudo` 凭据。先按上文用 `deploy/benchmark/ai/build.mjs` 构建两份快照，再逐场景运行：
+
+```bash
+stacks=$(mktemp -d /var/tmp/llmoj-ai-XXXXXXXX)
+chmod 0711 "$stacks"
+for scenario in cold-local warm-local cold-remote warm-remote failover; do
+  mkdir -m 0711 "$stacks/$scenario"
+  timeout --kill-after=45s 22m node deploy/benchmark/ai/execution.mjs \
+    --baseline /path/to/baseline --baseline-build "$results/base" --baseline-account llmoj-dev-base \
+    --tree "$PWD" --build "$results/current" --account llmoj-dev-judge \
+    --rootfs "$image" --dir "$stacks/$scenario" --base-port 28840 \
+    --scenario "$scenario" --out "$results/$scenario.json"
+done
+```
+
+### 这些数字能说明什么、不能说明什么
+
+- `warm-*` 先完成另一个任务并重置模拟服务商计数（进程和系统缓存已预热，每任务证据仍独立隔离）。
+- `failover` 在第 12 次成功启动程序后终止工作进程，并验证同一操作发生第二次租约且最终仅启用一次。
+- 结果核验已安装数据、去重数量、合法性、目标拦截、重复资源见证以及操作/存储/编译计数，不发起任何付费请求。
+- 单次配对不能证明统计延迟、跨平台等价性、真实模型质量或比赛容量；突然崩溃可能隐去尚未上报的字节数或确认前的启动。重复运行时请使用不同的输出路径。

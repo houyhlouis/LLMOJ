@@ -654,7 +654,19 @@ export class FileService implements OnModuleInit {
     const name = `${TEMPORARY_OBJECT_PREFIX}ai-execution/${taskId}/files/${filename}`;
     const source = await this.minioClient.statObject(this.bucket, name);
     if (!source.etag || source.size !== size) throw new BadRequestException("FILE_SIZE_MISMATCH");
-    return await this.sealObjects(taskId, size, [{ name, etag: source.etag }], true, uuid);
+    try {
+      return await this.sealObjects(taskId, size, [{ name, etag: source.etag }], true, uuid);
+    } catch (error) {
+      // Some compatible stores explicitly lack server-side copy. A failed
+      // precondition, missing bytes or failed readback never permits a retry here.
+      if (!["NotImplemented", "UnsupportedOperation"].includes(error?.code)) throw error;
+      const data = await this.readObject(name, size);
+      if (data.length !== size) throw new BadRequestException("FILE_SIZE_MISMATCH");
+      const digest = await this.uploadFile(uuid, data, 1);
+      const readback = await this.hashStoredObject(uuid, size);
+      if (readback.size !== size || readback.sha256 !== digest) throw new BadRequestException("FILE_HASH_MISMATCH");
+      return { uuid, uploadUuid: taskId, ...readback };
+    }
   }
 
   private async sealObjects(
@@ -684,7 +696,7 @@ export class FileService implements OnModuleInit {
       );
       if ((await this.minioClient.statObject(this.bucket, uuid)).size !== size)
         throw new BadRequestException("FILE_SIZE_MISMATCH");
-      const content = recordContentHash ? await this.hashStoredObject(uuid) : null;
+      const content = recordContentHash ? await this.hashStoredObject(uuid, size) : null;
       if (content && content.size !== size) throw new BadRequestException("FILE_SIZE_MISMATCH");
       return { uploadUuid, uuid, size, sha256: content?.sha256 ?? null };
     } catch (e) {

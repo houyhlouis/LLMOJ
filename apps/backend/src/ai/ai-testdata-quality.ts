@@ -331,7 +331,8 @@ function assertAiCoverage(result: any, request: AiQualityRequest, cases: { subta
     Array.isArray(value) &&
     new Set(value).size === value.length &&
     value.every(id => challenges.has(id) && (subtask == null || challenges.get(id).subtasks.includes(subtask)));
-  if (result.fuzzDistinct !== undefined && !count(result.fuzzDistinct, result.fuzzPassed, 1)) fail();
+  if (result.fuzzDistinct !== undefined && !count(result.fuzzDistinct, result.fuzzPassed, result.fuzzPassed ? 1 : 0))
+    fail();
   for (const item of result.challengeResults) {
     if (item.tested === undefined && item.kills === undefined) continue;
     if (!count(item.tested, cases.length, 1) || !count(item.kills, item.tested, 1)) fail();

@@ -7,6 +7,9 @@
  * A replay runs one kept failure again: the same check of the same input, a few times, with the job's programs as
  * they are now. Whether it failed the same way each time says whether the failure reproduces.
  */
+import { validGeneratorDraw, type AiGeneratorDraw } from "./ai-dataset";
+import { validVerificationReport, type AiVerificationReport } from "./ai-verification";
+import { AI_PROGRAM_ROLE, parseAiBuildReport, type AiBuildReport } from "./ai-build";
 import {
   AI_EXECUTION_STATUSES,
   AI_FAILURE_KINDS,
@@ -84,6 +87,8 @@ export interface AiExecutionRecord {
   /** Successful run's actual cache misses, paired with reuse above. Missing on older judges. */
   work?: { freshBuilds: number; freshSeeds: number };
   receipts?: AiReceiptCounts;
+  builds?: AiBuildReport;
+  verification?: AiVerificationReport;
 }
 
 /** Every newly emitted record carries all three current contract versions. */
@@ -101,8 +106,10 @@ export function parseAiExecutionRecord(value: unknown): AiExecutionRecord | null
     !isCount(value.contract, 1000) ||
     typeof value.attemptId !== "string" ||
     !UUID.test(value.attemptId) ||
-    !SHA256.test(String(runtime.judgeProgram)) ||
-    (runtime.environment !== undefined && !SHA256.test(String(runtime.environment))) ||
+    typeof runtime.judgeProgram !== "string" ||
+    !SHA256.test(runtime.judgeProgram) ||
+    (runtime.environment !== undefined &&
+      (typeof runtime.environment !== "string" || !SHA256.test(runtime.environment))) ||
     typeof runtime.sandboxImage !== "string" ||
     !/^[0-9a-zA-Z._-]{1,128}$/.test(runtime.sandboxImage) ||
     typeof runtime.arch !== "string" ||
@@ -114,6 +121,10 @@ export function parseAiExecutionRecord(value: unknown): AiExecutionRecord | null
   )
     return null;
   const receipts = parseAiReceiptCounts(value.receipts);
+  const verification = value.verification as AiVerificationReport;
+  if (verification !== undefined && !validVerificationReport(verification)) return null;
+  const builds = parseAiBuildReport(value.builds);
+  if (value.builds !== undefined && !builds) return null;
   return {
     contract: value.contract,
     ...(isCount(value.qualityPolicy, 1000) ? { qualityPolicy: value.qualityPolicy } : {}),
@@ -131,6 +142,8 @@ export function parseAiExecutionRecord(value: unknown): AiExecutionRecord | null
     ...(isObject(value.work) && isCount(value.work.freshBuilds, 1000) && isCount(value.work.freshSeeds)
       ? { work: { freshBuilds: value.work.freshBuilds, freshSeeds: value.work.freshSeeds } }
       : {}),
+    ...(builds ? { builds } : {}),
+    ...(verification && { verification }),
     ...(receipts ? { receipts } : {})
   };
 }
@@ -215,10 +228,6 @@ export const AI_REPLAY_CHECKS = [
 ] as const;
 export type AiReplayCheck = (typeof AI_REPLAY_CHECKS)[number];
 
-// The programs a replay may run, by the roles failures name them with
-export const AI_PROGRAM_ROLE =
-  /^(?:make|std|checker|validator|interactor|manager|quality-small-make|quality-oracle|quality-alt-[0-9]{1,2}|quality-challenge-[0-9]{1,2})$/;
-
 export const AI_REPLAY_LIMITS = Object.freeze({
   // Runs of one replay, and programs it compiles
   repeat: 3,
@@ -237,6 +246,7 @@ export interface AiReplayRequest {
   // "validate" and "generate": the arguments the program was run with
   subtask?: number;
   caseIndex?: number;
+  generatorDraw?: AiGeneratorDraw;
   // The kept files, by their names among the request's files
   files: { input?: string; expected?: string; actual?: string };
   repeat: number;
@@ -297,6 +307,8 @@ export function aiReplayRequestError(value: unknown): string | null {
     (!isCount(value.subtask, 1000) || !isCount(value.caseIndex, 2147483647))
   )
     return "Invalid replay arguments";
+  if (value.generatorDraw !== undefined && (check !== "generate" || !validGeneratorDraw(value.generatorDraw, role)))
+    return "Invalid generator draw";
   return null;
 }
 

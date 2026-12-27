@@ -15,6 +15,7 @@ export interface ManifestFile {
 export type ManifestState = "staging" | "sealed" | "pending" | "approved" | "discarded" | "stale" | "expired";
 
 export interface ManifestEvidence {
+  dataset?: import("@libreoj/judge-protocol").AiDataset;
   caseOrigin?: "protected_holdout";
   cases: { added: number; removed: number; kept: number };
   referenceAgreement: { agreed: number; total: number };

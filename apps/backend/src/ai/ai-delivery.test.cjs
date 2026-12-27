@@ -1,0 +1,1308 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { randomUUID, createHash } = require("node:crypto");
+const { EventEmitter } = require("node:events");
+const path = require("node:path");
+const fs = require("node:fs");
+const { admissionFixture, provisionDataset, runnerFixture, esm } = require("./ai-runner-contract.fixture.cjs");
+const protocol = require("@libreoj/judge-protocol");
+const { AiExecutionService } = require("./ai-execution.service.ts");
+const { deriveCase, drawValues } = require("./ai-dataset.ts");
+const { verificationPolicy } = require("./ai-qualification.ts");
+const { executionReceipts } = require("./ai-execution-receipts.ts");
+const { aiJobFeatures } = require("./ai-job-options.ts");
+const { repairContract } = require("./ai-repair.ts");
+
+const noop = async () => {};
+const flush = () => new Promise(resolve => setImmediate(resolve));
+const sha = input => createHash("sha256").update(input).digest("hex");
+
+function harness() {
+  let queries = 0,
+    checks = 0;
+  const taskId = randomUUID();
+  const row = { taskId, state: "Running" };
+  const service = Object.create(AiExecutionService.prototype);
+  service.connection = {
+    getRepository: () => ({
+      async findOneBy(where) {
+        assert.equal(where.taskId, taskId);
+        queries++;
+        const copy = { ...row };
+        await service.afterSelect?.();
+        return copy;
+      }
+    })
+  };
+  const wait = () =>
+    service.waitFor(
+      taskId,
+      { cases: [] },
+      undefined,
+      async () => checks++,
+      noop,
+      async execution => execution.state
+    );
+  return { service, row, taskId, wait, counts: () => [queries, checks] };
+}
+
+test("a committed result survives an early notification and a waiter restart", async () => {
+  const h = harness();
+  h.row.state = "Complete";
+  h.service.notifications.complete(h.taskId);
+  assert.equal(await h.wait(), "Complete");
+  const restarted = harness();
+  restarted.row.state = "Failed";
+  assert.equal(await restarted.wait(), "Failed");
+  assert.deepEqual(h.counts(), [1, 1]);
+  assert.deepEqual(restarted.counts(), [1, 1]);
+});
+
+test("completion during SELECT, duplicate and unrelated hints, same-process and shared Redis delivery", async () => {
+  const h = harness();
+  let sent = 0;
+  const bus = new EventEmitter();
+  let disconnected = 0;
+  const subscriber = {
+    on: bus.on.bind(bus),
+    subscribe: async name => assert.equal(name, "judge-jobs-available"),
+    disconnect() {
+      disconnected++;
+    }
+  };
+  const publisher = {
+    async publish(name, message) {
+      sent++;
+      bus.emit("message", name, message);
+    },
+    disconnect() {
+      disconnected++;
+    }
+  };
+  const redis = { getClient: options => (options ? publisher : subscriber) };
+  const other = harness();
+  for (const { service } of [h, other]) {
+    service.redisService = redis;
+    service.judgeQueueService = { registerTaskType() {} };
+    service.onModuleInit();
+  }
+  h.service.afterSelect = async () => {
+    delete h.service.afterSelect;
+    h.row.state = "Complete";
+    other.service.notifications.complete(h.taskId);
+    other.service.notifications.complete(h.taskId);
+  };
+  assert.equal(await h.wait(), "Complete");
+  assert.deepEqual(h.counts(), [2, 1]);
+  h.row.state = "Running";
+  const pending = h.wait();
+  other.service.notifications.complete(other.taskId);
+  await flush();
+  assert.deepEqual(h.counts(), [3, 1]);
+  // A message alone grants nothing, even on the exact task.
+  h.service.notifications.complete(h.taskId);
+  await flush();
+  assert.deepEqual(h.counts(), [4, 1]);
+  h.row.state = "Failed";
+  h.service.notifications.complete(h.taskId);
+  assert.equal(await pending, "Failed");
+  assert.equal(sent, 5);
+  assert.equal(h.service.notifications.pending.size, 0);
+  h.service.onModuleDestroy();
+  other.service.onModuleDestroy();
+  assert.equal(disconnected, 4);
+});
+
+test("a lost notification is recovered by a single jittered fallback poll", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 100 });
+  const h = harness();
+  const pending = h.wait();
+  await flush();
+  h.row.state = "Complete";
+  t.mock.timers.tick(4499);
+  await flush();
+  assert.deepEqual(h.counts(), [1, 0]);
+  t.mock.timers.tick(1001);
+  assert.equal(await pending, "Complete");
+  assert.deepEqual(h.counts(), [2, 2]);
+});
+
+test("only a committed fenced finish notifies waiters", async () => {
+  const h = harness();
+  let allow = false,
+    committed = false;
+  const notices = [];
+  h.service.notifications.complete = id => notices.push([id, committed]);
+  h.service.connection.transaction = async (_, fn) => {
+    const accepted = await fn({ update: async () => ({ affected: 1 }) });
+    committed = accepted;
+    return accepted;
+  };
+  const finish = () =>
+    h.service.onTaskProgress(h.taskId, { finished: true, status: "Failed" }, { confirm: async () => allow });
+  assert.equal(await finish(), false);
+  assert.deepEqual(notices, []);
+  allow = true;
+  assert.equal(await finish(), true);
+  assert.deepEqual(notices, [[h.taskId, true]]);
+});
+
+test("admitted small filter extends only a missing wrong candidate and keeps an independent 64", async t => {
+  const f = admissionFixture(t, true);
+  const { calls, job, request, qualify, workflow } = f;
+  job.input.features.developmentCases = aiJobFeatures({}).developmentCases;
+  assert.equal(job.input.features.developmentCases, 16);
+  assert.equal(aiJobFeatures({ LLMOJ_AI_DEVELOPMENT_CASES: "64" }).developmentCases, 64);
+  const previous = calls.transform;
+  calls.transform = (role, out, input) =>
+    role === "quality-challenge-0" && Number(input) >= 4107 && Number(input) < 4124
+      ? "wrong\n"
+      : previous(role, out, input);
+  await qualify([0, 1]);
+  const preflight = calls.events.filter(e => e.type === "complete").at(-1);
+  assert.equal(preflight.qualification.fuzzPassed, 18);
+  const development = preflight.execution.verification.checks;
+  const inputs = role =>
+    development.filter(c => c.phase === "differential" && !c.basis && c.role === role).map(c => c.input);
+  const digests = Array.from({ length: 18 }, (_, i) => sha(4107 + i + "\n"));
+  assert.deepEqual(inputs("quality-challenge-0"), digests);
+  assert.deepEqual(inputs("quality-challenge-1"), digests.slice(0, 16));
+  const last = await workflow.runSandbox(job, { ...request, ...verificationPolicy(job) }, noop);
+  const protectedCases = last.execution.verification.checks.filter(
+    c => c.phase === "independent" && !c.basis && c.role === "validator"
+  );
+  assert.equal(protectedCases.length, 64);
+  assert.equal(
+    protectedCases.some(c => digests.includes(c.input)),
+    false
+  );
+});
+
+for (const verdict of ["TLE", "MLE"])
+  test("a parallel " + verdict + " is retried alone and the provisional result has no credit", async t => {
+    const { calls, job, request, workflow, rows } = admissionFixture(t, true);
+    job.input.features.developmentCases = 16;
+    let count = 0,
+      active = 0,
+      release;
+    const both = new Promise(resolve => {
+      release = resolve;
+    });
+    calls.onLaunch = async (role, input) => {
+      if (input !== "11\n" || !["std", "quality-alt-0"].includes(role)) return;
+      active++;
+      if (count === 0) {
+        if (active === 2) release();
+        await both;
+      } else assert.equal(active, 1);
+      active--;
+    };
+    calls.memory = verdict === "MLE";
+    calls.timeout = (role, input) => role === "std" && input === "11\n" && count++ === 0;
+    await workflow.runSandbox(job, { ...request, ...verificationPolicy(job) }, noop);
+    const observed = [...rows.values()].filter(
+      row => row.kind === "run" && row.summary.item.role === "std" && row.summary.item.input === sha("11\n")
+    );
+    assert.equal(count, 2);
+    assert.deepEqual(
+      observed.map(row => [row.summary.item.phase, row.summary.item.outcome, !!row.summary.credit]),
+      [
+        ["contention", verdict, false],
+        ["independent", "pass", true]
+      ]
+    );
+  });
+
+test("dataset encoding golden values separate purpose, task, index and redraw", () => {
+  const root = Buffer.from(Array.from({ length: 32 }, (_, i) => i));
+  const vectors = [
+    ["development", 1, 2, 0, "a4948760fde210d1c145d9785d6cd5ac0a66bfd6015e9af63c2d197c3f1916c9"],
+    ["qualification", 1, 2, 0, "f358df395ba6771b7dbb0863cc44eaed201bf0885f63568bb48f14fe45c8171e"],
+    ["holdout", 1, 2, 0, "6bcb35823ac7db7a5c8913e28aede99276ce256ec3686818b7370e621774df21"],
+    ["final", 2, 1, 1, "d2292725e1562ed3ccc2c1207bbac875283a537f371876d8ef4bd75027c924e6"],
+    ["search", 9, 1000000000, 7, "0667bdd1215547dbc2eea8351cdcb3d7aa130fbf7f6eb1ec7c284ad596867f44"]
+  ];
+  for (const [purpose, subtask, scenario, redraw, expected] of vectors)
+    assert.equal(deriveCase(root, purpose, subtask, scenario, redraw), expected);
+  const derive = (...coords) => deriveCase(root, "final", ...coords);
+  assert.equal(
+    new Set(
+      [
+        [1, 23, 0],
+        [12, 3, 0],
+        [1, 23, 1],
+        [2, 23, 0]
+      ].map(coords => derive(...coords))
+    ).size,
+    4
+  );
+  assert.match(repairContract("make"), /random_device/);
+  for (const role of ["make", "quality-small-make"]) {
+    const contract = repairContract(role, null, true);
+    assert.doesNotMatch(contract, /random_device|time\(/);
+    assert.match(contract, /registerGen\(2, args, 1\)|registerGen\(2,args,1\)/);
+  }
+});
+
+test("encrypted dataset admission survives a lost response and refuses key loss or row substitution", async t => {
+  const f = admissionFixture(t, true);
+  const { admit, store } = await provisionDataset(t, f);
+  const { job, root, manager, request } = f;
+  const dataset = job.state.dataset;
+  assert.deepEqual(Object.keys(dataset).sort(), ["id", "version"]);
+  assert.equal(store[0].ciphertext.length, 60);
+  const resolve = () => drawValues(manager, { ...request, dataset });
+  const before = await resolve();
+  delete job.state.dataset;
+  await admit();
+  assert.equal(store.length, 1);
+  assert.deepEqual(job.state.dataset, dataset);
+  assert.deepEqual(await resolve(), before);
+  for (const key of ["ownerId", "datasetRevision", "policyVersion", "keyVersion"]) {
+    store[0][key]++;
+    await assert.rejects(resolve(), /AI_DATASET_UNAVAILABLE/);
+    store[0][key]--;
+  }
+  store[0].ciphertext[15] ^= 1;
+  await assert.rejects(resolve(), /AI_DATASET_UNAVAILABLE/);
+  store[0].ciphertext[15] ^= 1;
+  const filename = path.join(root, "dataset-v1.key");
+  assert.equal(fs.statSync(filename).mode & 0o777, 0o600);
+  fs.renameSync(filename, filename + ".backup");
+  await assert.rejects(admit(), /AI_DATASET_UNAVAILABLE/);
+  assert.equal(fs.existsSync(filename), false);
+  fs.renameSync(filename + ".backup", filename);
+  assert.deepEqual(await resolve(), before);
+  job.state.datasetRevision++;
+  delete job.state.dataset;
+  await admit();
+  assert.equal(store.length, 2);
+  assert.notEqual(job.state.dataset.id, dataset.id);
+});
+
+test("sampled draws, first draws and official cases repeat across restart, cache loss, and another worker without leaking the value", async t => {
+  const f = admissionFixture(t, true);
+  const { job, request, manager } = f;
+  await provisionDataset(t, f);
+  job.input.features.developmentCases = 16;
+  const wire = { ...request, ...verificationPolicy(job), dataset: job.state.dataset };
+  const expected = await drawValues(manager, wire);
+  const material = Object.values(expected.caseValues).flat();
+  assert.equal(new Set(material).size, material.length);
+  // Make the first held-out case collide with a sample. All remaining inputs
+  // depend on their own case value, including the second draw of this case.
+  const generator = (name, output, input) => {
+    if (!["quality-small-make", "make"].includes(name)) {
+      if (name.startsWith("quality-challenge-"))
+        return Number(input) >= 101 && Number(input) <= 105 ? "wrong\n" : 2 * Number(input) + "\n";
+      return output;
+    }
+    const [subtask, index, value, ordinal] = input.trim().split(" ");
+    const purpose = name === "make" ? "final" : "holdout";
+    assert.ok(value === expected.caseValues[protocol.caseCoordinate(purpose, Number(subtask), Number(index))][ordinal]);
+    if (name === "make") return output;
+    if (index === "1" && ordinal === "0") return "2\n";
+    return 1000 + parseInt(value.slice(0, 10), 16) + "\n";
+  };
+  const deliveries = [];
+  for (const worker of [f, runnerFixture(t)]) {
+    worker.calls.transform = generator;
+    worker.workflow.execution.connection = { manager };
+    const result = await worker.workflow.runSandbox(job, wire, noop);
+    const checks = result.execution.verification.checks;
+    const draws = checks.filter(c => c.draw && !c.draw.repeat);
+    assert.equal(draws.length, 70);
+    const inputDigests = draws.map(c => c.output);
+    const required = draws.filter(
+      (c, i) =>
+        i < 2 ||
+        c.role === "make" ||
+        expected.caseValues[protocol.caseCoordinate(c.draw.purpose, ...c.args.map(Number))][c.draw.ordinal].startsWith(
+          "0"
+        )
+    );
+    assert.deepEqual(
+      checks.filter(c => c.draw?.repeat).map(c => c.output),
+      required.map(c => c.output)
+    );
+    const { verifyDrawInputs } = require("./ai-dataset.ts");
+    for (const removed of [required[0], required[1], required.at(-1)]) {
+      const unpaired = checks.filter(c => !c.draw?.repeat || c.input !== removed.input);
+      await assert.rejects(verifyDrawInputs(manager, wire, unpaired), /INVALID_SANDBOX_RESPONSE/);
+    }
+    assert.deepEqual(
+      checks
+        .filter(c => c.draw)
+        .slice(0, 4)
+        .map(c => [c.draw.ordinal, c.draw.repeat]),
+      [
+        [0, 0],
+        [0, 1],
+        [1, 0],
+        [1, 1]
+      ]
+    );
+    assert.equal(inputDigests[0], sha("2\n"));
+    assert.notEqual(inputDigests[0], inputDigests[1]);
+    const serialized = JSON.stringify([job, worker.calls.events, [...f.rows.values()], result]);
+    assert.ok(material.every(value => !serialized.includes(value)));
+    const partial = structuredClone(result);
+    partial.execution.verification.checks = partial.execution.verification.checks.slice(0, -1);
+    const partialRows = executionReceipts(wire, result.operation.key, partial, true);
+    assert.equal(partialRows.at(-1).outcome, "inconclusive");
+    assert.ok(partialRows.at(-1).summary.draws.length >= draws.length);
+    const missing = structuredClone(result);
+    missing.execution.verification.checks = missing.execution.verification.checks.filter(
+      c => c.input !== draws[1].input
+    );
+    missing.execution.work.freshSeeds--;
+    missing.execution.reuse.inputs++;
+    assert.throws(() => executionReceipts(wire, result.operation.key, missing), /INVALID_SANDBOX_RESPONSE/);
+    const corrupt = structuredClone(result);
+    corrupt.execution.verification.checks.find(c => c.draw?.repeat).output = "0".repeat(64);
+    assert.throws(() => executionReceipts(wire, result.operation.key, corrupt), /INVALID_SANDBOX_RESPONSE/);
+    const forged = structuredClone(result);
+    for (const c of forged.execution.verification.checks) if (c.draw) c.input = sha("unassigned");
+    await assert.rejects(
+      worker.workflow.execution.confirmExecution(job, wire, result.operation.key, forged),
+      /INVALID_SANDBOX_RESPONSE/
+    );
+    deliveries.push({ inputDigests, corpus: result.corpus });
+  }
+  assert.deepEqual(deliveries[0], deliveries[1]);
+  const lost = runnerFixture(t);
+  lost.workflow.execution.connection = { manager };
+  let n = 0;
+  lost.calls.transform = (role, out) => (role === "quality-small-make" ? ++n + "\n" : out);
+  await assert.rejects(lost.workflow.runSandbox(job, wire, noop), error => {
+    assert.equal(error.failure.observations[0].kind, "generator_not_reproducible");
+    assert.match(error.message, /same case value run twice produced different bytes/i);
+    assert.ok(material.every(value => !JSON.stringify(error).includes(value)));
+    return true;
+  });
+});
+
+test("replacing a disclosed holdout rotates the dataset and retirement keeps an identity tombstone", async t => {
+  const f = admissionFixture(t, true);
+  const { store, admit } = await provisionDataset(t, f);
+  const { job, manager, request } = f;
+  const dataset = job.state.dataset;
+  const { loadExclusions } = require("./ai-holdout.ts");
+  await loadExclusions({ query: async () => [{ retired: [{ input: sha("seen") }] }] }, job);
+  assert.equal(job.state.dataset, undefined);
+  assert.equal(job.state.datasetRevision, 2);
+  await admit();
+  const { sweepDatasets } = require("./ai-dataset.ts");
+  const now = new Date();
+  const row = store[0];
+  row.expiresAt = now;
+  let pinned = true;
+  const db = {
+    manager: { find: async () => [row] },
+    transaction: async (_, fn) =>
+      fn({
+        findOne: async entity => (entity.name === "AiJobEntity" ? job : row),
+        update: async (_entity, id, patch) => {
+          assert.equal(id, row.id);
+          Object.assign(row, patch);
+        },
+        query: async () => (pinned ? [1] : [])
+      })
+  };
+  await sweepDatasets(db, now);
+  assert.ok(row.ciphertext);
+  pinned = false;
+  await sweepDatasets(db, row.expiresAt);
+  assert.ok(row.retiredAt);
+  assert.equal(row.ciphertext, null);
+  await assert.rejects(drawValues(manager, { ...request, dataset }), /AI_DATASET_UNAVAILABLE/);
+  assert.equal(store.length, 2);
+});
+
+test("both bounded progress windows preserve cumulative delivery counters without raw fields", async () => {
+  const rows = [];
+  const receiver = new protocol.AiProgressWindow(async row => {
+    rows.push(row);
+    return true;
+  });
+  const sender = new protocol.AiProgressWindow(row => receiver.push(row));
+  const attemptId = randomUUID();
+  const storage = protocol.storageCounts();
+  const telemetry = { version: 1, attemptId, startedAt: 123, series: [] };
+  for (let i = 1; i <= 100; i++) {
+    storage.upload = { requests: i, bytes: i * 12 };
+    sender.push({ finished: false, storage, telemetry, secret: "discard" });
+  }
+  sender.finishSending();
+  await receiver.finish();
+  assert.deepEqual(
+    rows.map(row => row.completed),
+    [1, 100]
+  );
+  assert.deepEqual(rows.at(-1), { phase: "storage", completed: 100, total: 0, storage, telemetry });
+  assert.equal(rows[0].storage.upload.bytes, 12);
+});
+
+test("the development filter allocates two different inputs even to the tenth subtask", async t => {
+  const { job, qualify, calls } = admissionFixture(t, true);
+  job.input.features.developmentCases = 16;
+  const subtasks = Array.from({ length: 10 }, (_, index) => ({ id: index + 1 }));
+  job.state.plan.subtasks = subtasks;
+  job.state.caseAllocation.cases = subtasks.map(s => ({ subtask: s.id, seed: 1 }));
+  const previous = calls.transform;
+  calls.transform = (role, out, input) => {
+    if (role === "quality-small-make") {
+      const [subtask, scenario] = input.split(" ").map(Number);
+      return subtask * 100000 + scenario + "\n";
+    }
+    return previous(role, out, input);
+  };
+  await qualify([0, 1]);
+  const result = calls.events.filter(e => e.type === "complete").at(-1);
+  assert.equal(result.qualification.fuzzPassed, 20);
+  const legal = result.execution.verification.checks.filter(c => c.role === "validator" && c.phase === "differential");
+  for (const { id } of subtasks)
+    assert.equal(new Set(legal.filter(c => Number(c.args[0]) === id).map(c => c.input)).size, 2);
+});
+
+test("the deterministic sample takes two per generator and subtask, every final draw and one of sixteen", () => {
+  const sample = protocol.drawSampler();
+  for (const role of ["make", "quality-small-make"])
+    for (const subtask of [1, 2]) {
+      const take = value => sample(role, subtask, "development", value);
+      assert.deepEqual(["a", "b", "c"].map(take), [true, true, false]);
+      assert.deepEqual([..."0123456789abcdef"].filter(take), ["0"]);
+      assert.ok(sample(role, subtask, "final", "a"));
+    }
+});
+
+test("large terminal evidence leaves SQL bounded and reopens only the authenticated winning payload", async () => {
+  const { splitResult, loadResult, INLINE_RESULT_BYTES } = require("./ai-result-storage.ts");
+  const content = "x".repeat(INLINE_RESULT_BYTES);
+  assert.equal(splitResult({ status: "Complete", result: { body: "small" } }), undefined);
+  for (const [status, key] of [
+    ["Complete", "result"],
+    ["Failed", "partialExecution"]
+  ]) {
+    const original = { status, finished: true, [key]: { body: content } };
+    const { metadata, data } = splitResult(original);
+    assert.equal(metadata.payload.sha256, sha(data));
+    assert.ok(JSON.stringify(metadata).length < 300);
+    assert.equal(metadata[key], undefined);
+    const open = async bytes => {
+      const execution = { result: structuredClone(metadata) };
+      await loadResult(
+        {
+          readObject: async (name, limit) => {
+            assert.equal(name, "attempt-" + sha(data));
+            assert.equal(limit, data.length);
+            return bytes;
+          }
+        },
+        "attempt-",
+        execution
+      );
+      return execution.result;
+    };
+    assert.deepEqual(await open(data), original);
+    await assert.rejects(open(data.subarray(1)), /INVALID_SANDBOX_RESPONSE/);
+    const foreign = Buffer.from(data);
+    foreign[100] = 65;
+    await assert.rejects(open(foreign), /INVALID_SANDBOX_RESPONSE/);
+  }
+});
+
+test("a promoted search input gets a private repetition before replacing an official case", async t => {
+  const f = admissionFixture(t, true);
+  await provisionDataset(t, f);
+  const { calls, workflow, job, request } = f;
+  const normal = calls.transform;
+  request.quality.extraAttempts = 2;
+  calls.transform = (role, out, input) => {
+    if (role === "make" && Number(input.split(" ")[1]) >= 1e9) return "201\n";
+    if (role.startsWith("quality-challenge-")) return Number(input) === 201 ? "bad" : 2 * Number(input) + "\n";
+    return normal(role, out, input);
+  };
+  const final = await workflow.runSandbox(job, request, noop);
+  const wire = calls.requests.at(-1);
+  assert.equal(final.corpus.filter(c => c.origin === "adversarial").length, 1);
+  const checks = final.execution.verification.checks;
+  assert.deepEqual(
+    checks.filter(c => c.draw?.purpose === "search").map(c => c.draw.repeat),
+    [0, 1]
+  );
+  const corrupt = structuredClone(final);
+  corrupt.execution.verification.checks = checks.filter(c => !(c.draw?.purpose === "search" && c.draw.repeat));
+  assert.throws(() => executionReceipts(wire, wire.operationKey, corrupt), /INVALID_SANDBOX_RESPONSE/);
+});
+
+test("a warm generator needs confirmed bytes for the same executable and scenario", async t => {
+  const { calls, qualify, job, rows } = admissionFixture(t, true);
+  job.input.features.developmentCases = 16;
+  await qualify([0, 1]);
+  const op = [...rows.values()].find(row => row.kind === "operation");
+  assert.equal(op.summary.draws.length, 16);
+  op.summary.draws.pop();
+  calls.executed.length = 0;
+  await qualify([0, 1]);
+  assert.deepEqual(calls.executed, ["quality-small-make"]);
+  const wire = calls.requests.at(-1);
+  const result = calls.events.filter(e => e.type === "complete").at(-1);
+  assert.throws(
+    () => executionReceipts({ ...wire, confirmedDraws: [] }, wire.operationKey, result),
+    /INVALID_SANDBOX_RESPONSE/
+  );
+  assert.throws(
+    () =>
+      executionReceipts(wire, wire.operationKey, {
+        ...result,
+        qualification: { ...result.qualification, rejected: ["boundary"] }
+      }),
+    /INVALID_SANDBOX_RESPONSE/
+  );
+});
+
+test("the thousand-case envelope bounds redraws and separates private delivery bytes from the stored request", async t => {
+  const { deriveValues } = require("./ai-dataset.ts");
+  const subtasks = Array.from({ length: 333 }, (_, i) => i + 1);
+  const cases = subtasks.flatMap(subtask => [1, 2, 3].map(seed => ({ subtask, seed })));
+  cases.push({ subtask: 1, seed: 4 });
+  const request = {
+    operation: "generate",
+    verification: { version: 1 },
+    cases,
+    boundaryCases: subtasks.flatMap(subtask =>
+      Array.from({ length: 18 }, (_, i) => ({ subtask, seed: i + 1, family: "coverage" }))
+    ),
+    quality: {
+      fuzzCases: subtasks.map(subtask => ({ subtask, seed: 1 })),
+      extraAttempts: 16,
+      challenges: Array.from({ length: 4 }, () => ({ subtasks }))
+    }
+  };
+  const values = await deriveValues(Buffer.alloc(32), request);
+  assert.equal(Object.keys(values).length, 333 * (18 + 1 + 16));
+  const bytes = Buffer.byteLength(JSON.stringify(values));
+  assert.ok(bytes < 12 * 1024 * 1024);
+  t.diagnostic(JSON.stringify({ cases: cases.length, coordinates: Object.keys(values).length, deliveryBytes: bytes }));
+  const small = {
+    ...request,
+    verification: {},
+    quality: undefined,
+    cases: [],
+    boundaryCases: Array(20001).fill({ subtask: 1, seed: 1 })
+  };
+  await assert.rejects(deriveValues(Buffer.alloc(32), small), /AI_DATASET_UNAVAILABLE/);
+});
+
+test("Nest registers the initialized service and wakes the waiter directly and from another backend process", async t => {
+  const { backend } = require("./ai-completion.fixture.cjs");
+  const path = require.resolve("./ai-completion.fixture.cjs");
+  const { fork } = require("node:child_process");
+  const { JudgeGateway } = require("../judge/judge.gateway.ts");
+  const local = await backend(() => {}); // No Redis loopback to mask a split local map.
+  t.after(() => local.app.close());
+  assert.equal(local.app.get(JudgeGateway).execution, local.service);
+  assert.ok(local.queue.taskServices.get("AiExecution") === local.service);
+  const handler = { active: async () => [] };
+  local.submission.registerShadowHandler("12345678", handler);
+  assert.equal(
+    local.queue.taskServices.get("Submission").shadowHandler("12345678-0000-8000-8000-000000000000"),
+    handler
+  );
+  t.mock.timers.enable({ apis: ["setTimeout"] }); // Do not allow a poll to satisfy either assertion.
+  for (const remote of [false, true]) {
+    const taskId = randomUUID();
+    local.row.state = "Running";
+    let state;
+    const pending = local.wait(taskId).then(result => {
+      state = result;
+    });
+    await flush();
+    assert.equal(local.service.notifications.pending.size, 1);
+    if (remote) {
+      const peer = fork(path, [], { execArgv: [] });
+      const messages = [];
+      peer.on("message", event => {
+        if (event.committed) local.row.state = event.committed;
+        else {
+          messages.push(event);
+          local.bus.emit("message", event.channel, event.message);
+        }
+      });
+      peer.send(taskId);
+      const [code] = await require("node:events").once(peer, "exit");
+      assert.equal(code, 0);
+      assert.deepEqual(messages, [{ channel: "judge-jobs-available", message: "ai-finished:" + taskId }]);
+    } else await local.finish(taskId);
+    await flush();
+    assert.equal(state, "Failed");
+    await pending;
+    assert.equal(local.service.notifications.pending.size, 0);
+  }
+  assert.equal(local.reads(), 4);
+});
+
+test("seeded qualification members are available when a new final request exhausts its first scenario", async t => {
+  const f = admissionFixture(t, true);
+  const { calls, qualify, job, workflow, request } = f;
+  await provisionDataset(t, f);
+  job.input.features.developmentCases = 16;
+  const values = Array.from({ length: 16 }, (_, i) => i + 1 + "\n");
+  calls.legal = input => values.includes(input);
+  calls.transform = (role, out, input) =>
+    role === "quality-small-make" ? values[(Number(input.split(" ")[1]) - 1) % values.length] : out;
+  await qualify([0, 1]);
+  assert.equal(request.dataset, undefined);
+  Object.assign(request, verificationPolicy(job));
+  await assert.rejects(workflow.runSandbox(job, request, noop), error => {
+    assert.deepEqual(error.discoveredDomain?.inputs, values);
+    assert.equal(error.discoveredDomain.proof.draws, 24);
+    return true;
+  });
+  const [qualification, final] = calls.requests;
+  assert.ok(qualification.dataset);
+  assert.deepEqual(final.dataset, qualification.dataset);
+  assert.deepEqual(
+    final.verification.development.map(item => item.input),
+    values
+  );
+});
+
+test("a reproduction mismatch in shared qualification repairs the small generator and requalifies the set", async t => {
+  const f = admissionFixture(t, true);
+  const { workflow, job, problem, snapshot, calls } = f;
+  await provisionDataset(t, f);
+  job.input.features.developmentCases = 16;
+  const before = job.state.qualityArtifacts.smallMakeCode;
+  const transform = calls.transform;
+  let n = 0,
+    repairs = 0;
+  calls.transform = (role, out, input) => (role === "quality-small-make" ? ++n + "\n" : transform(role, out, input));
+  const local = workflow.execution.runLocal;
+  const { AiError } = require("./ai.types.ts");
+  const { routingFailure } = require("./ai-evidence-policy.ts");
+  let row;
+  workflow.execution.runLocal = async (...args) => {
+    try {
+      return await local(...args);
+    } catch (failure) {
+      row = { id: randomUUID(), observation: failure.failure.observations[0] };
+      const error = new AiError("SANDBOX_GENERATION_FAILED");
+      error.observationId = row.id;
+      error.failure = routingFailure(row.observation);
+      throw error;
+    }
+  };
+  workflow.keptFailure = async (_, id) => (id === row.id ? row : null);
+  workflow.repairProgram = async (_job, _config, _problem, _snapshot, role, kept, kind) => {
+    assert.equal(++repairs, 1);
+    assert.equal(role, "quality-small-make");
+    assert.equal(kind, "automatic");
+    assert.equal(kept.observation.kind, "generator_not_reproducible");
+    calls.transform = transform;
+    job.state.qualityArtifacts.smallMakeCode = before + "\n// repaired";
+    return true;
+  };
+  assert.equal(await workflow.qualifyCandidate(job, problem, snapshot, [0, 1], {}), true);
+  assert.equal(repairs, 1);
+  assert.deepEqual(
+    calls.requests.map(r => r.quality.smallMakeCode),
+    [before, job.state.qualityArtifacts.smallMakeCode]
+  );
+  assert.deepEqual(
+    calls.requests.map(r => r.quality.challenges.length),
+    [2, 2]
+  );
+  assert.notEqual(calls.requests[0].operationKey, calls.requests[1].operationKey);
+});
+
+function deliveryStorage(f) {
+  const objects = new Map();
+  const execution = f.workflow.execution;
+  const queued = [];
+  execution.connection.getRepository = () => ({ update: async () => ({ affected: 1 }) });
+  execution.connection.transaction = async (_, run) => run({ insert: async (_, row) => queued.push(row) });
+  execution.judgeQueueService = {
+    enqueue: async (_id, _type, _priority, _manager, requirements) => {
+      queued.at(-1).requirements = requirements;
+    },
+    notifyJobsAvailable() {}
+  };
+  execution.fileService = {
+    putTemporaryObject: async (name, data) => objects.set(name, Buffer.from(data)),
+    readObject: async name => objects.get(name)
+  };
+  async function deliver(request) {
+    const key = require("./ai-operation.ts").aiOperationKey(f.job.id, request);
+    const bytes = Buffer.from(JSON.stringify({ ...request, operationKey: key }));
+    const id = await execution.dispatch(f.job.id, key, request.operation, bytes, [], request.replay ? [] : undefined);
+    const delivery = await execution.prepareTask(id, 1, queued.at(-1));
+    return { id, wire: delivery.extraInfo.request };
+  }
+  return { deliver, objects, queued };
+}
+
+test("failed private stdin never reaches artifacts, previews, logs, telemetry, stored requests or uploads on either path", async t => {
+  const f = admissionFixture(t, true);
+  const { job, request, manager, calls, workflow, root } = f;
+  await provisionDataset(t, f);
+  const { deliver, objects, queued } = deliveryStorage(f);
+  const coordinate = protocol.caseCoordinate("holdout", 1, request.quality.fuzzCases[0].seed);
+  const marker = (await drawValues(manager, { ...request, dataset: job.state.dataset })).caseValues[coordinate][0];
+  const absent = data => {
+    const bytes = Buffer.isBuffer(data) ? data : Buffer.from(JSON.stringify(data));
+    assert.ok(!bytes.includes(marker) && !bytes.includes(Buffer.from(marker, "hex")), "private case value escaped");
+  };
+  calls.logs = [];
+  const roles = new Set();
+  for (const remote of [false, true]) {
+    for (const [mode, kind] of [
+      ["oversize", "output_limit"],
+      ["crash", "runtime_error"],
+      ["timeout", "time_limit"],
+      ["killed", "runtime_error"],
+      ["mismatch", "generator_not_reproducible"],
+      ["echo", "runtime_error"]
+    ]) {
+      let launches = 0;
+      calls.exit = (name, input, options, outside, status) => {
+        absent(options);
+        if (name !== "quality-small-make") return;
+        roles.add(name);
+        assert.ok(input.includes(marker));
+        assert.equal(options.parameters.length, 2);
+        assert.equal(typeof options.stdin, "object");
+        assert.equal(options.stderr, "/dev/null");
+        launches++;
+        fs.writeFileSync(
+          outside(options.stdout),
+          mode === "oversize" ? Buffer.alloc(16 * 1024 * 1024 + 1) : mode === "mismatch" ? launches + "\n" : input
+        );
+        const ok = ["oversize", "echo", "mismatch"].includes(mode);
+        return {
+          status: ok ? status.OK : mode === "timeout" ? status.TimeLimitExceeded : status.RuntimeError,
+          code: ok ? 0 : 1,
+          termination: ["timeout", "killed"].includes(mode) ? "signaled" : "exited",
+          time: 100000,
+          memory: 1024
+        };
+      };
+      let failure;
+      if (remote) {
+        const { wire, id } = await deliver({ ...request, dataset: job.state.dataset });
+        const result = await f.remote(wire, id);
+        assert.equal(result.status, "Failed");
+        failure = result.failure;
+        for (const [name, bytes] of calls.uploads) {
+          absent(name);
+          absent(bytes);
+        }
+        assert.deepEqual(calls.uploads, []);
+      } else {
+        const error = await workflow.runSandbox(job, request, noop).then(
+          () => null,
+          e => e
+        );
+        absent([error, error.message, error.stack]);
+        failure = error.failure;
+      }
+      const parsed = protocol.parseAiRunFailure(failure);
+      const observation = parsed?.observations[0];
+      assert.equal(observation?.kind, kind, mode + " " + (remote ? "remote" : "local"));
+      assert.equal(launches, mode === "mismatch" ? 2 : 1);
+      assert.deepEqual(observation.artifacts, []);
+      assert.deepEqual(observation.generatorDraw, { dataset: job.state.dataset, purpose: "holdout", ordinal: 0 });
+      absent([failure, job, calls.events, calls.logs, queued, [...f.rows.values()]]);
+      for (const bytes of objects.values()) absent(bytes);
+      for (const name of fs.readdirSync(root, { recursive: true })) {
+        const filename = path.join(root, name);
+        absent(name);
+        if (fs.lstatSync(filename).isFile()) absent(fs.readFileSync(filename));
+      }
+    }
+  }
+  assert.deepEqual([...roles], ["quality-small-make"]);
+});
+
+test("a repaired seeded generator receives the original redraw in three fresh replays even after revision rotation", async t => {
+  const f = admissionFixture(t, true);
+  const { job, workflow, calls, snapshot, problem, request } = f;
+  const { admit } = await provisionDataset(t, f);
+  const original = job.state.dataset;
+  const role = "quality-small-make";
+  let failedInput;
+  calls.exit = (name, input, options, outside, status) => {
+    if (name !== role) return;
+    if (input.trim().endsWith(" 0")) {
+      fs.writeFileSync(outside(options.stdout), "2\n"); // Force collision with the sample.
+      return { status: status.OK, code: 0, termination: "exited", time: 10, memory: 100 };
+    }
+    failedInput = input;
+    return { status: status.RuntimeError, code: 1, termination: "exited", time: 10, memory: 100 };
+  };
+  const failure = await workflow.runSandbox(job, request, noop).then(
+    () => null,
+    e => e.failure
+  );
+  const observation = protocol.parseAiRunFailure(failure).observations[0];
+  const expected = { dataset: original, purpose: "holdout", ordinal: 1 };
+  assert.deepEqual(observation.generatorDraw, expected);
+  const { replayPlan } = require("./ai-replay.ts");
+  const options = { customChecker: false, protocol: false, seeded: true };
+  const { plan } = replayPlan(observation, options);
+  assert.deepEqual(plan.generatorDraw, expected);
+  assert.equal(replayPlan({ ...observation, generatorDraw: undefined }, options).unsupported, "NOT_REPLAYABLE");
+  assert.equal(
+    protocol.parseAiRunFailure({
+      ...failure,
+      observations: [{ ...observation, generatorDraw: { ...expected, ordinal: 8 } }]
+    }),
+    null
+  );
+  const { AiEvidenceService } = require("./ai-evidence.service.ts");
+  const view = Object.create(AiEvidenceService.prototype).view(
+    {
+      id: randomUUID(),
+      observation: { ...observation, phase: "development", caseOrigin: "development" }
+    },
+    job
+  );
+  assert.ok(!JSON.stringify(view).includes(original.id));
+  job.state.datasetRevision++;
+  delete job.state.dataset;
+  await admit();
+  assert.notEqual(job.state.dataset.id, original.id);
+  workflow.publisher = { snapshot: async () => snapshot };
+  job.state.qualityArtifacts.smallMakeCode += "\n// consumes four tokens";
+  const { request: replay } = await workflow.replayRequest(job, problem, plan);
+  assert.deepEqual(replay.dataset, original);
+  const inputs = [];
+  calls.exit = (name, input, options, _outside, status) => {
+    if (name !== role) return;
+    inputs.push(input);
+    assert.equal(options.parameters.length, 2);
+    if (input !== failedInput) return { status: status.RuntimeError, code: 1, termination: "exited" };
+  };
+  const response = await workflow.execution.replay(job, replay, []);
+  assert.deepEqual(
+    response.replay.runs.map(row => row.outcome),
+    ["passed", "passed", "passed"]
+  );
+  const operation = [...f.rows.values()].find(row => row.kind === "operation" && row.summary.operation === "replay");
+  assert.deepEqual(operation.summary.generatorDraw, expected);
+  const { objects, queued, deliver } = deliveryStorage(f);
+  const { wire, id } = await deliver(replay);
+  assert.ok(queued.at(-1).requirements.includes("ai:generatorReplay:1"));
+  assert.equal(Object.values(wire.caseValues).flat().filter(Boolean).length, 1);
+  const remote = await f.remote(wire, id);
+  assert.equal(remote.status, "Complete");
+  assert.deepEqual(remote.result.replay.runs, response.replay.runs);
+  assert.ok(
+    inputs.length === 6 && inputs.every(input => input === failedInput && input.trim().split(" ").length === 4)
+  );
+  const marker = failedInput.split(" ")[2];
+  assert.ok(!JSON.stringify([job, failure, [...f.rows.values()], queued, response, remote]).includes(marker));
+  assert.ok([...objects.values()].every(bytes => !bytes.includes(marker)));
+  const checks = response.execution.verification.checks;
+  assert.ok(checks.every(check => !check.origin && check.phase === "diagnostic"));
+  checks[0].input = sha("1 1\n");
+  await assert.rejects(
+    require("./ai-dataset.ts").verifyDrawInputs(f.manager, replay, checks),
+    /INVALID_SANDBOX_RESPONSE/
+  );
+});
+
+test("GCC whole-program flags follow negotiated standalone role profiles through admission, verification and replay", async t => {
+  const { aiRequirements, skippedAiRequirements } = require("../judge/ai-requirements.ts");
+  const { buildPolicy } = require("./ai-execution-receipts.ts");
+  const { aiRunProfiles } = require("./ai-run-profiles.ts");
+  const { job, calls, admit, qualify, request, workflow, snapshot, problem, rows } = admissionFixture(t, true);
+  const peers = job.state.workflow.contract.available;
+  const old = { ...peers[0], wholeProgram: undefined };
+  const modern = { ...peers[0] };
+  assert.equal(modern.wholeProgram, 1);
+  assert.equal(job.state.wholeProgram, undefined);
+  const legacy = structuredClone(job);
+  buildPolicy(legacy);
+  assert.ok(!legacy.state.wholeProgram);
+  job.input.features.wholeProgram = aiJobFeatures({}).wholeProgram;
+  const previous = structuredClone(job);
+  previous.state.workflow.contract.available = [old];
+  buildPolicy(previous);
+  assert.equal(previous.state.wholeProgram, 0);
+  previous.state.workflow.contract.available = [modern];
+  buildPolicy(previous);
+  assert.equal(previous.state.wholeProgram, 0);
+  peers.unshift(old);
+  const compiled = new Map();
+  calls.compiler = (source, flags) => {
+    if (!compiled.has(source)) compiled.set(source, []);
+    compiled.get(source).push(flags);
+  };
+  await admit("make", request.makeCode);
+  assert.equal(job.state.wholeProgram, 1);
+  const first = calls.requests.at(-1);
+  const flag = "ai:wholeProgram:1";
+  assert.ok(aiRequirements(first).includes(flag));
+  assert.ok(skippedAiRequirements(old).includes(flag));
+  assert.ok(!skippedAiRequirements(modern).includes(flag));
+  for (const [name, profile] of Object.entries(first.profiles.roles))
+    assert.equal(!!profile.wholeProgram, ["generator", "validator"].includes(name));
+  const tampered = structuredClone(first.profiles);
+  tampered.roles.std.wholeProgram = true;
+  assert.equal(protocol.parseAiExecutionProfiles(tampered), null);
+  assert.deepEqual(protocol.parseAiExecutionProfiles(first.profiles), first.profiles);
+  await qualify([0, 1]);
+  const profiles = aiRunProfiles(problem.type, snapshot.judgeInfo, job.state.plan, null, true).profiles;
+  await workflow.runSandbox(job, { ...request, profiles }, noop);
+  const optimized = [request.makeCode, request.quality.smallMakeCode, request.validatorCode];
+  for (const [source, batches] of compiled) {
+    const modes = batches.map(flags => flags.filter(flag => flag === "-fwhole-program").length);
+    assert.deepEqual(
+      modes,
+      [request.makeCode, request.validatorCode].includes(source) ? [1, 0] : [Number(optimized.includes(source))]
+    );
+  }
+  assert.equal(compiled.size, 8);
+  assert.equal(calls.compiled.length, 10);
+  const hashes = new Set();
+  for (const profile of [profiles, request.profiles]) {
+    const result = await workflow.execution.replay(
+      job,
+      {
+        ...first,
+        operationKey: undefined,
+        profiles: profile,
+        replay: { ...first.replay, repeat: 1 }
+      },
+      []
+    );
+    hashes.add(result.execution.builds.items[0].key);
+  }
+  assert.equal(hashes.size, 2);
+  // Neither the optimized build nor the -O0 link check is an ordinary -O2 build.
+  assert.equal(calls.compiled.length, 11);
+  assert.equal(
+    [...rows.values()].filter(row => row.kind === "build" && row.summary.subject.profile.wholeProgram && row.fresh)
+      .length,
+    3
+  );
+});
+
+test("final inputs share slots across validators, oracles and slow candidates, with ordered independent measurements", async t => {
+  const { calls, job, request, workflow, rows } = admissionFixture(t, true);
+  job.input.features.developmentCases = 16;
+  request.quality.challenges[1].kind = "slow";
+  const prior = calls.transform;
+  calls.transform = (role, output, input) => (role === "quality-challenge-1" ? output : prior(role, output, input));
+  const groups = new Map(
+    ["validator", "quality-oracle", "quality-challenge-1"].map(role => [role, Promise.withResolvers()])
+  );
+  const active = new Set(),
+    paired = new Set();
+  let delayed = false,
+    retry = false;
+  calls.onLaunch = async (role, input) => {
+    if (Number(input) > 100) assert.equal(active.size, 0);
+    if (!groups.has(role) || !["12\n", "13\n"].includes(input)) return;
+    if (role === "validator" && delayed) {
+      assert.equal(active.size, 0);
+      retry = true;
+      return;
+    }
+    active.add(input);
+    if (active.size === 2) {
+      paired.add(role);
+      groups.get(role).resolve();
+    }
+    await groups.get(role).promise;
+    if (input === "12\n") await flush();
+    active.delete(input);
+  };
+  calls.exit = (role, input, options, outside, status) => {
+    if (role !== "validator" || !["12\n", "13\n"].includes(input)) return;
+    fs.writeFileSync(outside(options.stdout), "");
+    fs.writeFileSync(outside(options.stderr), "");
+    if (input === "12\n" && !delayed) {
+      delayed = true;
+      return { status: status.TimeLimitExceeded, termination: "signaled", code: 1, time: 5000000000, memory: 42 };
+    }
+    return {
+      status: status.OK,
+      termination: "exited",
+      code: 0,
+      time: Number(input) * 1000000,
+      memory: Number(input) * 1024
+    };
+  };
+  calls.timeout = (role, input) => role === "quality-challenge-1" && Number(input) >= 101;
+  const final = await workflow.runSandbox(job, { ...request, ...verificationPolicy(job) }, noop);
+  assert.deepEqual(paired, new Set(groups.keys()));
+  assert.ok(retry);
+  const checks = final.execution.verification.checks.filter(
+    c => c.role === "validator" && [sha("12\n"), sha("13\n")].includes(c.input)
+  );
+  assert.deepEqual(
+    checks.map(c => [c.phase, c.timeMs, c.memoryBytes]),
+    [
+      ["contention", 5000, 42],
+      ["independent", 13, 13 * 1024],
+      ["independent", 12, 12 * 1024]
+    ]
+  );
+  const contention = [...rows.values()].filter(r => r.summary.item?.phase === "contention");
+  assert.equal(contention.length, 1);
+  assert.equal(contention[0].summary.credit, null);
+  for (const role of ["quality-oracle", "quality-challenge-1"]) {
+    const independent = final.execution.verification.checks.filter(
+      c => c.phase === "independent" && !c.basis && c.role === role
+    );
+    assert.deepEqual(
+      independent.map(c => c.input),
+      Array.from({ length: 64 }, (_, i) => sha(i + 11 + "\n"))
+    );
+  }
+});
+
+test("a skipped validator cannot hide the later input that really failed validation", async t => {
+  const { calls, job, request, workflow } = admissionFixture(t, true);
+  job.input.features.developmentCases = 16;
+  const later = Promise.withResolvers();
+  let failingTask;
+  const launched = [];
+  calls.beforeInput = input => (input === "12\n" ? later.promise : undefined);
+  calls.onLaunch = (role, input, options) => {
+    if (role !== "validator") return;
+    launched.push(input);
+    if (input === "13\n") failingTask = path.dirname(options.tempDirectoryOutside);
+  };
+  calls.taskSettled = directory => {
+    if (directory === failingTask) setImmediate(later.resolve);
+  };
+  calls.legal = input => input !== "13\n";
+  await assert.rejects(workflow.runSandbox(job, { ...request, ...verificationPolicy(job) }, noop), error => {
+    assert.ok(!launched.includes("12\n"));
+    assert.ok(launched.includes("13\n"));
+    const observation = error.failure.observations[0];
+    assert.equal(observation.kind, "validator_rejection");
+    assert.equal(observation.scenarioIndex, 3);
+    assert.equal(observation.artifacts.find(a => a.role === "input").sha256, sha("13\n"));
+    assert.doesNotMatch(JSON.stringify(error.failure), /sibling run/);
+    return true;
+  });
+});
+
+test("the evidence of a wrong answer follows its exact output across concurrent runs of the same role", async t => {
+  const { calls, job, request, workflow } = admissionFixture(t, true);
+  job.input.features.developmentCases = 16;
+  calls.slots = 4;
+  const first = Promise.withResolvers();
+  let firstTask;
+  calls.onLaunch = (role, input, options) => {
+    if (role !== "std") return;
+    if (input === "12\n") firstTask = path.dirname(options.tempDirectoryOutside);
+    if (input === "13\n") return first.promise;
+  };
+  calls.taskSettled = directory => {
+    if (directory === firstTask) setImmediate(first.resolve);
+  };
+  calls.exit = (role, input, options, outside, status) => {
+    if (role !== "std" || !["12\n", "13\n"].includes(input)) return;
+    fs.writeFileSync(outside(options.stdout), input === "12\n" ? "wrong\n" : "26\n");
+    return {
+      status: status.OK,
+      termination: "exited",
+      code: 0,
+      time: Number(input) * 1000000,
+      memory: Number(input) * 1024
+    };
+  };
+  await assert.rejects(workflow.runSandbox(job, { ...request, ...verificationPolicy(job) }, noop), error => {
+    const runs = error.partialExecution.verification.checks.filter(
+      c => c.role === "std" && !c.basis && [sha("12\n"), sha("13\n")].includes(c.input)
+    );
+    assert.deepEqual(
+      runs.map(c => [c.input, c.timeMs, c.memoryBytes]),
+      [
+        [sha("12\n"), 12, 12288],
+        [sha("13\n"), 13, 13312]
+      ]
+    );
+    const observation = error.failure.observations[0];
+    assert.equal(observation.role, "std");
+    assert.equal(observation.scenarioIndex, 2);
+    assert.equal(observation.artifacts.find(a => a.role === "input").sha256, sha("12\n"));
+    assert.deepEqual([observation.execution.timeMs, observation.execution.memoryBytes], [12, 12288]);
+    return true;
+  });
+});
+
+const linkMacros = ["-D__OPTIMIZE__=1", "-U__NO_INLINE__", "-D_FORTIFY_SOURCE=3"];
+
+for (const role of ["make", "validator"])
+  test("Self Eval link failure routes " + role + " to repair and replays the exact flags", async t => {
+    const { calls, request, job, workflow, snapshot, problem } = admissionFixture(t, true);
+    const { aiRunProfiles } = require("./ai-run-profiles.ts");
+    const { decideAiRepair, repairState, failureContext, modelVisible } = require("./ai-repair.ts");
+    const { routingFailure } = require("./ai-evidence-policy.ts");
+    const field = role + "Code";
+    request[field] = job.state[field] = "extern void missing(); void unused() { missing(); } int main() {}";
+    job.state.wholeProgram = 1;
+    const optimized = aiRunProfiles(problem.type, snapshot.judgeInfo, job.state.plan, null, true);
+    const link = protocol.selfEvalProfiles(optimized.profiles);
+    const attempts = [];
+    let failure;
+    const diagnostic = "undefined reference to missing()";
+    calls.linkError = (source, flags) => {
+      if (source !== request[field] || flags.includes("-fwhole-program")) return;
+      attempts.push(flags);
+      if (flags.includes("-O0")) return diagnostic;
+    };
+    workflow.publisher = { snapshot: async () => snapshot };
+    await assert.rejects(workflow.runSandbox(job, { ...request, ...optimized }, noop), asyncError => {
+      failure = protocol.parseAiRunFailure(asyncError.failure);
+      const observation = failure.observations[0];
+      assert.equal(observation.kind, "compile_error");
+      assert.equal(observation.phase, "compile-" + role);
+      assert.equal(observation.role, role);
+      const artifact = observation.artifacts.find(a => a.role === "diagnostics");
+      assert.match(artifact.preview, /undefined reference to missing/);
+      assert.equal(modelVisible(observation, artifact), true);
+      assert.equal(failureContext(observation, artifact.preview).diagnostics, diagnostic);
+      const wire = calls.requests.at(-1);
+      const partial = executionReceipts(wire, wire.operationKey, { execution: asyncError.partialExecution }, true);
+      const failed = partial.find(r => r.summary.item?.selfEval && r.summary.item.role === role);
+      assert.equal(failed.summary.item.binary, null);
+      assert.equal(failed.summary.subject.profile.wholeProgram, undefined);
+      assert.equal(failed.summary.subject.profile.compileAndRunOptions.O, "0");
+      assert.equal(failure.profile.executionProfiles, protocol.aiContractDigest(link));
+      assert.match(failure.profile.compiler, /-O0/);
+      assert.deepEqual(failed.summary.subject.profile.selfEvalLinkFlags, linkMacros);
+      for (const flag of linkMacros) assert.ok(failure.profile.compiler.includes(flag));
+      const decision = decideAiRepair(routingFailure(observation), workflow.repairContext(job), repairState(job.state));
+      assert.equal(decision.action, "repair");
+      assert.equal(decision.role, role);
+      assert.equal(
+        calls.events.some(e => e.type === "complete"),
+        false
+      );
+      return true;
+    });
+    const { plan } = require("./ai-replay.ts").replayPlan(failure.observations[0], {
+      customChecker: false,
+      protocol: false
+    });
+    const replay = await workflow.replayRequest(job, problem, plan, failure.profile.executionProfiles);
+    assert.deepEqual(replay.request.profiles, link);
+    assert.equal(replay.profiles, "same");
+    const replayed = await workflow.execution.replay(job, replay.request, []);
+    assert.equal(protocol.aiReplayOutcome("compile_error", replayed.replay.runs), "reproduced");
+    assert.match(replayed.replay.runs[0].summary, /undefined reference to missing/);
+    assert.equal(attempts.length, 2);
+    for (const flag of linkMacros) assert.ok(attempts[0].includes(flag));
+    assert.deepEqual(attempts[0], attempts[1]);
+  });
+
+test("final generation overlaps both unoptimized link checks without installing or running them", async t => {
+  const fixture = admissionFixture(t, true);
+  const { calls, request, job, workflow, snapshot, problem, qualify } = fixture;
+  const { aiRunProfiles } = require("./ai-run-profiles.ts");
+  const { aiRequirements, skippedAiRequirements } = require("../judge/ai-requirements.ts");
+  const { profileDifferences, selfEvalLimits } = require("./ai-judging-contract.ts");
+  await provisionDataset(t, fixture);
+  job.state.wholeProgram = 1;
+  job.input.features.developmentCases = 16;
+  const { profiles } = aiRunProfiles(problem.type, snapshot.judgeInfo, job.state.plan, null, true);
+  const helpers = new Set([request.makeCode, request.validatorCode]);
+  const compiled = [];
+  const options = new Map();
+  const differential = Promise.withResolvers();
+  const bothCompiling = Promise.withResolvers();
+  let compiling = 0;
+  let overlap = false;
+  calls.compiler = async (source, flags) => {
+    if (!helpers.has(source) || flags.includes("-fwhole-program")) return;
+    compiled.push(source);
+    options.set(source, flags);
+    compiling++;
+    if (compiling === 2) bothCompiling.resolve();
+    await differential.promise;
+    compiling--;
+  };
+  await qualify([0, 1]);
+  assert.deepEqual(compiled, []);
+  calls.onLaunch = async role => {
+    if (role === "quality-small-make" && !overlap) {
+      await bothCompiling.promise;
+      overlap = compiling === 2;
+      differential.resolve();
+    }
+  };
+  const run = { ...request, profiles, ...verificationPolicy(job) };
+  const final = await workflow.runSandbox(job, run, noop);
+  const wire = calls.requests.at(-1);
+  assert.equal(overlap, true);
+  assert.deepEqual(new Set(compiled), helpers);
+  assert.equal(compiled.length, 2);
+  assert.ok(aiRequirements(wire).includes("ai:selfEvalProbe:1"));
+  assert.ok(
+    skippedAiRequirements({ ...protocol.AI_RUNNER_CAPABILITIES, selfEvalProbe: undefined }).includes(
+      "ai:selfEvalProbe:1"
+    )
+  );
+  const published = {
+    ...snapshot.judgeInfo,
+    selfEval: { generatorFile: "make.cpp", validatorFile: "validator.cpp", limits: selfEvalLimits(profiles) }
+  };
+  assert.deepEqual(profileDifferences(profiles, published, problem.type, final.validation.selfEvalProfiles), []);
+  assert.ok(profileDifferences(profiles, published, problem.type).length);
+  const link = protocol.selfEvalProfiles(profiles);
+  assert.deepEqual(protocol.parseAiExecutionProfiles(structuredClone(link)), link);
+  const plain = structuredClone(link);
+  for (const role of ["generator", "validator"]) delete plain.roles[role].selfEvalLinkFlags;
+  assert.notEqual(protocol.aiContractDigest(plain), final.validation.selfEvalProfiles);
+  const unsafe = structuredClone(link);
+  unsafe.roles.generator.selfEvalLinkFlags.push("-DOTHER=1");
+  assert.equal(protocol.parseAiExecutionProfiles(unsafe), null);
+  const { verification, builds: report } = final.execution;
+  assert.ok(verification.checks.every(check => check.phase !== "self-eval"));
+  const links = report.items.filter(item => item.selfEval);
+  assert.deepEqual(
+    links.map(item => item.role),
+    ["make", "validator"]
+  );
+  const proof = executionReceipts(wire, wire.operationKey, final);
+  assert.equal(verification.preparation.builds, report.items.length - 2, "link checks install no executable");
+  assert.equal(calls.executed.filter(role => role === "make").length, request.cases.length * 2);
+  for (const item of links) {
+    assert.notEqual(item.key, report.items.find(c => c.role === item.role).key);
+    const { profile } = proof.find(r => r.kind === "build" && r.summary.item.key === item.key).summary.subject;
+    assert.equal(profile.wholeProgram, undefined);
+    assert.deepEqual(profile.compileAndRunOptions, { compiler: "g++", std: "c++17", O: "0", m: "64" });
+    const flags = options.get(item.role === "make" ? request.makeCode : request.validatorCode);
+    assert.deepEqual(profile.selfEvalLinkFlags, linkMacros);
+    for (const flag of linkMacros) assert.equal(flags.filter(f => f === flag).length, 1);
+    assert.deepEqual(
+      flags.filter(f => f && f.startsWith("-O")),
+      ["-O0"]
+    );
+    for (const flag of ["-std=c++17", "-Wall", "-Wextra", "-Wno-unused-result", "-DONLINE_JUDGE"])
+      assert.ok(flags.includes(flag));
+    assert.equal(flags.includes("-m64"), process.arch === "x64");
+  }
+  for (const tamper of [
+    r => delete r.validation.selfEvalProfiles,
+    r => r.execution.builds.items.pop(),
+    r => {
+      const items = r.execution.builds.items;
+      items.at(-1).key = items.find(item => item.role === "validator").key;
+    }
+  ]) {
+    const bad = structuredClone(final);
+    tamper(bad);
+    assert.throws(() => executionReceipts(wire, wire.operationKey, bad), /INVALID_SANDBOX_RESPONSE/);
+  }
+  await workflow.runSandbox(job, { ...run, referenceRetryRevision: 2 }, noop);
+  assert.equal(compiled.length, 2);
+});

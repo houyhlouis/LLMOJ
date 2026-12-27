@@ -72,7 +72,7 @@ Both give the same scores: the tool compares a digest of every ranked row. The p
 
 ## Polled reads, AI progress writes and comparing two builds
 
-AI job queue scans and 500 ms running-job heartbeats select only lightweight columns (`id`, `ownerId`, `problemId`, `status`, `runToken`), hydrating large `input`, `state` and `timeline` JSON columns (such as statement images) only after an advisory-locked winning claim. During AI program generation, replaceable counter updates are coalesced inside a 250 ms trailing window (at most 1 active write plus 1 latest counter per phase, up to 32 phases), while phase transitions and terminal completion or failure flush immediately. Within one run attempt, sample inputs are prepared and verified once as an immutable snapshot and reused across candidate qualifications and the final generation run, and `LLMOJ_AI_REMOTE_PROMOTION=1` optionally promotes eligible remote-judge uploads via conditional server-side object copies.
+AI job queue scans and 500 ms running-job heartbeats select only lightweight columns (`id`, `ownerId`, `problemId`, `status`, `runToken`), hydrating large `input`, `state` and `timeline` JSON columns (such as statement images) only after an advisory-locked winning claim. During AI program generation, replaceable counter updates are coalesced inside a 250 ms trailing window (at most 1 active write plus 1 latest counter per phase, up to 32 phases), while phase transitions and terminal completion or failure flush immediately. Within one run attempt, sample inputs are prepared and verified once as an immutable snapshot and reused across candidate qualifications and the final generation run, and `LLMOJ_AI_REMOTE_PROMOTION` (enabled by default; set `0` to disable) promotes eligible distinct whole remote-judge uploads via conditional server-side object copies.
 
 `deploy/benchmark/compare.mjs` (`node deploy/benchmark/compare.mjs [--seed 1] [--mariadb] [--live PLAN.json]`) runs the audited baseline (`efd20690c1b68b8207629aca13a087bb8b9b067f`) and the current build side by side on deterministic synthetic fixtures:
 
@@ -145,7 +145,8 @@ The scripts under `deploy/benchmark/ai/` and `deploy/benchmark/judge-load.mjs` c
 | `deploy/benchmark/ai/arms.mjs` | Generates a seeded, pair-randomized JSONL trial plan (`--base-tree`, `--base-build`, `--tree`, `--build`, `--stack-root`, `--output-dir`, `--account`, `--rootfs`, `--seed`, `--repetitions`, `--track`, `--timing`, `--time-scale`, `--base-port`) across the frozen arms in `arms.json`. |
 | `deploy/benchmark/ai/reconcile.mjs` | Compares independent provider, usage-ledger, trace, judge-operation, storage and checkpoint observations, separating `measured` from `unknown` (missing or disagreeing values). On complete traces, absent additive events establish zero. |
 | `deploy/benchmark/ai/compare.mjs` | Pairs matched JSON results (`--baseline`, `--candidate`, optional `--capacity`), reports completion, spending, nearest-rank tails, paired deltas and a 2,000-draw problem-clustered bootstrap interval (unknown with fewer than two problems). Failed or unverified pairs withhold latency gates. `principalSample` is `true` only when every matched workload group has at least 5 repetitions with no unmatched rows. |
-| `deploy/benchmark/ai/offline.cjs` | Replays workflow callbacks and serialized state sizes without a database, judge or provider. |
+| `deploy/benchmark/ai/offline.cjs` | Replays workflow callbacks and serialized state sizes without a database, judge or provider (`--physical`, `--before-batch`, `--transfers`). |
+| `deploy/benchmark/ai/execution.mjs` | Paired two-version AI execution comparison on fresh disposable stacks across `cold-local`, `warm-local`, `cold-remote`, `warm-remote` and `failover` scenarios (scripted fast provider, `signal`, `T4`, 10 cases, 3 slots, 2,048 MiB, 2 AI slots, base port `28840`). |
 | `deploy/benchmark/ai/fixtures/check.mjs` | Compiles and checks the 12 checked-in benchmark fixtures (`ledger`, `pairs`, `weave`, `cairns`, `signal`, `summit`, `interval`, `transit`, `ferry`, `reservoir`, `lantern`, `relay`: traditional, custom checker, subtasks, interactive and communication grader). |
 | `deploy/benchmark/judge-load.mjs` | Measures ordinary page views and real compiled submissions on a single fresh stack **without** and **with** concurrent AI jobs (`--dir`, `--rootfs`, `--account`, `--base-port`, `--slots`, `--memory-mib`, `--ai-slots`, `--execution local\|judges`, `--rate`, `--seconds`, `--submissions`, `--jobs`, `--contest`, `--timing fast\|realistic`, `--time-scale N`, `--out FILE`, plus `--tree`, `--build`, `--arm`, `--variant` and `--adapter` to bind the run to a verified snapshot), or compares two versions side by side with `--baseline`, `--baseline-build`, `--baseline-account` and `--pairs`, and merges compatible runs with `--merge`. Reports page, submit, verdict, queue, event-loop, cgroup CPU/memory and scheduler slot readings; standalone runs compare `submitP95Ratio` against `1.05` (`withinTarget: null` means missing data or incomplete AI overlap, never a pass). |
 | `deploy/benchmark/judge-comparison.mjs` | Statistical pairing and verdict helper used by `judge-load.mjs` for matched two-version runs: schedules alternating `AB`/`BA` windows, reads admission histogram deltas (`libreoj_request_sql_*`, pool wait, transaction time), and computes whole-window bootstrap intervals and verdicts. |
@@ -166,7 +167,7 @@ The scripted provider (`deploy/benchmark/ai/provider.mjs`) listens only on loopb
 
 ### Running on GitHub Actions
 
-Start the manual workflow dispatch with a baseline commit (when `baseline` is set, CI runs only the `judging-benchmark` matrix instead of the normal test jobs):
+Start the manual workflow dispatch with a baseline commit (when `baseline` is set, CI runs `judging-benchmark` and `ai-benchmark` instead of the normal test jobs):
 
 ```bash
 gh workflow run ci.yml --ref BRANCH -f baseline=COMMIT
@@ -218,3 +219,44 @@ Nearest-rank pooled p95 and 4,000 deterministic paired bootstrap resamples over 
 | `undecided` | Otherwise—including fewer than 8 pairs, fewer than 100 latency samples, non-positive baseline, incomplete measurements, errors or an unstable tail. |
 
 `submitWithinTarget` is `true` when both the observed change and upper interval bound are at most `+5%` with `stablePercentile`, `false` when `verdict` is `worse`, and `null` otherwise. `queueWithinTarget` applies only the 2 ms allowance to queue wait p95: `true` when `stablePercentile` passes and either the relative upper bound is at most `+5%` or the absolute upper bound is strictly below `2 ms`, `false` when `verdict` is `worse`, and `null` otherwise. Admission routes also report window-mean deltas for `libreoj_request_sql_queries`, `libreoj_request_sql_seconds` (queries over 1 ms), `libreoj_submission_admission_pool_wait_seconds` and `libreoj_submission_admission_transaction_seconds`; missing baseline metrics leave the relative verdict `undecided`. Always inspect `runs[].complete` and `summary.*.errors` before reading a verdict.
+
+## Paired AI execution comparison
+
+`deploy/benchmark/ai/execution.mjs` (and the optional `ai-benchmark` job in `.github/workflows/ci.yml`) compares a baseline checkout and the current build across five scenarios on fresh disposable stacks. No measured numbers are published here yet.
+
+### Running on GitHub Actions
+
+Dispatching `ci.yml` with `-f baseline=COMMIT` starts `ai-benchmark` alongside `judging-benchmark`:
+
+```bash
+gh workflow run ci.yml --ref BRANCH -f baseline=COMMIT
+```
+
+- **Prerequisite:** the cached amd64 sandbox image (`native-rootfs-v1-amd64-<rootfs>`).
+- **Matrix:** `scenario` in `cold-local`, `warm-local`, `cold-remote`, `warm-remote` and `failover` (`signal` with a `testlib` validator on both arms — compare only matching fixture identities because its frozen digest changed — `T4`, 10 cases, 3 slots, 2,048 MiB, 2 AI slots, scripted `fast` provider; `remote` sets `LLMOJ_AI_EXECUTION=judges`, and the current arm enables the default execution switches including `LLMOJ_AI_WHOLE_PROGRAM`).
+- **Limits:** 55-minute job timeout, 22-minute outer command timeout (`--kill-after=45s`), 9-minute per-arm deadline (`540,000 ms`) and 5-minute workflow timeout (`--timeout-ms 300000`).
+- **Artifacts:** download `ai-execution-<scenario>`, containing `<scenario>.json` with build identities, settings, counts and verification outcomes only.
+
+### Running on your own machine
+
+Use clean checkouts, two idle non-login judge accounts whose UIDs differ from `999` (the workflow uses `761` and `762`), the read-only sandbox rootfs, `LLMOJ_MINIO_BINARY` and an active `sudo` ticket. Build both snapshots first with `deploy/benchmark/ai/build.mjs` (as above), then run each scenario:
+
+```bash
+stacks=$(mktemp -d /var/tmp/llmoj-ai-XXXXXXXX)
+chmod 0711 "$stacks"
+for scenario in cold-local warm-local cold-remote warm-remote failover; do
+  mkdir -m 0711 "$stacks/$scenario"
+  timeout --kill-after=45s 22m node deploy/benchmark/ai/execution.mjs \
+    --baseline /path/to/baseline --baseline-build "$results/base" --baseline-account llmoj-dev-base \
+    --tree "$PWD" --build "$results/current" --account llmoj-dev-judge \
+    --rootfs "$image" --dir "$stacks/$scenario" --base-port 28840 \
+    --scenario "$scenario" --out "$results/$scenario.json"
+done
+```
+
+### What the numbers can and can't show
+
+- `warm-*` completes a different job first and resets provider counts (warm process and OS caches, private per-job evidence).
+- `failover` kills the worker after its 12th successful program start and requires a second lease of the same operation and exactly one activation.
+- Results check installed data, distinct counts, legality, target kills, repeated resource witnesses and operation/storage/compiler counts with no paid calls.
+- One pair cannot establish statistical latency, cross-platform equivalence, real model quality or contest capacity; an abrupt crash can hide unreported bytes or a start before acknowledgement. Use separate output paths for repeats.

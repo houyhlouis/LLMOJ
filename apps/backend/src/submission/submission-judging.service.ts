@@ -1,4 +1,11 @@
-import { Injectable, Inject, forwardRef, ForbiddenException, ServiceUnavailableException } from "@nestjs/common";
+import {
+  Injectable,
+  Inject,
+  forwardRef,
+  ForbiddenException,
+  ServiceUnavailableException,
+  OnModuleInit
+} from "@nestjs/common";
 import { InjectRepository, InjectDataSource } from "@nestjs/typeorm";
 
 import { Repository, DataSource, EntityManager } from "typeorm";
@@ -107,7 +114,9 @@ const RESULT_HISTORY_KEPT = 5;
  * other changes to a submission's verdict (fake, hack, deletion).
  */
 @Injectable()
-export class SubmissionJudgingService implements JudgeTaskService<SubmissionProgress, SubmissionTaskExtraInfo> {
+export class SubmissionJudgingService
+  implements JudgeTaskService<SubmissionProgress, SubmissionTaskExtraInfo>, OnModuleInit
+{
   constructor(
     @InjectDataSource()
     private connection: DataSource,
@@ -133,7 +142,10 @@ export class SubmissionJudgingService implements JudgeTaskService<SubmissionProg
     private readonly statisticsOutboxService: StatisticsOutboxService,
     private readonly occupancy: SubmissionOccupancyService,
     private readonly admissionMetrics: SubmissionAdmissionMetrics
-  ) {
+  ) {}
+
+  onModuleInit() {
+    // Shadow handlers are registered on the resolved Nest instance.
     this.judgeQueueService.registerTaskType(JudgeTaskType.Submission, this);
   }
 

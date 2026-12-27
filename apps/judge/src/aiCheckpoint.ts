@@ -185,16 +185,24 @@ export class GeneratorInputs {
     if (cohort) this.binding = `input:v3:${jobId.toLowerCase()}:${namespace}`;
   }
 
-  private name(role: string, subtask: number, caseIndex: number) {
+  private name(role: string, subtask: number, caseIndex: number, draw?: string) {
+    if (draw !== undefined && !/^[a-z]+-[0-7]$/.test(draw)) throw new Error("Invalid draw");
     if (!GENERATOR.test(role) || !Number.isSafeInteger(subtask) || !Number.isSafeInteger(caseIndex) || subtask < 0)
       throw new Error("Invalid generated input");
-    return `${role}-${subtask}-${caseIndex}.in`;
+    return `${role}-${subtask}-${caseIndex}${draw ? `-${draw}` : ""}.in`;
   }
 
-  async take(role: string, subtask: number, caseIndex: number): Promise<Buffer | null> {
-    const name = this.name(role, subtask, caseIndex);
+  async take(
+    role: string,
+    subtask: number,
+    caseIndex: number,
+    draw?: string,
+    confirmed?: (bytes: Buffer) => boolean
+  ): Promise<Buffer | null> {
+    const name = this.name(role, subtask, caseIndex, draw);
     const input = await readKept(path.join(this.directory, name), this.binding && `${this.binding}:${name}`);
     if (input) {
+      if (confirmed && !confirmed(input)) return null;
       this.reused++;
       // The job's directory is what's pruned
       await touch(path.dirname(this.directory));
@@ -202,8 +210,8 @@ export class GeneratorInputs {
     return input;
   }
 
-  async keep(role: string, subtask: number, caseIndex: number, input: Buffer) {
-    const name = this.name(role, subtask, caseIndex);
+  async keep(role: string, subtask: number, caseIndex: number, input: Buffer, draw?: string) {
+    const name = this.name(role, subtask, caseIndex, draw);
     try {
       const space = await (
         fs.promises as unknown as { statfs: (filename: string) => Promise<{ bavail: number; bsize: number }> }

@@ -6,6 +6,12 @@ export * from "./ai-observation";
 export * from "./ai-profile";
 // How a completed AI run was made (its contract, runtime and reuse) and its cases; replays of kept failures
 export * from "./ai-operation";
+export * from "./ai-build";
+export * from "./ai-verification";
+export * from "./ai-domain";
+export * from "./ai-transfer";
+export * from "./ai-dataset";
+export * from "./ai-frames";
 export * from "./ai-progress";
 export * from "./ai-telemetry";
 export * from "./ai-task-contract";
@@ -64,6 +70,8 @@ export interface JudgeClientCapabilities {
   exactSubmissionScoring?: true;
   /** Per-class execution reservations and optional executionStatus reports. */
   executionScheduling?: 1;
+  /** Acknowledges an AI assignment after its temporary files are removed. */
+  aiCleanupAck?: 1;
   aiCapabilities?: import("./ai-task-contract").AiRunnerCapabilities;
   aiQualityPolicyVersions?: number[];
   aiReceiptVersions?: number[];
@@ -106,6 +114,8 @@ export function judgeWorkClass(
 
 /** The progress of an AiExecution task; the final one has `finished`. */
 export interface AiExecutionProgress {
+  storage?: import("./ai-transfer").AiStorage;
+  bundle?: import("./ai-transfer").AiBundle;
   telemetry?: import("./ai-telemetry").AiJudgeTelemetry;
   receipts?: import("./ai-operation").AiReceiptCounts;
   finished: boolean;
@@ -119,7 +129,8 @@ export interface AiExecutionProgress {
   result?: Record<string, unknown>;
   // Complete: the files it generated, each uploaded to the target the server gave for its name
   files?: { name: string; size: number; sha256: string }[];
-  // Failed
+  // Failed. Partial observations may count work but never establish success.
+  partialExecution?: import("./ai-operation").AiExecutionRecord;
   message?: string;
   // Failed: the program under test (e.g. a reference solution) failed, not the run itself
   candidateFailure?: boolean;

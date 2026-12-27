@@ -45,6 +45,7 @@ interface Waiting {
   memory: number;
   exclusive: boolean;
   ai: boolean;
+  waitedForAi?: boolean;
   workClass: JudgeWorkClass;
   start: () => void;
 }
@@ -76,7 +77,6 @@ export class ExecutionScheduler {
   private aiMemoryMiB = 0;
   private exclusive = false;
   private sequence = 0;
-  private readonly highestStarts: number[] = [];
   private readonly queues = {
     live_contest: new Set<Waiting>(),
     ordinary: new Set<Waiting>(),
@@ -86,6 +86,8 @@ export class ExecutionScheduler {
     background: new Set<Waiting>()
   };
   private readonly lanes = Object.values(this.queues);
+  // Only starts that bypassed a competing lane count against that lane.
+  private readonly highestStarts = new Map(this.lanes.map(lane => [lane, [] as number[]]));
   private readonly stats = Object.fromEntries(JUDGE_WORK_CLASSES.map(work => [work, classStats()])) as Record<
     JudgeWorkClass,
     ExecutionClassStats
@@ -143,6 +145,9 @@ export class ExecutionScheduler {
           start();
         }
       };
+      // All slots might be occupied, in which case admit() cannot inspect
+      // the new head until the very capacity it needs is released.
+      if (this.slots > 1 && this.atAiLimit(entry)) entry.waitedForAi = true;
       lane.add(entry);
       stats.waiting++;
       if (scope)
@@ -171,35 +176,66 @@ export class ExecutionScheduler {
     };
   }
 
+  private atAiLimit(head: Waiting) {
+    return (
+      head.ai &&
+      !head.exclusive &&
+      (this.runningAi >= this.aiSlots ||
+        this.aiMemoryMiB + head.memory > this.memoryBudget - this.officialMemoryReserve)
+    );
+  }
+
+  private protectedHead(head: Waiting, now: number) {
+    const starts = this.highestStarts.get(head.lane);
+    return (
+      now - head.queuedAt >= AGING_MS || (starts.length === MAX_BYPASSES && head.sequence < starts[MAX_BYPASSES - 1])
+    );
+  }
+
   private admit() {
     while (this.freeSlots > 0 && !this.exclusive) {
+      const now = this.now();
       const heads: Waiting[] = [];
+      let drainAiBefore = Infinity;
       for (const lane of this.lanes) {
         const head = lane.values().next().value;
-        if (head) heads.push(head);
+        if (!head) continue;
+        // Releasing an official slot or its memory cannot free AI capacity.
+        // An aged AI head may need to drain newer AI work only. Exclusive
+        // requests really do need every slot, even the official one.
+        if (this.atAiLimit(head)) {
+          head.waitedForAi = true;
+          if (this.protectedHead(head, now)) drainAiBefore = Math.min(drainAiBefore, head.sequence);
+          continue;
+        }
+        heads.push(head);
       }
-      if (!heads.length) return;
-      const now = this.now();
-      const oldest = heads.reduce((a, b) => (a.sequence < b.sequence ? a : b));
-      // The K largest admitted sequence numbers count overtaking exactly, including for requests
-      // behind a queue head. Cancellations and older admissions never consume a bypass.
-      const protect =
-        now - oldest.queuedAt >= AGING_MS ||
-        (this.highestStarts.length === MAX_BYPASSES && oldest.sequence < this.highestStarts[MAX_BYPASSES - 1]);
-      const next = protect ? oldest : heads[0];
+      const eligible = heads.filter(head => !head.ai || head.sequence < drainAiBefore);
+      if (!eligible.length) return;
+      // Lanes can have different bypass histories after an AI-only wait.
+      const protectedHeads = eligible.filter(head => this.protectedHead(head, now));
+      const protect = protectedHeads.length > 0;
+      // A returned AI share orders AI waiters only. Official work keeps
+      // its priority if they now compete for shared memory.
+      let next = protect ? protectedHeads.reduce((a, b) => (a.sequence < b.sequence ? a : b)) : eligible[0];
+      if (!protect && next.ai)
+        for (const head of eligible)
+          if (head.waitedForAi && head.memory <= this.freeMemory && head.sequence < next.sequence) next = head;
       if (next.memory > this.freeMemory || (next.exclusive && this.freeSlots !== this.slots)) return;
       if (next.ai) {
-        if (this.runningAi >= this.aiSlots) return;
-        if (!next.exclusive && this.aiMemoryMiB + next.memory > this.memoryBudget - this.officialMemoryReserve) return;
         this.runningAi++;
         this.aiMemoryMiB += next.memory;
       }
-      for (const head of heads) {
-        if (head.sequence < next.sequence) this.stats[head.workClass].bypassed++;
+      for (const head of eligible) {
+        if (head.sequence >= next.sequence) continue;
+        this.stats[head.workClass].bypassed++;
+        // Retain the eight newest actual overtakes, including those of
+        // older requests behind the head in this FIFO.
+        const starts = this.highestStarts.get(head.lane);
+        starts.push(next.sequence);
+        starts.sort((a, b) => b - a);
+        if (starts.length > MAX_BYPASSES) starts.pop();
       }
-      this.highestStarts.push(next.sequence);
-      this.highestStarts.sort((a, b) => b - a);
-      if (this.highestStarts.length > MAX_BYPASSES) this.highestStarts.pop();
       next.lane.delete(next);
       this.freeSlots--;
       this.freeMemory -= next.memory;

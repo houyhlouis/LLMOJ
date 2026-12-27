@@ -107,7 +107,7 @@ async function checkOne(dir, p) {
     return { stdout, status: code };
   }
   async function validate(input, legal, subtask = 0) {
-    await run("validator", input, [subtask, 1], [legal ? 0 : 1]);
+    await run("validator", input, [subtask, 1], [legal ? 0 : p.id === "signal" ? 3 : 1]);
     if (legal) summary.legal++;
     else summary.illegal++;
   }

@@ -48,17 +48,20 @@ async function readNativeCases(cwd, suite, options = {}) {
   return { result, output };
 }
 
-test('a filtered checker wrapper with positive counts still needs both registered real-checker names', async () => {
+test('a filtered checker wrapper with positive counts still needs all registered real-checker names', async () => {
   const plan = planSuites(suiteGroups, ['native'], true);
   const wrapper = plan.find(suite => suite.file.endsWith('/builtin.test.cjs'));
   const { result, output } = await readNativeCases(root, wrapper, {
     NODE_OPTIONS: '--test-skip-pattern="^required native:"'
   });
   assert.ok(result.ok && result.executed > 0, output);
-  assert.equal(result.executed + result.skipped, 6);
+  assert.equal(result.executed + result.skipped, 7);
+  assert.ok(result.executedNames.includes('a batch which runs out of time mid-comparison defers exactly once to isolation'));
   assert.ok(result.skips.every(skip => wrapper.optionalCases.includes(skip.name)));
   const realCheckerCases = ['required native: the checker program judges as testlib reports',
-    'required native: checks leave no descriptors or processes behind'];
+    'required native: checks leave no descriptors or processes behind',
+    "required native: regeneration preserves the ordinary judge's comparison and verdicts",
+    'required native: bounded comparison batches equal the isolated checker, including messages and scores'];
   assert.equal(nativeEvidenceError(wrapper, result), 'Missing required native cases: ' + realCheckerCases.join(', '));
   assert.ok(result.executedNames.includes('checker arguments'));
   assert.deepEqual(wrapper.requiredCases.filter(name => name.startsWith('required native:')), realCheckerCases);

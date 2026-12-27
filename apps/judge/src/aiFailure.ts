@@ -9,6 +9,7 @@ import type {
   AiArtifactRole,
   AiCaseOrigin,
   AiExecutionMeasure,
+  AiGeneratorDraw,
   AiExpectedBasis,
   AiFailureKind,
   AiFailureVerdict
@@ -25,9 +26,11 @@ export interface FailureDetails {
   subject?: string;
   subtask?: number;
   scenarioIndex?: number;
+  generatorDraw?: AiGeneratorDraw;
   verdict?: AiFailureVerdict;
   expectedBasis?: AiExpectedBasis;
   execution?: AiExecutionMeasure;
+  selfEval?: true;
   search?: { attempts: number; budget: number; stoppedBy: "budget" | "capacity" };
   relation?: "small_counterexample";
   // All derivatives, including compiler/checker diagnostics, inherit the case boundary.
@@ -37,6 +40,9 @@ export interface FailureDetails {
   // Observations that didn't end the run but explain it, e.g. small counterexamples of challenges that survived
   related?: FailureDetails[];
 }
+
+// A sibling stopped this launch. It has no verdict or failure evidence.
+export class NotStarted extends Error {}
 
 const DETAILS = "aiFailureDetails";
 
@@ -48,7 +54,10 @@ function merge(base: FailureDetails, over: FailureDetails): FailureDetails {
     merged.caseOrigin = [base.caseOrigin, over.caseOrigin].includes("protected_holdout")
       ? "protected_holdout"
       : "unknown";
-  if (base.data || over.data) merged.data = { ...base.data, ...over.data };
+  // The private generator invocation has no evidence bytes, even when an
+  // outer handler adds its own context to the failure.
+  if (merged.generatorDraw) delete merged.data;
+  else if (base.data || over.data) merged.data = { ...base.data, ...over.data };
   return merged as FailureDetails;
 }
 
@@ -61,13 +70,14 @@ export function detailsOf(error: unknown): FailureDetails | undefined {
  * better than its caller which program failed.
  */
 export function describe<T>(error: T, details: FailureDetails): T {
-  if (!error || typeof error !== "object") return error;
+  if (!error || typeof error !== "object" || error instanceof NotStarted) return error;
   (error as Record<string, FailureDetails>)[DETAILS] = merge(details, detailsOf(error) || {});
   return error;
 }
 
 /** A new failure that replaces `cause` (e.g. "this challenge isn't valid"), with its evidence and `details` on top. */
 export function reclassify<T extends Error>(error: T, cause: unknown, details: FailureDetails): T {
+  if (cause instanceof NotStarted) throw cause;
   (error as unknown as Record<string, FailureDetails>)[DETAILS] = merge(detailsOf(cause) || {}, details);
   return error;
 }

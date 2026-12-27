@@ -1,4 +1,4 @@
-import { AsyncLocalStorage } from "async_hooks";
+import { AsyncLocalStorage, AsyncResource } from "async_hooks";
 import { randomUUID } from "crypto";
 
 import type { AiJudgeTelemetry, AiJudgeTiming, AiJudgeSeries } from "@libreoj/judge-protocol";
@@ -22,8 +22,7 @@ export function traceInvocation<T>(work: () => Promise<T>) {
 
 /** Promise queues can start an item inside the previous item's async context. */
 export function bindInvocation<T>(work: () => Promise<T>) {
-  const current = invocation.getStore();
-  return () => invocation.run(current, work);
+  return AsyncResource.bind(work);
 }
 
 export function judgeTelemetry(): AiJudgeTelemetry | undefined {

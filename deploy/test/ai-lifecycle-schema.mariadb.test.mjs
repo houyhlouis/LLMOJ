@@ -17,6 +17,7 @@ import { CONTEST_VIRTUAL_SQL } from '../contest-virtual-schema.mjs';
 import { JOB_SESSION_STATE_SQL } from '../job-session-state-schema.mjs';
 import { CONTEST_REJUDGE_SQL } from '../contest-rejudge-schema.mjs';
 import { PROBLEM_ARCHIVE_PLAN_SQL } from '../problem-archive-plan-schema.mjs';
+import { AI_RECEIPT_SQL } from '../ai-execution-schema.mjs';
 import { AI_MEASUREMENTS_SQL } from '../ai-measurements-schema.mjs';
 import { JUDGING_SQL, JUDGING_TRIGGERS, REQUIREMENTS_ADD, REQUIREMENTS_SQL } from '../judging-schema.mjs';
 import { PROBLEM_AUTHORING_SQL } from '../problem-authoring-schema.mjs';
@@ -25,7 +26,7 @@ import { REVIEW_PUBLICATION_SQL, REVIEW_TABLES } from '../review-publication-sch
 import { SUBMISSION_INTEGRITY_SQL } from '../submission-integrity-schema.mjs';
 const expectedPlan = [...AI_LIFECYCLE_SQL, ...CONTEST_VIRTUAL_SQL, ...JOB_SESSION_STATE_SQL,
   ...CONTEST_REJUDGE_SQL, ...PROBLEM_ARCHIVE_PLAN_SQL, ...PROBLEM_ARCHIVE_UPLOAD_SQL, ...REVIEW_PUBLICATION_SQL,
-  ...AI_MEASUREMENTS_SQL, ...SUBMISSION_INTEGRITY_SQL, ...PROBLEM_AUTHORING_SQL, ...JUDGING_SQL, ...JUDGING_TRIGGERS];
+  ...AI_MEASUREMENTS_SQL, ...AI_RECEIPT_SQL, ...SUBMISSION_INTEGRITY_SQL, ...PROBLEM_AUTHORING_SQL, ...JUDGING_SQL, ...JUDGING_TRIGGERS];
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const require = createRequire(path.join(root, 'apps/backend/package.json'));
 const configPath = process.env.LLMOJ_SCHEMA_TEST_DB_CONFIG;
@@ -41,7 +42,7 @@ async function prepareLegacySchema(ds) {
   await ds.query('ALTER TABLE `submission` DROP COLUMN `judgePriority`, DROP COLUMN `judgePriorityTaskId`');
   await ds.query('DROP TABLE `contest_score_revision`, `contest_score_change`, `problem_cleanup`, `submission_operation`');
   await ds.query('ALTER TABLE `problem` DROP COLUMN `isArchived`');
-  await ds.query('DROP TABLE `ai_job_event`');
+  await ds.query('DROP TABLE `ai_job_event`, `ai_verification_receipt`, `ai_dataset_seed`');
   await ds.query('DROP INDEX `IDX_ai_usage_owner_job_created` ON `ai_usage`');
   await ds.query('ALTER TABLE `ai_usage` DROP COLUMN `accounting`');
   for (const table of [...REVIEW_TABLES].reverse()) await ds.query('DROP TABLE `' + table + '`');

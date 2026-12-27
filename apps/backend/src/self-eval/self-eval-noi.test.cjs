@@ -76,6 +76,22 @@ test('manual make/std publication is immutable, preserves the official SPJ and d
   }
   assert.equal(f.events.at(-1),'activate');await f.service.configureProfile(f.user,manual);assert.equal(f.files.length,2);
 });
+test('saving unchanged generator bytes keeps their stdin contract and execution limits', async () => {
+  const f = fixture();
+  const limits = { generator: { timeLimit: 3000, memoryLimit: 256 }, validator: { timeLimit: 1500, memoryLimit: 128 } };
+  f.judgeInfo.selfEval = { validatorFile: 'validator.cpp', validatorSha256: 'a'.repeat(64),
+    generatorSha256: crypto.createHash('sha256').update(manual.generatorCode).digest('hex'),
+    caseValueVersion: 1, limits };
+  const { selfEvalRequirements } = require('../judge/ai-requirements.ts');
+  await f.service.configureProfile(f.user, { ...manual, standardCode: manual.standardCode + ' ' });
+  assert.equal(f.judgeInfo.selfEval.caseValueVersion, 1);
+  assert.deepEqual(f.judgeInfo.selfEval.limits, limits);
+  assert.deepEqual(selfEvalRequirements(f), ['ai:datasetSeeds:1']);
+  await f.service.configureProfile(f.user, { ...manual, generatorCode: manual.generatorCode + ' ' });
+  assert.equal(f.judgeInfo.selfEval.caseValueVersion, undefined);
+  assert.deepEqual(f.judgeInfo.selfEval.limits, { validator: limits.validator });
+  assert.deepEqual(selfEvalRequirements(f), []);
+});
 test('formal input validation is retained automatically when an AI profile already exists', async()=>{
   const f=fixture();f.judgeInfo.selfEval={validatorFile:'formal-validator.cpp',validatorSha256:'a'.repeat(64)};
   await f.service.configureProfile(f.user,manual);assert.equal(f.judgeInfo.selfEval.validatorFile,'formal-validator.cpp');assert.equal(f.judgeInfo.selfEval.validatorSha256,'a'.repeat(64));

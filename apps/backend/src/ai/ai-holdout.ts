@@ -33,6 +33,10 @@ export function retiredObservation(job: AiJobEntity, id: string) {
 function invalidate(job: AiJobEntity) {
   const { state } = job;
   clearDependentEvidence(state, true);
+  if (state.dataset) {
+    state.datasetRevision = (state.datasetRevision || 1) + 1;
+    delete state.dataset;
+  }
   for (const key of [
     "generated",
     "qualityValidation",

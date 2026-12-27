@@ -200,7 +200,15 @@ export function unitArguments(state, options, { uid, gid, node }) {
     "@swc-node/register",
     "judge-entry.mjs",
     dir,
-    ...[uid, gid, base, slots, memoryMiB, aiSlots, Number(options.sample === true)].map(String)
+    ...[
+      uid,
+      gid,
+      base,
+      slots,
+      memoryMiB,
+      aiSlots,
+      options.aiBenchmark === "failover" ? 3 : options.aiBenchmark === "count" ? 2 : Number(options.sample === true)
+    ].map(String)
   ];
 }
 
@@ -536,7 +544,9 @@ export async function judge(command, options) {
   check(safePath(options.dir) && !installation(options.dir), "Expected a disposable stack path.");
   try {
     return await withStackState(options.dir, command === "start", async state =>
-      command === "stop" ? stopUnit(state) : start(state, { ...judgeOptions(options), sample: options.sample === true })
+      command === "stop"
+        ? stopUnit(state)
+        : start(state, { ...judgeOptions(options), sample: options.sample === true, aiBenchmark: options.aiBenchmark })
     );
   } catch (error) {
     const safe =

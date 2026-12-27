@@ -598,3 +598,72 @@ test('a resource verdict that fails to repeat cannot establish a novel witness',
   assert.equal(times,2);
   assert.throws(()=>quality.result(),/survived/);
 });
+
+test("independent groups hold no scheduler permit while waiting for siblings or deferred comparisons", async () => {
+  const { developmentChecks } = require("./aiBatch.ts");
+  const { ExecutionScheduler, AGING_MS } = require("./executionScheduler.ts");
+  let clock = 0;
+  const scheduler = new ExecutionScheduler(3, 1536, 2, 512, () => clock);
+  const finished = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  const compare = Promise.withResolvers();
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const work = [false, true].map(slow => async () => {
+    const release = await scheduler.acquire({ai: true, memory: 512});
+    try {
+      if (slow) {
+        entered.resolve();
+        await finished.promise;
+      }
+    } finally {
+      release();
+    }
+    return () => compare.promise;
+  });
+  const pending = developmentChecks(work, 2);
+  await entered.promise;
+  await flush();
+  assert.equal(scheduler.status.runningAi, 1);
+  const other = await scheduler.acquire({ ai: true, memory: 512 });
+  const waiting = scheduler.acquire({ ai: true, memory: 512 });
+  clock += AGING_MS + 1;
+  const official = await scheduler.acquire({workClass: "live_contest", memory: 512});
+  assert.equal(scheduler.status.freeSlots, 0);
+  finished.resolve();
+  const done = await waiting;
+  done();
+  other();
+  await flush();
+  assert.equal(scheduler.status.runningAi, 0);
+  assert.equal(scheduler.status.freeSlots, 2);
+  compare.resolve();
+  await pending;
+  official();
+  assert.equal(scheduler.status.freeSlots, 3);
+});
+
+test("a final differential resource retry waits for the publication link checks", async () => {
+  const { duringPreparation, developmentRuns, isolatedRetry } = require("./aiBatch.ts");
+  const prepared = Promise.withResolvers();
+  const failed = Promise.withResolvers();
+  const starts = [];
+  const operation = duringPreparation(
+    () => prepared.promise,
+    () => developmentRuns([
+      async () => {
+        starts.push(isolatedRetry() ? "retry" : "initial");
+        if (!isolatedRetry()) {
+          failed.resolve();
+          throw Object.assign(new Error("timed out"), { qualityVerdict: "TLE" });
+        }
+      },
+      async () => starts.push("sibling")
+    ], 2)
+  );
+  await failed.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(starts, ["initial", "sibling"]);
+  prepared.resolve();
+  await operation;
+  assert.deepEqual(starts, ["initial", "sibling", "retry"]);
+});

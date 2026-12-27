@@ -8,8 +8,21 @@ import { Transform } from "stream";
 
 import {
   AI_RUNNER_CAPABILITIES,
+  AiFrames,
+  caseStdin,
+  containsCaseValue,
+  type AiGeneratorDraw,
+  caseCoordinate,
+  drawSampler,
+  type AiDataset,
+  type AiPurpose,
+  type AiCaseValues,
   validHoldoutExclusion,
+  validVerificationPolicy,
+  type AiVerificationPolicy,
+  type AiCheckBasis,
   type AiHoldoutExclusion,
+  type AiBuildPolicy,
   aiAbiProbe,
   taskCapabilityGaps,
   type AiTaskContract,
@@ -19,6 +32,8 @@ import {
   AI_RECEIPT_VERSION,
   AiProgressWindow,
   aiContractDigest,
+  needsSelfEvalProbe,
+  selfEvalProfiles,
   aiReplayRequestError,
   fullCaseCredit,
   parseAiExecutionProfiles,
@@ -39,6 +54,11 @@ import Queue from "promise-queue";
 import { SandboxResult, SandboxStatus } from "simple-sandbox";
 
 import { bindInvocation, invocationId, judgeTelemetry, startTiming, timed, traceInvocation } from "./aiTelemetry";
+import { AiChecks, inputIdentity, recordMeasure } from "./aiChecks";
+import { checkBatch, waitForPreparation } from "./aiBatch";
+import { verifySelfEval } from "./aiSelfEval";
+import { preparations } from "./aiPreparation";
+import { AiCohorts } from "./aiCohorts";
 import { AI_RECEIPTS, AiReceipts } from "./aiReceipts";
 import {
   acquireSampleSnapshot,
@@ -49,6 +69,7 @@ import {
 } from "./aiSamples";
 import { protocolDiagnostics, ProtocolTransition } from "./aiProtocolDiagnostics";
 
+import { compareBuiltin } from "./checkers/builtinBatch";
 import { runBuiltinChecker } from "./checkers/builtin";
 import { Checker, parseTestlibMessage } from "./checkers";
 import { isOmittableString, omittableStringToString } from "./omittableString";
@@ -58,7 +79,7 @@ import {
   ExtraParametersInteraction
 } from "./task/submission/interaction";
 import { testcaseResources } from "./task/submission/testcaseResources";
-import { Disposer } from "./posixUtils";
+import { caseInputPipe, Disposer } from "./posixUtils";
 import { CompileResultSuccess } from "./compile";
 import { AiQuality, QualityRequest, QualityVerdict, qualitySources, validateQuality } from "./aiQuality";
 import { describe, detailsOf, reclassify, within } from "./aiFailure";
@@ -66,20 +87,13 @@ import { CancelScope, runInTurn } from "./cancelScope";
 import { CanceledError } from "./error";
 import { keepFailure, pinEvidence, profileOf, sourceHashesOf } from "./aiEvidence";
 import { legacyProfiles, programDirectory, programSandbox, PROGRAM_FILE, roleProfile } from "./aiProfile";
-import {
-  buildKey,
-  discardJob,
-  holdingJob,
-  JobBuilds,
-  GeneratorInputs,
-  pruneAiCheckpoints,
-  runtimeIdentity
-} from "./aiCheckpoint";
+import { AiBuilds, type AiCompiler, validateBuildPolicy } from "./aiBuilds";
+import { discardJob, holdingJob, GeneratorInputs, pruneAiCheckpoints, runtimeIdentity } from "./aiCheckpoint";
 import { cArchitectureUnavailable } from "./architecture";
 
 import config from "./config";
 import getLanguage from "./languages";
-import { runTaskQueued } from "./taskQueue";
+import { executionScheduler, runTaskQueued } from "./taskQueue";
 import { COMPILE_RESERVATION } from "./executionScheduler";
 import { ensureDirectoryEmpty } from "./utils";
 import { launcher } from "./launcherClient";
@@ -95,11 +109,18 @@ import {
 
 export interface Request {
   holdoutExclusion?: AiHoldoutExclusion;
+  dataset?: AiDataset;
+  caseValues?: AiCaseValues;
   operation?: "generate" | "cleanup" | "validate-reference" | "replay" | "capabilities" | "qualify";
   taskContract?: AiTaskContract;
   qualification?: "candidate";
   sharedQualification?: 1;
   buildDependencies?: string;
+  buildReceipts?: AiBuildPolicy;
+  selfEvalProbe?: 1;
+  verification?: AiVerificationPolicy;
+  confirmedAttempts?: string[];
+  confirmedDraws?: string[];
   boundaryCases?: { subtask: number; seed: number; family: string }[];
   requiredQualityPolicy?: number;
   requiredReceiptVersion?: number;
@@ -148,8 +169,9 @@ const active = new Map<string, () => boolean>();
 const STOPPING_WAIT_MS = 60 * 1000;
 // Admit eight backend jobs; three pipelines share the same seven execution slots as submissions.
 const generationQueue = new Queue(3);
-// Each running request's latest run of each program, for the evidence of a failure
-const runMeasures = new WeakMap<Request, Map<string, AiExecutionMeasure>>();
+// Every execution produces its own buffer or file handle. Even equal bytes
+// from parallel roles, retries and cache hits have distinct object identities.
+const outputMeasures = new WeakMap<Buffer | { path: string }, AiExecutionMeasure>();
 // Diagnostics (compiler output, stderr) kept as evidence, up to this size
 const MAX_DIAGNOSTICS = 1024 * 1024;
 
@@ -157,14 +179,17 @@ export type Emit = (event: Record<string, unknown>) => void;
 
 /** One physical attempt, under the complete current contract, for every execution operation. */
 function executionRecord(
-  details: Pick<CurrentAiExecutionRecord, "runtime" | "startedAt" | "reuse" | "receipts" | "work">
+  details: Pick<
+    CurrentAiExecutionRecord,
+    "runtime" | "startedAt" | "reuse" | "receipts" | "work" | "builds" | "verification"
+  > & { attemptId?: string }
 ): CurrentAiExecutionRecord {
   return {
     ...details,
     contract: AI_EXECUTION_PROTOCOL_VERSION,
     qualityPolicy: AI_QUALITY_POLICY_VERSION,
     receiptVersion: AI_RECEIPT_VERSION,
-    attemptId: invocationId() || crypto.randomUUID(),
+    attemptId: details.attemptId || invocationId() || crypto.randomUUID(),
     finishedAt: new Date().toISOString()
   };
 }
@@ -311,6 +336,7 @@ function validateReplay(request: Request, protocol: boolean) {
   const error = aiReplayRequestError(request.replay);
   if (error) throw new Error(error);
   const { replay } = request;
+  if (!!replay.generatorDraw !== !!request.dataset) throw new Error("Invalid replay dataset");
   if (protocol && !["compile", "validate"].includes(replay.check))
     throw new Error("Only compilation and input validation are replayed for interactive and communication problems");
   for (const code of [
@@ -345,6 +371,34 @@ export function validate(request: Request) {
   )
     throw new Error("AI_CAPABILITY_UNSUPPORTED");
   if (request.operation === "cleanup" || request.operation === "capabilities") return;
+  if (request.dataset !== undefined || request.caseValues !== undefined) {
+    if (
+      request.dataset?.version !== 1 ||
+      !/^[0-9a-f-]{36}$/i.test(request.dataset.id) ||
+      !request.caseValues ||
+      (!["qualify", "generate"].includes(request.operation || "generate") &&
+        !(request.operation === "replay" && request.replay?.generatorDraw?.dataset?.id === request.dataset.id))
+    )
+      throw new Error("Invalid dataset assignment");
+  }
+  validateBuildPolicy(request);
+  if (request.selfEvalProbe !== (needsSelfEvalProbe(request) ? 1 : undefined))
+    throw new Error("Invalid Self Eval publication check");
+  if (
+    request.verification !== undefined &&
+    (!request.buildReceipts ||
+      request.problemType !== "Traditional" ||
+      !validVerificationPolicy(request.verification, request.confirmedAttempts) ||
+      (request.confirmedDraws !== undefined &&
+        (!Array.isArray(request.confirmedDraws) ||
+          request.confirmedDraws.length > 12000 ||
+          !request.confirmedDraws.every(id => typeof id === "string" && /^[a-f0-9]{64}$/.test(id)))) ||
+      (request.verification.repair &&
+        (request.operation !== "replay" ||
+          request.replay?.repeat !== 1 ||
+          !["compare", "validate", "run"].includes(request.replay.check))))
+  )
+    throw new Error("Invalid verification policy");
   if (request.holdoutExclusion !== undefined && !validHoldoutExclusion(request.holdoutExclusion))
     throw new Error("Invalid holdout exclusion");
   if (request.taskContract && taskCapabilityGaps(request.taskContract, AI_RUNNER_CAPABILITIES).length)
@@ -369,7 +423,7 @@ export function validate(request: Request) {
     request.sharedQualification !== undefined &&
     (request.sharedQualification !== 1 ||
       request.problemType !== "Traditional" ||
-      request.checkerCode ||
+      (request.checkerCode && !request.verification) ||
       (request.taskContract && request.taskContract.mode !== "batch") ||
       replaying ||
       validating)
@@ -455,7 +509,9 @@ export function validate(request: Request) {
   }
   if (
     !Array.isArray(request.cases) ||
-    (validating ? request.cases.length !== 0 : request.cases.length < 5 || request.cases.length > 1000)
+    (validating
+      ? request.cases.length !== 0
+      : request.cases.length < (request.verification?.exhaustive?.length ? 1 : 5) || request.cases.length > 1000)
   )
     throw new Error("Expected 5–1000 test cases");
   for (const testcase of request.cases) {
@@ -488,7 +544,13 @@ export function validate(request: Request) {
     throw new Error("Invalid boundary qualification families");
   if (!validating && !protocol) {
     if (!request.validatorCode) throw new Error("Traditional generation requires an input validator");
-    validateQuality(request.quality, request.cases, request.stdCode, request.operation === "qualify");
+    validateQuality(
+      request.quality,
+      request.cases,
+      request.stdCode,
+      request.operation === "qualify",
+      new Set(request.verification?.exhaustive?.map(d => d.subtask))
+    );
   } else if (request.quality != null)
     throw new Error("Quality verification is only supported for Traditional generation");
   if (request.samples != null && (!Array.isArray(request.samples) || request.samples.length > 100))
@@ -577,11 +639,6 @@ async function installProgram(binaryDirectory: string, name: string, binary: Buf
   await fs.promises.writeFile(path.join(directory, PROGRAM_FILE), binary, { mode: 0o555 });
 }
 
-/**
- * Compiles a program with its role's profile (options, and testlib.h and the extra source files only if it gets them),
- * into a binary directory of its own. With `builds`, the job's earlier build of exactly the same is taken instead, and
- * a new one is kept.
- */
 async function compileSource(...args: Parameters<typeof buildSource>) {
   return await timed("compile", () => buildSource(...args));
 }
@@ -589,10 +646,10 @@ async function compileSource(...args: Parameters<typeof buildSource>) {
 async function buildSource(
   source: string,
   name: string,
-  binaryDirectory: string,
+  binaryDirectory: string | null,
   request: Request,
-  builds?: JobBuilds
-): Promise<string | null> {
+  builds: AiBuilds
+): Promise<string> {
   const profile = roleProfile(request.profiles, name);
   const options = profile.compileAndRunOptions;
   const unavailable = cArchitectureUnavailable(options.m);
@@ -601,44 +658,14 @@ async function buildSource(
       kind: "infrastructure_error",
       role: name
     });
-  const key = builds
-    ? buildKey(
-        {
-          source,
-          options,
-          testlib: profile.testlib,
-          extraSources: profile.extraSources
-            ? {
-                ...request.extraSourceFiles,
-                ...(name === "std" && request.graderCode && request.taskContract
-                  ? { "__abi.cpp": aiAbiProbe(request.taskContract.interface) }
-                  : {})
-              }
-            : null,
-          grader: name === "std" ? request.graderCode || null : null,
-          runtime: await runtimeIdentity()
-        },
-        builds.verified ? { role: name, profile, contract: AI_EXECUTION_PROTOCOL_VERSION } : undefined
-      )
-    : null;
-  const kept = key ? await builds.take(key) : null;
-  if (kept) {
-    await timed("reusedBuild", () => installProgram(binaryDirectory, name, kept));
-    return key;
-  }
-  if (builds) builds.fresh++;
-  await timed("freshBuild", () =>
+  const compile: AiCompiler = (testlib, record) =>
     runTaskQueued({ memory: COMPILE_RESERVATION, ai: true }, async taskDirectory => {
       const sourceDirectory = path.join(taskDirectory, "source");
       const buildDirectory = path.join(taskDirectory, "build");
       const temp = path.join(taskDirectory, "temp");
       await Promise.all([sourceDirectory, buildDirectory, temp].map(ensureDirectoryEmpty));
       await fs.promises.writeFile(path.join(sourceDirectory, "main.cpp"), source);
-      if (profile.testlib)
-        await fs.promises.copyFile(
-          path.resolve(__dirname, "../vendor/testlib/testlib.h"),
-          path.join(sourceDirectory, "testlib.h")
-        );
+      if (profile.testlib) await fs.promises.writeFile(path.join(sourceDirectory, "testlib.h"), testlib);
       if (profile.extraSources)
         for (const [filename, content] of Object.entries(request.extraSourceFiles || {}))
           await fs.promises.writeFile(path.join(sourceDirectory, filename), content);
@@ -653,6 +680,14 @@ async function buildSource(
         binaryDirectoryInside: BINARY,
         compileAndRunOptions: options
       });
+      if (profile.wholeProgram) {
+        if (!["make", "quality-small-make", "validator"].includes(name) || abi)
+          throw new Error("Invalid whole-program role");
+        compilation.parameters = [...compilation.parameters, "-fwhole-program"];
+      } else if (profile.selfEvalLinkFlags) {
+        if (!["make", "validator"].includes(name) || abi) throw new Error("Invalid Self Eval link role");
+        compilation.parameters = [...compilation.parameters, ...profile.selfEvalLinkFlags];
+      }
       // The same flags as one compilation, for the reference solution and the grader compiled apart (which of them
       // failed is the evidence) and linked together
       const flags = compilation.parameters.filter(
@@ -696,6 +731,7 @@ async function buildSource(
             ]
           : [{ label: name, candidate: name === "std", parameters: compilation.parameters }];
       for (const step of steps) {
+        checkBatch();
         const result = await runSandbox(null, {
           ...compilation,
           parameters: step.parameters,
@@ -706,6 +742,7 @@ async function buildSource(
           ],
           cpuAffinity: CpuAffinityStrategy.Compiler
         });
+        record(result);
         if (result.status !== SandboxStatus.OK || result.code !== 0) {
           const message = await readRegular(path.join(buildDirectory, "message.txt"), MAX_FILE).catch(() =>
             Buffer.from("Compiler output unavailable")
@@ -735,12 +772,13 @@ async function buildSource(
           );
         }
       }
-      const binary = await readRegular(path.join(buildDirectory, PROGRAM_FILE));
-      await installProgram(binaryDirectory, name, binary);
-      if (key) await builds.keep(key, binary);
-    })
-  );
-  return key;
+      return await readRegular(path.join(buildDirectory, PROGRAM_FILE));
+    });
+  return await builds.prepare(name, source, compile, async binary => {
+    if (request.buildReceipts?.admission || binaryDirectory === null) return;
+    await installProgram(binaryDirectory, name, binary);
+    preparations.get(request)?.copy("builds", binary.length);
+  });
 }
 
 async function execute(
@@ -752,18 +790,35 @@ async function execute(
   parameters: string[] = [],
   // eslint-disable-next-line default-param-last
   files: Record<string, Buffer | { path: string }> = {},
-  outputPath?: string
+  outputFile?: { path: string },
+  generatorDraw?: AiGeneratorDraw
 ): Promise<Buffer> {
   const profile = roleProfile(request.profiles, name);
-  return await runTaskQueued({ memory: profile.memoryLimitMiB, ai: true }, async taskDirectory => {
+  checkBatch();
+  return await runTaskQueued({ memory: profile.memoryLimitMiB, ai: true }, async (taskDirectory, disposer) => {
     const working = path.join(taskDirectory, "working");
     const temp = path.join(taskDirectory, "temp");
-    await Promise.all([ensureDirectoryEmpty(working), ensureDirectoryEmpty(temp)]);
-    const references = await fs.promises.mkdtemp(path.join(path.dirname(binaryDirectory), "references-"));
+    // The scheduler just emptied the containing directory.
+    await Promise.all([fs.promises.mkdir(working), fs.promises.mkdir(temp)]);
+    const preparation = preparations.get(request);
+    const staged =
+      !generatorDraw && preparation && Buffer.isBuffer(input) && !profile.fileIo && !Object.keys(files).length
+        ? await preparation.input(binaryDirectory, input)
+        : null;
+    const references = generatorDraw
+      ? null
+      : staged?.outside || (await fs.promises.mkdtemp(path.join(path.dirname(binaryDirectory), "references-")));
     try {
       for (const [filename, content] of Object.entries({ stdin: input, ...files })) {
-        if (Buffer.isBuffer(content)) await fs.promises.writeFile(path.join(working, filename), content);
-        else {
+        if (filename === "stdin" && generatorDraw) {
+          if (!Buffer.isBuffer(content) || profile.fileIo) throw new Error("Invalid generator input");
+          continue;
+        }
+        if (filename === "stdin" && (staged || (preparation && profile.fileIo))) continue;
+        if (Buffer.isBuffer(content)) {
+          await fs.promises.writeFile(path.join(working, filename), content);
+          preparation?.copy(name === "checker" ? "comparisons" : "inputs", content.length);
+        } else {
           await fs.promises.link(content.path, path.join(references, filename));
         }
       }
@@ -771,15 +826,19 @@ async function execute(
       if (fileIo) {
         if (Buffer.isBuffer(input)) await fs.promises.writeFile(path.join(working, fileIo.inputFilename), input);
         else await fs.promises.copyFile(input.path, path.join(working, fileIo.inputFilename));
+        if (preparation)
+          preparation.copy("inputs", Buffer.isBuffer(input) ? input.length : (await fs.promises.stat(input.path)).size);
       }
-      const standardInput = Buffer.isBuffer(input) ? `${WORKING}/stdin` : `${SOURCE}/stdin`;
+      const inputPath = !staged && Buffer.isBuffer(input) ? `${WORKING}/stdin` : `${SOURCE}/stdin`;
+      const standardInput = generatorDraw && Buffer.isBuffer(input) ? caseInputPipe(disposer, input) : inputPath;
       // Its own binary only: no program sees another's (review Part III, H05)
       const sandbox = programSandbox(
         profile,
         { outside: programDirectory(binaryDirectory, name), inside: BINARY },
         { outside: working, inside: WORKING },
-        { outside: references, inside: SOURCE }
+        references && { outside: references, inside: SOURCE }
       );
+      checkBatch();
       const result = await runSandbox(null, {
         ...sandbox,
         parameters: parameters.map(parameter => {
@@ -789,13 +848,13 @@ async function execute(
         process: 1,
         stdin: fileIo ? "/dev/null" : standardInput,
         stdout: `${WORKING}/stdout`,
-        stderr: `${WORKING}/stderr`,
+        stderr: generatorDraw ? "/dev/null" : `${WORKING}/stderr`,
         workingDirectory: WORKING,
         tempDirectoryOutside: temp,
         cpuAffinity: sandbox.cpuAffinity as CpuAffinityStrategy
       });
       const measure = measureOf(result, timeLimit, memoryLimit);
-      runMeasures.get(request)?.set(name, measure);
+      recordMeasure(measure);
       if (name === "checker") {
         const stderrBytes = await readDiagnostics(path.join(working, "stderr"));
         const stderr = stderrBytes.toString("utf8");
@@ -818,14 +877,14 @@ async function execute(
             ),
             // A rejection is the checked program's; the checker failed only if it gave no valid verdict
             valid
-              ? { kind: "solver_disagreement", verdict: "WA", data }
+              ? { kind: "solver_disagreement", verdict: "WA", execution: outputMeasures.get(files.actual), data }
               : { kind: "checker_failure", role: "checker", execution: measure, data }
           );
         }
         return Buffer.alloc(0);
       }
       if (result.status !== SandboxStatus.OK || result.code !== 0) {
-        const message = await readDiagnostics(path.join(working, "stderr"));
+        const message = generatorDraw ? Buffer.alloc(0) : await readDiagnostics(path.join(working, "stderr"));
         const verdicts = new Map<number, QualityVerdict>([
           [SandboxStatus.TimeLimitExceeded, "TLE"],
           [SandboxStatus.MemoryLimitExceeded, "MLE"],
@@ -848,12 +907,12 @@ async function execute(
                 }
               : {}),
             execution: measure,
-            data: { input, diagnostics: message }
+            data: generatorDraw ? undefined : { input, diagnostics: message }
           }
         );
       }
       try {
-        if (outputPath) {
+        if (outputFile) {
           const output = await fs.promises.open(
             path.join(working, fileIo?.outputFilename || "stdout"),
             fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
@@ -863,14 +922,17 @@ async function execute(
             if (!stat.isFile() || stat.size > MAX_SAMPLE_FILE) throw new Error("Sample output exceeds 256 MiB");
             await pipeline(
               output.createReadStream({ autoClose: false }),
-              fs.createWriteStream(outputPath, { flags: "wx", mode: 0o600 })
+              fs.createWriteStream(outputFile.path, { flags: "wx", mode: 0o600 })
             );
           } finally {
             await output.close();
           }
+          outputMeasures.set(outputFile, measure);
           return Buffer.alloc(0);
         }
-        return await readRegular(path.join(working, fileIo?.outputFilename || "stdout"));
+        const bytes = await readRegular(path.join(working, fileIo?.outputFilename || "stdout"));
+        outputMeasures.set(bytes, measure);
+        return bytes;
       } catch (error) {
         if (name === "std" && fileIo && error.code === "ENOENT")
           throw describe(referenceError("Reference solution did not create its configured output file", true), {
@@ -885,14 +947,42 @@ async function execute(
             role: name,
             verdict: "OLE",
             execution: measure,
-            data: { input }
+            data: generatorDraw ? undefined : { input }
           });
         throw error;
       }
     } finally {
-      await fs.promises.rm(references, { recursive: true, force: true });
+      if (generatorDraw) await ensureDirectoryEmpty(taskDirectory);
+      else if (staged) staged.release();
+      else await fs.promises.rm(references, { recursive: true, force: true });
     }
   });
+}
+
+/** Generation and replay share a single stdin and evidence boundary. */
+function generatorInvocation(
+  binaryDirectory: string,
+  request: Request,
+  name: string,
+  subtask: number,
+  scenarioIndex: number,
+  legacy: Buffer,
+  generatorDraw?: AiGeneratorDraw
+) {
+  const args = [String(subtask), String(scenarioIndex)];
+  if (!!request.dataset !== !!generatorDraw) throw new Error("Invalid generator assignment");
+  const value = generatorDraw
+    ? request.caseValues?.[caseCoordinate(generatorDraw.purpose, subtask, scenarioIndex)]?.[generatorDraw.ordinal]
+    : undefined;
+  const data = generatorDraw ? Buffer.from(caseStdin(subtask, scenarioIndex, value, generatorDraw.ordinal)) : legacy;
+  const run = () =>
+    within({ role: name, subtask, scenarioIndex, generatorDraw }, async () => {
+      const output = await execute(binaryDirectory, name, request, data, args, {}, undefined, generatorDraw);
+      if (generatorDraw && containsCaseValue(output, value))
+        throw describe(new Error("Invalid generator output"), { kind: "runtime_error" });
+      return output;
+    });
+  return { args, data, run, value };
 }
 
 async function executeProtocol(
@@ -1021,8 +1111,6 @@ export async function generate(
     if (event.type === "progress") phase = String(event.phase);
     reportEvent(event);
   };
-  const measures = new Map<string, AiExecutionMeasure>();
-  runMeasures.set(request, measures);
   // The files it reads: the sample files, or a replay's kept files
   const sampleNames =
     request.operation === "replay"
@@ -1109,11 +1197,15 @@ export async function generate(
     materialized(true);
     discardSamples = error instanceof CanceledError;
     // Before the sample snapshot is removed: a failure's evidence may be in it. A replay's failures are its result.
-    if (error && typeof error === "object" && request.operation !== "replay")
-      error.failure = await keepRunFailure(request, error, phase, layout, measures);
+    if (
+      error &&
+      typeof error === "object" &&
+      request.operation !== "replay" &&
+      !error.partialExecution?.verification?.discovery
+    )
+      error.failure = await keepRunFailure(request, error, phase, layout);
     throw error;
   } finally {
-    runMeasures.delete(request);
     await Promise.all([
       lease?.release(discardSamples),
       temporary && fs.promises.rm(temporary, { recursive: true, force: true })
@@ -1121,23 +1213,27 @@ export async function generate(
   }
 }
 
-// The reference solution's compiler and options, as the failure's profile names them
-function compilerOf(profiles: AiExecutionProfiles | null) {
-  const options = profiles?.roles.std?.compileAndRunOptions;
-  return options ? `${options.compiler} -std=${options.std} -O${options.O} -m${options.m}` : "g++ -std=c++17 -O2";
+// Link failures name the helper's effective flags in the evidence.
+function compilerOf(profiles: AiExecutionProfiles | null, linkRole?: string) {
+  const profile = profiles && linkRole ? roleProfile(profiles, linkRole) : profiles?.roles.std;
+  const options = profile?.compileAndRunOptions;
+  if (!options) return "g++ -std=c++17 -O2";
+  return [
+    options.compiler,
+    `-std=${options.std}`,
+    `-O${options.O}`,
+    `-m${options.m}`,
+    ...(profile.selfEvalLinkFlags || [])
+  ].join(" ");
 }
 
 // Keeps a failed run's evidence in the layout's evidence directory (see aiEvidence.ts)
-async function keepRunFailure(
-  request: Request,
-  error: unknown,
-  phase: string,
-  layout: GenerationLayout,
-  measures?: Map<string, AiExecutionMeasure>
-) {
+async function keepRunFailure(request: Request, error: unknown, phase: string, layout: GenerationLayout) {
   const comparison = (request.checker || { type: "lines", caseSensitive: true }) as AiOutputComparison;
   // The profiles, once the request was checked (a request refused before then has none it ran with)
-  const profiles = parseAiExecutionProfiles(request.profiles);
+  const parsed = parseAiExecutionProfiles(request.profiles);
+  const failure = detailsOf(error);
+  const profiles = parsed && failure?.selfEval ? selfEvalProfiles(parsed) : parsed;
   const checker = request.checkerCode
     ? "custom"
     : [
@@ -1172,11 +1268,10 @@ async function keepRunFailure(
           : { timeLimitMs: 5000, memoryLimitMiB: 512 },
         ...(profiles ? { executionProfiles: aiContractDigest(profiles) } : {})
       },
-      compilerOf(profiles),
+      compilerOf(profiles, failure?.selfEval ? failure.role : undefined),
       checker
     ),
-    comparison: request.checkerCode ? null : comparison,
-    measures
+    comparison: request.checkerCode ? null : comparison
   });
 }
 
@@ -1191,7 +1286,8 @@ async function compareOutputs(
   input: Buffer | { path: string },
   actual: Buffer | { path: string },
   expected: Buffer | { path: string },
-  label: number | string
+  label: number | string,
+  inProcess?: () => void
 ) {
   if (request.checkerCode) {
     try {
@@ -1210,43 +1306,48 @@ async function compareOutputs(
       throw describe(error, { subject: typeof label === "number" ? `sample ${label}` : label });
     }
   } else {
-    const comparison = await fs.promises.mkdtemp(path.join(directory, "comparison-"));
-    try {
-      const paths: string[] = [];
-      for (const [i, value] of [actual, expected].entries()) {
-        if (Buffer.isBuffer(value)) {
-          const filename = path.join(comparison, String(i));
-          await fs.promises.writeFile(filename, value);
-          paths.push(filename);
-        } else paths.push(value.path);
+    const checker: Checker = request.checker || { type: "lines", caseSensitive: true };
+    const isolated = async () => {
+      const comparison = await fs.promises.mkdtemp(path.join(directory, "comparison-"));
+      try {
+        const paths: string[] = [];
+        for (const [i, value] of [actual, expected].entries()) {
+          if (Buffer.isBuffer(value)) {
+            const filename = path.join(comparison, String(i));
+            await fs.promises.writeFile(filename, value);
+            preparations.get(request)?.copy("comparisons", value.length);
+            paths.push(filename);
+          } else paths.push(value.path);
+        }
+        checkBatch();
+        return await runBuiltinChecker(paths[0], paths[1], checker);
+      } finally {
+        await fs.promises.rm(comparison, { recursive: true, force: true });
       }
-      const result = await timed("checker", () =>
-        runBuiltinChecker(paths[0], paths[1], request.checker || { type: "lines", caseSensitive: true })
-      );
-      const subject = typeof label === "number" ? `sample ${label}` : label;
-      if (!result || typeof result !== "object" || !("score" in result) || result.score == null)
-        throw describe(new Error(`Builtin checker failed while checking ${label}`), {
-          kind: "infrastructure_error",
-          subject,
-          data: { input, actual, expected }
-        });
-      if (!fullCaseCredit(result.score))
-        throw describe(referenceError(`Output mismatch: ${label}`, true, "WA"), {
-          kind: "solver_disagreement",
-          verdict: "WA",
-          subject,
-          data: {
-            input,
-            actual,
-            expected,
-            ...(result.checkerMessage
-              ? { diagnostics: Buffer.from(omittableStringToString(result.checkerMessage)) }
-              : {})
-          }
-        });
-    } finally {
-      await fs.promises.rm(comparison, { recursive: true, force: true });
-    }
+    };
+    const result = await timed("checker", () =>
+      inProcess ? compareBuiltin(actual, expected, checker, isolated, inProcess) : isolated()
+    );
+    const subject = typeof label === "number" ? `sample ${label}` : label;
+    if (!result || typeof result !== "object" || !("score" in result) || result.score == null)
+      throw describe(new Error(`Builtin checker failed while checking ${label}`), {
+        kind: "infrastructure_error",
+        subject,
+        data: { input, actual, expected }
+      });
+    if (!fullCaseCredit(result.score))
+      throw describe(referenceError(`Output mismatch: ${label}`, true, "WA"), {
+        kind: "solver_disagreement",
+        verdict: "WA",
+        execution: outputMeasures.get(actual),
+        subject,
+        data: {
+          input,
+          actual,
+          expected,
+          ...(result.checkerMessage ? { diagnostics: Buffer.from(omittableStringToString(result.checkerMessage)) } : {})
+        }
+      });
   }
 }
 
@@ -1267,16 +1368,23 @@ async function generateWithSamples(
   const sharedPreflight = request.sharedQualification === 1 && request.operation === "qualify";
   // Version the validation contract as well as hashing all supplied source bytes. Version 6 results record how they
   // were made (see AiExecutionRecord): a result from before isn't reused.
+  const runtime = await runtimeIdentity();
+  const builds = await AiBuilds.create(request, runtime);
   const hash = crypto
     .createHash("sha256")
-    .update(JSON.stringify({ version: 6, request, sampleHashes }))
+    .update(
+      JSON.stringify({
+        version: 6,
+        request: { ...request, confirmedAttempts: undefined, confirmedDraws: undefined, caseValues: undefined },
+        sampleHashes,
+        testlib: builds.report?.testlib
+      })
+    )
     .digest("hex");
-  const verifiedCheckpoints = !!request.buildDependencies || request.sharedQualification === 1;
-  const runtime = await runtimeIdentity();
   // Keep one completed preflight in the job's private receipt store. It survives a worker restart
   // independently of the final artifacts, which may already be awaiting publication.
   const sharedPath = path.join(config.dataStore, AI_RECEIPTS, request.jobId.toLowerCase(), "shared-preflight.json");
-  if (sharedPreflight) {
+  if (sharedPreflight && !request.verification) {
     const saved = await readRegular(sharedPath, 256 * 1024)
       .then(bytes => JSON.parse(bytes.toString("utf8")))
       .catch(() => null);
@@ -1288,7 +1396,7 @@ async function generateWithSamples(
     }
   }
   const directory =
-    validating || sharedPreflight
+    validating || request.operation === "qualify"
       ? await fs.promises.mkdtemp(path.join(layout.outputRoot, ".reference-"))
       : path.join(layout.outputRoot, request.jobId);
   const resultPath = path.join(directory, "result.json");
@@ -1297,10 +1405,14 @@ async function generateWithSamples(
     // The result of this very request, kept until the backend cleans the job up: it was made once, and is collected
     // again (e.g. after the backend restarted before it published the test data)
     const previous =
-      validating || sharedPreflight ? null : JSON.parse((await readRegular(resultPath)).toString("utf8"));
+      validating || request.operation === "qualify"
+        ? null
+        : JSON.parse(
+            (await readRegular(resultPath, request.verification ? 48 * 1024 * 1024 : MAX_FILE)).toString("utf8")
+          );
     if (
       previous?.requestHash === hash &&
-      (!verifiedCheckpoints ||
+      (!builds.verified ||
         (previous.execution?.runtime && aiContractDigest(previous.execution.runtime) === aiContractDigest(runtime)))
     ) {
       prepared();
@@ -1312,10 +1424,11 @@ async function generateWithSamples(
   }
   const startedAt = new Date().toISOString();
   // The job's builds, and the inputs its generators made in an earlier run, by generator (see aiCheckpoint.ts)
-  const builds = new JobBuilds(request.jobId, verifiedCheckpoints);
   const inputs = new Map<string, GeneratorInputs>();
   const buildKeys = new Map<string, string>();
   const receipts = new AiReceipts(config.dataStore, request.jobId);
+  const checks = request.verification ? new AiChecks(request, builds.report, runtime, receipts, invocationId()) : null;
+  const cohorts = checks ? new AiCohorts(request) : null;
   const retired = new Set(request.holdoutExclusion?.retired);
   // Only a successful full run can attest to the exclusion. A replay never returns this proof.
   const exclusion = request.holdoutExclusion
@@ -1327,13 +1440,16 @@ async function generateWithSamples(
       }
     : {};
   let freshQualification = retired.size > 0;
-  const hashData = async (data: Buffer | { path: string }) => {
-    if (Buffer.isBuffer(data)) return crypto.createHash("sha256").update(data).digest("hex");
-    const contentHash = crypto.createHash("sha256");
-    for await (const chunk of fs.createReadStream(data.path)) contentHash.update(chunk);
-    return contentHash.digest("hex");
-  };
-  const executeKept = async (name: string, input: Buffer | { path: string }, parameters: string[] = []) => {
+  const hashData = async (data: Buffer | { path: string }) => (await inputIdentity(data)).input;
+  const executeKept = async (
+    name: string,
+    input: Buffer | { path: string },
+    parameters: string[] = [],
+    file?: { path: string }
+  ) => {
+    const run = () => execute(binaryDirectory, name, request, input, parameters, {}, file);
+    if (checks) return await checks.run(name, input, parameters, run, file?.path);
+    if (file) return await run();
     const key = buildKeys.get(name);
     if (!key || ["make", "quality-small-make", "manager", "interactor"].includes(name))
       return await execute(binaryDirectory, name, request, input, parameters);
@@ -1350,10 +1466,9 @@ async function generateWithSamples(
       freshQualification,
       async () => {
         const output = await execute(binaryDirectory, name, request, input, parameters);
-        return { output, measure: runMeasures.get(request)?.get(name) };
+        return { output, measure: outputMeasures.get(output) };
       }
     );
-    if (result.measure) runMeasures.get(request)?.set(name, { ...result.measure, timing: result.timing });
     return result.output;
   };
   // The cases' files, as they are when the run completes
@@ -1408,22 +1523,126 @@ async function generateWithSamples(
     totalBytes += replacementBytes - replacedBytes;
   }
   // A generator's input for a case: the one an interrupted attempt of this operation generated, or a new one
+  const reproduce = drawSampler();
+  const confirmedDraws = new Set(request.confirmedDraws);
   let freshSeeds = 0;
-  async function generated(name: string, subtask: number, caseIndex: number) {
-    // Retirement invalidates input and successful-verdict caches, even for an unchanged generator build.
-    const kept = !retired.size && (await inputs.get(name)?.take(name, subtask, caseIndex));
-    if (kept) return kept;
-    for (let attempt = 0; attempt < 3; attempt++) {
+  const finishExecution = () =>
+    executionRecord({
+      runtime,
+      startedAt,
+      receipts: receipts.counts,
+      ...(checks && { attemptId: checks.attempt, verification: checks.report }),
+      ...(builds.report && { builds: builds.completedReport() }),
+      work: { freshBuilds: builds.fresh, freshSeeds },
+      reuse: { builds: builds.reused, inputs: [...inputs.values()].reduce((sum, kept) => sum + kept.reused, 0) }
+    });
+  let confirmReplacement: () => Promise<void>;
+  const smallPurpose = request.operation === "qualify" ? "development" : "holdout";
+  async function generated(
+    name: string,
+    subtask: number,
+    caseIndex: number,
+    purpose: AiPurpose = name === "make" ? "final" : smallPurpose
+  ) {
+    const enumerated = name === "make" && cohorts?.exhaustive.get(subtask);
+    if (enumerated) return Buffer.from(enumerated[caseIndex - 1]);
+    // A saved input can only supply bytes. Re-check its eligibility on every use.
+    // Search inputs become official only if a placement succeeds. Keep a
+    // deferred repetition for that candidate, never a checkpointed proposal.
+    if (purpose === "search") confirmReplacement = undefined;
+    const cache = request.dataset && purpose === "search" ? undefined : inputs.get(name);
+    // Sealed bytes alone cannot prove that a draw was confirmed. Bind the
+    // validator input to a prior observation of this exact executable.
+    const confirmed = (bytes: Buffer) =>
+      !checks ||
+      confirmedDraws.has(
+        aiContractDigest([
+          buildKeys.get(name),
+          request.dataset?.id || "",
+          checks.phase,
+          String(subtask),
+          String(caseIndex),
+          fileHash(bytes).sha256
+        ])
+      );
+    const saved =
+      !request.dataset && !retired.size && (await cache?.take(name, subtask, caseIndex, undefined, confirmed));
+    if (saved) cohorts?.draw(subtask, saved);
+    if (saved && (!cohorts || cohorts.accept(saved, checks.phase))) return saved;
+    for (let attempt = 0; attempt < (checks ? 8 : 3); attempt++) {
+      checkCanceled();
+      const drawKey = request.dataset ? `${purpose}-${attempt}` : undefined;
+      // eslint-disable-next-line no-await-in-loop -- Each redraw has its own cache slot.
+      const kept = drawKey && !retired.size && (await cache?.take(name, subtask, caseIndex, drawKey, confirmed));
+      if (kept) {
+        cohorts?.draw(subtask, kept);
+        if (!cohorts || cohorts.accept(kept, checks.phase)) return kept;
+        continue;
+      }
       freshSeeds++;
-      // eslint-disable-next-line no-await-in-loop -- Retry only a retired random draw, never accept a duplicate.
-      const input = await execute(binaryDirectory, name, request, Buffer.from(`${subtask} ${caseIndex}\\n`), [
-        String(subtask),
-        String(caseIndex)
-      ]);
-      if (retired.size && retired.has(fileHash(input).sha256)) continue;
-      // eslint-disable-next-line no-await-in-loop -- Only the accepted draw can be retained.
-      if (!retired.size) await inputs.get(name)?.keep(name, subtask, caseIndex, input);
+      const generatorDraw = request.dataset ? { dataset: request.dataset, purpose, ordinal: attempt } : undefined;
+      const stdin = Buffer.from(checks ? `${subtask} ${caseIndex}\n` : `${subtask} ${caseIndex}\\n`);
+      const { args, data, value, run } = generatorInvocation(
+        binaryDirectory,
+        request,
+        name,
+        subtask,
+        caseIndex,
+        stdin,
+        generatorDraw
+      );
+      const draw = (repeat: 0 | 1) =>
+        checks
+          ? checks.run(
+              name,
+              data,
+              args,
+              run,
+              undefined,
+              request.dataset ? { purpose, ordinal: attempt, repeat } : undefined
+            )
+          : run();
+      // eslint-disable-next-line no-await-in-loop -- Retry only an excluded draw.
+      const input = await draw(0);
+      const verify = async () => {
+        checkCanceled();
+        if (input.equals(await draw(1))) return;
+        const reason = "The same case value run twice produced different bytes";
+        throw describe(new Error(reason), {
+          kind: "generator_not_reproducible",
+          role: name,
+          subject: reason,
+          generatorDraw,
+          subtask,
+          scenarioIndex: caseIndex
+        });
+      };
+      if (request.dataset) {
+        // eslint-disable-next-line no-await-in-loop -- Fresh process on the same coordinate.
+        if (reproduce(name, subtask, purpose, value)) await verify();
+        else if (purpose === "search") confirmReplacement = verify;
+      }
+      cohorts?.draw(subtask, input);
+      if (retired.has(fileHash(input).sha256) || (cohorts && !cohorts.accept(input, checks.phase))) continue;
+      // eslint-disable-next-line no-await-in-loop -- Only an eligible draw can be retained.
+      if (!retired.size) await cache?.keep(name, subtask, caseIndex, input, drawKey);
       return input;
+    }
+    if (cohorts) {
+      checks.phase = "domain";
+      checks.report.discovery = await cohorts.discover(name, subtask, async input => {
+        checkCanceled();
+        try {
+          await executeKept("validator", input, [String(subtask), String(caseIndex)]);
+          return true;
+        } catch (error) {
+          const result = detailsOf(error)?.execution;
+          if (result?.termination === "exited" && result.exitCode && ["OK", "RuntimeError"].includes(result.status))
+            return false;
+          throw error;
+        }
+      });
+      throw new Error("Reallocate the closed validator domain");
     }
     throw new Error("Independent replacement unavailable");
   }
@@ -1432,11 +1651,17 @@ async function generateWithSamples(
     if (key) buildKeys.set(name, key);
     if (key && request.operationKey && !validating && ["make", "quality-small-make"].includes(name)) {
       let cohort: "job" | "shared-preflight" | "shared-final" = "job";
-      if (request.sharedQualification === 1)
+      if (request.sharedQualification === 1 || checks)
         cohort = request.operation === "qualify" ? "shared-preflight" : "shared-final";
       inputs.set(
         name,
-        new GeneratorInputs(request.jobId, key, runtime, undefined, builds.verified ? cohort : undefined)
+        new GeneratorInputs(
+          request.jobId,
+          request.dataset ? aiContractDigest({ key, dataset: request.dataset }) : key,
+          runtime,
+          undefined,
+          builds.verified || request.dataset ? cohort : undefined
+        )
       );
     }
   };
@@ -1500,8 +1725,16 @@ async function generateWithSamples(
       input: Buffer | { path: string },
       actual: Buffer | { path: string },
       expected: Buffer | { path: string },
-      label: number | string
+      label: number | string,
+      role = "std",
+      basis: AiCheckBasis = "official_sample"
     ) => {
+      if (checks) {
+        await checks.compare(role, input, actual, expected, basis, inProcess =>
+          compareOutputs(directory, binaryDirectory, request, input, actual, expected, label, inProcess)
+        );
+        return;
+      }
       await receipts.run(
         {
           kind: "comparison",
@@ -1541,9 +1774,9 @@ async function generateWithSamples(
             try {
               const actual = { path: path.join(temporary, "output") };
               // Uploaded sample outputs retain the existing streamed 256 MiB limit.
-              await execute(binaryDirectory, name, request, input, [], {}, actual.path);
+              await executeKept(name, input, [], actual);
               checkCanceled();
-              await compareSample(input, actual, expected, label);
+              await compareSample(input, actual, expected, label, name);
               checkCanceled();
             } catch (error) {
               // The output is removed with the directory
@@ -1555,7 +1788,26 @@ async function generateWithSamples(
           },
           checkCanceled,
           progress: (phase, completed, total) => emit({ type: "progress", phase, completed, total }),
-          confirmResource: request.sharedQualification === 1,
+          confirmResource: !!checks || request.sharedQualification === 1,
+          separateCandidates: !!checks && sharedPreflight,
+          disjoint: !!checks || !!request.dataset,
+          developmentCases: request.operation === "qualify" ? request.verification?.developmentCases : undefined,
+          independent: request.operation !== "qualify" && !!request.verification?.developmentCases,
+          developmentSlots: checks && !request.checkerCode ? Math.min(4, executionScheduler?.aiSlots ?? 1) : 1,
+          exhaustive: new Set(cohorts?.exhaustive.keys()),
+          singletons: new Set(request.verification?.exhaustive?.filter(d => d.inputs.length === 1).map(d => d.subtask)),
+          confirmation: checks
+            ? async work => {
+                await waitForPreparation();
+                const previous = checks.phase;
+                checks.phase = "confirmation";
+                try {
+                  await work();
+                } finally {
+                  checks.phase = previous;
+                }
+              }
+            : undefined,
           customChecker: !!request.checkerCode
         })
       : null;
@@ -1564,6 +1816,7 @@ async function generateWithSamples(
       checkCanceled();
       const input = Buffer.from(sample.input);
       const expected = Buffer.from(sample.output);
+      cohorts?.sample(fileHash(input).sha256);
       await within(
         {
           phase: "validate-samples",
@@ -1608,6 +1861,10 @@ async function generateWithSamples(
       const sampleNumber = samplesPassed + 1;
       const input = { path: path.join(snapshot, sample.inputFile) };
       const expected = { path: path.join(snapshot, sample.outputFile) };
+      if (checks) {
+        checks.phase = independent.has(sample.inputFile) ? "independent" : "sample";
+        cohorts.sample(await hashData(input));
+      }
       const actual = { path: path.join(operationFiles, `.actual-${sampleNumber}`) };
       // The sample files stay in the snapshot until the failure is kept
       await within(
@@ -1633,7 +1890,7 @@ async function generateWithSamples(
               total: sampleCount
             });
           }
-          await execute(binaryDirectory, "std", request, input, [], {}, actual.path);
+          await executeKept("std", input, [], actual);
           checkCanceled();
           await compareSample(input, actual, expected, sampleNumber);
           if (quality)
@@ -1678,17 +1935,20 @@ async function generateWithSamples(
         total: request.protocolSamples.length
       });
     }
+    if (checks) checks.phase = request.operation === "qualify" ? "differential" : "independent";
     const baselines = sharedPreflight ? new Set(quality.baselines.map(item => item.id)) : new Set<string>();
     const hasRemaining = !sharedPreflight || baselines.size < request.quality.challenges.length;
-    if (quality && hasRemaining) await quality.runDifferential(baselines);
+    const differential = async () => {
+      if (quality && hasRemaining) await quality.runDifferential(baselines);
+    };
+    if (request.selfEvalProbe)
+      await verifySelfEval(request, builds, checkCanceled, differential, (source, role, link, companion) =>
+        compileSource(source, role, null, link, companion)
+      );
+    else await differential();
     if (request.operation === "qualify") {
-      const execution = executionRecord({
-        runtime,
-        receipts: receipts.counts,
-        startedAt,
-        work: { freshBuilds: builds.fresh, freshSeeds },
-        reuse: { builds: builds.reused, inputs: [...inputs.values()].reduce((n, input) => n + input.reused, 0) }
-      });
+      if (checks) checks.report.development = cohorts.development(checks.report.checks);
+      const execution = finishExecution();
       const result = {
         type: "complete",
         files: [],
@@ -1697,13 +1957,14 @@ async function generateWithSamples(
         ...exclusion,
         qualification: {
           baselines: quality.baselines,
+          ...(checks && { rejected: [...quality.rejected] }),
           ...(sharedPreflight ? { sharedQualification: 1, cohort: aiContractDigest(request.quality.fuzzCases) } : {}),
-          fuzzPassed: hasRemaining ? request.quality.fuzzCases.length : 0,
+          fuzzPassed: quality.fuzzPassed,
           candidates: request.quality.challenges.map(candidate => candidate.id)
         }
       };
       checkCanceled();
-      if (sharedPreflight) {
+      if (sharedPreflight && !request.verification) {
         await fs.promises.mkdir(path.dirname(sharedPath), { recursive: true, mode: 0o700 });
         const temporary = `${sharedPath}.${crypto.randomUUID()}`;
         try {
@@ -1721,6 +1982,8 @@ async function generateWithSamples(
     }
     freshQualification = true;
     let boundariesPassed = 0;
+    const combined = new Set<string>();
+    if (checks) checks.phase = "boundary";
     if (request.boundaryCases) {
       emit({
         type: "progress",
@@ -1731,6 +1994,14 @@ async function generateWithSamples(
       });
       for (const boundary of request.boundaryCases) {
         checkCanceled();
+        if (
+          (checks || request.dataset) &&
+          request.cases.some(c => c.seed === boundary.seed && c.subtask === boundary.subtask)
+        ) {
+          // One protected evaluation, credited once, also exercises the requested family.
+          combined.add(`${boundary.subtask}:${boundary.seed}`);
+          continue;
+        }
         await within(
           {
             phase: "qualify-boundaries",
@@ -1741,7 +2012,7 @@ async function generateWithSamples(
             classification: "hidden-test"
           },
           async () => {
-            const input = await generated("make", boundary.subtask, boundary.seed);
+            const input = await generated("make", boundary.subtask, boundary.seed, "qualification");
             await within({ data: { input } }, async () => {
               await validateInput(input, boundary.subtask, boundary.seed, boundary.family);
               const output = protocol ? Buffer.alloc(0) : await executeKept("std", input);
@@ -1765,6 +2036,7 @@ async function generateWithSamples(
     for (let index = 0; index < request.cases.length; index++) {
       checkCanceled();
       const { subtask, seed } = request.cases[index];
+      if (checks) checks.phase = cohorts.exhaustive.has(subtask) ? "exhaustive" : "holdout";
       const subject = `case ${index + 1} (subtask ${subtask}, case index ${seed})`;
       const details = {
         phase: "generate",
@@ -1790,7 +2062,11 @@ async function generateWithSamples(
           protocolCasesPassed++;
         }
         checkCanceled();
-        if (quality) await quality.checkCorrect(input, output, subtask, `case ${index + 1}`);
+        if (quality) {
+          const oracle =
+            checks?.phase === "exhaustive" ? await quality.checkEnumeration(input, output, subtask, seed) : undefined;
+          await quality.checkCorrect(input, output, subtask, `case ${index + 1}`, oracle);
+        }
         if (!quality && !protocol && request.checkerCode)
           await within({ role: "std", expectedBasis: "reference_output" }, async () => {
             await execute(
@@ -1822,6 +2098,16 @@ async function generateWithSamples(
         output: fileHash(answer)
       };
       if (quality) quality.recordCase(index, row);
+      if (combined.delete(`${subtask}:${seed}`)) {
+        boundariesPassed++;
+        emit({
+          type: "progress",
+          phase: "qualify-boundaries",
+          completed: boundariesPassed,
+          total: request.boundaryCases.length,
+          receipts: receipts.counts
+        });
+      }
       emit({
         type: "progress",
         phase: "generate",
@@ -1833,6 +2119,7 @@ async function generateWithSamples(
     if (quality) {
       // Replacement candidates (see AiQuality.nextCandidate): each is checked as a final case is, and run against every
       // challenge of its subtask before it's placed; one that can't be placed is left out
+      if (checks) checks.phase = "search";
       let next = quality.nextCandidate(finalCases);
       while (next) {
         checkCanceled();
@@ -1851,7 +2138,7 @@ async function generateWithSamples(
         };
         const input = promoted
           ? candidate.input
-          : await within(details, async () => await generated("make", subtask, seed));
+          : await within(details, async () => await generated("make", subtask, seed, "search"));
         // eslint-disable-next-line no-loop-func -- Awaited before the loop goes on
         await within({ ...details, data: { input } }, async () => {
           await validateInput(input, subtask, seed, details.subject);
@@ -1860,6 +2147,7 @@ async function generateWithSamples(
           const row = await quality.findKills(input, answer, subtask, true);
           const index = quality.placement(finalCases, candidate, row);
           if (index < 0) return;
+          if (!promoted) await confirmReplacement?.();
           checkCanceled();
           await replaceCase(index, input, answer);
           finalCases[index] = { subtask, seed };
@@ -1878,13 +2166,7 @@ async function generateWithSamples(
       }
     }
     const qualityResult = quality?.result();
-    const execution = executionRecord({
-      runtime,
-      startedAt,
-      receipts: receipts.counts,
-      work: { freshBuilds: builds.fresh, freshSeeds },
-      reuse: { builds: builds.reused, inputs: [...inputs.values()].reduce((sum, kept) => sum + kept.reused, 0) }
-    });
+    const execution = finishExecution();
     const result = {
       type: "complete",
       directory,
@@ -1902,8 +2184,17 @@ async function generateWithSamples(
         protocolSamplesPassed,
         boundariesPassed,
         boundaryDigest: aiContractDigest(request.boundaryCases || []),
+        ...(cohorts?.exhaustive.size && {
+          exhaustive: request.verification.exhaustive.map(({ subtask, inputs: domain, proof }) => ({
+            subtask,
+            count: domain.length,
+            digest: aiContractDigest(domain),
+            ...(proof && { proof })
+          }))
+        }),
         // What the programs ran with, for the backend to compare with what it sent
         profiles: aiContractDigest(request.profiles),
+        ...(request.selfEvalProbe && { selfEvalProfiles: aiContractDigest(selfEvalProfiles(request.profiles)) }),
         ...(qualityResult ? { quality: qualityResult } : {})
       },
       requestHash: hash
@@ -1921,6 +2212,18 @@ async function generateWithSamples(
     for (const kept of inputs.values()) await kept.discard();
     emit(result);
   } catch (error) {
+    const failed = detailsOf(error);
+    if (
+      sharedPreflight &&
+      checks &&
+      failed?.role &&
+      /^(std|quality-oracle|quality-alt-\d+)$/.test(failed.role) &&
+      !["canceled", "infrastructure_error"].includes(failed.kind)
+    ) {
+      error.message = `Qualification baseline failed (${failed.role}): ${error.message}`;
+      error.candidateFailure = false;
+    }
+    if (builds.report?.items.length && error && typeof error === "object") error.partialExecution = finishExecution();
     await fs.promises.rm(directory, { recursive: true, force: true });
     throw error;
   }
@@ -1942,28 +2245,52 @@ async function replayFailure(
   const { replay } = request;
   const startedAt = new Date().toISOString();
   const runtime = await runtimeIdentity();
-  const builds = new JobBuilds(request.jobId, !!request.buildDependencies || request.sharedQualification === 1);
+  const builds = await AiBuilds.create(request, runtime);
   // Compared and validated with the checker and validator it sends
   const run: Request = { ...request, checkerCode: replay.programs.checker, validatorCode: replay.programs.validator };
   const file = (name?: string) => (name ? { path: path.join(snapshot, name) } : undefined);
   const [input, expected, actual] = [file(replay.files.input), file(replay.files.expected), file(replay.files.actual)];
   const directory = await fs.promises.mkdtemp(path.join(layout.outputRoot, ".replay-"));
   const binaryDirectory = path.join(directory, "bin");
-  const compare = (output: Buffer | { path: string }, against: Buffer | { path: string }) =>
-    compareOutputs(directory, binaryDirectory, run, input, output, against, "replay");
+  const receipts = new AiReceipts(config.dataStore, request.jobId);
+  const checks = request.verification ? new AiChecks(run, builds.report, runtime, receipts, invocationId()) : null;
+  if (checks) checks.phase = request.verification.repair ? "repair" : "diagnostic";
+  const executeReplay = (name: string, data: Buffer | { path: string }, args: string[] = []) => {
+    const work = () => execute(binaryDirectory, name, run, data, args);
+    return checks ? checks.run(name, data, args, work) : work();
+  };
+  const compare = (output: Buffer | { path: string }, against: Buffer | { path: string }) => {
+    const work = (inProcess?: () => void) =>
+      compareOutputs(directory, binaryDirectory, run, input, output, against, "replay", inProcess);
+    let basis: AiCheckBasis = "reference_output";
+    if (replay.check === "checker") basis = "checker_probe";
+    else if (replay.against === "expected") basis = "official_sample";
+    else if (replay.against === "quality-oracle" || (replay.against === "self" && replay.role === "quality-oracle"))
+      basis = "candidate_oracle";
+    return checks ? checks.compare(replay.role, input, output, against, basis, work) : work();
+  };
+  let freshSeeds = 0;
+  const finishExecution = () =>
+    executionRecord({
+      runtime,
+      startedAt,
+      ...(builds.report && { builds: builds.report }),
+      ...(checks && { attemptId: checks.attempt, verification: checks.report, receipts: receipts.counts }),
+      work: { freshBuilds: builds.fresh, freshSeeds },
+      reuse: { builds: builds.reused, inputs: 0 }
+    });
   const once = async (attempt: number) => {
     switch (replay.check) {
       case "compile": {
-        // Compiled anew each time, never taken from the builds
+        // Diagnostic repetitions always compile into separate directories.
         const fresh = path.join(directory, `bin-${attempt}`);
         await fs.promises.mkdir(fresh, { mode: 0o755 });
-        builds.fresh++;
-        await compileSource(replay.programs[replay.role], replay.role, fresh, run);
+        await compileSource(replay.programs[replay.role], replay.role, fresh, run, builds);
         return;
       }
       case "validate":
         try {
-          await execute(binaryDirectory, "validator", run, input, [String(replay.subtask), String(replay.caseIndex)]);
+          await executeReplay("validator", input, [String(replay.subtask), String(replay.caseIndex)]);
         } catch (error) {
           const kind = detailsOf(error)?.kind;
           throw reclassify(
@@ -1976,20 +2303,29 @@ async function replayFailure(
           );
         }
         return;
-      case "generate":
-        await execute(binaryDirectory, replay.role, run, Buffer.from(`${replay.subtask} ${replay.caseIndex}\n`), [
-          String(replay.subtask),
-          String(replay.caseIndex)
-        ]);
+      case "generate": {
+        freshSeeds++;
+        const invocation = generatorInvocation(
+          binaryDirectory,
+          run,
+          replay.role,
+          replay.subtask,
+          replay.caseIndex,
+          Buffer.from(`${replay.subtask} ${replay.caseIndex}\n`),
+          replay.generatorDraw
+        );
+        if (checks) await checks.run(replay.role, invocation.data, invocation.args, invocation.run);
+        else await invocation.run();
         return;
+      }
       case "run":
-        await execute(binaryDirectory, replay.role, run, input);
+        await executeReplay(replay.role, input);
         return;
       case "compare": {
-        const output = await execute(binaryDirectory, replay.role, run, input);
+        const output = await executeReplay(replay.role, input);
         let reference: Buffer | { path: string } = output;
         if (replay.against === "expected") reference = expected;
-        else if (replay.against !== "self") reference = await execute(binaryDirectory, replay.against, run, input);
+        else if (replay.against !== "self") reference = await executeReplay(replay.against, input);
         await compare(output, reference);
         return;
       }
@@ -2041,12 +2377,7 @@ async function replayFailure(
       }
       emit({ type: "progress", phase: "replay", completed: attempt + 1, total: replay.repeat });
     }
-    const execution = executionRecord({
-      runtime,
-      startedAt,
-      work: { freshBuilds: builds.fresh, freshSeeds: replay.check === "generate" ? runs.length : 0 },
-      reuse: { builds: builds.reused, inputs: 0 }
-    });
+    const execution = finishExecution();
     emit({
       type: "complete",
       files: [],
@@ -2054,6 +2385,9 @@ async function replayFailure(
       validation: { profiles: aiContractDigest(request.profiles) },
       execution
     });
+  } catch (error) {
+    if (builds.report?.items.length && error && typeof error === "object") error.partialExecution = finishExecution();
+    throw error;
   } finally {
     await fs.promises.rm(directory, { recursive: true, force: true });
   }
@@ -2242,9 +2576,8 @@ export async function startAiRunner() {
   if (!Number.isInteger(listener) || listener < 3) throw new Error("The sandbox launcher didn't pass the AI socket");
   setCloseOnExec(listener, true);
   const server = net.createServer(socket => {
-    let buffer = "";
+    const frames = new AiFrames();
     let received = false;
-    socket.setEncoding("utf8");
     socket.setTimeout(30000, () => {
       if (!received) socket.destroy();
     });
@@ -2261,20 +2594,25 @@ export async function startAiRunner() {
     });
     socket.on("data", chunk => {
       if (received) return;
-      buffer += chunk;
-      if (Buffer.byteLength(buffer) > MAX_REQUEST) {
-        emit({ type: "error", message: "Request exceeds the 16 MiB limit" });
+      let line: string;
+      try {
+        const frame = frames.read(chunk, () => 2 * MAX_REQUEST).next();
+        if (frame.done === true) return;
+        line = frame.value;
+      } catch {
+        emit({ type: "error", message: "Request exceeds the frame limit" });
         socket.end();
         received = true;
         return;
       }
-      if (!buffer.includes("\n")) return;
       received = true;
       socket.setTimeout(0);
       (async () => {
         let request: Request;
         try {
-          request = JSON.parse(buffer.slice(0, buffer.indexOf("\n")));
+          request = JSON.parse(line);
+          if (Buffer.byteLength(line) > MAX_REQUEST && !request.dataset)
+            throw new Error("Request exceeds the 16 MiB limit");
           validate(request);
           if (request.operation === "capabilities") {
             emit({
@@ -2312,6 +2650,7 @@ export async function startAiRunner() {
             type: "error",
             message: "AI execution failed",
             telemetry: error.telemetry,
+            ...(error.partialExecution && { partialExecution: error.partialExecution }),
             candidateFailure: request?.operation === "validate-reference" && error.candidateFailure === true,
             // What failed, with its evidence in the job's failure directory
             ...(error.failure ? { failure: error.failure } : {})

@@ -135,6 +135,7 @@ const DEPLOYMENT_SUITES = {
   'deploy/test/problem-archive-upload-schema.test.mjs': portable('Checks the problem-archive-upload entity and additive migration.'),
   'deploy/test/contest-virtual-schema.test.mjs': portable('Checks the compiled virtual participation entity and resumable MariaDB DDL contract.'),
   'deploy/test/dependency-audit.test.mjs': portable('Classifies synthetic audit reports and reads the repository toolchain pins.'),
+  'deploy/test/ai-execution-schema.test.mjs': portable('Checks execution receipt DDL and existing table identities.'),
   'deploy/test/ai-measurements-schema.test.mjs': portable('Checks additive job event and provider usage DDL against built metadata.'),
   'deploy/test/dev-judge.test.mjs': portable('Checks transient judge layout, native reuse and isolated backend orchestration.'),
   'deploy/test/connected-peer.test.mjs': portable('Checks process ownership against the connected peer before authenticated writes.'),

@@ -716,3 +716,159 @@ test("a failed ownership proof during polling preserves the workflow phase and s
   assert.equal(result.phase, "workflow");
   assert.equal(polls, 1);
 });
+
+test("the execution matrix isolates both builds, enables current settings and records only numeric evidence", async t => {
+  const { plans, summarize, validRun } = await import("./execution.mjs");
+  const { receiptTotals } = await import("./collect.mjs");
+  const checkout = settingsFor("execution", {});
+  for (const name of [
+    "SHARED_QUALIFICATION",
+    "WHOLE_PROGRAM",
+    "BUILD_RECEIPTS",
+    "VERIFICATION_RECEIPTS",
+    "DATASET_SEEDS",
+    "REMOTE_PROMOTION",
+    "RESULT_BUNDLE"
+  ])
+    assert.equal(checkout["LLMOJ_AI_" + name], "1");
+  assert.equal(checkout.LLMOJ_AI_DEVELOPMENT_CASES, "16");
+  const fixture = scratch(t);
+  const args = [
+    "--tree",
+    "/tmp/current",
+    "--baseline",
+    "/tmp/base",
+    "--build",
+    "/tmp/current-build",
+    "--baseline-build",
+    "/tmp/base-build",
+    "--dir",
+    "/var/tmp/ai-measure",
+    "--out",
+    path.join(fixture, "summary.json"),
+    "--rootfs",
+    "/tmp/image",
+    "--account",
+    "llmoj-dev-judge",
+    "--baseline-account",
+    "llmoj-dev-base"
+  ];
+  const row = {
+    generations: 4,
+    verified: true,
+    completed: true,
+    activations: 1,
+    corpus: { bytes: 42 },
+    measurements: { private: "hidden" },
+    physical: { programs: 11, isolated: 15, compilers: 3, kills: 0, downloadBytes: 2, downloads: 1 },
+    receipts: { operations: 1 },
+    storage: {
+      uploads: 1,
+      uploadBytes: 10,
+      downloads: 2,
+      downloadBytes: 7,
+      copies: 1,
+      copyBytes: 30,
+      readbacks: 1,
+      readbackBytes: 30
+    },
+    quality: {
+      cases: 10,
+      targets: 2,
+      killed: 2,
+      illegalCases: 0,
+      differential: 64,
+      alternativeAgreement: 10,
+      inputValidation: { stable: true },
+      referenceRun: { verdict: "Accepted" },
+      programs: [{ kind: "wrong", rejected: true, secret: "hidden" }]
+    }
+  };
+  const summary = summarize(row);
+  assert.equal(summary.launches, 26);
+  assert.equal(summary.compilerCalls, 3);
+  assert.deepEqual(summary.storage.download, { requests: 3, bytes: 9 });
+  assert.ok(!JSON.stringify(summary).includes("hidden"));
+  for (const scenario of ["cold-local", "warm-local", "cold-remote", "warm-remote", "failover"]) {
+    const [base, current] = plans([...args, "--scenario", scenario]);
+    assert.notEqual(base.dir, current.dir);
+    assert.notEqual(base.account, current.account);
+    assert.notEqual(base.tree, current.tree);
+    for (const plan of [base, current]) {
+      assert.equal(plan.cache, scenario.startsWith("warm") ? "warm" : "cold");
+      assert.equal(plan.execution, scenario.endsWith("local") ? "local" : "judges");
+      assert.equal(plan.timingPreset, "fast");
+      assert.equal(plan.problem, "signal");
+      assert.ok(!plan.liveFile);
+      assert.equal(validRun(summary, plan), scenario !== "failover");
+      assert.equal(validRun({ ...summary, workerDeaths: 1, leases: [1, 2] }, plan), scenario === "failover");
+      assert.equal(validRun({ ...summary, workerDeaths: 1, leases: [1] }, plan), false);
+      assert.equal(validRun({ ...summary, quality: { ...summary.quality, killed: 1 } }, plan), false);
+    }
+  }
+  assert.throws(() => plans([...args, "--scenario", "unknown"]));
+  const stack = {
+    query: async sql =>
+      sql.includes("information_schema")
+        ? [{ n: 1 }]
+        : [
+            { kind: "operation", work: '{"programLaunches":15,"private":"hidden"}' },
+            { kind: "storage", legs: { copy: { bytes: 32, requests: 1 } } },
+            { kind: "storage", legs: { copy: { bytes: 3, requests: 1 } } }
+          ]
+  };
+  const totals = await receiptTotals(stack, randomUUID());
+  assert.deepEqual(totals.storage.copy, { requests: 2, bytes: 35 });
+  assert.equal(totals.work.programLaunches, 15);
+  assert.ok(!JSON.stringify(totals).includes("hidden"));
+  assert.equal(await receiptTotals({ query: async () => [{ n: 0 }] }, randomUUID()), null);
+});
+
+test("the disposable worker counts only acknowledged starts and its counters survive one interrupted lease", async t => {
+  const { executionCounts, observeLaunches } = await import("../../dev/judge-sampler.mjs");
+  const file = path.join(scratch(t), "counters");
+  let interrupted = 0;
+  const worker = () => {
+    const fd = fs.openSync(file, fs.constants.O_CREAT | fs.constants.O_RDWR, 0o600);
+    t.after(() => fs.closeSync(fd));
+    const launcher = {
+      async startSandbox({ strategy }) {
+        if (strategy === "bad") throw Error("failed");
+        return strategy;
+      }
+    };
+    const children = { spawn: () => ({ pid: 10 }) };
+    let downloaded;
+    observeLaunches(
+      fd,
+      launcher,
+      children,
+      { interceptors: { response: { use: fn => (downloaded = fn) } } },
+      true,
+      () => interrupted++
+    );
+    return { launch: strategy => launcher.startSandbox({ strategy }), children, downloaded };
+  };
+  const first = worker();
+  await first.launch("Compiler");
+  const before = executionCounts(file);
+  await first.launch("Compiler");
+  await assert.rejects(first.launch("bad"));
+  first.children.spawn("/tmp/fake");
+  first.children.spawn("/dir/build/Release/builtin_checker");
+  first.downloaded({ config: { method: "get" }, headers: { "content-length": "64" } });
+  for (let i = 0; i < 12; i++) await first.launch("UserProgram");
+  const next = worker();
+  for (let i = 0; i < 15; i++) await next.launch("UserProgram");
+  assert.equal(interrupted, 1);
+  assert.deepEqual(executionCounts(file, before), {
+    programs: 27,
+    compilers: 1,
+    isolated: 1,
+    downloads: 1,
+    downloadBytes: 64,
+    kills: 1
+  });
+  fs.truncateSync(file, 1);
+  assert.throws(() => executionCounts(file), /INVALID_JUDGE_SAMPLE/);
+});
