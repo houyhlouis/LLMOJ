@@ -5,7 +5,8 @@ import { announce } from "./announce";
 function noty(type: Noty.Type, text: string, timeout: number) {
   const noty = new Noty({
     type,
-    text,
+    // Noty takes HTML, but a message may quote a name that someone else chose, e.g. a file's: it's shown as text
+    text: text.replace(/[&<>"']/g, character => `&#${character.charCodeAt(0)};`),
     layout: "topRight",
     theme: "semanticui"
   });
@@ -19,7 +20,7 @@ function noty(type: Noty.Type, text: string, timeout: number) {
     layout.removeAttribute("role");
     layout.setAttribute("aria-live", "off");
   }
-  announce(text.replace(/<[^>]*>/g, ""), type === "error" ? "assertive" : "polite");
+  announce(text, type === "error" ? "assertive" : "polite");
 
   setTimeout(() => noty.close(), timeout);
 }
