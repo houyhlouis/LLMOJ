@@ -50,6 +50,8 @@ import { safeKind, safeRole } from "./ai-evidence-policy";
 
 import { jobErrorCode } from "./ai-error-code";
 
+import { retryAllowance } from "./configuration/budget";
+import { admittedModel, runWithJob } from "./configuration/job";
 import { AiConfigurationService } from "./ai-configuration.service";
 import { AiJobCoordinator, AiWorkflowRunner } from "./ai-job-coordinator.service";
 import { AiTestdataManifestService } from "./ai-testdata-manifest.service";
@@ -176,7 +178,9 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
     ownerId: number,
     jobId: string,
     input: AiJobEntity["input"],
-    action: AiAction = "testdata"
+    action: AiAction,
+    config: AiConfiguration,
+    limits: import("../settings/ai-policy.service").AiPolicy
   ) {
     const roots = new AiArtifactStore(this.db, this.files, workspaceQuota());
     const task = captureTask(
@@ -184,8 +188,8 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
       { ownerId, jobId },
       input,
       problem ? await this.publisher.snapshot(problem, manager) : undefined,
-      await this.configuration.config(ownerId, manager, true),
-      await this.coordinator.policy(manager),
+      config,
+      limits,
       action
     );
     return {
@@ -220,7 +224,7 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
     if (job.input?.confirmedSettings && job.input.confirmedSettings !== identity) throw new AiError("AI_SCOPE_CHANGED");
     return await protectWorkflow(
       [config.llm?.apiKey, config.search?.apiKey],
-      () => this.runWorkflow(job, config),
+      () => this.runWorkflow(job, job.input?.confirmedSettings ? config : admittedModel(job, config)),
       async () => {
         const live = await this.configuration.config(job.ownerId, undefined, true);
         if (identity !== workflowSettingsDigest(live))
@@ -544,6 +548,17 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
     role?: string,
     bindPreview = false
   ) {
+    return await runWithJob(job, () => this.planSavedRetry(job, problem, manager, retryFrom, role, bindPreview));
+  }
+
+  private async planSavedRetry(
+    job: AiJobEntity,
+    problem: ProblemEntity,
+    manager: EntityManager,
+    retryFrom: AiRetryFrom,
+    role: string,
+    bindPreview: boolean
+  ) {
     if (job.action === "solve" || job.action === "verify") throw new AiError("INVALID_RETRY_MODE");
     if (job.state.pinnedReference && (retryFrom === "std" || retryFrom === "regenerate" || role === "std"))
       throw new AiError("INVALID_RETRY_MODE");
@@ -560,9 +575,12 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
       job.input?.features?.tutorialFacts === 1
         ? aiContractDigest(await this.tutorialFacts({ ...job, state }, problem, snapshot, manager))
         : undefined;
-    const config = await this.configuration.config(job.ownerId, manager);
+    const config = await this.configuration.config(job.ownerId, manager, true);
+    if (job.input?.confirmedSettings && workflowSettingsDigest(config) !== job.input.confirmedSettings)
+      throw new AiError("AI_SCOPE_CHANGED");
     const resumptions = await retainedOperations({ ...job, state }, manager);
-    const preview = this.previewNextState(job, state, retryFrom, snapshot, config, { factsDigest, resumptions });
+    const planned = this.previewNextState(job, state, retryFrom, snapshot, config, { factsDigest, resumptions });
+    const preview = { ...planned, attemptSeconds: await retryAllowance(manager, job, planned.newGenerations.min) };
     return {
       state,
       preview,

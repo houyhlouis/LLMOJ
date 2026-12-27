@@ -2135,7 +2135,8 @@ test("model selection keeps a difficulty call smaller than the default reasoning
   const { configuration, owner } = await page(f);
   const selected = await configuration.selectModel(owner.id, "difficulty", "difficulty");
   assert.equal(selected.outputLimit, 1536);
-  assert.equal(selected.policy.limits.turns, 2);
+  // One estimate, and with a required source four reviews and one correction
+  assert.equal(selected.policy.limits.turns, 6);
   assert.equal(selected.model.model, "fixture");
   assert(!JSON.stringify(selected.policy).includes(f.config.apiKey));
 });

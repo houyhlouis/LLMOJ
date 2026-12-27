@@ -1,3 +1,4 @@
+import { aiSite } from "./configuration/site";
 import type { AiAction, AiJobEntity } from "./ai.entity";
 import { AiError, type AiConfiguration } from "./ai.types";
 import type { AiWorkflowOption } from "./ai-workflow-state";
@@ -20,7 +21,7 @@ function taskOrder(action: AiAction, option: AiWorkflowOption): TaskAction[] {
 }
 
 function provenanceRequired(config?: AiConfiguration) {
-  return config?.sourcePolicy === "required" || process.env.LLMOJ_AI_REQUIRE_VERIFIED_PROVENANCE === "1";
+  return config?.sourcePolicy === "required" || aiSite().provenance;
 }
 
 export function sourceDecision(config: AiConfiguration, original?: string, required = false) {

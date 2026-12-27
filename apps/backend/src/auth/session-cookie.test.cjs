@@ -242,13 +242,16 @@ test("session preferences expose only the effective solution switch, even with s
     else process.env.LLMOJ_AI_AGENT_ENABLED = before;
   });
   const preference = service.configService.preferenceConfigToBeSentToUser;
-  for (const enabled of ["0", "1", "true"]) {
+  for (const enabled of ["0", "1"]) {
     process.env.LLMOJ_AI_AGENT_ENABLED = enabled;
     preference.misc = { appLogo: "logo", aiSolutions: enabled !== "1" };
     const info = await service.getSessionInfo({}, {});
     assert.deepEqual(info.serverPreference.misc, { appLogo: "logo", aiSolutions: enabled === "1" });
     assert.equal(preference.misc.aiSolutions, enabled !== "1");
   }
+  // The server doesn't even start with any other value
+  process.env.LLMOJ_AI_AGENT_ENABLED = "true";
+  await assert.rejects(service.getSessionInfo({}, {}), /Invalid LLMOJ_AI_AGENT_ENABLED\. Expected 0 or 1\./);
 });
 
 test("page loads learn which C and C++ architectures the site's judge machines build", async () => {

@@ -124,8 +124,7 @@ export type Material = {
 };
 
 // The review digest still names the signed upload. Only the private storage location changes.
-export async function sealAttachment(files: FileService, original: Material["original"]) {
-  const uuid = randomUUID();
+export async function sealAttachment(files: FileService, original: Material["original"], uuid: string = randomUUID()) {
   try {
     await files.uploadFile(uuid, original.path);
     const { sha256, size } = await files.hashStoredObject(uuid, original.size);

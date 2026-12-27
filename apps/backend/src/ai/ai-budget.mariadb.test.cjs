@@ -29,6 +29,9 @@ const { withAiRuntime, meterProviderRequest } = require("./ai-runtime.ts");
 const { AiAdmissionService } = require("./ai-admission.service.ts");
 const { AiUsageService } = require("./ai-usage.service.ts");
 const { AiUsageEntity, AiResponseCheckpointEntity } = require("./ai-usage.entity.ts");
+const { taskRequest } = require("./model/budget.ts");
+const { effectiveLimits } = require("./model/limits.ts");
+const { AiModelBudgetEntity } = require("./ai-model-budget.entity.ts");
 const { AiReservationEntity } = require("./ai-reservation.entity.ts");
 const { AiPolicyService, DEFAULT_AI_POLICY } = require("../settings/ai-policy.service.ts");
 const { SettingsEntity } = require("../settings/settings.entity.ts");
@@ -58,7 +61,8 @@ test("AI budgets (real MariaDB)", { skip: !configPath && "needs LLMOJ_AI_BUDGET_
       AiJobEventEntity,
       require("./ai.entity.ts").AiJobEntity,
       AiResponseCheckpointEntity,
-      AiReservationEntity
+      AiReservationEntity,
+      AiModelBudgetEntity
     ],
     subscribers: [AiQuerySubscriber],
     synchronize: false,
@@ -110,7 +114,7 @@ test("AI budgets (real MariaDB)", { skip: !configPath && "needs LLMOJ_AI_BUDGET_
       // A damaged stored policy pauses AI rather than lifting its limits.
       await ds.query("UPDATE settings SET value = ? WHERE `key` = 'ai-policy'", [JSON.stringify({ paused: false })]);
       assert.equal((await policies.get()).paused, true);
-      await policies.update(admin, { ...DEFAULT_AI_POLICY, userDailyTokens: 1000 }, "127.0.0.1");
+      await policies.update(admin, { ...DEFAULT_AI_POLICY, revision:(await policies.getForAdministrator(admin)).revision, userDailyTokens: 1000 }, "127.0.0.1");
     });
 
     await t.test("simultaneous requests never reserve more than the budget", async () => {
@@ -122,6 +126,39 @@ test("AI budgets (real MariaDB)", { skip: !configPath && "needs LLMOJ_AI_BUDGET_
       assert(results.every(result => result.status === "fulfilled" || /AI_BUDGET_EXCEEDED/.test(result.reason.message)));
       assert.deepEqual(await admission.usage(member.id), { tokens: 900, requests: 3, heldTokens: 900 });
       for (const result of admitted) result.value.release();
+      await ds.getRepository(AiReservationEntity).clear();
+    });
+
+    await t.test("two legacy searches append to the same lifetime ledger under repeatable read", async () => {
+      const jobId = "search-race";
+      const policy = { task: "metadata", limits: effectiveLimits("metadata"), currency: null, startedAt: Date.now() };
+      const search = (worker, generationId) =>
+        taskRequest.run(
+          { ownerId: member.id, jobId, sessionId: jobId, generationId, output: 0, searchCredits: 2, policy },
+          () => worker.admit(member.id, jobId, { target: "search", operation: "search", provider: "fixture" })
+        );
+      (await search(admission, "seed")).release();
+      // Both connections reach the owner's locking read before either can append.
+      const ready = Promise.withResolvers();
+      let arrivals = 0;
+      const db = Object.create(ds);
+      db.transaction = (...args) =>
+        ds.transaction(args.length === 2 ? args[0] : "REPEATABLE READ", async manager => {
+          const findOne = manager.findOne.bind(manager);
+          manager.findOne = async (entity, options) => {
+            if (entity === UserEntity && options.lock) {
+              if (++arrivals === 2) ready.resolve();
+              await ready.promise;
+            }
+            return findOne(entity, options);
+          };
+          return args.at(-1)(manager);
+        });
+      const holds = await Promise.all(["first", "second"].map(id => search(new AiAdmissionService(db, policies), id)));
+      for (const hold of holds) hold.release();
+      const { ledger } = await ds.getRepository(AiModelBudgetEntity).findOneByOrFail({ jobId });
+      assert.deepEqual(ledger.entries.map(e => e.generationId).sort(), ["first", "second", "seed"]);
+      assert.equal((await reservations()).length, 3);
       await ds.getRepository(AiReservationEntity).clear();
     });
 

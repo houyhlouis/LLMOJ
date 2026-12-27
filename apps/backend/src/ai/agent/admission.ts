@@ -12,6 +12,9 @@ import { estimateData } from "./handoff";
 import { captureSolution } from "./policy";
 import { SolutionResult } from "./result";
 
+import { workflowBudget } from "../configuration/budget";
+import { captureSettings } from "../configuration/site";
+import { selectRoute, confirmRoute } from "../rollout/policy";
 import { AiAdmissionService } from "../ai-admission.service";
 import { AiArtifactPublisher } from "../ai-artifact-publisher.service";
 import { AiConfigurationService } from "../ai-configuration.service";
@@ -85,6 +88,8 @@ export class SolutionAdmission {
           plan.plan,
           choice.goal === "verify" ? choice.source : undefined
         );
+      input.settings = captureSettings(preview.prepared.route, site);
+      if ("input" in plan) workflowBudget(input.settings, "testdata", true, site, plan.config.workflowLimits);
       await store.uploadRoots(cleanup);
       const saved = await this.db.transaction("READ COMMITTED", async manager => {
         const prepared = await this.locked(manager, user, choice, confirmation, false, preview.reads);
@@ -93,6 +98,7 @@ export class SolutionAdmission {
           throw new AiError("AI_SCOPE_CHANGED");
         const { owner, problem, operation } = prepared;
         await store.registerRoots(manager);
+        await confirmRoute(manager, owner, input.settings);
         const job = await manager.save(AiJobEntity, {
           id: scope.jobId,
           ownerId: owner.id,
@@ -187,7 +193,7 @@ export class SolutionAdmission {
       }
       if (operation.recordId) throw new AiError("NO_SUCH_JOB");
     }
-    if (process.env.LLMOJ_AI_AGENT_ENABLED !== "1") throw new AiError("AI_SOLUTION_DISABLED");
+    const route = preview ? await selectRoute(manager, owner, action, problem.type, true) : undefined;
     if (await manager.existsBy(AiJobEntity, { problemId, status: active })) throw new AiError("PROBLEM_AI_BUSY");
     if ((await manager.countBy(AiJobEntity, { ownerId: user.id, status: active })) >= 100)
       throw new AiError("TOO_MANY_ACTIVE_JOBS");
@@ -213,7 +219,7 @@ export class SolutionAdmission {
       )
         throw new AiError("AI_BUDGET_EXCEEDED");
     }
-    return { plan, site, snapshot, owner, problem, action, operation } as const;
+    return { plan, site, snapshot, owner, problem, action, operation, route } as const;
   }
 
   private async parent(

@@ -3,6 +3,8 @@ import path from "path";
 
 import { EntityManager, In } from "typeorm";
 
+import { aiSite } from "./configuration/site";
+
 import { AiExecutionEntity, AiExecutionState } from "./ai-execution.entity";
 import type { AiJobEntity } from "./ai.entity";
 import { AiError } from "./ai.types";
@@ -15,7 +17,7 @@ import { ProblemFileType } from "../problem/problem-file.entity";
 // Only the backend can supply this map. A worker's result is untrusted JSON.
 export const VERIFIED_FILES = Symbol("AI verified result members");
 export const PROMOTIONS = Symbol("AI generated case transfers");
-export const promotionEnabled = () => process.env.LLMOJ_AI_REMOTE_PROMOTION !== "0";
+export const promotionEnabled = () => aiSite().promotion;
 
 export interface Promotion {
   taskId: string;

@@ -442,6 +442,7 @@ When a job has failed, the single suggested retry appears as the primary button 
 Choosing any option does **not** start work immediately. It opens **Review before retrying** inline with:
 
 - **Keep** and **Repeat** (the steps reused vs rerun; **None** when empty);
+- **This attempt may take up to {N} min.** when the job has a time limit (`attemptSeconds`); a confirmed retry gets a new time allowance within the site's ceiling, and work that no longer fits the remaining budget is refused before it is accepted (`AI_BUDGET_EXCEEDED`);
 - **Expected new generations {min}–{ordinary}. Up to {max} with extra work.** (one number when both bounds match), plus **Pending requests {n}.** and **Reserved tokens {n}.** when positive;
 - when `uncertain` requests exist (dispatches whose acknowledgement or outcome is unknown or expired), an initially unchecked consent checkbox: **{n} requests may already have been billed. I agree to pay for new generations.**
 

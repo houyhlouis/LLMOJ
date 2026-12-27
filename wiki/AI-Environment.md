@@ -22,12 +22,12 @@ The installer sets these in the services' systemd units, using your installation
 | `LLMOJ_AI_ENGINE` | backend | `legacy` | Selects the AI execution engine at admission: `legacy` (default) or `graph`. `graph` applies only to direct `testdata` jobs on `Traditional` problems with `dispatch` capability, a problem ID and no mandatory source search; all other jobs stay on `legacy`. Existing jobs keep the engine recorded at admission. |
 | `LLMOJ_AI_ARTIFACT_RETENTION` | backend | `30` | Days (`1` to `3650`) to retain graph-job working files after a job settles. Operations, sessions and event history stay 30 days. |
 | `LLMOJ_AI_WORKSPACE_QUOTA` | backend | `268435456` | Per-job workspace byte quota for graph jobs (default 256 MiB). |
-| `LLMOJ_AI_AGENT_MAX_TURNS` | backend | `24` | Admitted model-turn limit (`1` to `100000`) for graph jobs; also bounded by **Model and search requests per job** in **Site management**. |
-| `LLMOJ_AI_MAX_JOB_SECONDS` | backend | `2700` | Admitted wall-clock deadline in seconds (`1` to `604800`, default 45 minutes) for graph jobs. |
-| `LLMOJ_AI_AGENT_MAX_TOOL_CALLS` | backend | `100` | Admitted tool/judge/verify operation limit (`1` to `100000`) for graph jobs. |
+| `LLMOJ_AI_AGENT_MAX_TURNS` | backend | class default | Optional extra site cap on model turns (`1` to `100000`); omitted leaves class defaults. Also bounded by **Model and search requests per job** in **Site management**. |
+| `LLMOJ_AI_MAX_JOB_SECONDS` | backend | class default | Optional extra site cap on wall-clock seconds (`1` to `604800`); omitted leaves class defaults. |
+| `LLMOJ_AI_AGENT_MAX_TOOL_CALLS` | backend | class default | Optional extra site cap on tool/judge/verify operations (`1` to `100000`); omitted leaves class defaults. |
 | `LLMOJ_AI_PROVIDER_RETENTION` | backend | `background` | Site ceiling for provider data retention: `none`, `continuation` or `background`. Owners may choose a stricter mode. |
 | `LLMOJ_AI_TASK_BUDGETS` | backend | `{}` | Optional JSON object overriding per-task limits for `solve`, `data`, `complete`, `verify`, `repair`, `extraction`, `metadata`, `difficulty` and `tutorial`. |
-| `LLMOJ_AI_AGENT_MAX_CONTEXT` | backend | `32768` (`49152` standalone) | Optional context ceiling override; the server lowers output allowance or omits optional tools in fixed order when fitting. |
+| `LLMOJ_AI_AGENT_MAX_CONTEXT` | backend | class default | Optional extra context ceiling (`32768` default, `49152` standalone); omitted leaves class defaults. The server lowers output allowance or omits optional tools in fixed order when fitting. |
 | `LLMOJ_AI_AGENT_ENABLED` | backend | `0` (off) | Set `1` to enable **Solve and verify** and **Verify existing solution** on `/api/ai/v2/estimate` and `/api/ai/v2/jobs`. Exposed read-only via `getSessionInfo` as `serverPreference.misc.aiSolutions`. |
 | `LLMOJ_AI_VERIFICATION_POLICY` | backend | `default` | `default` allows independent or sample-only `solve`; `independent` requires the independent verification session. |
 
@@ -37,7 +37,7 @@ Model and search requests are made by the backend; the local judge compiles and 
 
 ## Workflow switches
 
-These optional backend environment variables control AI prompt projection, dispatch metrics and pilot execution paths (`1` turns a boolean switch on and `0` turns it off). They are read when a new job is enqueued and snapshotted into `job.input.features`, so changing one requires restarting `libreoj-backend` and doesn't alter jobs already queued or running. Set them identically on every backend worker, and let jobs using an opt-in pilot switch finish before rolling back to an older release.
+These optional backend environment variables control AI prompt projection, dispatch metrics and pilot execution paths. Every boolean switch accepts **exactly `0` or `1`**; an invalid variable name or value **stops backend startup**, logging only the variable's name. They are read when a new job is enqueued and snapshotted into `job.input.features`, so changing one requires restarting `libreoj-backend` and doesn't alter jobs already queued or running (each job keeps the engine, execution mode, policy, features and limits it was admitted with; role and job preferences may tighten limits only). Receipt features that depend on `LLMOJ_AI_DISPATCH_IDENTITY` remain off if dispatch is off. Set them identically on every backend worker, and let jobs using an opt-in pilot switch finish before rolling back to an older release.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -55,6 +55,7 @@ These optional backend environment variables control AI prompt projection, dispa
 | `LLMOJ_AI_SHARED_QUALIFICATION` | `1` (on) | Shared preflight qualification of wrong and slow candidates in one operation for compatible Traditional jobs, confirming time/memory limit witnesses twice (requires `LLMOJ_AI_DISPATCH_IDENTITY=1`). Set `0` for individual qualification. |
 | `LLMOJ_AI_DEVELOPMENT_CASES` | `16` | Distinct legal development draws (`16` to `64`; out-of-range or non-integer values fall back to `16`). The two-per-subtask minimum can raise the budget. |
 | `LLMOJ_AI_DATASET_SEEDS` | `1` (on) | Enables private per-job deterministic dataset roots (`ai_dataset_seed`, encrypted with `dataset-v1.key`) and the `testlib` `registerGen` v1 generator contract without entropy. Set `0` for new entropy-policy jobs during rollout. |
+| `LLMOJ_AI_REQUIRE_VERIFIED_PROVENANCE` | `0` (off) | Set `1` to require a verified source across the whole site before publishing test data (`AI_PROVENANCE_POLICY`), overriding per-user `sourcePolicy`. |
 
 **Turning on or going back from `LLMOJ_AI_ENGINE=graph`.** Deploy the additive schema (`deploy/ai-operation-schema.mjs`) before starting backend workers, and deploy a judge supporting `operationWorkspace=1` before enabling `graph` on local workers (upgrade all judge gateways as well for durable positive stop confirmations). Setting `LLMOJ_AI_ENGINE=graph` applies only to newly admitted direct `testdata` jobs on `Traditional` problems with `dispatch` capability and no mandatory source search; import, composite, non-Traditional and missing-engine jobs remain `legacy`, and changing the variable never switches an existing job. To stop admitting new graph jobs, set `LLMOJ_AI_ENGINE=legacy` (or unset it) on all backend workers and restart `libreoj-backend`. Let existing graph jobs finish or cancel them before rolling binaries back to a release without graph support.
 
@@ -88,6 +89,28 @@ Unlike the per-job workflow switches above, these backend variables control how 
 | `LLMOJ_AI_REMOTE_PROMOTION` | enabled | Directly promotes eligible distinct whole remote-judge-generated case files into private staged manifest objects via conditional server-side copies (falls back to download and upload if the copy is unsupported). Set `0` to disable storage-side copy during collection. Requires `LLMOJ_AI_TESTDATA_MANIFEST=1`; see below. |
 
 **Turning `LLMOJ_AI_REMOTE_PROMOTION` on and off.** On a site running AI programs through the judge queue (`--role web` or `LLMOJ_AI_EXECUTION=judges`), `LLMOJ_AI_REMOTE_PROMOTION` is enabled unless set to `0`: the backend promotes eligible distinct whole case files that a remote judge uploaded to temporary targets directly into reserved private manifest UUIDs via conditional server-side object copies, reading back and verifying each sealed destination's size and SHA-256 under storage authentication while still enforcing permissions, problem baselines, whole-set quotas and prior-version UUID reference checks (so pinned submissions and Hacks retain their bytes). If storage reports that conditional copy isn't supported, collection falls back to downloading and uploading. To turn it off, set `LLMOJ_AI_REMOTE_PROMOTION=0` across all backend workers and restart `libreoj-backend`: collection uses download-and-reupload only, and already-sealed manifests and pinned data versions stay readable in either mode. Before downgrading binaries to an earlier release, let active admissions, reservations, uploads, AI attempts and pending candidates drain first.
+
+### AI rollout
+
+In **Site management** (`/site-management`), **AI rollout** controls which accounts receive the `graph` engine and the agent for new jobs (stored in the existing settings table under `ai-rollout`; no extra schema is needed). Existing jobs keep their admitted engine, execution mode, policy, features and limits.
+
+- **Two stops:** **Stop new agent jobs** and **Stop new jobs of the graph engine**. Running jobs go on. New jobs fall back to the old engine where possible (ordinary data tasks) or are refused (`AI_GRAPH_STOPPED`, `AI_AGENT_STOPPED`). Turning a stop off and saving allows new jobs again and clears the affected signal counters. The separate **Pause AI** switch pauses all AI requests as before.
+- **Five kinds of work:** **Import and metadata** (`import`), **Tutorials** (`tutorial`), **Test data** (`data`), **Solve and verify** (`solve`), and **Interactive and communication problems** (`protocol`). Imports, metadata, translations, tutorials, complete authoring and ordinary (Traditional) test data can use either engine; test data for interactive and communication problems stays on the old engine, and `solve`, `verify` and solution handoffs require graph and agent access.
+- **Own rules or site defaults:** with **Own rules for this kind of work** off, the site's environment configuration decides. When enabled, the first non-null match wins in order:
+  1. **Administrators**;
+  2. **Listed accounts** (**Account IDs, separated by commas (up to 1,000)**);
+  3. **Share of the other accounts** (`0`, `5`, `25`, `50`, or `100 %`) with **They get** (**Old engine**, **Graph engine**, **Graph engine and agent**, or **Old engine, agent allowed**; **No rule of their own** skips the first two groups).
+  All other accounts use the old engine without the agent. Sampling uses a deterministic SHA-256 of the work class and integer account ID modulo 100, so a larger share keeps every account that already had it. Choices never grant permissions.
+- **Data approval:** for **Test data** and **Interactive and communication problems**, **Generated data has to be approved before it's used** overrides any request for automatic publication.
+- **Automatic stops and signals.** **Signals of the last 15 minutes** shows aggregate counters only (no prompts, source, URLs or handles):
+  - **Infrastructure or protocol errors:** stops at `30%` after at least `10` samples across at least `3` affected accounts. Only execution-harness failures of the engine itself count; provider, key, quota and statement failures are shown as **Not counted** and stop nothing.
+  - **Cost over the limit** / **Time over the limit** (over `150%` of a finite admitted ceiling; missing costs do not count as free): stops at `20%` after at least `10` samples across at least `3` affected accounts.
+  - **Ordinary submissions waiting over 30 s** (sampled every 15 s while graph work runs, excluding private comparison tasks): stops at `25%` after at least `20` samples.
+  - **Incorrect test data was activated** or **A check failed after publication:** stops both immediately.
+  There is no automatic restart: investigate first, then manually clear the stop with recent authentication.
+- **Report an incident:** click **Report an incident**, pick **Incorrect test data was activated** or **A check failed after publication**, and click **Stop both now** to stop both immediately.
+- **Concurrent edits and limits.** Both **AI rollout** and the AI limits form (`getAiPolicy`/`updateAiPolicy`) save with revisions and recent authentication: an older page cannot lift a pause or overwrite newer settings (HTTP 409 `AI_ROLLOUT_CHANGED` or `AI_POLICY_CHANGED`; **The settings were changed in the meantime. Reload them before saving.** + **Reload and discard my changes**), and both forms are reloaded after a save. **Effective limits** shows the merged site and per-task ceilings (**No extra limit** when `null`) enforced across all engines (ordinary and graph jobs share the same durable reservation ledger); role and job preferences may tighten limits only, and without a price a job with a finite money limit is not sent.
+- **Suggested rollout order:** administrators → listed accounts → `5%` → `25%` → `50%` → `100%` per work class after checking error classes, unknown spend, queues and native results.
 
 ### Authoring, search policy and private uploads
 

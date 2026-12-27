@@ -1,6 +1,8 @@
 import { Module, forwardRef } from "@nestjs/common";
 import { TypeOrmModule } from "@nestjs/typeorm";
 
+import { startAiConfiguration } from "./configuration/site";
+
 import { AiConfigurationEntity, AiJobEntity } from "./ai.entity";
 import { AiUsageEntity, AiResponseCheckpointEntity } from "./ai-usage.entity";
 import { AiUsageService } from "./ai-usage.service";
@@ -97,4 +99,8 @@ import { RedisModule } from "../redis/redis.module";
   controllers: [AiController, AiJobsController, AiModelSettingsController, AiStartController],
   exports: [AiService]
 })
-export class AiModule {}
+export class AiModule {
+  constructor() {
+    startAiConfiguration();
+  }
+}

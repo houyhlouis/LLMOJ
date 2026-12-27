@@ -20,7 +20,11 @@ import { measure, milestone, currentSpan, wallWait, logicalId } from "./observab
 import { recordQueueWait } from "./ai-job-metrics";
 import { currentModelDispatch } from "./ai-model-dispatch";
 import { EMPTY_HEAD, lockJob, lockRun } from "./operation/job-lock";
-import { engineAtAdmission, workflowSettingsDigest } from "./graph/admission";
+import { workflowSettingsDigest } from "./graph/admission";
+import { renewAttempt, attemptSeconds } from "./configuration/budget";
+import { confirmRoute } from "./rollout/policy";
+import { aiSite } from "./configuration/site";
+import { newJobSettings, checkElapsed, recheckControls, runWithJob } from "./configuration/job";
 import { compactState, shortProgress } from "./graph/state";
 import { currentNode } from "./graph/context";
 import { retireArchive } from "./ai-import-material";
@@ -88,7 +92,9 @@ export interface AiWorkflowRunner {
     ownerId: number,
     jobId: string,
     input: AiJobEntity["input"],
-    action: AiAction
+    action: AiAction,
+    config: import("./ai.types").AiConfiguration,
+    limits: AiPolicy
   ): Promise<{ task: Task; roots: import("./artifact/artifact-store").AiArtifactStore; digest: string }>;
   discardAdmission(uuids: string[]): Promise<unknown>;
 }
@@ -219,15 +225,16 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     input: StartAiJobDto,
     selection = input.attachmentSelection,
     request = input,
-    archive?: Awaited<ReturnType<typeof import("./ai-attachment-review").sealAttachment>>
+    archive?: Awaited<ReturnType<typeof import("./ai-attachment-review").sealAttachment>>,
+    hold?: Awaited<ReturnType<import("../file/file.service").FileService["holdAiUpload"]>>
   ): Promise<AiJobEntity> {
     if (input.action === "solve" || input.action === "verify") throw new AiError("UNSUPPORTED_AI_TASK_CONTRACT");
-    const review = needsReview(input, process.env.LLMOJ_AI_CANDIDATE_PREVIEW === "1");
+    const review = needsReview(input, aiSite().preview);
     const task = compileAiTask(input.action, input);
-    if (process.env.LLMOJ_AI_TESTDATA_MANIFEST === "0" && task.testdata) throw new AiError("AI_MANIFEST_DISABLED");
+
     const cleanup: string[] = [];
     const id = randomUUID();
-    const engine = engineAtAdmission(input.action);
+    let settings: AiJobEntity["input"]["settings"];
     let pending: Awaited<ReturnType<AiWorkflowRunner["admission"]>>;
     const create = () =>
       this.db.transaction("READ COMMITTED", async manager => {
@@ -267,9 +274,25 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           throw new AiError("AI_OPERATION_CONFLICT");
         const config = await this.configuration.config(owner.id, manager, true);
         const confirmedSettings = workflowSettingsDigest(config);
+        const limits = await this.policy(manager);
+        settings ??= await newJobSettings(
+          manager,
+          owner,
+          input.action,
+          problem?.type ?? input.problemType,
+          limits,
+          task.testdata,
+          config.workflowLimits
+        );
+        const { engine } = settings;
+        if (
+          pending &&
+          (settings.work === "protocol") !==
+            !!(task.testdata && (problem?.type ?? input.problemType ?? "Traditional") !== "Traditional")
+        )
+          throw new AiError("AI_SCOPE_CHANGED");
         if (request.scopeDigest) {
-          const limits = await this.policy(manager);
-          if (request.scopeDigest !== scopeDigest(owner.id, request, config, limits))
+          if (request.scopeDigest !== scopeDigest(owner.id, request, config, limits, settings))
             throw new AiError("AI_SCOPE_CHANGED");
         }
         if (
@@ -291,7 +314,11 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
               (input.automatic ||
                 (existing.action === input.action &&
                   (!request.scopeDigest || existing.input.confirmedSettings === confirmedSettings) &&
-                  sameSelection(existing.input, input, review) &&
+                  sameSelection(
+                    existing.input,
+                    input,
+                    review || (task.testdata && !!existing.input.settings?.review)
+                  ) &&
                   (existing.input.workflow || "default") === (input.workflow || "default") &&
                   !!existing.input.skipTutorial === !!input.skipTutorial &&
                   JSON.stringify(existing.input.metadataSteps) === JSON.stringify(input.metadataSteps) &&
@@ -310,12 +337,14 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           throw new AiError("TOO_MANY_ACTIVE_JOBS");
         const features = aiJobFeatures();
         const { count } = task;
+        if (!settings.manifest && task.testdata) throw new AiError("AI_MANIFEST_DISABLED");
         const captured: AiJobEntity["input"] = {
           features,
           authoring: 1,
           confirmedSettings,
           confirmedRevision: request.expectedRevision,
-          candidatePreview: review,
+          settings,
+          candidatePreview: review || (task.testdata && settings.review),
           candidateSubmissionIds: input.candidateSubmissionIds,
           ...(input.action === "translate"
             ? { translationTarget: input.translationTarget, translationMode: input.translationMode }
@@ -338,7 +367,16 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
         captured.engine = engine;
         await this.scope(owner, input.action, captured, manager);
         if (engine === "graph") {
-          const current = await this.workflow.admission(manager, problem, user.id, id, captured, input.action);
+          const current = await this.workflow.admission(
+            manager,
+            problem,
+            user.id,
+            id,
+            captured,
+            input.action,
+            config,
+            limits
+          );
           if (!pending) {
             pending = current;
             return null;
@@ -359,6 +397,8 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           await archive.register(manager);
           captured.attachmentArchive = archive.uuid;
         }
+        await hold?.transfer(manager);
+        await confirmRoute(manager, owner, settings);
         const admitted = await repository.save({
           ...(features.dispatch === 1
             ? { projection: projectJob({ state: {}, input: { count, features }, status: "queued" }) }
@@ -382,6 +422,8 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           },
           error: null
         });
+        if (archive && captured.attachmentToken)
+          this.configuration.validateAttachmentToken(owner, captured.attachmentToken, admitted.createdAt);
         await operation?.save(admitted.id);
         await this.lifecycle?.admit(manager, admitted);
         return admitted;
@@ -623,9 +665,10 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
         // Recovery retries keep the same paid response; a deliberate semantic/expired retry must
         // permit a fresh generation rather than replaying an already rejected model result forever.
         const state = await retryState(current, problem, manager, owner);
+        const deadline = await renewAttempt(manager, current);
         const repairGeneration = retainedFieldRepair(state);
         if (current.input?.engine === "graph") {
-          state.graphDeadline = new Date(Date.now() + current.input.task.budget.wallMs).toISOString();
+          state.graphDeadline = deadline;
           const blocked = await manager.findBy(AiOperationEntity, {
             jobId: job.id,
             ownerId: user.id,
@@ -693,6 +736,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
             status: "queued",
             step: "queued",
             error: null,
+            ...(current.input?.settings && { input: current.input }),
             state: compactState(current, state),
             projection:
               current.input?.features?.dispatch === 1 ? projectJob({ ...current, state, status: "queued" }) : null,
@@ -1055,6 +1099,8 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     if (!current || current.status === "cancelled") throw new AiError("JOB_CANCELLED");
     if (manager && current.status !== "running") throw new AiError("JOB_LEASE_LOST");
     const input = job.input ?? current.input;
+    current.input = input;
+    checkElapsed(current);
     const node = currentNode();
     if (node && manager) await lockLease(manager, node.lease);
     const user = manager
@@ -1081,7 +1127,12 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           throw new AiError("PERMISSION_DENIED");
       } else await this.editable(user, current.problemId);
     }
+    await this.assertControls(current, user, manager);
     return user;
+  }
+
+  async assertControls(job: AiJobEntity, user: UserEntity, manager?: EntityManager) {
+    await recheckControls(job, user, await this.policy(manager), this.endpointPolicies, this.configuration, manager);
   }
 
   /** Queued replays may outlive the permissions that admitted them. */
@@ -1284,7 +1335,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
   }
 
   private async runJob(job: AiJobEntity) {
-    return await withJobEvents(this.db, job, () => this.runClaimed(job));
+    return await runWithJob(job, () => withJobEvents(this.db, job, () => this.runClaimed(job)));
   }
 
   private async runClaimed(job: AiJobEntity) {
@@ -1295,6 +1346,11 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     let checking = false;
     // Cancellation may be handled by another backend sharing the worker's database lock.
     const cancellationTimer = setInterval(() => {
+      try {
+        checkElapsed(job);
+      } catch (error) {
+        controller.abort(error);
+      }
       if (checking || controller.signal.aborted) return;
       checking = true;
       this.runLease(job.id)
@@ -1316,7 +1372,11 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
       if (enqueued?.step === "queued" && !enqueued.endedAt) wallWait("jobQueue", new Date(enqueued.startedAt));
       if (job.attempt > 1) milestone("recovered");
       const graph = job.input?.engine === "graph";
-      if (graph) job.state.graphDeadline ||= new Date(Date.now() + job.input.task.budget.wallMs).toISOString();
+      checkElapsed(job);
+      if (graph)
+        job.state.graphDeadline ||= new Date(
+          (job.input.settings?.attemptAt ?? job.input.settings?.admittedAt ?? Date.now()) + attemptSeconds(job) * 1000
+        ).toISOString();
       recordQueueWait(job);
       advanceStage(job, job.step);
       const started = await this.writeStage(job, {
@@ -1342,6 +1402,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
               timeline: job.timeline,
               projection: projectJob(job),
               input: {
+                ...(job.input.settings && { settings: job.input.settings }),
                 ...(job.input.engine
                   ? { engine: job.input.engine, policy: job.input.policy, task: job.input.task }
                   : {}),

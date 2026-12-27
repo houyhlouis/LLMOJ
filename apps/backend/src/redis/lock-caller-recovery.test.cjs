@@ -308,7 +308,7 @@ test("file maintenance loses its lease after reading a batch; only a current run
   const files = Object.assign(Object.create(FileService.prototype), {
     minioClient: {
       listObjectsV2: () => Array.from(stored, name => ({ name, lastModified: new Date(0) })),
-      removeObjects: async (_bucket, names) => names.forEach(name => stored.delete(name))
+      removeObjects: async (_bucket, names) => { names.forEach(name => stored.delete(name)); return []; }
     },
     fileRepository: {
       manager: { findBy: async () => [] },
@@ -318,12 +318,13 @@ test("file maintenance loses its lease after reading a batch; only a current run
       }
     }
   });
+  require("../file/deletion-fixture.cjs").deletionFixture(files, new Set(["registered"]));
   const maintain = () => locks.lock("maintenance", () => files.runMaintainceTasks());
   await assert.rejects(maintain(), LockLeaseLostError);
   assert.deepEqual([...stored], ["registered", "orphan"]);
   injectLoss = false;
-  assert.deepEqual(await maintain(), { checked: 2, deleted: 1 });
-  assert.deepEqual(await maintain(), { checked: 1, deleted: 0 });
+  assert.deepEqual(await maintain(), { checked: 2, requested: 1, deleted: 1 });
+  assert.deepEqual(await maintain(), { checked: 1, requested: 0, deleted: 0 });
   assert.deepEqual([...stored], ["registered"]);
 });
 

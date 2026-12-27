@@ -278,9 +278,17 @@ test("locked problem lifecycle, cascades, counters and recoverable cleanup", {
     } });
     const retention = new TestDataRetentionService(db, storage, null, { get: async () => ({ contestDays: 0, resultDays: 0 }) });
     assert.equal(await retention.sweepDeferredFiles(Date.now() + 3600000), 5);
-    assert.equal(await repo("problem_cleanup").countBy({ kind: "file" }), 5);
+    assert.equal(await repo("object_deletion").count(), 5);
+    for (let i = 0; i < 100 && await repo("object_deletion").countBy({errorCode:"StorageError"}) < 5; i++)
+      await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(await repo("object_deletion").countBy({errorCode:"StorageError"}), 5);
     assert.equal(await repo("file").countBy({ uuid: reused }), 1);
-    storage.minioClient.removeObjects = async (_bucket, ids) => { for (const uuid of ids) objects.delete(uuid); };
+    storage.minioClient.removeObjects = async (_bucket, ids) => { for (const uuid of ids) objects.delete(uuid); return []; };
+    assert.deepEqual(await storage.drainDeletions(new Date(Date.now() + 60000)), {requested:5,deleted:5});
+    assert.equal(Number((await db.query("SELECT COUNT(*) n FROM object_deletion WHERE completedAt IS NOT NULL"))[0].n),5);
+    const legacy = randomUUID();
+    objects.add(legacy);
+    await db.transaction(manager => recordCleanup(manager, "file", [legacy]));
     // Cleanup work retained from earlier deployments must also survive a lost acknowledgement.
     const retired = randomUUID();
     await queue.enqueue(retired, "Submission", 1, db.manager);
@@ -296,6 +304,32 @@ test("locked problem lifecycle, cascades, counters and recoverable cleanup", {
     assert.equal(await cleanup.sweep(new Date(Date.now() + 240000)), 0);
     assert.deepEqual([...objects], [reused]);
     assert.equal(await repo("problem_cleanup").count(), 0);
+  });
+
+  await t.test("SQL rollback, holder release and process restart fence physical deletion", async () => {
+    const {pinFile, releaseFilePins} = require("../file/object-deletion.ts");
+    const uuid = randomUUID(), other = randomUUID(), removed = [];
+    await repo("file").insert([uuid,other].map(id => ({uuid:id, size:1, uploadTime:new Date()})));
+    const storage = () => Object.assign(Object.create(FileService.prototype), {fileRepository:repo("file"),
+      minioClient:{async removeObjects(_bucket,ids) { removed.push(...ids); return []; }}});
+    await assert.rejects(db.transaction(async manager => {
+      await storage().deleteFile(uuid,manager);
+      throw new Error("interrupted");
+    }), /interrupted/);
+    assert.equal(await repo("file").countBy({uuid}),1);
+    assert.equal(await repo("object_deletion").countBy({uuid}),0);
+    await db.transaction(manager => pinFile(manager, uuid, "review", "candidate", new Date(0)));
+    await db.transaction(manager => storage().deleteFile([uuid,other], manager));
+    assert.equal(await repo("file").countBy({uuid}),1);
+    assert.equal(await repo("deferred_file_deletion").countBy({uuid}),1);
+    assert.deepEqual(await storage().drainDeletions(), {requested:1,deleted:1});
+    assert.deepEqual(removed,[other]);
+    const retention = new TestDataRetentionService(db, storage(), null, {get:async()=>({contestDays:0,resultDays:0})});
+    const later = Date.now()+3600000;
+    assert.equal(await retention.sweepDeferredFiles(later),0);
+    await db.transaction(manager => releaseFilePins(manager,"review","candidate"));
+    assert.equal(await retention.sweepDeferredFiles(later),1);
+    assert.equal(await repo("file").countBy({uuid}),0);
   });
 
   for (const change of ["fake", "delete", "rejudge"]) await t.test(change + " retires a leased job at commit", async () => {

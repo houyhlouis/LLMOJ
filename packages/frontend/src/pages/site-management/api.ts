@@ -44,6 +44,8 @@ export const updateRegistrationMode = async (registrationMode: RegistrationMode 
   settingsResponse(await saveMode({ registrationMode }));
 
 export interface AiPolicy {
+  /** Names the settings that were read, so that nobody saves over what somebody else has changed since */
+  revision?: string;
   paused: boolean;
   userDailyTokens: number;
   userDailyRequests: number;
@@ -52,7 +54,9 @@ export interface AiPolicy {
 }
 
 /** The same ranges the server enforces; 0 means no limit except for simultaneous requests. */
-export const AI_POLICY_RANGES: Readonly<Record<Exclude<keyof AiPolicy, "paused">, readonly [number, number]>> = {
+export const AI_POLICY_RANGES: Readonly<
+  Record<Exclude<keyof AiPolicy, "paused" | "revision">, readonly [number, number]>
+> = {
   userDailyTokens: [0, 1e12],
   userDailyRequests: [0, 1e7],
   jobRequests: [0, 100000],
@@ -70,6 +74,7 @@ export function isAiPolicy(value: unknown): value is AiPolicy {
   const policy = value as Record<string, unknown>;
   return (
     typeof policy.paused === "boolean" &&
+    (policy.revision === undefined || typeof policy.revision === "string") &&
     Object.entries(AI_POLICY_RANGES).every(
       ([key, [min, max]]) =>
         Number.isSafeInteger(policy[key]) && (policy[key] as number) >= min && (policy[key] as number) <= max
@@ -89,6 +94,132 @@ const savePolicy = createPostApi<AiPolicy, AiPolicy>("site-management/updateAiPo
 export const getAiPolicy = async (): Promise<AiPolicy> => aiPolicyResponse(await getPolicy());
 
 export const updateAiPolicy = async (policy: AiPolicy): Promise<AiPolicy> => aiPolicyResponse(await savePolicy(policy));
+
+/** Kinds of AI work that are opened one after the other */
+export const AI_WORK = ["import", "tutorial", "data", "solve", "protocol"] as const;
+export type AiWork = (typeof AI_WORK)[number];
+export const AI_SHARES = [0, 5, 25, 50, 100] as const;
+export interface AiChoice {
+  engine: "legacy" | "graph";
+  agent: boolean;
+}
+export interface AiRolloutRule {
+  work: AiWork;
+  /** Without its own rule, the site's configuration decides */
+  enabled: boolean;
+  administrators: AiChoice | null;
+  accountIds: number[];
+  listed: AiChoice | null;
+  share: (typeof AI_SHARES)[number];
+  sample: AiChoice;
+  /** Data that a job makes is never in use before somebody approves it */
+  review: boolean;
+}
+export type AiStopReason =
+  "manual" | "incorrectActivation" | "publicationCheck" | "errors" | "cost" | "time" | "submissions";
+export interface AiRolloutUpdate {
+  revision: string;
+  paused: boolean;
+  stopAgent: boolean;
+  stopGraph: boolean;
+  rules: AiRolloutRule[];
+}
+export interface AiRollout extends AiRolloutUpdate {
+  stops: { target: "agent" | "graph"; at: string; reason: AiStopReason }[];
+  signals: {
+    target: "agent" | "graph";
+    reason: AiStopReason;
+    count: number;
+    total: number;
+    minimum: number;
+    percent: number;
+    windowSeconds: number;
+    /** Failures of providers and accounts: they never stop anything for the others */
+    excluded?: number;
+    /** How many accounts are affected, at most as many as it takes */
+    accounts?: number;
+    minimumAccounts?: number;
+  }[];
+  limits: {
+    engine: "legacy" | "graph";
+    agent: boolean;
+    /** No limit of the site's own */
+    turns: number | null;
+    toolCalls: number | null;
+    context: number | null;
+    workspaceBytes: number;
+    verification: string;
+    jobSeconds: number | null;
+    artifactDays: number;
+    traceDays: number;
+    execution: string;
+    providerRetention: string;
+    jobRequests: number;
+    tasks: {
+      task: string;
+      turns: number;
+      toolCalls: number;
+      wallSeconds: number;
+      tokens: number;
+      outputTokens: number;
+      cost: number | null;
+    }[];
+  };
+}
+
+export class AiRolloutRequestError extends Error {
+  constructor(readonly result: ApiResponse<AiRollout>) {
+    super();
+  }
+}
+
+const isChoice = (value: AiChoice) => ["legacy", "graph"].includes(value?.engine) && typeof value.agent === "boolean";
+
+/** Settings this page doesn't fully understand are neither shown nor sent back changed */
+export function isAiRollout(value: unknown): value is AiRollout {
+  const rollout = value as AiRollout;
+  return (
+    !!rollout &&
+    typeof rollout.revision === "string" &&
+    [rollout.paused, rollout.stopAgent, rollout.stopGraph].every(flag => typeof flag === "boolean") &&
+    [rollout.stops, rollout.signals, rollout.limits?.tasks].every(Array.isArray) &&
+    Array.isArray(rollout.rules) &&
+    rollout.rules.length === AI_WORK.length &&
+    AI_WORK.every(work => rollout.rules.filter(rule => rule.work === work).length === 1) &&
+    rollout.rules.every(
+      ({ enabled, administrators, accountIds, listed, share, sample, review }) =>
+        typeof enabled === "boolean" &&
+        typeof review === "boolean" &&
+        Array.isArray(accountIds) &&
+        AI_SHARES.includes(share) &&
+        isChoice(sample) &&
+        [administrators, listed].every(choice => choice === null || isChoice(choice))
+    )
+  );
+}
+
+function aiRolloutResponse(result: ApiResponse<AiRollout>): AiRollout {
+  if (result.requestError) throw new AiRolloutRequestError(result);
+  if (!isAiRollout(result.response)) throw new InvalidSiteSettingsResponse();
+  return result.response;
+}
+
+const getRollout = createGetApi<void, AiRollout>("site-management/getAiRollout");
+const saveRollout = createPostApi<AiRolloutUpdate, AiRollout>("site-management/updateAiRollout", {});
+const reportIncident = createPostApi<{ revision: string; reason: AiStopReason }, AiRollout>(
+  "site-management/reportAiIncident",
+  {}
+);
+
+export const getAiRollout = async (signal?: AbortSignal): Promise<AiRollout> =>
+  aiRolloutResponse(await getRollout(undefined, { signal }));
+
+export const updateAiRollout = async (update: AiRolloutUpdate): Promise<AiRollout> =>
+  aiRolloutResponse(await saveRollout(update));
+
+/** Stops new work of both kinds at once */
+export const reportAiIncident = async (revision: string, reason: AiStopReason): Promise<AiRollout> =>
+  aiRolloutResponse(await reportIncident({ revision, reason }));
 
 export interface JudgePolicy {
   contestReservedThreads: number;

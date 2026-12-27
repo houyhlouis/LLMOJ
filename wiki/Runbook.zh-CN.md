@@ -144,6 +144,11 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 
 **清查早期 AI 导入（`deploy/ai-import-audit.mjs`）**：要排查缺少 `attachmentSelection.digest` 审核记录的历史导入任务，请运行 `node deploy/ai-import-audit.mjs --config /path/to/backend.yaml`。脚本为只读检查（需要 `ai_job`、`problem` 和 `problem_file` 的 `SELECT` 权限），在以 `ROLLBACK` 结束的 `REPEATABLE READ` 只读事务中按每批 200 行扫描。它不读取文件内容、不输出文件名、不做自动修复，也无法证明历史上由谁上传或下载。输出为 JSON Lines：每个有风险标记或题目不可用的任务输出一行（包含 `jobId`、`problemId`、`reasons` 如 `ORIGINAL_ZIP`、`ARCHIVE`、`VALIDATION_DATA`、`HELPER_OR_HEADER`、`UNCLASSIFIED`、`PROBLEM_UNAVAILABLE`，以及 `visibility`、`provenance: "unconfirmed"`、`historicalAccess: "unknown"`），最后输出汇总 `{"counts":{"scanned":...,"flagged":...,"unknown":...}}`。退出码 `0` 表示无风险项，`1` 表示存在需人工复核的条目，`2`（`IMPORT_INVENTORY_UNAVAILABLE`）表示无法连接数据库或参数无效。
 
+**AI 开放范围停止、持久化对象删除与演练命令：**
+- **`AI_ROLLOUT_CHANGED`、`AI_POLICY_CHANGED`、`AI_GRAPH_STOPPED`、`AI_AGENT_STOPPED`：** 保存前请同时重新加载 **网站管理** → **AI 开放范围** 与 AI 限制表单（暂停开关与信号更新同样会推进复合版本号）。自动停止会锁定且不会自动恢复，且仅统计影响至少 3 个账号的引擎自身执行故障：请先排查信号计数，再通过近期身份验证手动解除。
+- **持久化对象删除与上传保护：** 维护日志分别记录 `checked`、`requested` 与存储已确认的 `deleted`。未确认的删除会从 30 秒退避倍增至 1 小时反复重试，不会因次数上限丢弃；已完成墓碑至少保留 30 天。正在受理中的上传会由临时 `file_pin`（`ai-upload`，崩溃保护上限 24 小时）保护免受清理，直至登记时将归属移交给任务。
+- **一次性演练命令（切勿在生产站点运行）：** 依次运行 `UPGRADE_TEST_BASE_COMMIT=965f1b4 node deploy/test/upgrade-audited.mjs --metadata-only`、`UPGRADE_TEST_BASE_COMMIT=965f1b4 python3 -B deploy/test/with-service-fixture.py --audited migration`、`python3 -B deploy/test/with-service-fixture.py --audited migration`、`node --test --test-isolation=none deploy/test/ai-lifecycle-schema.mariadb.test.mjs`、`node --test --test-isolation=none apps/backend/src/ai/ai-job-workspace.mariadb.test.cjs`、`node --test --test-isolation=none apps/backend/src/site-management/registration-settings.mariadb.test.cjs`，以及 `python3 -B deploy/test/verify-backup.test.py FullCheckTests`（配合 `LLMOJ_MINIO_BINARY`）。
+
 ## 服务器
 
 **磁盘空间或文件条目（inode）不足**：通常是 `backups/upgrade` 中的旧升级备份（doctor 会说明它们占用多少）；删除不再需要的。其次是 `backups/` 中的旧备份（`backup.sh --keep` 会替你删除），然后是日志（`sudo journalctl --vacuum-time=30d`）。

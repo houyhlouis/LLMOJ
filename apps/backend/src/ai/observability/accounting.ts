@@ -1,3 +1,4 @@
+import { aiSite } from "../configuration/site";
 import type { ProviderResponse } from "../ai-provider";
 import type { AiRequestMetadata } from "../ai-runtime";
 import type { AiUsageEntity } from "../ai-usage.entity";
@@ -112,9 +113,9 @@ export function validDate(value: unknown): string | null {
     : null;
 }
 
-export function prices(key: string, config = process.env.LLMOJ_AI_PRICE_TABLE) {
+export function prices(key: string, config?: string) {
   try {
-    const table = JSON.parse(config || "null");
+    const table = config === undefined ? aiSite().prices : JSON.parse(config || "null");
     const date = validDate(table?.date);
     if (!date || typeof table.currency !== "string" || !/^[A-Z]{3}$/.test(table.currency)) return null;
     const m = table.models?.[key];

@@ -1307,3 +1307,20 @@ test("final generation overlaps both unoptimized link checks without installing 
   await workflow.runSandbox(job, { ...run, referenceRetryRevision: 2 }, noop);
   assert.equal(compiled.length, 2);
 });
+
+test("a stored execution keeps its negotiated bundle setting across a different serving process",async t=>{
+  const f=admissionFixture(t,true);
+  const {queued}=deliveryStorage(f);
+  const service=f.workflow.execution;
+  const {withSettings,parseAiEnvironment}=require("./configuration/site.ts");
+  const run=(flag,fn)=>withSettings(parseAiEnvironment({LLMOJ_AI_RESULT_BUNDLE:flag}),fn);
+  for(const flag of ["0","1"]){
+    const operationKey="a".repeat(64);
+    const jobId=f.job.id;
+    const input={jobId,operationKey,operation:"generate",cases:[],buildReceipts:{version:1}};
+    const id=await run(flag,()=>service.dispatch(jobId,operationKey,"generate",Buffer.from(JSON.stringify(input)),[]));
+    const task=await run(flag==="1"?"0":"1",()=>service.prepareTask(id,1,queued.at(-1)));
+    assert.equal(task.extraInfo.resultBundle,flag==="1"?1:undefined);
+    assert.deepEqual(task.extraInfo.request,input);
+  }
+});

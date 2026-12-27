@@ -178,7 +178,7 @@ test("a new candidate rechecks only its own preflight and an earlier check canno
 test("the real remote dispatch reattaches by the normalized key and never retires other candidates or finals", async () => {
   const { AiExecutionService } = require("./ai-execution.service.ts");
   const { runOperation } = require("./graph/execution-port.ts");
-  const service = Object.create(AiExecutionService.prototype);
+  const service = new AiExecutionService({}, {}, {}, {});
   const job = {
     id: randomUUID(),
     runToken: randomUUID(),

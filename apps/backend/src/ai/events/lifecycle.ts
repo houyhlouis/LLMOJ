@@ -8,6 +8,8 @@ import { phaseOf, progressDue, type Counter } from "./phase";
 
 import { scheduleStop } from "./stopping";
 
+import { recordOutcome } from "../rollout/signals";
+
 import { afterPrimary } from "../../database/primary-key";
 
 import { transactionWithRetry } from "../../database/transaction-retry";
@@ -70,7 +72,7 @@ async function settle(manager: EntityManager, job: AiJobEntity, now: Date) {
     { ...scope, status: "active" },
     { status: "closed", revision: () => "revision+1", updatedAt: now }
   );
-  const days = job.input?.policy?.retentionDays ?? 30;
+  const days = job.input?.policy?.retentionDays ?? job.input?.settings?.artifactDays ?? 30;
   const retainedUntil = new Date(+now + days * day);
   await manager.delete(AiJobEventEntity, { jobId: job.id, kind: "collection" });
   await manager.insert(AiJobEventEntity<Collection>, {
@@ -191,6 +193,8 @@ export class AiJobLifecycle {
       }
       await insertChanges(manager, current, changes, now);
       if (terminal.includes(current.status)) await settle(manager, job, now);
+      if (current.status === "completed" || current.status === "failed")
+        await recordOutcome(manager, job, now, typeof data.error === "string" ? data.error : null);
       return result;
     });
   }

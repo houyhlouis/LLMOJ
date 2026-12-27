@@ -892,7 +892,7 @@ test("the job's test data step acknowledges its run only after its checkpoint, a
     const events = [];
     const job = { id: "job", action: "testdata", ownerId: 1, problemId: 1, state: { completed: [] } };
     Object.assign(service, {
-      config: async () => ({}),
+      config: async () => ({llm:{type:"chat",model:"test"}}),
       assertJob: async () => ({ id: 1 }),
       recordAiAudit: async () => {},
       editable: async () => ({ id: 1, type: "Traditional" }),

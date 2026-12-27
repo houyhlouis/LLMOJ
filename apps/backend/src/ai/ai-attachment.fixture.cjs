@@ -151,6 +151,19 @@ function fixture(t, type = "Traditional", ownerId = 42) {
     logInTransaction: async (_tx, ...entry) => state.audit.push(entry)
   };
   svc.files = {
+    async previewAiUpload(uuid, expires) {
+      assert(!locked);
+      state.previewPin = { uuid, expires };
+    },
+    async holdAiUpload() {
+      assert(!locked);
+      assert(!state.holding);
+      state.holding = true;
+      return {archive: randomUUID(), transfer: async manager => {
+        assert(locked && manager===tx && state.holding);
+        state.transferred = true;
+      }, release: async () => {assert(!locked);state.holding=false;}};
+    },
     uploadFile: async (uuid, path) => {
       assert(!locked);
       state.archives.set(uuid, fs.readFileSync(path));

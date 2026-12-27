@@ -94,6 +94,10 @@ LLMOJ 在原版 LibreOJ 之外增加的功能，例如团队、题解、Fake 处
 - `active_task_file`（`uuid char(36)`、`taskId char(36)`，主键 `(uuid, taskId)`，索引 `IDX_active_task_file_task (taskId)`）：跟踪等待中的 Hack 与自测任务引用的文件。每次启动在首次清理前，后端会用 SQL（`JSON_TABLE`）从 `hack`、`self_eval` 和 `self_eval_set` 幂等重建引用。
 - `site_operation`（`ownerId int`、`operationId char(36)`、`action varchar(16)`、`digest char(64)`、`recordId varchar(36)`、`acceptedAt datetime(3)`，主键 `(ownerId, operationId, action)`，索引 `IDX_site_operation_age (acceptedAt)`）：保存讨论、回复、团队、新建比赛与手动 AI 任务的 30 天创建回执（不设级联删除外键）。
 
+**持久化对象删除队列与显式文件固定（`deploy/object-deletion-schema.mjs`）：** 两张用于持久对象清理的增量 InnoDB 表（**AI 开放范围** 规则与全局暂停复用现有设置表的 `ai-rollout` 与 `ai-policy` 行，无需新增表结构）——
+- 持久化对象删除队列记录 `storage`、UUID 或 SHA-256 前缀、精确键名、文件哈希、重试次数、十进制围栏、可执行时间、租约、类别和完成时间。工作进程每 30 秒唤醒一次（每次最多 250 行、120 秒租约），加锁重查登记与固定引用，退避从 30 秒倍增至 1 小时且不会因达到重试上限而丢弃未确认任务，已完成墓碑至少保留 30 天。维护日志分别统计 `checked`、`requested` 与存储已确认的 `deleted`；
+- 显式文件固定表（`pinFile` / `releaseFilePins`）保护活动会话、上传和产物中的文件，直到显式释放（过期仅用于审阅，不会自动释放）。
+
 请先停止旧版后端写入进程，再应用这两张表并启动新版写入与清理进程（切勿混跑新旧清理工作器）。
 
 **比赛子任务投影与分步重测发布（`deploy/contest-score-schema.mjs`）：** 五张增量 InnoDB 表（含四个级联外键）、`submission_detail` 上一个即时添加的可空列，以及在既有 `contest_score_change` 表上新增一个可空列（新安装建表语句已自带）——

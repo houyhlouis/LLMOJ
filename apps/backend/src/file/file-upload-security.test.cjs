@@ -363,9 +363,10 @@ test("object maintenance keeps active team uploads, recent uploads and recent se
           { name: "stale-unregistered-copy", lastModified: old },
           { name: "temporary/ai-run", lastModified: old }
         ]),
-      removeObjects: async (_bucket, uuids) => removed.push(...uuids)
+      removeObjects: async (_bucket, uuids) => { removed.push(...uuids); return []; }
     }
   });
+  require("./deletion-fixture.cjs").deletionFixture(service);
   await service.runMaintainceTasks();
   assert.deepEqual(removed, ["staging/expired-upload", "stale-unregistered-copy"]);
 });
@@ -378,7 +379,7 @@ test("discarding uploads removes what their forms wrote, never a registered file
   Object.assign(service, {
     bucket: "test",
     fileRepository: { findBy: async () => [{ uuid: completed }] },
-    minioClient: { removeObjects: async (_bucket, uuids) => removed.push(...uuids) }
+    minioClient: { removeObjects: async (_bucket, uuids) => { removed.push(...uuids); return []; } }
   });
   await service.discardUploads([completed, pending, "../not-an-upload"]);
   assert.deepEqual(removed, [staging(completed), staging(pending), pending]);

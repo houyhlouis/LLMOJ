@@ -5,6 +5,10 @@ import { InjectDataSource } from "@nestjs/typeorm";
 
 import { DataSource, EntityManager, In, LessThanOrEqual } from "typeorm";
 
+import { aiSite } from "./configuration/site";
+import { manifestEnabled } from "./configuration/job";
+import { checkActivation, guardPublication } from "./rollout/publication";
+
 import { AiArtifactPublisher, AiProblemSnapshot } from "./ai-artifact-publisher.service";
 import { AiJobCoordinator } from "./ai-job-coordinator.service";
 import { DevelopmentPurpose, developmentCase, loadExclusions, retireHoldout } from "./ai-holdout";
@@ -74,7 +78,7 @@ const DAY = 86400000;
 const LIMIT = 4;
 const TEST = ProblemFileType.TestData;
 const HEADER = ProblemFileType.AdditionalFile;
-const enabled = () => process.env.LLMOJ_AI_TESTDATA_MANIFEST !== "0";
+const enabled = () => aiSite().manifest;
 const lock = { mode: "pessimistic_write" as const };
 
 type Settings = AiTestdataManifestEntity["judgeInfo"];
@@ -95,7 +99,6 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
   ) {}
 
   onModuleInit() {
-    if (!enabled()) return;
     this.timer = setInterval(() => this.sweep().catch(() => logger.error("AI manifest cleanup failed")), 600000);
     this.timer.unref();
   }
@@ -107,7 +110,7 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     jobs: PublicationJob[],
     manager?: EntityManager
   ): Promise<Map<string, import("./ai-publication").PublicationEvidence>> {
-    if (!enabled() || !jobs.some(job => job.state?.testdataManifestId))
+    if (!jobs.some(job => job.state?.testdataManifestId))
       return new Map(jobs.map(job => [job.id, unverifiedPublication(job.state)]));
     const read = (tx: EntityManager) =>
       readPublications(tx, jobs, this.types, this.config.config.resourceLimit.problemSamplesToRun, this.publisher);
@@ -202,9 +205,11 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
   }
 
   private async locked<T>(work: (manager: EntityManager) => Promise<T>) {
-    return await retryTransaction(attempt =>
-      measure("transaction", { cause: "database", attempt: attempt + 1 }, () =>
-        this.db.transaction("SERIALIZABLE", work)
+    return await guardPublication(this.db, () =>
+      retryTransaction(attempt =>
+        measure("transaction", { cause: "database", attempt: attempt + 1 }, () =>
+          this.db.transaction("SERIALIZABLE", work)
+        )
       )
     );
   }
@@ -434,11 +439,12 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
           { state: "sealed" }
         );
         if (result.affected !== 1) throw new AiError("CANDIDATE_EXPIRED");
+        job.state.testdataManifestDigest = publicationDigest(base, problem.type, filtered, entries);
         if (sealing) {
           job.state.graphSealed = {
             id: manifestId,
             base,
-            digest: publicationDigest(base, problem.type, filtered, entries),
+            digest: job.state.testdataManifestDigest,
             operationId: sealing.operation.id
           };
           describe(manifestId);
@@ -605,12 +611,24 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     });
     row.state = "approved";
     row.installed = true;
+    await checkActivation(manager, row, async () => {
+      const actual = await this.current(manager, problem.id);
+      if (!actual.snapshot.submittable) throw new AiError("CANDIDATE_DIGEST_MISMATCH");
+      return judgingIdentity(
+        this.types,
+        this.config.config.resourceLimit.problemSamplesToRun,
+        actual.problem,
+        actual.snapshot.judgeInfo,
+        actual.rows,
+        actual.snapshot.samples
+      );
+    });
     return identity;
   }
 
   /** A persisted checkpoint names this sealed attempt before the settings transaction. A lost commit reply reuses it. */
   async finish(job: AiJobEntity, id: string, snapshot: AiProblemSnapshot) {
-    if (!enabled()) throw new AiError("AI_MANIFEST_DISABLED");
+    if (!manifestEnabled(job)) throw new AiError("AI_MANIFEST_DISABLED");
     const reviewed = await this.locked(async manager => {
       const current = await this.current(manager, job.problemId);
       const user = await this.coordinator.assertJob(job, manager, current.problem);
@@ -670,13 +688,10 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     waiver?: AiComparisonWaiverDto
   ) {
     if (!actor) throw new AiError("PERMISSION_DENIED");
-    if (!enabled()) {
-      if (action === "get") return { candidate: null };
-      throw new AiError("NO_CANDIDATE");
-    }
+
     const job = await this.db.manager.findOne(AiJobEntity, {
       where: { id: jobId, ownerId: actor.id },
-      select: ["id", "ownerId", "problemId"]
+      select: ["id", "ownerId", "problemId", "input"]
     });
     if (!job) throw new AiError(action === "get" ? "NO_SUCH_JOB" : "PERMISSION_DENIED");
     const displayed = {
@@ -749,7 +764,7 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
         if (decision.error) error = decision.error;
         else if (row.state === "pending") {
           if (
-            (locked.state.provenanceRequired || process.env.LLMOJ_AI_REQUIRE_VERIFIED_PROVENANCE === "1") &&
+            (locked.state.provenanceRequired || (locked.input?.settings ?? aiSite()).provenance) &&
             locked.state.workflow?.provenance?.status !== "verified"
           )
             throw new AiError("AI_PROVENANCE_POLICY");
@@ -758,6 +773,7 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
             review.comparisons.status = "waived";
             review.comparisons.canWaive = false;
           }
+          await this.coordinator.assertControls?.(locked, user, manager);
           identity = await this.install(manager, row, current.problem, current.rows, current.snapshot.samples, user);
           installed = true;
           await this.coordinator.recordAiAudit(
@@ -813,7 +829,6 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
   }
 
   async sweep(now = new Date()) {
-    if (!enabled()) return;
     const repository = this.db.getRepository(AiTestdataManifestEntity);
     const invalidations = await repository.find({ where: { invalidate: true }, select: ["id"], take: 20 });
     for (const row of invalidations) {
@@ -848,8 +863,37 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
           return;
         }
         if (row.installed && (await manager.existsBy(ProblemEntity, { id: row.problemId }))) {
-          await manager.update(AiTestdataManifestEntity, id, { expiresAt: new Date(+now + 30 * DAY) });
+          // Reconcile installations edited by older writers before renewing ownership.
+          const files = await manager.findBy(AiManifestFileEntity, { manifestId: id });
+          const actual = await manager.findBy(ProblemFileEntity, { problemId: row.problemId });
+          const live = new Map(actual.map(file => [file.uuid, file]));
+          const gone = files.filter(file => {
+            const current = live.get(file.uuid);
+            return !current || current.filename !== file.filename || current.type !== file.type;
+          });
+          if (gone.length)
+            await manager.delete(AiManifestFileEntity, { manifestId: id, uuid: In(gone.map(f => f.uuid)) });
+          await manager.update(AiTestdataManifestEntity, id, {
+            installed: gone.length < files.length,
+            expiresAt: new Date(+now + 30 * DAY)
+          });
           return;
+        }
+        // Distinguish deliberate retirement from a missing live reference in
+        // restored backups. Never attach the marker to a newer attempt.
+        const owner = await manager.findOne(AiJobEntity, { where: { id: row.jobId }, lock });
+        if (owner?.state.testdataManifestId === id) {
+          if (["queued", "running"].includes(owner.status)) {
+            await manager.update(AiTestdataManifestEntity, id, { expiresAt: new Date(+now + DAY) });
+            return;
+          }
+          const state: AiJobEntity["state"] = {
+            ...owner.state,
+            testdataManifestDigest: row.digest,
+            retiredManifest: { id, digest: row.digest }
+          };
+          if (state.graphSealed?.id === id) delete state.graphSealed;
+          await manager.update(AiJobEntity, owner.id, { state });
         }
         await manager.delete(AiCandidateScoreEntity, { manifestId: id });
         await manager.delete(AiManifestFileEntity, { manifestId: id });

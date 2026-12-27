@@ -62,6 +62,7 @@ export function previewFor(
     id: job.id,
     revision: job.revision,
     choice,
+    attemptSeconds: preview.attemptSeconds ?? null,
     keep,
     repeat,
     paid,

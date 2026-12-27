@@ -58,6 +58,8 @@ const retryName = ({ mode, role }: AiRetryChoice) =>
     repair: aiText(`修复${workName(role || "")}`, `Repair ${workName(role || "")}`)
   })[mode];
 
+const minutes = (seconds: number) => Math.max(1, Math.round(seconds / 60)).toLocaleString();
+
 interface ScoringSeen {
   revision: number;
   /** The digest that names it */
@@ -169,6 +171,14 @@ function RetryConfirmation({
                 `Reserved tokens ${paid.heldTokens.toLocaleString()}.`
               )}`}
           </p>
+          {(plan as { attemptSeconds?: number | null }).attemptSeconds != null && (
+            <p>
+              {aiText(
+                `本次重试最长 ${minutes((plan as { attemptSeconds?: number }).attemptSeconds)} 分钟。`,
+                `This attempt may take up to ${minutes((plan as { attemptSeconds?: number }).attemptSeconds)} min.`
+              )}
+            </p>
+          )}
           {paid.uncertain > 0 && (
             <label className={style.confirmationCheck}>
               <input type="checkbox" checked={agreed} onChange={event => setAgreed(event.target.checked)} />

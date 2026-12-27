@@ -7,15 +7,14 @@ import type { AiConfiguration } from "./ai.types";
 
 export function aiImportPreflight(
   input: StartAiJobDto & { nativeStatement?: import("./ai-import-extraction").ImportedStatement },
-  config: AiConfiguration
+  config: AiConfiguration,
+  engine = engineAtAdmission(input.action)
 ) {
   const { task, phases, estimate } = planAttempt({
     action: input.action,
     input: {
       ...input,
-      ...(input.stageMaterial || input.materialHandle
-        ? { authoring: 1 as const, engine: engineAtAdmission(input.action) }
-        : {}),
+      ...(input.stageMaterial || input.materialHandle ? { authoring: 1 as const, engine } : {}),
       features: aiJobFeatures()
     },
     config

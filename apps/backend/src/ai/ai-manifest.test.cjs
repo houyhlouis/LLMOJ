@@ -209,12 +209,15 @@ test("qualified headers honor the declared filename allowlist and never publish 
   assert.throws(()=>validatePublicationFiles([{...selected[0],filename:"../escape"}]),/GENERATOR_FILENAME_CONFLICT/);
 });
 
-test("disabling test-data manifests refuses new publication before reading tables and hides candidate endpoints", async () => {
+test("disabling new manifests still looks up candidates from admitted jobs", async () => {
   const old=process.env.LLMOJ_AI_TESTDATA_MANIFEST;
   process.env.LLMOJ_AI_TESTDATA_MANIFEST="0";
   try {
     const service=Object.create(AiTestdataManifestService.prototype);
+    let reads = 0;
+    service.db = {manager:{findOne:async()=>({problemId:1}),existsBy:async()=>{reads++;return false;}}};
     assert.deepEqual(await service.candidate({id:1},"job"),{candidate:null});
+    assert.equal(reads,1);
     await assert.rejects(service.baseline({},{}),/AI_MANIFEST_DISABLED/);
     await assert.rejects(service.candidate({id:1},"job","approve",hash("test")),/NO_CANDIDATE/);
   } finally {
@@ -691,4 +694,30 @@ test("the approval endpoint validates the waiver under lock and returns no priva
   assert.deepEqual((await inspect()).scoreChanges,{inspected:0,changed:0,rows:[]});
   assert.equal((await approve(waiver)).error,"CANDIDATE_COMPARISONS_CHANGED");
   assert.equal(installs,1);assert.equal(logs.length,1);
+});
+
+test("manual replacement detaches only old installation ownership and leaves real version pins alone",async()=>{
+  const {detachManifestFiles}=require("../problem/manifest-ownership.ts");
+  const {AiManifestFileEntity:Member,AiTestdataManifestEntity:Manifest}=require("./ai-testdata-manifest.entity.ts");
+  const entries=[{manifestId:"active",uuid:"replaced"},{manifestId:"active",uuid:"kept"},{manifestId:"pending",uuid:"waiting"}];
+  let installed=true;
+  const tx={connection:{hasMetadata:()=>true},find:async(type,{where,lock})=>{
+    if(type===Manifest){
+      assert.equal(lock.mode,"pessimistic_write");
+      assert.deepEqual(where,{problemId:7,installed:true});
+      return [{id:"active"}];
+    }
+    assert.equal(type,Member);
+    return entries.filter(m=>where.manifestId.value.includes(m.manifestId));
+  },delete:async(type,where)=>{
+    assert.equal(type,Member);
+    assert.deepEqual(where.manifestId.value,["active"]);
+    for(const id of where.uuid.value)entries.splice(entries.findIndex(e=>e.uuid===id),1);
+  },update:async(type,_,patch)=>{assert.equal(type,Manifest);installed=patch.installed;}};
+  await detachManifestFiles(tx,7,["replaced"]);
+  assert.deepEqual(entries.map(e=>e.uuid),["kept","waiting"]);
+  assert(installed);
+  await detachManifestFiles(tx,7,["kept"]);
+  assert(!installed);
+  assert.deepEqual(entries.map(e=>e.uuid),["waiting"]);
 });

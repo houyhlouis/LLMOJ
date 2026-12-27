@@ -3,6 +3,8 @@ import { aiContractDigest } from "@libreoj/judge-protocol";
 import { authorizeEndpoint, workerRequirements, type AdmissionPolicy } from "./estimate";
 import { estimateView, type Selection } from "./admission-schema";
 
+import { aiSite } from "../configuration/site";
+
 import type { AiProblemSnapshot } from "../ai-artifact-publisher.service";
 import { resolveAiFileIo } from "../ai-file-io";
 import { aiJobFeatures } from "../ai-job-options";
@@ -22,7 +24,7 @@ export function estimateData(
   source: Buffer
 ) {
   const { goal, expectedOwnerId, expectedRevision, problemId, fromSolution, count } = choice;
-  if (process.env.LLMOJ_AI_TESTDATA_MANIFEST === "0") throw new AiError("AI_MANIFEST_DISABLED");
+  if (!aiSite().manifest) throw new AiError("AI_MANIFEST_DISABLED");
   const input: AiJobEntity["input"] = {
     engine: "graph",
     confirmedSettings: workflowSettingsDigest(config),
@@ -79,7 +81,7 @@ export function estimateData(
           mode: "graph",
           reasoning: config.llm.reasoning || null,
           retention: config.providerRetention ?? null,
-          outputTokens: config.llm.maxTokens ?? 16384
+          outputTokens: Math.min(config.llm.maxTokens ?? 16384, task.budget.outputTokens / task.budget.modelTurns)
         }
       ],
       retentionDays: task.policy.retentionDays,

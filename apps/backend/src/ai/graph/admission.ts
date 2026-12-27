@@ -5,6 +5,9 @@ import {
   AI_RECEIPT_VERSION
 } from "@libreoj/judge-protocol";
 
+import { siteLimits, workflowTask } from "../configuration/budget";
+import { aiSite } from "../configuration/site";
+
 import type { AiProblemSnapshot } from "../ai-artifact-publisher.service";
 import { defaultAiExecutionMode } from "../ai-execution-mode";
 import { promotionEnabled } from "../ai-promotion";
@@ -18,10 +21,10 @@ import type { AiJobEntity, AiAction } from "../ai.entity";
 import { AiError, type AiConfiguration } from "../ai.types";
 import type { AiArtifactStore } from "../artifact/artifact-store";
 import { task, type Task, type JobScope } from "../v2/contracts";
-import { integer } from "../v2/schema";
+
 import type { AiPolicy } from "../../settings/ai-policy.service";
 
-export function engineAtAdmission(action: AiAction, value = process.env.LLMOJ_AI_ENGINE) {
+export function engineAtAdmission(action: AiAction, value: string = aiSite().engine): "legacy" | "graph" {
   if (value && value !== "graph" && value !== "legacy") throw new AiError("UNSUPPORTED_AI_ENGINE");
   return value === "graph" &&
     ["testdata", "import", "all", "metadata", "tags", "source", "difficulty", "translate", "tutorial"].includes(action)
@@ -29,11 +32,8 @@ export function engineAtAdmission(action: AiAction, value = process.env.LLMOJ_AI
     : "legacy";
 }
 
-const setting = (name: string, fallback: number, maximum: number) =>
-  integer(1, maximum).parse(process.env[name] ? Number(process.env[name]) : fallback);
-
 export function workspaceQuota() {
-  return setting("LLMOJ_AI_WORKSPACE_QUOTA", 256 * 1024 * 1024, Number.MAX_SAFE_INTEGER);
+  return aiSite().workspaceBytes;
 }
 
 export function modelSettings(config: AiConfiguration) {
@@ -53,7 +53,7 @@ export function workflowSettingsDigest(config: AiConfiguration) {
   return aiContractDigest({
     ...modelSettings(config),
     searchBinding: config.search ? searchBinding(config.search) : null,
-    required: process.env.LLMOJ_AI_REQUIRE_VERIFIED_PROVENANCE === "1"
+    required: aiSite().provenance
   });
 }
 
@@ -125,28 +125,26 @@ export function dataPlan(
     image: input.image,
     nativeStatement: input.nativeStatement
   };
-  const turns = Math.min(
-    policy.jobRequests || Infinity,
-    setting("LLMOJ_AI_AGENT_MAX_TURNS", ["all", "import"].includes(action) ? 32 : 24, 100000)
-  );
+  const kind = workflowTask(action, definition.testdata);
+  const limits = input.settings?.workflowBudget?.limits ?? siteLimits(kind, policy, config.workflowLimits?.[kind]);
+  if (!limits.wallSeconds) throw new AiError("AI_BUDGET_EXCEEDED");
+  const { turns } = limits;
   const budget = {
     version: 1,
-    wallMs: setting("LLMOJ_AI_MAX_JOB_SECONDS", 2700, 604800) * 1000,
+    wallMs: limits.wallSeconds * 1000,
     modelTurns: turns,
-    tools: setting("LLMOJ_AI_AGENT_MAX_TOOL_CALLS", 100, 100000),
-    sessions: 2,
+    tools: limits.toolCalls,
+    sessions: limits.sessions,
     repairs: 3,
     cpuMs: Number.MAX_SAFE_INTEGER,
     networkBytes: Number.MAX_SAFE_INTEGER,
     storedBytes: workspaceQuota(),
     artifacts: 4096,
     cases: 1000,
-    outputTokens:
-      turns *
-      Math.max(config.llm.maxTokens || 16384, ...Object.values(config.modelPolicies || {}).map(p => p.maxTokens || 0)),
-    totalTokens: policy.userDailyTokens || Number.MAX_SAFE_INTEGER,
+    outputTokens: turns * limits.outputTokens,
+    totalTokens: limits.tokens,
     repeatedFailures: 2,
-    costMicros: null
+    costMicros: limits.cost == null ? null : Math.floor(limits.cost * 1e6)
   };
   return {
     material,
@@ -172,14 +170,14 @@ export function dataPlan(
           AI_EXECUTION_PROTOCOL_VERSION,
           AI_QUALITY_POLICY_VERSION,
           AI_RECEIPT_VERSION,
-          process.env.LLMOJ_AI_VERIFICATION_POLICY || "default"
+          aiSite().verification
         ]),
         candidateReview: !!input.candidatePreview,
         comparisons: aiContractDigest(input.candidateSubmissionIds || []),
         corpus: aiContractDigest([input.corpusPolicy, input.allocationMode, input.count]),
         provenance: aiContractDigest([settings.sourcePolicy, definition.required]),
         promotion: promotionEnabled(),
-        retentionDays: setting("LLMOJ_AI_ARTIFACT_RETENTION", 30, 3650)
+        retentionDays: aiSite().artifactDays
       }
     } as const
   };

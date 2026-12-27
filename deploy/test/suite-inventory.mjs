@@ -73,6 +73,7 @@ export const SUITE_EXCLUSIONS = {
   'apps/backend/src/ai/ai-solution.fixture.cjs': 'Solution workflow, scripted turns and isolated stores shared by the solution and T2 tests.',
   'apps/backend/src/ai/ai-prompt-replay.fixture.cjs': 'Versioned offline workflow recorder shared by the prompt and retry suites.',
   'apps/backend/src/ai/ai-attachment.fixture.cjs': 'Signed upload and storage fixture for attachment review and registration tests.',
+  'apps/backend/src/file/deletion-fixture.cjs': 'Shared SQL and object storage doubles for file and lease recovery checks.',
   'apps/backend/src/archive/zip.fixture.cjs': 'Local ZIP writer for safe archive extraction, import and package tests.',
   'apps/backend/src/ai/ai-commit.fixture.cjs': 'In-memory dependencies imported by the AI commit suites.',
   'apps/backend/src/ai/ai-fixture-utils.mjs': 'Shared fixture configuration for the AI host acceptance scripts.',

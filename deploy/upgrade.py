@@ -918,7 +918,8 @@ class Upgrade:
         self.port = int(backend['server']['port'])
         self.site_name = backend.get('preference', {}).get('siteName', state.get('siteName', 'LLMOJ'))
         self.config_before = snapshot(self.root/'config')
-        self.key_before = digest(self.root/'data/ai/master.key') if (self.root/'data/ai/master.key').exists() else None
+        self.private_keys = self.service_key_hashes()
+        self.key_before = self.private_keys.get('master.key')
         self.node = self.root/'runtime/node/bin/node'
         self.pnpm = self.root/'runtime/tooling/node_modules/.bin/pnpm'
         if not self.node.is_file() or not self.pnpm.is_file():
@@ -1186,7 +1187,12 @@ class Upgrade:
             if self.key_before:
                 shutil.copy2(self.root/'data/ai/master.key', self.backup/'ai-master.key')
                 (self.backup/'ai-master.key').chmod(0o600)
-            self.manifest = {'version': 1, 'prefix': str(self.root), 'provenance': provenance, 'status': 'building', 'states': self.states,
+            for name in self.private_keys:
+                if name != 'master.key':
+                    shutil.copy2(self.root/'data/ai'/name, self.backup/name)
+                    (self.backup/name).chmod(0o600)
+            self.manifest = {'version': 1, 'prefix': str(self.root), 'provenance': provenance,
+                             'serviceKeySha256': self.private_keys, 'status': 'building', 'states': self.states,
                              'config': self.config_before, 'aiMasterKeySha256': self.key_before, 'unitHashes': self.unit_fingerprint,
                              'guardBefore': self.guard_before, 'entries': [], 'port': self.port, 'dependencyChanges': self.dependency_changes}
             self.save()
@@ -1355,12 +1361,24 @@ class Upgrade:
         finally:
             self.sql(f'DROP DATABASE `{database}`')
 
+    def service_key_hashes(self):
+        state = self.root/'data/ai'
+        if state.is_symlink():
+            fail('Linked service key directory is outside the managed backup')
+        keys = {}
+        for name in ('master.key', 'two-factor.key', 'dataset-v1.key'):
+            key = state/name
+            if key.is_symlink() or (key.exists() and (not key.is_file() or key.stat().st_nlink != 1)):
+                fail('Unsafe service key path')
+            if key.exists():
+                keys[name] = digest(key)
+        return keys
+
     def assert_preserved(self):
+        if self.service_key_hashes() != self.private_keys:
+            fail('Service keys changed during preparation')
         if snapshot(self.root/'config') != self.config_before:
             fail('Configuration changed during preparation; refusing cutover')
-        key = digest(self.root/'data/ai/master.key') if (self.root/'data/ai/master.key').exists() else None
-        if key != self.key_before:
-            fail('AI master key changed during preparation')
         for unit, expected in self.dropins.items():
             current = shlex.split(self.host.prop(unit, 'DropInPaths'))
             if set(current)-{str(self.guard)} != set(expected)-{str(self.guard)}:
@@ -1382,6 +1400,17 @@ class Upgrade:
         exists = self.sql("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='libreoj' AND TABLE_NAME='judge_job'")
         if exists == '1' and int(self.sql("SELECT COUNT(*) FROM `judge_job` WHERE state IN ('Queued','Leased')", 'libreoj')):
             fail('Active or queued judge work remains; drain it before maintenance')
+        for table, condition in (
+            ('object_deletion', 'completedAt IS NULL AND leaseUntil > CURRENT_TIMESTAMP(3)'),
+            # Runnable owners are already counted above. Failed owners keep their
+            # ready records for a deliberate retry, even after the deadline.
+            ('ai_operation', 'leaseUntil > CURRENT_TIMESTAMP(3)'),
+            ('file_pin', "kind='ai-upload' AND expiresAt > CURRENT_TIMESTAMP(3)"),
+            ('ai_execution', "state IN ('Queued','Running')"),
+        ):
+            exists = self.sql(f"SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='libreoj' AND TABLE_NAME='{table}'")
+            if exists == '1' and int(self.sql(f'SELECT COUNT(*) FROM `{table}` WHERE {condition}', 'libreoj')):
+                fail(f'Active work in {table}; drain it or wait for the lease to expire')
         # A cancelled/completed AI row may still be unwinding its worker. Its
         # existing database-scoped advisory lease spans those final side effects.
         lock = 'hyhoj_ai_worker:'+hashlib.sha256(b'libreoj').hexdigest()[:48]
@@ -1696,6 +1725,54 @@ class Upgrade:
             fail('Rollback refused: archived problems require a backend that enforces their submission and visibility rules')
         if not supports('dist/problem/problem-cleanup.service.js') and requires('problem_cleanup'):
             fail('Rollback refused: wait for problem cleanup to finish')
+        if not supports('dist/file/object-deletion.js'):
+            if requires('object_deletion', 'completedAt IS NULL'):
+                fail('Rollback refused: wait for pending object deletion to finish, including unconfirmed attempts')
+            if requires('file_pin'):
+                fail('Rollback refused: the target cannot honor file pins, including those pending review')
+        # Keep the additive rows in place. Terminal receipts and accounting
+        # are history. A writer for a recoverable attempt still needs its reader.
+        def recoverable(job):
+            return (f"EXISTS (SELECT 1 FROM ai_job j WHERE j.id={job} AND "
+                    "j.status IN ('queued','running','failed') AND "
+                    "COALESCE(JSON_VALUE(j.state,'$.graphRetired'),'false') NOT IN ('true','1'))")
+        unsettled = ("NOT (JSON_VALUE(ledger,'$.version') <=> 1) OR "
+                     "NOT (JSON_TYPE(JSON_EXTRACT(ledger,'$.entries')) <=> 'ARRAY') OR "
+                     "EXISTS (SELECT 1 FROM JSON_TABLE(ledger, '$.entries[*]' COLUMNS("
+                     "ix FOR ORDINALITY)) b WHERE NOT (JSON_EXTRACT(ledger, "
+                     "CONCAT('$.entries[',b.ix-1,'].confirmed')) <=> 'true'))")
+        for table, reader, condition in (
+            ('ai_operation', 'dist/ai/graph/admission.js', "leaseUntil>CURRENT_TIMESTAMP(3) OR " + recoverable("ai_operation.jobId")),
+            ('ai_artifact', 'dist/ai/graph/admission.js', '1=1'),
+            ('ai_session', 'dist/ai/model/continuation.js', "continuationArtifactId IS NOT NULL OR " + recoverable("ai_session.jobId")),
+            ('ai_operation_dependency', 'dist/ai/operation/operation-store.js',
+             "EXISTS (SELECT 1 FROM ai_operation o WHERE o.id=ai_operation_dependency.operationId AND " + recoverable("o.jobId") + ")"),
+            ('ai_verification_receipt', 'dist/ai/ai-execution-receipts.js', recoverable("ai_verification_receipt.jobId")),
+            ('ai_execution', 'dist/ai/ai-bundle.js', "JSON_EXTRACT(result, '$.bundle') IS NOT NULL OR JSON_EXTRACT(result, '$.payload') IS NOT NULL"),
+            ('ai_dataset_seed', 'dist/ai/ai-dataset.js', 'retiredAt IS NULL'),
+            ('ai_model_budget', 'dist/ai/model/budget.js', unsettled),
+            ('ai_reservation', 'dist/ai/model/budget.js', 'settledAt IS NULL'),
+        ):
+            if not supports(reader) and requires(table, condition):
+                fail(f'Rollback refused: {table} contains recoverable work or protected state. Keep the compatible reader.')
+        if not supports('dist/ai/configuration/site.js') and requires(
+            'ai_job', "status IN ('queued','running','failed') AND JSON_EXTRACT(input,'$.settings') IS NOT NULL "
+                      "AND COALESCE(JSON_EXTRACT(state,'$.graphRetired'),'false') NOT IN ('true','1')"
+        ):
+            fail('Rollback refused: admitted AI job settings need the current reader. Finish or cancel these jobs first.')
+        if not supports('dist/ai/rollout/policy.js') and requires(
+            'settings', "`key`='ai-rollout' AND (JSON_LENGTH(JSON_EXTRACT(value,'$.stops'))>0 OR "
+                        "JSON_CONTAINS(JSON_EXTRACT(value,'$.rules[*].enabled'),'true')=1)"
+        ):
+            fail('Rollback refused: AI rollout rules or safety stops would be ignored. Review these controls first.')
+        if not supports('dist/ai/model/continuation.js','LLMOJ-C1') and requires(
+            'ai_session', 'continuationArtifactId IS NOT NULL'
+        ):
+            fail('Rollback refused: sealed model continuations still need their session reader.')
+        if not supports('dist/ai/model/budget.js') and requires(
+            'ai_response_checkpoint', "lifecycle IN ('dispatching','pending') OR cancellation IN ('requested','failed')", 'lifecycle'
+        ):
+            fail('Rollback refused: reconcile pending AI provider requests and cancellations.')
         if not supports('dist/common/create-operation.js') and requires(
             'site_operation', 'acceptedAt > CURRENT_TIMESTAMP(3) - INTERVAL 30 DAY'
         ):

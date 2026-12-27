@@ -43,6 +43,8 @@ import {
 
 import { DataSource, EntityManager, In, IsNull, LessThan, Not, Raw } from "typeorm";
 
+import { aiSite } from "./configuration/site";
+
 import { measure, currentSpan, judgeSeries } from "./observability/trace";
 import { observeAssignment, collectedSeries } from "./observability/remote";
 import { withJobEvents } from "./observability/events";
@@ -1030,7 +1032,12 @@ export class AiExecutionService
     transfers?: AiReplayTransfer[]
   ): Promise<string> {
     const taskId = randomUUID();
-    const requirements = aiRequirements(JSON.parse(serialized.toString()));
+    const request = JSON.parse(serialized.toString());
+    const requirements = aiRequirements(request);
+    // This private field belongs to the stored execution, never to the
+    // operation identity or the request sent to a runner.
+    if (request.buildReceipts)
+      serialized = Buffer.from(JSON.stringify({ ...request, deliveryBundle: aiSite().resultBundle }));
     await withTransfers(this.connection.manager, { jobId, operationKey, operation, taskId }, "backend", async () => {
       await this.fileService.putTemporaryObject(requestObject(taskId), serialized);
       if (transfers)
@@ -1271,7 +1278,7 @@ export class AiExecutionService
     const directory = this.outputDirectory(job.id);
     const promotions =
       promotionEnabled() &&
-      (job.runToken || process.env.LLMOJ_AI_REMOTE_PROMOTION === "1") &&
+      (job.runToken || aiSite().forcePromotion) &&
       (request.operation || "generate") === "generate"
         ? new Map<string, PromotedCase>()
         : null;
@@ -1547,7 +1554,9 @@ export class AiExecutionService
   }
 
   private async prepareTask(taskId: string, priority: number, execution: AiExecutionEntity) {
-    const request = JSON.parse((await this.fileService.readObject(requestObject(taskId), MAX_REQUEST)).toString());
+    const request = JSON.parse((await this.fileService.readObject(requestObject(taskId), MAX_REQUEST + 64)).toString());
+    const bundle = request.deliveryBundle ?? aiSite().resultBundle;
+    delete request.deliveryBundle;
     // A queued payload may have been written by another backend version, including before a rollback.
     // Check it again before handing source or artifact URLs to a worker selected under this backend's policy.
     if (
@@ -1604,7 +1613,7 @@ export class AiExecutionService
       priority,
       {
         request,
-        ...(request.buildReceipts && process.env.LLMOJ_AI_RESULT_BUNDLE !== "0" && { resultBundle: 1 as const }),
+        ...(request.buildReceipts && bundle === true && { resultBundle: 1 as const }),
         sampleFiles: execution.sampleFiles,
         ...(transfers.length ? { transfers } : {})
       }

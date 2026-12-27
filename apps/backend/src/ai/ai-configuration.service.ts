@@ -98,7 +98,11 @@ export class AiConfigurationService implements OnModuleInit {
   async config(userId: number, manager?: EntityManager, workflow = false): Promise<AiConfiguration> {
     const { config, settings } = await this.modelSettings(userId, manager);
     return workflow
-      ? { ...config, providerRetention: stricterRetention(settings.preferences.retention ?? "background") }
+      ? {
+          ...config,
+          workflowLimits: settings.preferences.budgets,
+          providerRetention: stricterRetention(settings.preferences.retention ?? "background")
+        }
       : config;
   }
 

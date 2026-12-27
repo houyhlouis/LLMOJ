@@ -133,6 +133,7 @@ export const verificationView = object({
 });
 export const retryPreview = object({
   ...identity,
+  attemptSeconds: nullable(integer()),
   choice: retryChoice,
   previewDigest: digest,
   proposedDigest: optional(digest),

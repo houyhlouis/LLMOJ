@@ -6,6 +6,8 @@ import { AiError, type AiConfiguration } from "./ai.types";
 import { compileAiTask } from "./ai-task-definition";
 import { aiJobFeatures } from "./ai-job-options";
 import { needsReview } from "./ai-candidate-comparisons";
+import { siteLimits, workflowTask } from "./configuration/budget";
+import { aiSite, type AdmittedSettings } from "./configuration/site";
 import { engineAtAdmission, workflowSettingsDigest } from "./graph/admission";
 import {
   choice,
@@ -129,15 +131,23 @@ export function authoringRequest(body: AuthoringBody, start: boolean): StartAiJo
   };
 }
 /** Bind the expanded selection, account, statement, provider settings and live limits. Never include credentials. */
-export function scopeDigest(ownerId: number, input: StartAiJobDto, config: AiConfiguration, policy: AiPolicy) {
-  const engine = engineAtAdmission(input.action);
+export function scopeDigest(
+  ownerId: number,
+  input: StartAiJobDto,
+  config: AiConfiguration,
+  policy: AiPolicy,
+  route?: Pick<AdmittedSettings, "engine" | "revision" | "review">
+) {
+  const engine = route?.engine ?? engineAtAdmission(input.action);
   const task = compileAiTask(input.action, { ...input, engine, authoring: 1 }, config);
+  const kind = workflowTask(input.action, task.testdata);
   return aiContractDigest({
     version: 1,
     ownerId,
     engine,
     features: aiJobFeatures(),
     policy,
+    taskLimits: siteLimits(kind, policy, config.workflowLimits?.[kind]),
     model: workflowSettingsDigest(config),
     action: input.action,
     steps: task.actions.map(s => s.name),
@@ -154,7 +164,8 @@ export function scopeDigest(ownerId: number, input: StartAiJobDto, config: AiCon
     allocation: input.allocationMode,
     target: input.translationTarget,
     translation: input.translationMode,
-    review: needsReview(input, process.env.LLMOJ_AI_CANDIDATE_PREVIEW === "1"),
+    review: needsReview(input, aiSite().preview) || !!(task.testdata && route?.review),
+    rollout: route?.revision,
     comparisons: input.candidateSubmissionIds
   });
 }

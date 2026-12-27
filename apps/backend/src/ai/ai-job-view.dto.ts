@@ -593,6 +593,7 @@ class AiRepeatedStepDto extends AiRetryStepDto {
 }
 
 export class AiRetryPreviewResponseDto extends AiViewResponseDto {
+  @ApiProperty({ type: Number, nullable: true }) attemptSeconds?: number | null;
   repeats?: AiRepeatedStepDto[];
   reuses?: AiRetryStepDto[];
   newGenerations?: AiGenerationEstimateDto;

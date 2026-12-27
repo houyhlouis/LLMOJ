@@ -39,6 +39,7 @@ const { AiEventLog, appendChanges } = require("../../dist/ai/events/event-log");
 const { AiArtifactStore } = require("../../dist/ai/artifact/artifact-store");
 const { AiWorkspaceStore } = require("../../dist/ai/workspace/workspace-store");
 const { EMPTY_HEAD, lockJob } = require("../../dist/ai/operation/job-lock");
+const { FilePinEntity } = require("../../dist/file/object-deletion.entity");
 const { FileEntity } = require("../../dist/file/file.entity");
 const hash = data => createHash("sha256").update(data).digest("hex");
 const policy = hash("policy");
@@ -129,6 +130,7 @@ test(
         tableName: "problem_file",
         columns: { uuid: { type: String, primary: true } }
       }),
+      FilePinEntity,
       FileEntity
     ];
     const options = { ...config, entityPrefix: prefix, entities, synchronize: false };
@@ -342,7 +344,9 @@ test(
               await recordCleanup(manager, "file", ids);
             }
           });
+          assert.equal(await first.manager.existsBy(FilePinEntity, {uuid: encrypted.objectUuid}), true);
           await collector.sweep();
+          assert.equal(await first.manager.existsBy(FilePinEntity, {uuid: encrypted.objectUuid}), false);
           const session = await loadSession(s);
           assert.equal(session.continuationArtifactId, null);
           assert.equal(session.contextArtifactId, retained);

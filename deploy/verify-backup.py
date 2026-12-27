@@ -22,6 +22,7 @@ import urllib.parse
 from pathlib import Path
 import pwd
 import re
+import runpy
 import shutil
 import signal
 import stat
@@ -38,6 +39,7 @@ GIB = 1024 ** 3
 # Free space kept while unpacking
 RESERVE = GIB
 TOP_LEVEL = {'config', 'data', 'deploy'}
+Inventory = runpy.run_path(str(Path(__file__).with_name('backup_inventory.py')))['Inventory']
 CORE_TABLES = ('user', 'problem', 'submission', 'file')
 STORAGE_READ_TIMEOUT = 300
 STORAGE_READ_RETRY_SECONDS = 30
@@ -89,6 +91,7 @@ class VerificationResult:
     status: Literal['complete', 'partial', 'failed'] = 'failed'
     objects: ObjectCoverage = field(default_factory=ObjectCoverage)
     keys: dict[str, KeyCoverage] = field(default_factory=lambda: {'ai': KeyCoverage(), 'twoFactor': KeyCoverage()})
+    inventory: dict = field(default_factory=dict)
     cannot_run: bool = False
 
     def exit_code(self, strict):
@@ -97,7 +100,7 @@ class VerificationResult:
         return int(self.status == 'failed' or (strict and self.status == 'partial'))
 
     def report(self, checks):
-        return {'status': self.status, 'objects': self.objects.report(), 'keys': {k: asdict(v) for k, v in self.keys.items()},
+        return {'status': self.status, 'inventory': self.inventory, 'objects': self.objects.report(), 'keys': {k: asdict(v) for k, v in self.keys.items()},
                 'checks': [{'level': level, 'message': message} for level, message in checks]}
 
 
@@ -174,9 +177,9 @@ class Storage:
             time.sleep(max(0, min(0.5, deadline - time.monotonic())))
         return False
 
-    def digest(self, bucket, key):
+    def digest(self, bucket, key, capture=None):
         """Return the hash and size, None for a read failure, or raise StorageInitializing on retry expiry."""
-        path = f'/{bucket}/{urllib.parse.quote(key, safe="")}'
+        path = f'/{bucket}/{urllib.parse.quote(key, safe="/")}'
         deadline = None
         while True:
             remaining = STORAGE_READ_TIMEOUT if deadline is None else deadline - time.monotonic()
@@ -190,6 +193,10 @@ class Storage:
                     for block in iter(lambda: response.read(1024 * 1024), b''):
                         digest.update(block)
                         size += len(block)
+                        if capture is not None:
+                            if size > 48 * 1024 * 1024:
+                                return None
+                            capture.extend(block)
                     return digest.hexdigest(), size
             except StorageInitializing:
                 if deadline is None:
@@ -211,6 +218,8 @@ class Verifier:
         self.check_contents = contents
         self.strict = strict
         self.result = VerificationResult()
+        self.key_members = {}
+        self.key_directory = None
         self.out = out
         self.items = []
         self.directory = None
@@ -255,6 +264,18 @@ class Verifier:
         if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
             raise Refused(say(f'The archive contains a device or special file: {member.name[:80]}',
                               f'归档包含设备或特殊文件：{member.name[:80]}'))
+        if parts[:2] == ('data', 'ai') and (len(parts) == 2 or member.name.endswith('.key')):
+            # Current Python versions filter a directory again after its contents: the same entry, not a second one
+            repeated = parts in self.key_members and member is not self.key_directory
+            if repeated or (len(parts) == 2 and not member.isdir()) or (len(parts) > 2 and not member.isreg()):
+                raise Refused(say('Invalid key directory or linked key in backup', '备份中的密钥目录无效或密钥为链接'))
+            if len(parts) == 2:
+                self.key_directory = member
+            self.key_members[parts] = (member.uid, member.gid, member.mode)
+        if parts == ('data','minio'):
+            self.storage_owner = (member.uid, member.gid)
+        if parts[:2] == ('data','minio') and (member.issym() or member.islnk()):
+            raise Refused(say('Linked storage entry in backup', '备份中的存储条目为链接'))
         try:
             # Also refuses links to absolute paths or outside the directory; owners aren't restored.
             member = tarfile.data_filter(member, destination)
@@ -390,6 +411,8 @@ class Verifier:
         if self.database_name not in databases:
             raise Refused(say(f'The backup has no database {self.database_name}', f'备份中没有数据库 {self.database_name}'))
         self.table_names = {row[0] for row in self.rows('SHOW TABLES')}
+        if any(not re.fullmatch('[a-zA-Z0-9_]+', name) for name in self.table_names):
+            raise Refused(say('Unexpected table name', '数据表名称异常'))
         missing = [name for name in CORE_TABLES if name not in self.table_names]
         if missing:
             raise Refused(say(f'The database lacks the tables {", ".join(missing)}', f'数据库缺少数据表 {"、".join(missing)}'))
@@ -420,26 +443,51 @@ class Verifier:
     def objects(self):
         bucket = self.directory/'data/minio'/self.bucket
         uuids = [row[0] for row in self.rows('SELECT uuid FROM `file`')]
-        self.result.objects.seen = len(uuids)
+        if any(not re.fullmatch('[A-Za-z0-9_-]{1,36}', name) for name in uuids) or len(uuids) != len(set(uuids)):
+            raise Refused(say('Invalid or duplicate file identifier', '文件标识无效或重复'))
+        self.inventory = Inventory(self, set(uuids), say)
+        self.extras = self.inventory.collect()
+        keys = uuids + list(self.extras)
+        self.result.objects.seen = len(keys)
+        self.missing_files = set()
         if not bucket.is_dir():
-            if uuids:
-                self.add(FAIL, say(f'The backup has no stored files, but the database lists {len(uuids)}',
-                                   f'备份中没有存储的文件，但数据库列出了 {len(uuids)} 个'))
+            if keys:
+                self.add(FAIL, say(f'The backup has no stored files, but the database lists {len(keys)}',
+                                   f'备份中没有存储的文件，但数据库列出了 {len(keys)} 个'))
             return
+        for key in keys:
+            path = bucket/key
+            if path.is_symlink() or not (path.is_file() or (path/'xl.meta').is_file()):
+                self.missing_files.add(key)
+                self.inventory.coverage[self.inventory.owners.get(key,'registered')]['failed'] += 1
+        if self.missing_files:
+            self.object_errors(self.missing_files, 'missing from storage', '存储中缺失')
+        else:
+            self.add(OK, say(f'All {len(keys)} files the database lists are in storage', f'数据库列出的 {len(keys)} 个文件都在存储中'))
         present = {entry.name for entry in os.scandir(bucket)
                    if (entry.is_dir(follow_symlinks=False) and os.path.isfile(os.path.join(entry.path, 'xl.meta')))
                    or entry.is_file(follow_symlinks=False)}
-        missing = [uuid for uuid in uuids if uuid not in present]
-        self.missing_files = set(missing)
-        if missing:
-            self.add(FAIL, say(f'{len(missing)} of {len(uuids)} files are missing from storage, e.g. {", ".join(missing[:3])}',
-                               f'存储中缺少 {len(uuids)} 个文件中的 {len(missing)} 个，例如 {", ".join(missing[:3])}'))
-        else:
-            self.add(OK, say(f'All {len(uuids)} files the database lists are in storage', f'数据库列出的 {len(uuids)} 个文件都在存储中'))
-        unused = len(present - set(uuids))
+        unused = len(present - set(keys))
         if unused:
-            self.add(INFO, say(f'{unused} stored objects belong to no file (unfinished uploads; maintenance deletes them)',
-                               f'{unused} 个存储对象不属于任何文件（未完成的上传；维护任务会删除它们）'))
+            self.add(INFO, say(f'{unused} stored objects belong to no file or live candidate',
+                               f'{unused} 个存储对象未关联已登记文件或有效候选'))
+
+    def object_errors(self, names, reason, chinese):
+        public = sorted(name for name in names if name not in self.inventory.owners)
+        if public:
+            count = len(public)
+            listed = ', '.join(public)
+            if reason == 'missing from storage':
+                message = f'{count} of {self.result.objects.seen} files are missing from storage'
+            elif reason.startswith('differs'):
+                message = f'{count} files differ from their recorded content hash or size'
+            else:
+                message = f'{count} files {reason}'
+            self.add(FAIL, say(f'{message}, e.g. {listed}', f'{count} 个文件{chinese}，例如 {listed}'))
+        for name in sorted(set(names).intersection(self.inventory.owners)):
+            owner = self.inventory.owners[name]
+            ref = hashlib.sha256(name.encode()).hexdigest()
+            self.add(FAIL, say(f'{owner} object {reason} (key SHA-256 {ref})', f'{owner} 对象{chinese}（键 SHA-256 {ref}）'))
 
     # 4. The stored files' contents, read from a temporary MinIO on the copy
 
@@ -480,23 +528,22 @@ class Verifier:
         if coverage.seen == 0:
             coverage.hashless = 0
             return
-        if not self.rows("SHOW COLUMNS FROM `file` LIKE 'sha256'"):
-            coverage.hashless = coverage.seen
-            self.add(INFO, say('This backup records no content hashes (it was made before they were); the files\' contents weren\'t compared',
-                               '此备份没有记录内容哈希（在开始记录之前生成）；未比较文件内容'))
-            return
-        coverage.hashless = int(self.rows('SELECT COUNT(*) FROM `file` WHERE sha256 IS NULL')[0][0])
+        has_hashes = bool(self.rows("SHOW COLUMNS FROM `file` LIKE 'sha256'"))
+        registered = coverage.seen - len(self.extras)
+        coverage.hashless = int(self.rows('SELECT COUNT(*) FROM `file` WHERE sha256 IS NULL')[0][0]) if has_hashes else registered
+        coverage.hashless += sum(sha is None for sha, _ in self.extras.values())
         if coverage.hashless:
-            self.add(INFO, say(f'{coverage.hashless} files have no recorded content hash yet; their contents weren\'t compared',
-                               f'{coverage.hashless} 个文件尚未记录内容哈希；未比较其内容'))
+            self.add(INFO, say(f'{coverage.hashless} files have no recorded content hash yet; their contents were not compared',
+                               f'{coverage.hashless} 个文件尚未记录内容哈希，未比较其内容'))
         if not self.check_contents:
             self.add(INFO, say('The files\' contents weren\'t read (--no-contents)', '未读取文件内容（--no-contents）'))
             return
         if not (self.directory/'data/minio'/self.bucket).is_dir():
             return
         # A file already reported missing isn't reported again
-        rows = [row for row in self.rows('SELECT uuid, sha256, size FROM `file` WHERE sha256 IS NOT NULL')
-                if row[0] not in self.missing_files]
+        rows = self.rows('SELECT uuid, sha256, size FROM `file` WHERE sha256 IS NOT NULL') if has_hashes else []
+        rows.extend((key, sha, size) for key, (sha, size) in self.extras.items() if sha is not None)
+        rows = [row for row in rows if row[0] not in self.missing_files]
         if not rows:
             return
         try:
@@ -511,7 +558,14 @@ class Verifier:
         unreadable, different = [], []
         for uuid, recorded, size in rows:
             try:
-                result = self.storage.digest(self.bucket, uuid)
+                if uuid in self.inventory.inspect:
+                    capture = bytearray()
+                    result = self.storage.digest(self.bucket, uuid, capture)
+                    if result is not None:
+                        self.inventory.inspect[uuid](capture)
+                    del capture
+                else:
+                    result = self.storage.digest(self.bucket, uuid)
             except StorageInitializing:
                 self.add(WARN, say("MinIO did not finish initializing: the remaining files' contents weren't read",
                                    'MinIO 未完成初始化，未读取剩余文件的内容'))
@@ -520,14 +574,12 @@ class Verifier:
                 unreadable.append(uuid)
             else:
                 coverage.hashed += 1
-                if result != (recorded, int(size)):
+                if not self.inventory.matches(uuid, result, recorded, size):
                     different.append(uuid)
-        if unreadable:
-            self.add(FAIL, say(f'{len(unreadable)} files can\'t be read from the copy of the storage, e.g. {", ".join(unreadable[:3])}',
-                               f'{len(unreadable)} 个文件无法从存储副本读取，例如 {", ".join(unreadable[:3])}'))
-        if different:
-            self.add(FAIL, say(f'{len(different)} files differ from their recorded content hash or size, e.g. {", ".join(different[:3])}',
-                               f'{len(different)} 个文件与记录的内容哈希或大小不符，例如 {", ".join(different[:3])}'))
+        for name in unreadable + different:
+            self.inventory.coverage[self.inventory.owners.get(name, 'registered')]['failed'] += 1
+        self.object_errors(unreadable, "can't be read from the copy of the storage", '无法从存储副本读取')
+        self.object_errors(different, 'differs from the recorded content hash or size', '与记录的内容哈希或大小不符')
         if not unreadable and not different and coverage.hashed == len(rows):
             self.add(OK, say(f'The contents of all {len(rows)} files match their recorded hashes ({size_text(total)} read)',
                              f'全部 {len(rows)} 个文件的内容与记录的哈希一致（读取了 {size_text(total)}）'))
@@ -544,9 +596,19 @@ class Verifier:
 
     # 5. Keys
 
-    def keys(self):
+    def node(self):
         node = self.prefix/'runtime/node/bin/node'
-        node = str(node) if os.access(node, os.X_OK) else shutil.which('node')
+        return str(node) if os.access(node, os.X_OK) else shutil.which('node')
+
+    def keys(self):
+        if self.strict and self.key_members:
+            root = self.key_members.get(('data', 'ai'))
+            if not root or root[2] != 0o700 or root[:2] != getattr(self, 'storage_owner', root[:2]) or any(
+                    len(parts) != 3 or info[:2] != root[:2] or info[2] != 0o600
+                    for parts, info in self.key_members.items() if len(parts) > 2):
+                self.add(FAIL, say('Private service keys must share their directory owner and use modes 0700/0600',
+                                   '私有密钥必须与目录属主一致，目录及密钥权限应为 0700/0600'))
+        node = self.node()
         helper = Path(__file__).resolve().parent/'backup-keys.mjs'
         key_files = {'aiKey': str(self.directory/'data/ai/master.key'),
                      'datasetKey': str(self.directory/'data/ai/dataset-v1.key'),
@@ -651,10 +713,10 @@ class Verifier:
                 step()
         except Refused as refusal:
             self.add(FAIL, str(refusal))
-        except (TypeError, ValueError, IndexError, AttributeError) as error:
+        except (TypeError, ValueError, IndexError, AttributeError, KeyError) as error:
             self.add(FAIL, say(f'The backup contains invalid metadata ({type(error).__name__})',
                                f'备份包含无效的元数据（{type(error).__name__}）'))
-        except (CannotRun, OSError, ImportError, KeyError, subprocess.TimeoutExpired) as error:
+        except (CannotRun, OSError, ImportError, subprocess.TimeoutExpired) as error:
             self.result.cannot_run = True
             self.add(FAIL, str(error) if isinstance(error, CannotRun) else
                      say(f'The verifier could not run a required step ({type(error).__name__})',

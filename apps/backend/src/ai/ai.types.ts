@@ -20,6 +20,7 @@ export interface AiConfiguration {
   llm: LlmConfiguration;
   search: SearchConfiguration;
   autoOnSave: boolean;
+  workflowLimits?: import("./model/limits").BudgetOverrides;
   providerRetention?: import("./model/retention").Retention;
   modelPolicies?: import("./ai-model-policy").AiModelPolicies;
   sourcePolicy?: "optional" | "required" | "off";

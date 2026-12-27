@@ -6,6 +6,8 @@ import { InjectDataSource } from "@nestjs/typeorm";
 import { DataSource, EntityManager, LessThan } from "typeorm";
 
 import { lockLease } from "./operation/lease";
+import { admittedSettings } from "./configuration/site";
+
 import { currentNode } from "./graph/context";
 import { dispatchIntent } from "./graph/transport";
 import { AiReservationEntity } from "./ai-reservation.entity";
@@ -103,6 +105,8 @@ export class AiAdmissionService {
       // eslint-disable-next-line no-await-in-loop -- See above.
       policy = await this.policies.get();
     }
+    const admitted = admittedSettings();
+    if (jobId && admitted) policy = { ...policy, jobRequests: admitted.jobRequests };
     this.running++;
     const billable = isBillableRequest(metadata);
     let counted = false;
@@ -180,8 +184,10 @@ export class AiAdmissionService {
       if (!(await manager.findOne(UserEntity, { where: { id: ownerId }, lock: { mode: "pessimistic_write" } })))
         throw new AiError("PERMISSION_DENIED");
       policy = await this.policies.get(manager);
+      const captured = admittedSettings();
+      if (jobId && captured) policy = { ...policy, jobRequests: captured.jobRequests };
       if (policy.paused) throw new AiError("AI_PAUSED");
-      if (graph) {
+      if (graph && !task) {
         const [counts] = await manager.query(
           `SELECT (SELECT COUNT(*) FROM ai_usage WHERE ownerId = ? AND jobId = ? AND ${BILLABLE_USAGE_SQL}) +
           (SELECT COUNT(*) FROM ai_reservation WHERE ownerId = ? AND jobId = ? AND settledAt IS NULL) AS requests`,

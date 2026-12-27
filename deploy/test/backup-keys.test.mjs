@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { checkKeys, decryptsAiConfiguration, decryptsTwoFactorSecret } from '../backup-keys.mjs';
+import { attachmentIdentity, validManifest, checkKeys, decryptsAiConfiguration, decryptsTwoFactorSecret } from '../backup-keys.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const require = createRequire(path.join(root, 'apps/backend/package.json'));
@@ -42,6 +42,10 @@ test('values the backend encrypted are recognized with their key only', async ()
   const ai = [encryptAiConfiguration(aiKey, { apiKey: 'sk-secret' }), encryptAiConfiguration(aiKey, { searchKey: 'x' })];
   const secret = await encryptTwoFactor(twoFactorKey, 7, Buffer.from('totp secret'));
   assert(decryptsAiConfiguration(aiKey, ai[0]));
+  const preferences = 'models1:' + encryptAiConfiguration(aiKey,{modelSettings:{preferences:{budgets:{}}}});
+  assert(decryptsAiConfiguration(aiKey, preferences));
+  assert(!decryptsAiConfiguration(other, preferences));
+  assert(!decryptsAiConfiguration(aiKey, 'models2:' + ai[0]));
   assert(!decryptsAiConfiguration(other, ai[0]));
   const [iv, tag, ciphertext] = ai[0].split('.');
   const flipped = tag[0] === 'A' ? 'B' + tag.slice(1) : 'A' + tag.slice(1);
@@ -98,6 +102,22 @@ test('the command prints counts only', () => {
   assert.equal(invalid.stdout, '');
 });
 
+test('restore authenticates the worker continuation against the owning session and expiry', () => {
+  const {sealContinuation,openContinuation} = require(path.join(root,'apps/backend/src/ai/model/continuation.ts'));
+  const key=randomBytes(32), aiKey=keyFile('restore.key',key);
+  const op={ownerId:7,jobId:'job',sessionId:'session'};
+  const turn={role:'solver',goal:'solve',mode:'native',reasoningBudget:'low',model:'test',
+    binding:randomBytes(32).toString('hex'),retention:{continuationMs:60000}};
+  const sealed=sealContinuation(key,turn,op,{history:[],pending:[]});
+  assert.deepEqual(openContinuation(key,turn,op,sealed).pending,[]);
+  const row={...op,...turn,expiresAt:sealed.expiresAt,value:sealed.ciphertext.toString('base64')};
+  const changed=['ownerId','jobId','sessionId','binding','model','role','expiresAt'].map(k=>({...row,[k]:'different'}));
+  const check=checkKeys({aiKey,continuation:[row,...changed]});
+  assert.deepEqual(check.continuation,{key:'ok',checked:8,failed:7});
+  for (const field of ['goal','mode','reasoningBudget'])
+    assert.throws(()=>openContinuation(key,{...turn,[field]:'different'},op,sealed));
+});
+
 test('a private dataset backup authenticates its owner and revision with its separate service key', async t => {
   const {admitDataset}=require(path.join(root,'apps/backend/src/ai/ai-dataset.ts'));
   const original=process.env.HYHOJ_AI_STATE_DIR;
@@ -120,4 +140,26 @@ test('a private dataset backup authenticates its owner and revision with its sep
   assert.deepEqual(result.dataset,{key:'ok',checked:3,failed:2});
   assert.equal(checkKeys({datasetKey:keyFile('wrong-service.key',randomBytes(32)),dataset:[item]}).dataset.failed,1);
   assert.equal(checkKeys({datasetKey:path.join(state,'absent'),dataset:[item]}).dataset.key,'missing');
+});
+
+test('backup verifier accepts the published digest including all data and public headers', () => {
+  const {publicationDigest} = require(path.join(root, 'apps/backend/src/ai/ai-testdata-plan.ts'));
+  const base = 'a'.repeat(64), type = 'Traditional', judgeInfo = {timeLimit: 10, subtasks:[{points:100}]};
+  const files = ['11.in','1.in','2.in','x.hpp'].map((filename,i)=>({filename,size:i+1,
+    sha256:randomBytes(32).toString('hex'),type:i===3?'AdditionalFile':'TestData'}));
+  const expected = publicationDigest(base,type,judgeInfo,files);
+  assert.ok(validManifest({base,type,judgeInfo,files:[...files].reverse(),expected}));
+  for (const file of files)
+    assert.equal(validManifest({base,type,judgeInfo,files:files.filter(item => item!==file),expected}),false);
+});
+
+test('reviewed uploads require the site key, owner and original admission instant', () => {
+  const {signAiAttachment} = require(path.join(root,'apps/backend/src/ai/ai-attachment.ts'));
+  const key = randomBytes(32), uuid = 'a'.repeat(36);
+  const token = signAiAttachment(key,{ownerId:8,uuid,filename:'attachment.zip',size:22,expires:123});
+  const request = {owner:8,admitted:123,token};
+  assert.deepEqual(attachmentIdentity(key,request),{uuid,size:22});
+  assert.equal(attachmentIdentity(randomBytes(32),request),null);
+  assert.equal(attachmentIdentity(key,{...request,owner:1}),null);
+  assert.equal(attachmentIdentity(key,{...request,admitted:124}),null);
 });

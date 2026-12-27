@@ -1293,6 +1293,7 @@ declare namespace ApiTypes {
      * AI provider requests running at the same time in one backend process.
      */
     concurrentRequests: number;
+    revision?: string;
   }
   export interface AiPrepareAttachmentDto {
     filename: string;
@@ -1364,6 +1365,7 @@ declare namespace ApiTypes {
     role?: string;
   }
   export interface AiRetryPreviewResponseDto {
+    attemptSeconds?: number | null;
     repeats?: ApiTypes.AiRepeatedStepDto[];
     reuses?: ApiTypes.AiRetryStepDto[];
     newGenerations?: ApiTypes.AiGenerationEstimateDto;
@@ -1375,6 +1377,7 @@ declare namespace ApiTypes {
     version: 1;
     id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
     revision: number;
+    attemptSeconds: null | number;
     choice: {
       mode: "continue" | "validate-samples" | "std" | "replace-scoring" | "repair" | "regenerate";
       role?: string; // ^(?:make|std|checker|validator|interactor|manager|quality-small-make|quality-oracle|quality-alt-[0-9]{1,2}|quality-challenge-[0-9]{1,2})$
@@ -1479,6 +1482,69 @@ declare namespace ApiTypes {
       output: number;
     } | null;
     reportedTokens: ApiTypes.AiMetricTokensDto;
+  }
+  export interface AiRolloutChoiceDto {
+    engine: "legacy" | "graph";
+    agent: boolean;
+  }
+  export interface AiRolloutDto {
+    stops: ApiTypes.AiRolloutStopDto[];
+    signals: ApiTypes.AiRolloutSignalDto[];
+    limits: ApiTypes.AiRolloutLimitsDto;
+    revision: string;
+    paused: boolean;
+    stopAgent: boolean;
+    stopGraph: boolean;
+    rules: ApiTypes.AiRolloutRuleDto[];
+  }
+  export interface AiRolloutLimitsDto {
+    engine: "legacy" | "graph";
+    turns: number | null;
+    toolCalls: number | null;
+    context: number | null;
+    verification: "default" | "independent";
+    jobSeconds: number | null;
+    execution: "local" | "judges";
+    providerRetention: "none" | "continuation" | "background";
+    agent: boolean;
+    workspaceBytes: number;
+    artifactDays: number;
+    traceDays: number;
+    jobRequests: number;
+    tasks: ApiTypes.AiTaskLimitDto[];
+  }
+  export interface AiRolloutRuleDto {
+    work: "import" | "tutorial" | "data" | "solve" | "protocol";
+    administrators: {
+      engine: "legacy" | "graph";
+      agent: boolean;
+    } | null;
+    listed: {
+      engine: "legacy" | "graph";
+      agent: boolean;
+    } | null;
+    share: 0 | 5 | 25 | 50 | 100;
+    enabled: boolean;
+    accountIds: number[];
+    sample: ApiTypes.AiRolloutChoiceDto;
+    review: boolean;
+  }
+  export interface AiRolloutSignalDto {
+    target: "agent" | "graph";
+    reason: "errors" | "cost" | "time" | "submissions";
+    count: number;
+    total: number;
+    excluded: number;
+    accounts: number;
+    minimumAccounts: number;
+    minimum: number;
+    percent: number;
+    windowSeconds: number;
+  }
+  export interface AiRolloutStopDto {
+    target: "agent" | "graph";
+    reason: "manual" | "incorrectActivation" | "publicationCheck" | "errors" | "cost" | "time" | "submissions";
+    at: string;
   }
   export interface AiSolveEstimateV2Dto {
     problemId: number;
@@ -1662,6 +1728,15 @@ declare namespace ApiTypes {
     | ApiTypes.AiTranslateStartV2Dto
     | ApiTypes.AiTutorialStartV2Dto
     | ApiTypes.AiCompleteStartV2Dto;
+  export interface AiTaskLimitDto {
+    cost: number | null;
+    task: string;
+    turns: number;
+    toolCalls: number;
+    wallSeconds: number;
+    tokens: number;
+    outputTokens: number;
+  }
   export interface AiTestDto {
     target: "llm" | "search";
   }
@@ -4139,6 +4214,10 @@ declare namespace ApiTypes {
   export interface RenameProblemFileResponseDto {
     error?: "NO_SUCH_PROBLEM" | "PERMISSION_DENIED" | "NO_SUCH_FILE" | "FILE_ALREADY_EXISTS";
   }
+  export interface ReportAiIncidentDto {
+    reason: "incorrectActivation" | "publicationCheck";
+    revision: string;
+  }
   export type RequestBody = ApiTypes.SelfEvalRequestDto;
   export interface ResetJudgeClientKeyRequestDto {
     id: number;
@@ -4964,6 +5043,13 @@ declare namespace ApiTypes {
     totpEnabledAt?: string; // date-time
     recoveryCodesRemaining: number;
     passkeys: ApiTypes.PasskeyInfoDto[];
+  }
+  export interface UpdateAiRolloutDto {
+    revision: string;
+    paused: boolean;
+    stopAgent: boolean;
+    stopGraph: boolean;
+    rules: ApiTypes.AiRolloutRuleDto[];
   }
   export interface UpdateDiscussionReplyRequestDto {
     discussionReplyId: number;

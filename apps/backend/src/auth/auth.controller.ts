@@ -1,5 +1,9 @@
 import { Controller, Get, Post, Body, Query, Req, Res, Inject, Optional, forwardRef } from "@nestjs/common";
+import { InjectDataSource } from "@nestjs/typeorm";
+
 import { ApiOperation, ApiBearerAuth, ApiTags } from "@nestjs/swagger";
+
+import { DataSource } from "typeorm";
 
 import { Response } from "express";
 
@@ -51,6 +55,8 @@ import {
   RevokeUserSessionResponseError
 } from "./dto";
 
+import { offersSolution } from "../ai/rollout/policy";
+
 import { ProofOfWork } from "../proof-of-work/proof-of-work.decorator";
 import { ProofOfWorkAction } from "../proof-of-work/proof-of-work-action.enum";
 
@@ -92,7 +98,8 @@ export class AuthController {
     private readonly registrationReviews: RegistrationReviewService,
     private readonly registrationSettings: RegistrationSettingsService,
     private readonly twoFactorService: TwoFactorService,
-    @Optional() @Inject(forwardRef(() => JudgeClientService)) private readonly judgeClientService?: JudgeClientService
+    @Optional() @Inject(forwardRef(() => JudgeClientService)) private readonly judgeClientService?: JudgeClientService,
+    @Optional() @InjectDataSource() private readonly rolloutDatabase?: DataSource
   ) {}
 
   @Get("getSessionInfo")
@@ -115,7 +122,7 @@ export class AuthController {
         ...this.configService.preferenceConfigToBeSentToUser,
         misc: {
           ...this.configService.preferenceConfigToBeSentToUser.misc,
-          aiSolutions: process.env.LLMOJ_AI_AGENT_ENABLED === "1"
+          aiSolutions: await offersSolution(this.rolloutDatabase?.manager, user)
         },
         security: {
           ...this.configService.preferenceConfigToBeSentToUser.security,

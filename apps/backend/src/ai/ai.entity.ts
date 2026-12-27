@@ -58,6 +58,7 @@ export class AiJobEntity {
     confirmedRevision?: string;
     packageImport?: boolean;
     engine?: "legacy" | "graph";
+    settings?: import("./configuration/site").AdmittedSettings;
     task?: import("./v2/contracts").Task;
     policy?: import("./v2/contracts").Task["policy"];
     candidatePreview?: boolean;

@@ -3,6 +3,8 @@ import type { EntityManager } from "typeorm";
 import type { SealedContinuation, TurnIdentity, TurnResult } from "./contracts";
 import { scopeOf, type ModelSession } from "./session";
 
+import { releaseArtifacts } from "../../file/object-deletion";
+
 import { AiError } from "../ai.types";
 import { transactionWithRetry } from "../../database/transaction-retry";
 import { AiArtifactEntity } from "../artifact/artifact.entity";
@@ -192,6 +194,7 @@ export class ModelTurnStore {
       if (t.prior) {
         const old = await this.privateRef(manager, t.prior);
         check(old.operationId !== t.id && !(await manager.existsBy(AiOperationEntity, { outputArtifactId: old.id })));
+        await releaseArtifacts(manager, [old]);
         await manager.delete(AiArtifactEntity, { id: old.id });
         cleanup = await s.files.deleteFile(old.objectUuid, manager, true);
       }

@@ -128,8 +128,14 @@ export class AiJobReader {
       .addSelect("j.updatedAt", "updatedAt")
       .addSelect("JSON_VALUE(j.input,'$.task.goal')", "goal")
       .addSelect("JSON_VALUE(j.input,'$.engine')", "engine")
-      .addSelect("JSON_VALUE(j.input,'$.task.budget.modelTurns')", "turns")
-      .addSelect("JSON_VALUE(j.input,'$.task.budget.wallMs')", "wall")
+      .addSelect(
+        "COALESCE(JSON_VALUE(j.input,'$.task.budget.modelTurns'),JSON_VALUE(j.input,'$.settings.workflowBudget.limits.turns'))",
+        "turns"
+      )
+      .addSelect(
+        "COALESCE(JSON_VALUE(j.input,'$.settings.attemptSeconds')*1000,JSON_VALUE(j.input,'$.task.budget.wallMs'),JSON_VALUE(j.input,'$.settings.workflowBudget.limits.wallSeconds')*1000)",
+        "wall"
+      )
       .addSelect("JSON_VALUE(j.state,'$.testdataManifestId')", "manifest")
       .addSelect("JSON_VALUE(j.state,'$.caseAllocation.count')", "planned")
       .addSelect(

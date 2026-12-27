@@ -23,6 +23,7 @@ import {
 } from "./ai-runtime";
 import { recoverableResponse, responsesRecoveryEnabled } from "./ai-responses";
 import { validateLlmConfiguration } from "./ai-validation";
+import { boundedModel, workflowRequest } from "./configuration/budget";
 import { taskRequest } from "./model/budget";
 import { rejectCredential } from "./model/provider-evidence";
 import { stricterRetention, requireRetention } from "./model/retention";
@@ -357,6 +358,14 @@ export async function providerRequest(
   metadata?: AiRequestMetadata,
   transport?: ProviderTransport
 ): Promise<{ data: ProviderResponse | null; headers: http.IncomingHttpHeaders }> {
+  const runtime = currentAiRuntime();
+  if (runtime?.jobId && metadata && (isBillableRequest(metadata) || metadata.operation === "responses.poll")) {
+    const request = workflowRequest(runtime.ownerId, runtime.jobId, metadata, body);
+    if (request)
+      return await taskRequest.run(request, () =>
+        providerRequest(urlText, headers, body, timeout, { ...metadata, generationId: request.generationId }, transport)
+      );
+  }
   return await meterProviderRequest(
     metadata
       ? {
@@ -408,7 +417,7 @@ export async function listModels(config: LlmConfiguration): Promise<string[]> {
   }
   return [...new Set(result)].sort();
 }
-export function modelParameters(config: LlmConfiguration) {
+function providerParameters(config: LlmConfiguration) {
   const effort = config.reasoning?.trim();
   const maxTokens = config.maxTokens || 16384;
   const body: Record<string, unknown> = { model: config.model };
@@ -438,14 +447,18 @@ export function modelParameters(config: LlmConfiguration) {
         body.thinking = { type: effort === "none" ? "disabled" : "enabled" };
         if (effort !== "none") body.reasoning_effort = effort;
       } else if (host.endsWith("dashscope.aliyuncs.com")) {
-        body.enable_thinking = effort !== "none";
-        if (/^\d+$/.test(effort)) body.thinking_budget = Number(effort);
+        body.enable_thinking = effort !== "none" && Number(effort) !== 0;
+        if (body.enable_thinking && /^\d+$/.test(effort)) body.thinking_budget = Number(effort);
       } else if (host === "openrouter.ai") {
         body.reasoning = effort === "none" ? { enabled: false } : { effort };
       } else body.reasoning_effort = effort;
     }
   }
   return body;
+}
+
+export function modelParameters(config: LlmConfiguration) {
+  return providerParameters(boundedModel(config));
 }
 
 export async function requestGeneration(
@@ -524,10 +537,11 @@ export async function generateText(
 ): Promise<string> {
   if (!config.model) throw new AiError("MODEL_NOT_CONFIGURED");
   validateLlmConfiguration(config);
+  config = boundedModel(config);
   const maxTokens = config.maxTokens || 16384;
   // Jobs without an operation key hash JSON.stringify(body). Keep the original
   // insertion order, including the position of the optional reasoning fields.
-  const parameters = modelParameters(config);
+  const parameters = providerParameters(config);
   const body: Record<string, unknown> = { model: config.model };
   if (config.type === "anthropic") {
     const content: Record<string, unknown>[] = [{ type: "text", text: prompt }];

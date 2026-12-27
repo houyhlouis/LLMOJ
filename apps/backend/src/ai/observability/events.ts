@@ -73,7 +73,7 @@ export async function sweepEvents(db: DataSource) {
 
 export async function withJobEvents<T>(
   db: DataSource,
-  job: { id: string; attempt?: number },
+  job: { id: string; attempt?: number; input?: { settings?: { traceDays?: number } } },
   work: () => Promise<T>,
   kind: "trace" | "external" = "trace"
 ): Promise<T> {
@@ -88,6 +88,7 @@ export async function withJobEvents<T>(
     traceWriter.enqueue({
       db,
       jobId,
+      days: job.input?.settings?.traceDays,
       kind,
       payload: { version: 1, traceId, sequence: sequence++, spans, omitted, final }
     });

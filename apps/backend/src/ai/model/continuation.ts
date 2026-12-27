@@ -12,6 +12,9 @@ export interface Continuation {
   summaries?: string[];
 }
 
+// A restore must authenticate private state without reconstructing an earlier provider request.
+// The authenticated header is also compared to the current turn on every resume.
+const envelope = Buffer.from("LLMOJ-C1");
 const maximumBytes = 4 * 1024 * 1024;
 export const maxContinuationMs = 10 * 60 * 1000;
 
@@ -43,12 +46,15 @@ export function sealContinuation(key: Buffer, turn: Turn, op: ModelOperation, st
   const expiresAt = new Date(Date.now() + turn.retention.continuationMs).toISOString();
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", derive(key), iv);
-  cipher.setAAD(scope(turn, op, expiresAt));
+  const aad = scope(turn, op, expiresAt);
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(aad.length);
+  cipher.setAAD(aad);
   const plain = Buffer.from(JSON.stringify({ version: 1, ...state }));
   try {
     if (plain.length > maximumBytes) throw new AiError("CONTINUATION_TOO_LARGE");
     const data = Buffer.concat([cipher.update(plain), cipher.final()]);
-    return { expiresAt, ciphertext: Buffer.concat([iv, cipher.getAuthTag(), data]) };
+    return { expiresAt, ciphertext: Buffer.concat([envelope, length, aad, iv, cipher.getAuthTag(), data]) };
   } finally {
     plain.fill(0);
   }
@@ -56,11 +62,22 @@ export function sealContinuation(key: Buffer, turn: Turn, op: ModelOperation, st
 
 export function openContinuation(key: Buffer, turn: Turn, op: ModelOperation, value: SealedContinuation): Continuation {
   try {
-    const { expiresAt, ciphertext } = value;
+    const { expiresAt } = value;
+    const aad = scope(turn, op, expiresAt);
+    let { ciphertext } = value;
+    if (ciphertext.subarray(0, envelope.length).equals(envelope)) {
+      const start = envelope.length + 4;
+      if (
+        ciphertext.readUInt32BE(envelope.length) !== aad.length ||
+        !ciphertext.subarray(start, start + aad.length).equals(aad)
+      )
+        throw new Error();
+      ciphertext = ciphertext.subarray(start + aad.length);
+    }
     const ttl = Date.parse(expiresAt) - Date.now();
     if (!(ttl > 0 && ttl <= turn.retention.continuationMs) || ciphertext.length > maximumBytes + 28) throw new Error();
     const decipher = createDecipheriv("aes-256-gcm", derive(key), ciphertext.subarray(0, 12));
-    decipher.setAAD(scope(turn, op, expiresAt));
+    decipher.setAAD(aad);
     decipher.setAuthTag(ciphertext.subarray(12, 28));
     const plain = Buffer.concat([decipher.update(ciphertext.subarray(28)), decipher.final()]);
     try {

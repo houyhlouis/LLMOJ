@@ -26,9 +26,10 @@ import { PROBLEM_AUTHORING_SQL } from '../problem-authoring-schema.mjs';
 import { PROBLEM_ARCHIVE_UPLOAD_SQL } from '../problem-archive-upload-schema.mjs';
 import { REVIEW_PUBLICATION_SQL, REVIEW_TABLES } from '../review-publication-schema.mjs';
 import { SITE_PROJECTION_SQL } from '../site-projection-schema.mjs';
+import { OBJECT_DELETION_SQL } from '../object-deletion-schema.mjs';
 import { ATTEMPT_ADD, ATTEMPT_SQL, CONTEST_SCORE_SQL } from '../contest-score-schema.mjs';
 import { SUBMISSION_INTEGRITY_SQL } from '../submission-integrity-schema.mjs';
-const expectedPlan = [...SITE_PROJECTION_SQL, ...AI_LIFECYCLE_SQL, ...CONTEST_VIRTUAL_SQL, ...JOB_SESSION_STATE_SQL,
+const expectedPlan = [...SITE_PROJECTION_SQL, ...OBJECT_DELETION_SQL, ...AI_LIFECYCLE_SQL, ...CONTEST_VIRTUAL_SQL, ...JOB_SESSION_STATE_SQL,
   ...CONTEST_REJUDGE_SQL, ...PROBLEM_ARCHIVE_PLAN_SQL, ...PROBLEM_ARCHIVE_UPLOAD_SQL, ...REVIEW_PUBLICATION_SQL,
   ...AI_MEASUREMENTS_SQL, AI_MODEL_SQL, ...AI_RECEIPT_SQL, ...AI_WORKSPACE_SQL, ...SUBMISSION_INTEGRITY_SQL, ...CONTEST_SCORE_SQL, ATTEMPT_SQL, ...PROBLEM_AUTHORING_SQL, ...JUDGING_SQL, ...JUDGING_TRIGGERS];
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -40,7 +41,7 @@ async function prepareLegacySchema(ds) {
   assert.match(ds.options.database, /^libreoj_upgrade_[0-9a-f]{16}$/);
   await ds.synchronize(false);
   assert.deepEqual((await ds.driver.createSchemaBuilder().log()).upQueries, []);
-  await ds.query('DROP TABLE `active_task_file`, `site_operation`');
+  await ds.query('DROP TABLE `active_task_file`, `site_operation`, `file_pin`, `object_deletion`');
   await ds.query('DROP TABLE `problem_active_data`, `problem_statement_revision`, `ai_generated_file`');
   await ds.query('ALTER TABLE `problem` DROP COLUMN `privateTestData`');
   await ds.query('ALTER TABLE `judge_job` DROP COLUMN `requirements`');
@@ -181,7 +182,7 @@ for (const external of [false, true]) {
         await ds.query(`ALTER TABLE \`${table}\` ALTER COLUMN \`${column}\` SET DEFAULT '${expected}'`);
       }
       assert.deepEqual((await auditSchema(ds)).queries, []);
-      t.diagnostic(`Verified ${tables.length} empty tables, all 18 lifecycle columns, the index and the virtual participation DDL, then an empty re-audit`);
+      t.diagnostic(`Verified ${tables.length} empty tables, all 19 lifecycle columns, the index and the virtual participation DDL, then an empty re-audit`);
     } finally {
       try { if (ds.isInitialized) await ds.destroy(); }
       finally {

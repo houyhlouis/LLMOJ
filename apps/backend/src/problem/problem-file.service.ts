@@ -11,6 +11,7 @@ import { ProblemFileType, ProblemFileEntity } from "./problem-file.entity";
 import { managedTestDataName } from "./problem-test-data-privacy";
 import { ProblemJudgeInfoEntity } from "./problem-judge-info.entity";
 import { ProblemEntity, ProblemType } from "./problem.entity";
+import { detachManifestFiles } from "./manifest-ownership";
 import { deferTestDataDeletion } from "./deferred-file-deletion";
 import { ProblemAccessService } from "./problem-access.service";
 import { ProblemLockService } from "./problem-lock.service";
@@ -93,6 +94,7 @@ export class ProblemFileService {
   ) {}
 
   async detachAll(manager: EntityManager, problemId: number): Promise<void> {
+    await detachManifestFiles(manager, problemId);
     await manager.delete(ProblemFileEntity, { problemId });
   }
 
@@ -212,6 +214,11 @@ export class ProblemFileService {
               throw new ArchiveError("TOTAL_SIZE_TOO_LARGE");
             if (type === ProblemFileType.TestData && prepared.some(file => managedTestDataName(file.filename)))
               await manager.update(ProblemEntity, problem.id, { privateTestData: true });
+            await detachManifestFiles(
+              manager,
+              problem.id,
+              replaced.map(f => f.uuid)
+            );
             for (const old of replaced) {
               // eslint-disable-next-line no-await-in-loop -- Keep file handles, imports, and transaction operations ordered.
               await manager.delete(ProblemFileEntity, { problemId: problem.id, type, filename: old.filename });
@@ -431,6 +438,7 @@ export class ProblemFileService {
           filename
         });
         // Test data may still be needed by submissions pinned to an earlier data version
+        if (oldProblemFile) await detachManifestFiles(transactionalEntityManager, problem.id, [oldProblemFile.uuid]);
         if (oldProblemFile && type === ProblemFileType.TestData)
           await deferTestDataDeletion([oldProblemFile.uuid], transactionalEntityManager);
         else if (oldProblemFile)
@@ -497,6 +505,7 @@ export class ProblemFileService {
           });
 
           const uuids = problemFiles.map(problemFile => problemFile.uuid);
+          await detachManifestFiles(transactionalEntityManager, problem.id, uuids);
           if (type !== ProblemFileType.TestData)
             return await this.fileService.deleteFile(uuids, transactionalEntityManager);
           // Submissions pinned to an earlier data version may still need the test data.
@@ -581,6 +590,7 @@ export class ProblemFileService {
           // Updating the primary key preserves the object and never replaces a file.
           const result = await repository.update(findOptions, { filename: newFilename });
           if (!result.affected) return false;
+          await detachManifestFiles(manager, problem.id, [problemFile.uuid]);
         } catch (e) {
           // Also handle writers outside this lock without exposing a SQL exception.
           if (e?.driverError?.code === "ER_DUP_ENTRY" || e?.driverError?.errno === 1062) return "FILE_ALREADY_EXISTS";

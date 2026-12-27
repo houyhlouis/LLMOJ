@@ -5,6 +5,8 @@ import { authorInstructions } from "./author";
 import { checkSource, mandatoryWork, solutionPlan } from "./policy";
 import { estimateView, type EstimateModel, type Selection } from "./admission-schema";
 
+import { aiSite } from "../configuration/site";
+
 import type { AiProblemSnapshot } from "../ai-artifact-publisher.service";
 import type { AiConfigurationService } from "../ai-configuration.service";
 import { initialTurn } from "../ai-model-session";
@@ -57,7 +59,7 @@ export async function estimateSolution(
   const reading = choice.goal === "solve" ? choice.reading : undefined;
   checkSource(goal, source);
   const independent = choice.independent !== false;
-  const verification = process.env.LLMOJ_AI_VERIFICATION_POLICY || "default";
+  const { verification } = aiSite();
   if (!["independent", "default"].includes(verification)) throw new AiError("INVALID_SITE_MODEL_POLICY");
   if (verification === "independent" && !independent) throw new AiError("AI_INDEPENDENT_REQUIRED");
   const { costMicros, ...caps } = choice.limits ?? {};

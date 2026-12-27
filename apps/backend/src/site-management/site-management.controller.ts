@@ -18,6 +18,8 @@ import { DiagnosticBundleService } from "./diagnostic-bundle.service";
 
 import { RequestWithId } from "../common/request-id.middleware";
 import { RegistrationSettingsService } from "../settings/registration-settings.service";
+import { AiRolloutService } from "../ai/rollout/rollout.service";
+import { AiRolloutDto, UpdateAiRolloutDto, ReportAiIncidentDto } from "../ai/rollout/rollout.dto";
 import { AiPolicyService } from "../settings/ai-policy.service";
 import { JudgePolicyService } from "../settings/judge-policy.service";
 import { AiEndpointPolicyService } from "../settings/ai-endpoint-policy.service";
@@ -40,7 +42,8 @@ export class SiteManagementController {
     private readonly sessions: AuthSessionService,
     private readonly testDataRetentionPolicy: TestDataRetentionPolicyService,
     private readonly testDataRetention: TestDataRetentionService,
-    private readonly diagnosticBundles: DiagnosticBundleService
+    private readonly diagnosticBundles: DiagnosticBundleService,
+    private readonly rollout: AiRolloutService
   ) {}
 
   /** Site settings change for everyone at once, so administrators confirm their password first. */
@@ -77,6 +80,34 @@ export class SiteManagementController {
   ): Promise<SiteManagementSettingsDto> {
     await this.confirmAdministrator(user, request);
     return await this.registrationSettings.updateRegistrationMode(user, body.registrationMode, request.ip);
+  }
+
+  @Get("getAiRollout")
+  @Header("Cache-Control", "no-store")
+  async getAiRollout(@CurrentUser() user: UserEntity): Promise<AiRolloutDto> {
+    return await this.rollout.get(user);
+  }
+
+  @Post("updateAiRollout")
+  @Header("Cache-Control", "no-store")
+  async updateAiRollout(
+    @CurrentUser() user: UserEntity,
+    @Body() body: UpdateAiRolloutDto,
+    @Req() request: Request
+  ): Promise<AiRolloutDto> {
+    await this.confirmAdministrator(user, request);
+    return await this.rollout.update(user, body, request.ip);
+  }
+
+  @Post("reportAiIncident")
+  @Header("Cache-Control", "no-store")
+  async reportAiIncident(
+    @CurrentUser() user: UserEntity,
+    @Body() body: ReportAiIncidentDto,
+    @Req() request: Request
+  ): Promise<AiRolloutDto> {
+    await this.confirmAdministrator(user, request);
+    return await this.rollout.update(user, body, request.ip);
   }
 
   @Get("getAiPolicy")

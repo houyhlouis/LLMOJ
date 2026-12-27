@@ -12,6 +12,8 @@ import type { EntityManager } from "typeorm";
 import { grading } from "./checks";
 import type { Author, Goal } from "./contract";
 
+import { aiSite } from "../configuration/site";
+
 import type { AiProblemSnapshot } from "../ai-artifact-publisher.service";
 import type { AiConfigurationService } from "../ai-configuration.service";
 import { defaultAiExecutionMode } from "../ai-execution-mode";
@@ -23,11 +25,12 @@ import { AiError } from "../ai.types";
 import type { AiJobEntity } from "../ai.entity";
 import type { AiArtifactStore } from "../artifact/artifact-store";
 import { workspaceQuota } from "../graph/admission";
-import { effectiveLimits, siteMaximum, type TaskLimits } from "../model/limits";
+import { siteLimits } from "../configuration/budget";
+import { siteMaximum, type TaskLimits } from "../model/limits";
 import type { LlmConfiguration } from "../ai.types";
 import type { ModelPolicy } from "../model/settings";
 import { task, ref, type Task, type JobScope, type Ref } from "../v2/contracts";
-import { check, integer } from "../v2/schema";
+import { check } from "../v2/schema";
 import type { AiPolicy } from "../../settings/ai-policy.service";
 
 export interface Choice {
@@ -157,8 +160,8 @@ export async function solutionPlan(
       return { role, policy, outputLimit };
     })
   );
-  const limits = effectiveLimits(goal, ...models.map(m => m.policy.limits));
-  const turns = Math.min(limits.turns, site.jobRequests || Infinity);
+  const limits = siteLimits(goal, site, ...models.map(m => m.policy.limits));
+  const { turns } = limits;
   const settings: Settings = {
     version: 1,
     ...(choice.reading && { reading: choice.reading }),
@@ -174,7 +177,7 @@ export async function solutionPlan(
     sessions: limits.sessions,
     tools: limits.toolCalls,
     wallMs: limits.wallSeconds * 1000,
-    totalTokens: Math.min(limits.tokens, site.userDailyTokens || Infinity),
+    totalTokens: limits.tokens,
     outputTokens: turns * limits.outputTokens,
     costMicros: limits.cost === null ? null : Math.floor(limits.cost * 1e6),
     repairs: AI_REPAIR_LIMITS.automatic,
@@ -210,7 +213,7 @@ export async function solutionPlan(
     corpus: aiContractDigest(["private", independent, settings.cases]),
     provenance: aiContractDigest(["statement", snapshot.statementRevision]),
     promotion: false,
-    retentionDays: integer(1, 3650).parse(Number(process.env.LLMOJ_AI_ARTIFACT_RETENTION || 30))
+    retentionDays: aiSite().artifactDays
   };
   return { settings, policy, budget, features, required, goal };
 }

@@ -43,6 +43,77 @@ test("owner review classifies every extracted entry, shows flattened names, skip
   assert.deepEqual([state.registered, state.enqueued, state.audit], [[], [], []]);
 });
 
+test("a ZIP stays pinned past form cleanup until confirmation or its signed deadline", async t => {
+  const { svc, input, user, attachment, state } = fixture(t);
+  const { FileService } = require("../file/file.service.ts");
+  const { deletionFixture } = require("../file/deletion-fixture.cjs");
+  const { Readable } = require("node:stream");
+  const uuid = attachment.uuid;
+  const expires = Date.now() + 23 * 3600000;
+  input.attachmentToken = signAiAttachment(svc.key, { ...attachment, expires });
+  const key = "staging/" + uuid;
+  const deleted = [];
+  const service = Object.assign(Object.create(FileService.prototype), {
+    minioClient: {
+      listObjectsV2: () => Readable.from([{ name: key, lastModified: new Date(Date.now() - 3600000) }]),
+      removeObjects: async (_, names) => {
+        deleted.push(...names);
+        return [];
+      }
+    },
+    fileRepository: { manager: { findBy: async () => [] }, find: async () => [] }
+  });
+  const { pins } = deletionFixture(service, new Set());
+  const manager = service.fileRepository.manager;
+  const rows = new Map();
+  manager.upsert = async (_, row) => {
+    rows.set(row.holderHash, row);
+    pins.add(row.uuid);
+  };
+  svc.files.previewAiUpload = service.previewAiUpload.bind(service);
+  const read = svc.files.downloadUploadToPath;
+  svc.files.downloadUploadToPath = (...args) => {
+    assert(pins.has(uuid));
+    return read(...args);
+  };
+  const view = await svc.importPreflight(user, input);
+  assert.equal(view.materialExpiresAt, new Date(expires).toISOString());
+  await service.runMaintainceTasks();
+  assert.deepEqual(deleted, []);
+  const selection = await svc.importPreflight(user, input);
+  assert.equal(rows.size, 1);
+  const [pin] = rows.values();
+  assert.equal(+pin.expiresAt, expires);
+  assert.equal(pin.kind, "ai-upload");
+  assert.equal(selection.attachmentReview.digest, view.attachmentReview.digest);
+  const staged = new Map();
+  svc.loadKey = async () => svc.key;
+  svc.previewScope = async () => ({});
+  svc.files.uploadFile = async (id, bytes) => staged.set(id, bytes);
+  svc.files.readObject = async id => staged.get(id);
+  const handle = await svc.importPreflight(user, { ...input, stageMaterial: true });
+  assert(Date.parse(handle.materialExpiresAt) < expires);
+  const again = await svc.importPreflight(user, { action: "import", materialHandle: handle.materialHandle });
+  assert.equal(again.materialExpiresAt, handle.materialExpiresAt);
+  const short = signAiAttachment(svc.key, attachment);
+  const near = await svc.importPreflight(user, { ...input, attachmentToken: short, stageMaterial: true });
+  assert.equal(Date.parse(near.materialExpiresAt), attachment.expires);
+  assert.equal(state.enqueued.length, 0);
+  manager.insert = async (_, held) => {
+    for (const row of held) rows.set(row.holderHash + row.uuid, row);
+  };
+  manager.delete = async (_, where) => {
+    for (const [id, row] of rows) if (row.holderHash === where.holderHash) rows.delete(id);
+  };
+  manager.find = async (_, { where }) => [...rows.values()].filter(row => row.holderHash === where.holderHash);
+  const failed = await service.holdAiUpload(uuid);
+  await failed.release();
+  assert.equal(rows.size, 1);
+  const admitted = await service.holdAiUpload(uuid);
+  await admitted.transfer(manager);
+  assert.equal(rows.size, 0);
+});
+
 function archive(t, files) {
   const f = fixture(t);
   f.state.bytes = zip(files.map(([name, data]) => ({ name, data })));
@@ -412,4 +483,20 @@ test("changed upload identity, a changed discovered type and conflicting names c
   const conflict = signAiAttachment(svc.key, { ...attachment, size: state.bytes.length });
   await assert.rejects(svc.importPreflight(user, { ...input, attachmentToken: conflict }), /ZIP_FILENAME_CONFLICT/);
   assert.deepEqual(state.registered, []);
+});
+
+test("a reviewed upload is held through registration and released even on rollback", async t=>{
+  const {svc,user,input,state,select} = fixture(t);
+  const selection=await select();
+  const request={...input,attachmentSelection:selection};
+  const download=svc.files.downloadUploadToPath;
+  svc.files.downloadUploadToPath=(...args)=>{assert(state.holding);return download(...args);};
+  const register=svc.files.registerSealedUpload;
+  svc.files.registerSealedUpload=async()=>{assert(state.holding);throw new Error("abort");};
+  await assert.rejects(svc.start(user,request),/abort/);
+  assert.equal(state.holding,false);
+  svc.files.registerSealedUpload=register;
+  await svc.start(user,request);
+  assert(state.transferred);
+  assert.equal(state.holding,false);
 });

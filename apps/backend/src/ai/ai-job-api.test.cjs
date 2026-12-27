@@ -546,7 +546,12 @@ test("retry confirmations cover scope, revision, retained work, held spend, ambi
       ["one"],
       held
     );
+  plan.preview.attemptSeconds=65;
   const first = preview("one");
+  assert.equal(first.attemptSeconds,65);
+  plan.preview.attemptSeconds=60;
+  assert.notEqual(preview("one").previewDigest,first.previewDigest);
+  plan.preview.attemptSeconds=65;
   assert.deepEqual(first.keep, ["generator"]);
   assert.deepEqual(first.repeat, ["solution"]);
   assert.deepEqual(first.paid, { minimum: 0, ordinary: 2, maximum: 3, resumable: 1, uncertain: 1, heldTokens: 9 });

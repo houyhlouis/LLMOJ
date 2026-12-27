@@ -4,6 +4,8 @@ import { In, type DataSource, type EntityManager } from "typeorm";
 
 import { AiArtifactEntity } from "./artifact.entity";
 
+import { pinArtifact } from "../../file/object-deletion";
+
 import { transactionWithRetry } from "../../database/transaction-retry";
 
 import type { FileService } from "../../file/file.service";
@@ -162,6 +164,8 @@ export class AiArtifactStore {
       if (file === "FILE_UUID_EXISTS") throw new AiError("ARTIFACT_CONFLICT");
       // eslint-disable-next-line no-await-in-loop -- Registration is part of the enclosing job insert.
       await manager.insert(AiArtifactEntity, { ...row, createdAt });
+      // eslint-disable-next-line no-await-in-loop -- Keep the pin atomic with root registration.
+      await pinArtifact(manager, row);
     }
   }
 
@@ -287,6 +291,7 @@ export class AiArtifactStore {
           expiresAt
         };
         await manager.insert(AiArtifactEntity, row);
+        await pinArtifact(manager, row);
         if (leased) await lockLease(manager, run);
         return toArtifact(row);
       });

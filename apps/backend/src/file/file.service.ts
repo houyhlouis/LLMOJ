@@ -4,10 +4,20 @@ import fs from "fs";
 import { createHash, Hash } from "crypto";
 import { pipeline } from "stream/promises";
 
-import { BadRequestException, Injectable, OnModuleInit } from "@nestjs/common";
+import { BadRequestException, Injectable, OnModuleInit, OnModuleDestroy } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 
-import { Repository, EntityManager, In, IsNull, MoreThan } from "typeorm";
+import {
+  Repository,
+  EntityManager,
+  In,
+  IsNull,
+  MoreThan,
+  LessThanOrEqual,
+  InsertEvent,
+  TransactionCommitEvent,
+  TransactionRollbackEvent
+} from "typeorm";
 import { v4 as UUID } from "uuid";
 import { Client as MinioClient, ClientOptions, CopyDestinationOptions, CopySourceOptions } from "minio";
 
@@ -15,9 +25,16 @@ import { isAiManifestObject } from "./ai-manifest-object";
 import { FileEntity } from "./file.entity";
 import { archiveUploadPrefix, archiveUploadPartName, uploadPartCount, uploadPartSize } from "./multipart-upload";
 
+import { ObjectDeletionQueue, requestDeletion, RemovalResult } from "./object-deletion";
+import { FilePinEntity, ObjectDeletionEntity } from "./object-deletion.entity";
+
 import { FileUploadInfoDto, SignedFileUploadRequestDto } from "./dto";
 
-import { ProblemCleanupEntity, recordCleanup } from "../problem/problem-cleanup.entity";
+import { aiSite } from "../ai/configuration/site";
+
+import { DeferredFileDeletionEntity } from "../problem/deferred-file-deletion.entity";
+import { deferTestDataDeletion } from "../problem/deferred-file-deletion";
+import { sqlIdEquals, sqlTextId } from "../database/database.utils";
 import { storageLeg, measure } from "../ai/observability/trace";
 import { AiManifestFileEntity } from "../ai/ai-testdata-manifest.entity";
 import { TeamFileUploadEntity } from "../team/team.entity";
@@ -65,6 +82,12 @@ async function writeWithCurrentLease<T>(write: () => Promise<T>): Promise<T> {
 
 /** Where an upload's form writes. */
 export const stagingObject = (uploadUuid: string) => STAGING_PREFIX + uploadUuid;
+
+const aiPreviewPin = (uuid: string) => ({
+  uuid,
+  kind: "ai-upload",
+  holderHash: createHash("sha256").update(`preview/${uuid}`).digest("hex")
+});
 
 /**
  * An upload copied to an object of its own and checked there, not registered yet (see `FileService.sealUpload`).
@@ -174,7 +197,110 @@ export async function readContentHashes(
 }
 
 @Injectable()
-export class FileService implements OnModuleInit {
+export class FileService implements OnModuleInit, OnModuleDestroy {
+  private deletionTimer: ReturnType<typeof setInterval>;
+  private draining = false;
+
+  listenTo() {
+    return FileEntity;
+  }
+
+  // Batch registrations for a whole archive. The transaction already owns
+  // these file rows, which the worker must lock before deleting the bytes.
+  private readonly registrations = new WeakMap<EntityManager, Set<string>>();
+
+  afterInsert({ manager, entity }: InsertEvent<FileEntity>) {
+    if (!entity?.uuid || !manager.queryRunner?.isTransactionActive) return;
+    if (!this.registrations.has(manager)) this.registrations.set(manager, new Set());
+    this.registrations.get(manager).add(entity.uuid);
+  }
+
+  async beforeTransactionCommit({ manager, queryRunner }: TransactionCommitEvent) {
+    if ((queryRunner as typeof queryRunner & { transactionDepth: number }).transactionDepth > 1) return;
+    const ids = [...(this.registrations.get(manager) ?? [])];
+    this.registrations.delete(manager);
+    for (let start = 0; start < ids.length; start += 1000) {
+      // eslint-disable-next-line no-await-in-loop -- One bounded locking read at a time.
+      const rows = await manager.find(ObjectDeletionEntity, {
+        select: ["completedAt", "attempt", "leaseUntil", "errorCode"],
+        where: { storage: "minio", uuid: In(ids.slice(start, start + 1000)) },
+        lock: { mode: "pessimistic_read" }
+      });
+      // An interrupted acknowledgement may mean that the bytes are gone.
+      if (rows.some(row => row.completedAt || row.leaseUntil || (row.attempt > 0 && row.errorCode !== "Retained")))
+        throw new Error("Stored file was already removed or its deletion is unconfirmed");
+    }
+  }
+
+  afterTransactionRollback({ manager, queryRunner }: TransactionRollbackEvent) {
+    if (!queryRunner.isTransactionActive) this.registrations.delete(manager);
+  }
+
+  // A repeated preview shares the same pin and cannot extend the signed deadline.
+  async previewAiUpload(uuid: string, expires: number) {
+    await this.fileRepository.manager.upsert(
+      FilePinEntity,
+      { ...aiPreviewPin(uuid), createdAt: new Date(), expiresAt: new Date(expires) },
+      ["uuid", "kind", "holderHash"]
+    );
+  }
+
+  // Uploads have no file registration yet. Insert the hold before the final
+  // read. Maintenance takes a locking read of these same pin keys, including
+  // the gap for a missing key. No database transaction spans the ZIP read.
+  async holdAiUpload(uuid: string) {
+    const { manager } = this.fileRepository;
+    const holderHash = createHash("sha256").update(UUID()).digest("hex");
+    const archive = UUID();
+    const where = { kind: "ai-upload", holderHash };
+    const createdAt = new Date();
+    const expiresAt = new Date(+createdAt + 86400000);
+    await manager.insert(
+      FilePinEntity,
+      [uuid, archive].map(id => ({ ...where, uuid: id, createdAt, expiresAt }))
+    );
+    return {
+      archive,
+      async transfer(tx: EntityManager) {
+        const pins = await tx.find(FilePinEntity, { where, lock: { mode: "pessimistic_write" } });
+        if (pins.length !== 2 || pins.some(pin => +pin.expiresAt <= Date.now()))
+          throw new Error("AI upload hold expired");
+        await tx.delete(FilePinEntity, where);
+        await tx.delete(FilePinEntity, aiPreviewPin(uuid));
+      },
+      release: () => manager.delete(FilePinEntity, where)
+    };
+  }
+
+  private get deletions() {
+    return new ObjectDeletionQueue(
+      this.fileRepository.manager,
+      (manager, names) => this.retainedObjects(manager, names, true),
+      names => this.minioClient.removeObjects(this.bucket, names)
+    );
+  }
+
+  async drainDeletions(now = new Date()) {
+    if (this.draining) return { requested: 0, deleted: 0 };
+    this.draining = true;
+    try {
+      const queue = this.deletions;
+      const result = await queue.drain(undefined, now);
+      await queue.prune(now);
+      await this.fileRepository.manager.delete(FilePinEntity, { kind: "ai-upload", expiresAt: LessThanOrEqual(now) });
+      return result;
+    } finally {
+      this.draining = false;
+    }
+  }
+
+  onModuleDestroy() {
+    clearInterval(this.deletionTimer);
+    const { subscribers } = this.fileRepository.manager.connection;
+    const index = subscribers.indexOf(this);
+    if (index >= 0) subscribers.splice(index, 1);
+  }
+
   private readonly minioClient: MinioClient;
 
   private readonly bucket: string;
@@ -453,6 +579,11 @@ export class FileService implements OnModuleInit {
       throw new Error(
         `MinIO bucket ${this.bucket} doesn't exist. Please check your configuration file and MinIO server.`
       );
+    this.fileRepository.manager.connection.subscribers.push(this);
+    this.deletionTimer = setInterval(() => {
+      this.drainDeletions().catch(() => logger.warn("Storage cleanup deferred"));
+    }, 30000);
+    this.deletionTimer.unref();
   }
 
   /** Whether object storage answers and has the site's bucket. */
@@ -901,9 +1032,13 @@ export class FileService implements OnModuleInit {
 
   async removeTemporaryObjects(names: string[]): Promise<void> {
     if (names.some(name => !name.startsWith(TEMPORARY_OBJECT_PREFIX))) throw new Error("Not a temporary object");
-    for (let i = 0; i < names.length; i += 1000)
+    for (let i = 0; i < names.length; i += 1000) {
       // eslint-disable-next-line no-await-in-loop -- One batch at a time
-      await this.minioClient.removeObjects(this.bucket, names.slice(i, i + 1000));
+      const errors = await writeWithCurrentLease(() =>
+        this.minioClient.removeObjects(this.bucket, names.slice(i, i + 1000))
+      );
+      if (errors?.length) throw new Error("Temporary object cleanup incomplete");
+    }
   }
 
   async signUploadPart(
@@ -987,42 +1122,42 @@ export class FileService implements OnModuleInit {
     if (!uuids.length) return;
     const registered = await this.fileRepository.findBy({ uuid: In(uuids) });
     const retained = new Set(registered.map(file => file.uuid));
-    await writeWithCurrentLease(() =>
+    const errors = await writeWithCurrentLease(() =>
       this.minioClient.removeObjects(this.bucket, [
         ...uuids.map(stagingObject),
         ...uuids.filter(uuid => !retained.has(uuid))
       ])
     );
+    if (errors?.length) throw new Error("Upload cleanup incomplete");
   }
 
-  /**
-   * @return A function to run after transaction, to delete the file(s) actually.
-   */
-  async deleteFile(
-    uuid: string | string[],
-    transactionalEntityManager: EntityManager,
-    durable = false
-  ): Promise<() => Promise<void>> {
-    if (Array.isArray(uuid) && uuid.length === 0) return () => Promise.resolve();
-    await transactionalEntityManager.delete(FileEntity, { uuid: typeof uuid === "string" ? uuid : In(uuid) });
-    if (durable) {
-      // The worker rechecks registration and retries object-store errors, including partial batch failures.
-      const ids = typeof uuid === "string" ? [uuid] : uuid;
-      await recordCleanup(transactionalEntityManager, "file", ids);
-      return async () => {
-        await this.discardUnregisteredObjects(ids);
-        await this.fileRepository.manager.delete(ProblemCleanupEntity, { kind: "file", uuid: In(ids) });
-      };
+  /** Enqueue with the ownership change. The callback is only a post-commit acceleration. */
+  async deleteFile(uuid: string | string[], manager: EntityManager, durable?: boolean): Promise<() => Promise<void>>;
+  async deleteFile(uuid: string | string[], manager: EntityManager): Promise<() => Promise<void>> {
+    const ids = [...new Set(typeof uuid === "string" ? [uuid] : uuid)];
+    if (!ids.length) return () => Promise.resolve();
+    const files = await manager.find(FileEntity, {
+      select: ["uuid", "sha256"],
+      where: { uuid: In(ids) },
+      order: { uuid: "ASC" },
+      lock: { mode: "pessimistic_write" }
+    });
+    const pins = await manager.find(FilePinEntity, {
+      select: ["uuid"],
+      where: { uuid: In(ids) },
+      lock: { mode: "pessimistic_read" }
+    });
+    const retained = new Set(pins.map(pin => pin.uuid));
+    if (retained.size) await deferTestDataDeletion([...retained], manager);
+    const removing = files.filter(file => !retained.has(file.uuid));
+    const names = removing.map(file => file.uuid);
+    if (names.length) {
+      await requestDeletion(manager, removing);
+      await manager.delete(FileEntity, { uuid: In(names) });
     }
-    return () =>
-      writeWithCurrentLease(async () => {
-        try {
-          if (typeof uuid === "string") await this.minioClient.removeObject(this.bucket, uuid);
-          else await this.minioClient.removeObjects(this.bucket, uuid);
-        } catch (e) {
-          logger.error(`Failed to delete file ${uuid}: ${e}`);
-        }
-      });
+    return async () => {
+      await this.deletions.drain(names);
+    };
   }
 
   /**
@@ -1081,14 +1216,14 @@ export class FileService implements OnModuleInit {
 
   /**
    * Deletes stored objects that no file refers to, except recent uploads and the parts of active team uploads.
-   * Staging objects are never registered: they go once their forms have expired. A sealed copy is registered right
+   * Staging objects go once their forms and any preview holds expire. A sealed copy is registered right
    * after it's made; one that isn't (its transaction failed) goes after an hour.
-   * Objects are checked in batches, one batch at a time with one query, so a large bucket never means many
+   * Objects are checked in batches, one batch at a time, so a large bucket never means many
    * concurrent queries.
    *
    * @return How many objects were checked and how many deleted.
    */
-  async runMaintainceTasks(batchSize = MAINTENANCE_BATCH_SIZE): Promise<{ checked: number; deleted: number }> {
+  async runMaintainceTasks(batchSize = MAINTENANCE_BATCH_SIZE): Promise<RemovalResult & { checked: number }> {
     const activeUploads = await this.fileRepository.manager.findBy(TeamFileUploadEntity, {
       expiresAt: MoreThan(new Date())
     });
@@ -1096,53 +1231,25 @@ export class FileService implements OnModuleInit {
       activeUploads.flatMap(upload => [upload.uuid, ...upload.parts]).flatMap(uuid => [uuid, stagingObject(uuid)])
     );
     let checked = 0;
+    let requested = 0;
     let deleted = 0;
     let batch: string[] = [];
     const deleteUnused = async () => {
       const names = batch;
       batch = [];
       if (!names.length) return;
-      const used = new Set(
-        (await this.fileRepository.find({ select: ["uuid"], where: { uuid: In(names) } })).map(file => file.uuid)
-      );
-      // An archive may take days, while each form lasts ten minutes. Recheck the sessions for this
-      // batch immediately before deleting old parts. The immutable destination is protected while sealing.
-      const archivePart = /^staging\/archive\/([0-9a-f-]{36})\/\d+$/i;
-      const owners = names.flatMap(name => archivePart.exec(name)?.[1] ?? []);
-      const candidates = names.filter(name => !used.has(name) && UUID_PATTERN.test(name));
-      if (owners.length || candidates.length) {
-        const until = MoreThan(new Date());
-        const rows = await this.fileRepository.manager.find(ProblemArchiveUploadEntity, {
-          select: ["uuid", "sealedUuid"],
-          where: [
-            ...(owners.length ? [{ uuid: In(owners), state: "uploading" as const, expiresAt: until }] : []),
-            ...(candidates.length ? [{ sealedUuid: In(candidates) }] : [])
-          ]
-        });
-        const active = new Set(rows.map(row => row.uuid));
-        for (const row of rows) if (row.sealedUuid) used.add(row.sealedUuid);
-        for (const name of names) if (active.has(archivePart.exec(name)?.[1])) used.add(name);
-      }
-      const manifestObjects = candidates.filter(isAiManifestObject);
-      if (process.env.LLMOJ_AI_TESTDATA_MANIFEST === "0") {
-        for (const uuid of manifestObjects) used.add(uuid);
-      } else if (manifestObjects.length) {
-        const staged = await this.fileRepository.manager.find(AiManifestFileEntity, {
-          select: ["uuid"],
-          where: { uuid: In(manifestObjects) }
-        });
-        for (const file of staged) used.add(file.uuid);
-        // A reviewed manifest may have been installed and retired between the two ownership reads.
-        const remaining = manifestObjects.filter(uuid => !used.has(uuid));
-        if (remaining.length)
-          for (const file of await this.fileRepository.find({ select: ["uuid"], where: { uuid: In(remaining) } }))
-            used.add(file.uuid);
-      }
+      const used = await this.retainedObjects(this.fileRepository.manager, names, false);
       const unused = names.filter(name => !used.has(name));
-      if (unused.length) {
-        await writeWithCurrentLease(() => this.minioClient.removeObjects(this.bucket, unused));
-      }
-      deleted += unused.length;
+      if (!unused.length) return;
+      await assertLockLeasesCurrent();
+      assertLockLeasesHeld();
+      await requestDeletion(
+        this.fileRepository.manager,
+        unused.map(uuid => ({ uuid }))
+      );
+      const result = await this.deletions.drain(unused);
+      requested += result.requested;
+      deleted += result.deleted;
     };
     // The listing waits while a batch is checked.
     for await (const object of this.minioClient.listObjectsV2(this.bucket, "", true) as AsyncIterable<{
@@ -1165,6 +1272,111 @@ export class FileService implements OnModuleInit {
       if (batch.length >= batchSize) await deleteUnused();
     }
     await deleteUnused();
-    return { checked, deleted };
+    return { checked, requested, deleted };
+  }
+
+  private async retainedObjects(manager: EntityManager, names: string[], locked: boolean) {
+    if (!names.length) return new Set<string>();
+    const used = new Set(
+      (
+        await manager.getRepository(FileEntity).find({
+          select: ["uuid"],
+          where: { uuid: In(names) },
+          ...(locked && { lock: { mode: "pessimistic_read" as const } })
+        })
+      ).map(file => file.uuid)
+    );
+    // An archive may take days, while each form lasts ten minutes. Recheck the sessions for this
+    // batch immediately before deleting old parts. The immutable destination is protected while sealing.
+    const archivePart = /^staging\/archive\/([0-9a-f-]{36})\/\d+$/i;
+    const owners = names.flatMap(name => archivePart.exec(name)?.[1] ?? []);
+    const candidates = names.filter(name => !used.has(name) && UUID_PATTERN.test(name));
+    if (owners.length || candidates.length) {
+      const until = MoreThan(new Date());
+      const rows = await manager.find(ProblemArchiveUploadEntity, {
+        select: ["uuid", "sealedUuid"],
+        where: [
+          ...(owners.length ? [{ uuid: In(owners), state: "uploading" as const, expiresAt: until }] : []),
+          ...(candidates.length ? [{ sealedUuid: In(candidates) }] : [])
+        ]
+      });
+      const active = new Set(rows.map(row => row.uuid));
+      for (const row of rows) if (row.sealedUuid) used.add(row.sealedUuid);
+      for (const name of names) if (active.has(archivePart.exec(name)?.[1])) used.add(name);
+    }
+    const manifestObjects = locked ? candidates : candidates.filter(isAiManifestObject);
+    if (!aiSite().manifest) {
+      for (const uuid of manifestObjects.filter(isAiManifestObject)) used.add(uuid);
+    } else if (manifestObjects.length) {
+      const staged = await manager.find(AiManifestFileEntity, {
+        select: ["uuid"],
+        where: { uuid: In(manifestObjects) }
+      });
+      for (const file of staged) used.add(file.uuid);
+      // A reviewed manifest may have been installed and retired between the two ownership reads.
+      const remaining = locked ? [] : manifestObjects.filter(uuid => !used.has(uuid));
+      if (remaining.length)
+        for (const file of await this.fileRepository.find({ select: ["uuid"], where: { uuid: In(remaining) } }))
+          used.add(file.uuid);
+    }
+    if (locked) {
+      // A reviewed import can outlive the upload form. The signed identifier
+      // is stored only in the job until its attachment has been installed.
+      if (names.some(name => name.startsWith(STAGING_PREFIX) && UUID_PATTERN.test(name.slice(STAGING_PREFIX.length)))) {
+        const imports: { ticket: string }[] = await manager.query(
+          "SELECT JSON_VALUE(input,'$.attachmentToken') AS ticket FROM ai_job " +
+            "WHERE action='import' AND status IN ('queued','running','failed') " +
+            "AND COALESCE(JSON_VALUE(state,'$.attachmentInstalled'),'false') NOT IN ('1','true') " +
+            "AND JSON_VALUE(input,'$.attachmentToken') IS NOT NULL AND JSON_VALUE(input,'$.attachmentArchive') IS NULL"
+        );
+        for (const item of imports) {
+          const { uuid } = JSON.parse(Buffer.from(item.ticket.split(".")[0], "base64url").toString());
+          if (UUID_PATTERN.test(uuid)) used.add(stagingObject(uuid));
+        }
+      }
+      const uploads = names.map(name => name.replace(/^staging\//, ""));
+      const rows: { uuid: string }[] = await manager.query(
+        `SELECT ${sqlTextId("u.uuid")} AS uuid FROM team_file_upload u WHERE u.expiresAt>NOW() AND u.uuid IN (?) ` +
+          `UNION SELECT ${sqlTextId("p.uuid")} FROM team_file_upload u, JSON_TABLE(u.parts,'$[*]' COLUMNS(uuid CHAR(36) PATH '$')) p ` +
+          "WHERE u.expiresAt>NOW() AND p.uuid IN (?)",
+        [uploads, uploads]
+      );
+      for (const row of rows) {
+        used.add(row.uuid);
+        used.add(stagingObject(row.uuid));
+      }
+      const sources = [
+        "SELECT uuid FROM problem_file WHERE uuid IN (?)",
+        "SELECT uuid FROM team_file WHERE uuid IN (?)",
+        "SELECT fileUuid AS uuid FROM submission_detail WHERE fileUuid IN (?)",
+        `SELECT ${sqlTextId("f.uuid")} FROM contest_problem p, JSON_TABLE(p.attachments, '$[*]' COLUMNS(uuid CHAR(36) PATH '$.uuid')) f WHERE f.uuid IN (?)`,
+        ...["hack", "self_eval", "self_eval_set"].map(
+          table =>
+            `SELECT a.uuid FROM active_task_file a JOIN ${table} t ON ${sqlIdEquals("t.taskId", "a.taskId")} WHERE a.uuid IN (?)`
+        )
+      ];
+      if (manager.connection.hasMetadata("ai_artifact"))
+        sources.push("SELECT objectUuid AS uuid FROM ai_artifact WHERE objectUuid IN (?)");
+      const references = await manager.query(
+        sources.join(" UNION "),
+        sources.map(() => names)
+      );
+      for (const row of references) used.add(row.uuid);
+      for (const entity of [FilePinEntity, DeferredFileDeletionEntity]) {
+        const checked = entity === FilePinEntity ? [...names, ...uploads] : names;
+        // eslint-disable-next-line no-await-in-loop -- These are indexed reads on one transaction.
+        const holders = await manager
+          .createQueryBuilder(entity, "owner")
+          .select("owner.uuid", "uuid")
+          .where("owner.uuid IN (:...names)", { names: checked })
+          .setLock("pessimistic_read")
+          .getRawMany<{ uuid: string }>();
+        for (const row of holders) {
+          used.add(row.uuid);
+          if (entity === FilePinEntity) used.add(stagingObject(row.uuid));
+        }
+      }
+    }
+    return used;
   }
 }

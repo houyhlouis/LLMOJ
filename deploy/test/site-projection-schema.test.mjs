@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { OBJECT_DELETION_SQL, validateObjectDeletionSchema } from '../object-deletion-schema.mjs';
 import { SITE_PROJECTION_SQL, validateSiteProjectionSchema } from '../site-projection-schema.mjs';
 import { SchemaCompatibilityError, validateQueries } from '../upgrade-schema.mjs';
 
@@ -12,8 +14,19 @@ test('the built active task file entity has exactly the reviewed additive MariaD
   const ds = new DataSource({ type: 'mariadb', database: 'llmoj_test_schema',
     entities: [fileURLToPath(new URL('../../apps/backend/dist/**/*.entity.js', import.meta.url))] });
   await ds.buildMetadatas();
+  const inventory = JSON.parse(readFileSync(new URL('../backup-inventory.json', import.meta.url)));
+  assert.deepEqual(Object.values(inventory.tables).flat().sort(), ds.entityMetadatas.map(t => t.tableName).sort());
+  assert.ok(inventory.roots.every(row => ['restore','disposable'].includes(row.policy)));
   const ddl = ['active_task_file','site_operation'].map(table=>ds.createQueryRunner().createTableSql(Table.create(ds.getMetadata(table),ds.driver),false));
   assert.deepEqual(validateQueries(ddl), SITE_PROJECTION_SQL);
+  const objects = ['object_deletion','file_pin'].map(name=>ds.createQueryRunner().createTableSql(Table.create(ds.getMetadata(name),ds.driver),false));
+  assert.deepEqual(objects.map(q => q.query), OBJECT_DELETION_SQL);
+  assert.deepEqual(validateQueries(objects), OBJECT_DELETION_SQL);
+  for (const item of objects) assert.throws(() => validateQueries([item.query.replace('char(36)', 'varchar(36)')]), SchemaCompatibilityError);
+  const empty = {query:async () => []};
+  await validateObjectDeletionSchema(empty, objects);
+  await assert.rejects(validateObjectDeletionSchema(empty, objects.slice(1)), /storage schema/);
+  await assert.rejects(validateObjectDeletionSchema({query:async () => [{engine:'MyISAM'}]}, []), /storage schema/);
   for (const item of ddl) assert.throws(() => validateQueries([item.query.replace('char(36)', 'varchar(36)')]), SchemaCompatibilityError);
 });
 

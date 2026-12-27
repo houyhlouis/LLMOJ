@@ -36,6 +36,14 @@ libreoj_backup_root="$(realpath -e "$libreoj_backup_root")"
 for libreoj_backup_directory in config data deploy; do
     [[ -d "$libreoj_backup_root/$libreoj_backup_directory" ]] || { printf 'Missing instance directory: %s\n' "$libreoj_backup_root/$libreoj_backup_directory" >&2; exit 1; }
 done
+if [[ -n "${HYHOJ_AI_STATE_DIR:-}" && "$(realpath -m "$HYHOJ_AI_STATE_DIR")" != "$libreoj_backup_root/data/ai" ]]; then
+    printf 'Custom AI key directory is outside this backup. Include it in a coordinated backup.\n' >&2
+    exit 1
+fi
+if [[ -L "$libreoj_backup_root/data/ai" || -L "$libreoj_backup_root/data/minio" || -L "$libreoj_backup_root/data/mariadb" ]]; then
+    printf 'A linked data directory cannot be captured safely. Use a coordinated storage snapshot.\n' >&2
+    exit 1
+fi
 # Checked before anything is stopped: a key that can't be used would only fail after the archive was written.
 libreoj_backup_gnupg=""
 if [[ -n "$libreoj_backup_encrypt_to" ]]; then
@@ -177,4 +185,4 @@ if ((libreoj_backup_keep > 0)); then
         printf 'Deleted the older backup %s\n' "$libreoj_backup_name"
     done
 fi
-printf 'To check that it can be restored: sudo bash %s/deploy/verify-backup.sh %s\n' "$libreoj_backup_root" "$libreoj_backup_file"
+printf 'To check that it can be restored: sudo bash %s/deploy/verify-backup.sh --strict %s\n' "$libreoj_backup_root" "$libreoj_backup_file"

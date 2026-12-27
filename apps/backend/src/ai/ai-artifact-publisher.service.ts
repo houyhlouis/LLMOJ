@@ -10,6 +10,8 @@ import { InjectDataSource } from "@nestjs/typeorm";
 import { DataSource, EntityManager } from "typeorm";
 
 import { checkStatement } from "./graph/authoring";
+import { aiSite } from "./configuration/site";
+
 import { automaticAllocationSnapshot } from "./ai-allocation-review";
 
 import { AiJobEntity } from "./ai.entity";
@@ -141,7 +143,7 @@ export class AiArtifactPublisher {
     await this.authorizeProblemCommit(job, snapshot, manager, problem);
     checkStatement(job, snapshot);
     if (
-      (job.state.provenanceRequired || process.env.LLMOJ_AI_REQUIRE_VERIFIED_PROVENANCE === "1") &&
+      (job.state.provenanceRequired || aiSite().provenance) &&
       job.state.workflow?.provenance?.status !== "verified"
     ) {
       if (job.state.workflow)

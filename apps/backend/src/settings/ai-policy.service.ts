@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, Injectable } from "@nestjs/common";
+import { BadRequestException, ConflictException, ForbiddenException, Injectable } from "@nestjs/common";
 import { InjectDataSource } from "@nestjs/typeorm";
 
 import { DataSource, EntityManager } from "typeorm";
@@ -57,6 +57,14 @@ export function parseAiPolicy(value: unknown): AiPolicy | null {
   return result;
 }
 
+export function policyRevision(value: unknown) {
+  const revision = (value as { revision?: unknown })?.revision;
+  return typeof revision === "string" && /^\d+$/.test(revision) ? revision : "0";
+}
+export function advancePolicy(revision: string) {
+  return (BigInt(revision) + BigInt(1)).toString();
+}
+
 @Injectable()
 export class AiPolicyService {
   constructor(@InjectDataSource() private readonly connection: DataSource) {}
@@ -85,14 +93,15 @@ export class AiPolicyService {
     return current;
   }
 
-  async getForAdministrator(actor: UserEntity): Promise<AiPolicy> {
+  async getForAdministrator(actor: UserEntity) {
     return await this.connection.transaction("READ COMMITTED", async manager => {
       await this.requireAdministrator(actor, manager);
-      return await this.get(manager);
+      const row = await this.row(manager);
+      return { ...this.policy(row), revision: policyRevision(row?.value) };
     });
   }
 
-  async update(actor: UserEntity, value: AiPolicy, ip: string): Promise<AiPolicy> {
+  async update(actor: UserEntity, value: AiPolicy & { revision?: string }, ip: string) {
     const next = parseAiPolicy(value);
     if (!next) throw new BadRequestException("Invalid AI policy");
     return await this.connection.transaction("READ COMMITTED", async manager => {
@@ -106,16 +115,20 @@ export class AiPolicyService {
         .execute();
       const row = await this.row(manager, "pessimistic_write");
       const previous = this.policy(row);
-      row.value = next;
+      const revision = policyRevision(row.value);
+      if (value.revision !== undefined ? value.revision !== revision : next.paused !== previous.paused)
+        throw new ConflictException("AI_POLICY_CHANGED");
+      const saved = { ...next, revision: advancePolicy(revision) };
+      row.value = saved;
       await manager.save(row);
       await manager.save(AuditLogEntity, {
         userId: administrator.id,
         ip: ip || "127.0.0.1",
         time: new Date(),
         action: "site.ai_policy.update",
-        details: { old: previous, new: next }
+        details: { old: { ...previous, revision }, new: saved }
       });
-      return next;
+      return saved;
     });
   }
 }

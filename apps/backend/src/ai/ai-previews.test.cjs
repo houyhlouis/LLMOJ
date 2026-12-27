@@ -50,6 +50,8 @@ test("import preflight shares start authorization and estimates each logical rol
   assert.equal(metadata.expectedCases, 0);
   config.search.apiKey = "fixture";
   config.sourcePolicy = "required";
+  svc.validateAttachmentToken = () => ({ uuid: "upload", expires: Date.now() + 60000 });
+  svc.files = { previewAiUpload: async () => {} };
   svc.reviewAttachment = async (owner, {attachmentToken:token}) => {
     assert.equal(owner, user);
     assert.equal(token, "attached");
@@ -68,6 +70,48 @@ test("import preflight shares start authorization and estimates each logical rol
   svc.problemAccess.userHasCreateProblemPermission = async () => false;
   await assert.rejects(svc.importPreflight(user, input), /PERMISSION_DENIED/);
   await assert.rejects(svc.start(user, input), /PERMISSION_DENIED/);
+});
+
+test("an uploaded metadata job covers its chosen steps and both gates refuse undersized combined plans", async t => {
+  const { svc, user, state } = require("./ai-attachment.fixture.cjs").fixture(t);
+  const input = { action: "import", markdown: "Read an integer and print its square.", workflow: "metadata_only" };
+  const config = await svc.config();
+  svc.config = async () => config;
+  const staged = new Map();
+  svc.files.uploadFile = async (id, bytes) => staged.set(id, bytes);
+  svc.files.readObject = async id => staged.get(id);
+  svc.loadKey = async () => svc.key;
+  svc.previewScope = async () => ({ unavailable: [] });
+  const view = await svc.estimateAuthoring(user, { ...input, stageMaterial: true });
+  assert.equal(view.estimatedGenerations.ordinary.max, 4);
+  await svc.start(user, {
+    action: input.action,
+    workflow: input.workflow,
+    materialHandle: view.materialHandle,
+    scopeDigest: view.scopeDigest
+  });
+  const budget = state.enqueued[0].settings.workflowBudget;
+  assert.equal(budget.task, "metadata");
+  assert(budget.limits.turns >= 4);
+  const refuse = async request => {
+    await assert.rejects(svc.estimateAuthoring(user, request), /AI_BUDGET_EXCEEDED/);
+    await assert.rejects(svc.start(user, request), /AI_BUDGET_EXCEEDED/);
+    assert.equal(state.enqueued.length, 1);
+  };
+  config.workflowLimits = { metadata: { turns: 3 }, complete: { turns: 4 } };
+  await refuse(input);
+  await svc.importPreflight(user, { ...input, metadataSteps: ["tags", "difficulty"] });
+  await refuse({ ...input, workflow: "default" });
+  config.search = { type: "tavily", baseUrl: "https://search.example", apiKey: "fixture" };
+  config.workflowLimits.metadata = { toolCalls: 7 };
+  await refuse(input);
+  config.workflowLimits.metadata = { turns: 7 };
+  await refuse(input);
+  config.workflowLimits.metadata = { turns: 8, toolCalls: 8 };
+  await svc.start(user, input);
+  const searched = state.enqueued[1].settings.workflowBudget;
+  assert.equal(searched.limits.turns, 8);
+  assert.equal(searched.limits.toolCalls, 8);
 });
 
 const execution = arch => ({

@@ -253,7 +253,7 @@ WantedBy=timers.target
 
 然后运行 `sudo systemctl daemon-reload && sudo systemctl enable --now llmoj-backup.timer`。每次运行都会让网站短暂不可用，请选择访问较少的时间。
 
-备份不包括沙箱镜像、已安装的运行环境、`/etc/systemd/system` 中的 drop-in、`data/ai-generated` 中未发布的 AI 结果，也不包括远程评测机。`backup.sh` 生成的物理备份会一并归档 MariaDB 数据目录（包含账号、主机与触发器）。如需制作可移植的逻辑 SQL 导出（与 `upgrade.py` 相同），请加上 `--skip-triggers`，导入空数据库后使用目标版本应用表结构，以在目标账号下重建评测失效触发器；切勿重放孤儿 `DEFINER` 或向正在写入的库导入。备份时请将比赛计分、重测发布、任务文件引用与幂等创建回执相关的表与对象存储一并纳入：`active_task_file`、`site_operation`（保存讨论、回复、团队、比赛与 AI 任务的 30 天创建回执）、`submission_subtask_score`、`contest_score_backfill`、`contest_grade_generation`、`contest_grade_delta`、`contest_grade_release`、`submission_detail.scoreInvalidatedAt` 以及 `contest_score_change.submitterId` 列（恢复进行中的 `contest_grade_release` 时须同时恢复 `contest_rejudge_candidate_result` 中的私有候选映像）。站点运行时不要在 SQL 中直接修改测试数据：进行直接 SQL、触发器 DDL 或恢复操作前先停止全部写入进程，事后运行 `deploy/check-judging-data.mjs`（先只读检查，按需 `--repair`，再只读复查）并重启后端。请另外保存你需要的其他内容，把备份存放到其他机器上，并实际演练恢复。备份中包含网站的全部密钥：离开服务器的备份请加密。
+备份不包括沙箱镜像、已安装的运行环境、`/etc/systemd/system` 中的 drop-in、工作进程临时草稿、`data/ai-generated` 中未发布的本机生成文件、样例暂存、临时解压、缓存、废弃的未登记上传（已审核导入、封存归档以及必需的执行/证据字节会保存在对象存储中），也不包括远程评测机。`backup.sh` 会拒绝符号链接的状态/存储根目录和显式指定的外部 `HYHOJ_AI_STATE_DIR`（自定义外部 AI 状态目录需随同一静默快照另行备份）。`backup.sh` 生成的物理备份会一并归档 MariaDB 数据目录（包含账号、主机与触发器）。如需制作可移植的逻辑 SQL 导出（与 `upgrade.py` 相同），请加上 `--skip-triggers`，导入空数据库后使用目标版本应用表结构，以在目标账号下重建评测失效触发器；切勿重放孤儿 `DEFINER` 或向正在写入的库导入。备份时请将比赛计分、重测发布、任务文件引用与幂等创建回执相关的表与对象存储一并纳入：`active_task_file`、`site_operation`（保存讨论、回复、团队、比赛与 AI 任务的 30 天创建回执）、`submission_subtask_score`、`contest_score_backfill`、`contest_grade_generation`、`contest_grade_delta`、`contest_grade_release`、`submission_detail.scoreInvalidatedAt` 以及 `contest_score_change.submitterId` 列（恢复进行中的 `contest_grade_release` 时须同时恢复 `contest_rejudge_candidate_result` 中的私有候选映像）。站点运行时不要在 SQL 中直接修改测试数据：进行直接 SQL、触发器 DDL 或恢复操作前先停止全部写入进程，事后运行 `deploy/check-judging-data.mjs`（先只读检查，按需 `--repair`，再只读复查）并重启后端。请另外保存你需要的其他内容，把备份存放到其他机器上，并实际演练恢复。备份中包含网站的全部密钥：离开服务器的备份请加密。
 
 ### 检查备份
 
@@ -268,14 +268,14 @@ sudo bash /opt/LLMOJ/deploy/verify-backup.zh-CN.sh --strict /opt/LLMOJ/backups/l
 3. 在该数据库副本上启动一个独立的 MariaDB（不联网、使用自己的套接字），检查是否存在孤儿数据库触发器 `DEFINER`，并对每张数据表运行 `CHECK TABLE`；
 4. 检查数据库列出的每个文件都在备份的对象存储中；
 5. 在该存储副本上启动一个临时 MinIO（只监听本机接口，以无特权用户运行），读取数据库记录了内容哈希的每个文件，比较哈希和大小。如果临时 MinIO 未能完成启动（重试后仍返回 `XMinioServerNotInitialized`），文件内容计为未读取（给出警告并返回 `partial`，加 `--strict` 时退出码为 `1`），不会将备份判为损坏。`--no-contents` 跳过内容读取；未记录哈希的文件（`sha256 IS NULL`，或早于内容哈希机制的备份）计入 `hashless` 和 `unchecked`；
-6. 用 `data/ai/master.key`、`data/ai/two-factor.key` 以及（当 `ai_dataset_seed` 表存在时）`data/ai/dataset-v1.key` 尝试解密它们保护的已保存 AI 设置（`ai_configuration.encrypted`）、验证器密钥（`user_two_factor.totpSecret`）和私有数据集根种子（`ai_dataset_seed.ciphertext`）：如果发现 `(ciphertext IS NULL) <> (retiredAt IS NOT NULL)` 的不一致墓碑记录会立即失败（`私有数据集记录不一致`）；默认每把密钥最多抽样检查 20 行，`--strict` 则以每批 100 行检查全部加密记录（经 `deploy/backup-keys.mjs` 校验 `policyVersion`、`keyVersion`、长度及 AES-256-GCM AAD）；
+6. 用 `data/ai/master.key`、`data/ai/two-factor.key` 以及（当 `ai_dataset_seed` 表存在时）`data/ai/dataset-v1.key` 尝试解密它们保护的已保存 AI 设置（`ai_configuration.encrypted`，同时支持旧密文与 `models1:` 偏好格式）、验证器密钥（`user_two_factor.totpSecret`）、私有数据集根种子（`ai_dataset_seed.ciphertext`，发现 `(ciphertext IS NULL) <> (retiredAt IS NOT NULL)` 不一致墓碑立即失败）以及带认证头的模型续接项（尚未清理的旧式无头续接项会阻止严格验证通过，请先恢复、关闭或等待清理）。加 `--strict` 时还会校验 `0700`/`0600` 权限、禁止符号链接，并按 `deploy/backup-inventory.json` 核验已登记文件、待审核/暂存/封存的 AI 清单（沿任务到清单的引用核对图封存与摘要，并识别匹配的已退役清单标识及显式退役的终态独立图证据）、未安装的已审核导入、未过期证据、已完成的执行打包文件（精确尾注与每个有序成员及散文件）以及图引擎工作区/产物引用（默认每把密钥最多抽样 20 行，`--strict` 以每批 100 行全量校验）；
 7. 停止临时服务并删除副本。`--keep` 保留副本以便检查；用完后请删除，因为其中含有密钥。
 
 每次验证的结果状态为 `complete`、`partial` 或 `failed` 之一：
 
-- `complete`：没有任何错误或警告，数据库列出的所有文件都完成了内容哈希核对（`objects.unchecked == 0`；空的 `file` 表无需启动 MinIO），且所有 AI、两步验证和数据集加密记录都成功解密（`checked == total` 且 `failed == 0`；空表无需密钥检查器）。
-- `partial`：未发现阻碍恢复的损坏，但覆盖不完整或有警告——例如默认浅层模式在超过 20 行加密记录时只抽检了 20 行、`--no-contents` 跳过了内容读取、旧文件没有记录 `sha256`、缺少 `.sha256` 校验文件，或缺少 MinIO / Node.js 密钥检查工具。
-- `failed`：归档、配置、数据表、存储文件或加密密钥未通过检查（包括缺少 `dataset-v1.key` 或 `ai_dataset_seed` 墓碑不一致）。
+- `complete`：没有任何错误或警告，数据库列出的所有文件都完成了内容哈希核对（`objects.unchecked == 0`；空的 `file` 表无需启动 MinIO），且所有 AI、两步验证、数据集和续接加密记录都成功解密（`checked == total` 且 `failed == 0`；空表无需密钥检查器）。
+- `partial`：未发现阻碍恢复的损坏，但覆盖不完整或有警告——例如默认浅层模式在超过 20 行加密记录时只抽检了 20 行、`--no-contents` 跳过了内容读取、旧文件没有记录 `sha256`、仍存在未计算哈希的活动执行请求/传输或无头续接项、缺少 `.sha256` 校验文件，或缺少 MinIO / Node.js 密钥检查工具。
+- `failed`：归档、配置、数据表、存储文件、待审核/暂存/封存对象、打包成员或加密密钥未通过检查（包括缺少 `dataset-v1.key`、目录/文件权限错误或 `ai_dataset_seed` 墓碑不一致）。
 
 `--json` 输出 `{status, objects: {seen, hashed, hashless, unchecked}, keys: {ai, twoFactor, dataset?}, checks: [{level, message}]}`，不含任何文件内容或密钥（存在 `ai_dataset_seed` 表时包含 `dataset`）。退出码取决于是否启用 `--strict`：
 

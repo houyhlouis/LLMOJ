@@ -5,6 +5,8 @@ import type { DataSource, EntityManager } from "typeorm";
 
 import type { ModelPolicy } from "./settings";
 
+import { releaseArtifacts } from "../../file/object-deletion";
+
 import type { FileService } from "../../file/file.service";
 import type { AiExecutionService } from "../ai-execution.service";
 import { currentAiRuntime, renewalError, withAiRuntime } from "../ai-runtime";
@@ -158,6 +160,7 @@ export async function closeSession(s: ModelSession) {
     });
     if (!artifact) return null;
     check(!!artifact.expiresAt);
+    await releaseArtifacts(manager, [artifact]);
     await manager.delete(AiArtifactEntity, { id: artifact.id });
     return await s.files.deleteFile(artifact.objectUuid, manager, true);
   });

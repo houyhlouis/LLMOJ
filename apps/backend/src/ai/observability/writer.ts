@@ -7,25 +7,27 @@ import type { DataSource } from "typeorm";
 
 import { AiJobEventEntity, type TraceBatch } from "./ai-job-event.entity";
 
+import { aiSite } from "../configuration/site";
+
 export const BATCHES = 128;
 const CAPACITY = 128;
 const STATEMENT_MS = 250;
 
 export function retentionDays() {
-  const value = Number(process.env.LLMOJ_AI_TRACE_RETENTION);
-  return Number.isInteger(value) && value >= 1 && value <= 90 ? value : 7;
+  return aiSite().traceDays;
 }
 
 interface Batch {
   db: DataSource;
   jobId: string;
   kind: "trace" | "external";
+  days?: number;
   payload: TraceBatch;
 }
 
 /** A dedicated, short-lived connection cannot occupy a worker's database pool slot.
  * The connection-scoped lock serializes the cap check across backend processes. */
-export async function persistBatch({ db, jobId, kind, payload }: Batch, signal?: AbortSignal) {
+export async function persistBatch({ db, jobId, kind, payload, days = retentionDays() }: Batch, signal?: AbortSignal) {
   signal?.throwIfAborted();
   const config = db.options;
   if (config.type !== "mariadb" && config.type !== "mysql") throw new Error("Unsupported trace database");
@@ -80,7 +82,7 @@ export async function persistBatch({ db, jobId, kind, payload }: Batch, signal?:
       kind,
       JSON.stringify(payload),
       createdAt,
-      new Date(+createdAt + retentionDays() * 86400000)
+      new Date(+createdAt + days * 86400000)
     ]);
   };
   try {
@@ -118,10 +120,17 @@ export class TraceWriter {
     const next = this.pending.find(batch => batch.jobId === jobId && batch.db === db) || this.lost.get(jobId);
     if (next) next.payload.omitted += lost;
     else if (this.lost.size < CAPACITY)
-      this.lost.set(jobId, { jobId, db, kind, payload: { version: 1, omitted: lost, spans: [], final: false } });
+      this.lost.set(jobId, {
+        jobId,
+        db,
+        kind,
+        days: item.days,
+        payload: { version: 1, omitted: lost, spans: [], final: false }
+      });
   }
 
   enqueue(item: Batch) {
+    item.days ??= retentionDays();
     if (this.controller.signal.aborted) return;
     if (this.pending.length >= CAPACITY) {
       this.drop(item);

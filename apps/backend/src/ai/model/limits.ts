@@ -1,3 +1,4 @@
+import { aiSite } from "../configuration/site";
 import { AiError } from "../ai.types";
 import { prices } from "../observability/accounting";
 
@@ -32,9 +33,11 @@ export const taskDefaults = {
   verify: limits(3, 8, 30, 2, 900, 120000, 8192, 4096),
   repair: limits(2, 6, 20, 1, 600, 90000, 8192, 4096),
   extraction: limits(1, 3, 6, 1, 300, 56000, 8192, 2048),
-  metadata: limits(1, 4, 8, 1, 240, 32000, 2048, 1024),
-  difficulty: limits(1, 2, 2, 1, 120, 20000, 1536, 1024),
-  tutorial: limits(2, 5, 10, 1, 600, 90000, 8192, 4096)
+  // Metadata may start with extraction and a field repair. Source discovery
+  // can add four reviews and eight searches, including on required-source jobs.
+  metadata: limits(2, 9, 8, 1, 540, 144000, 8192, 2048),
+  difficulty: limits(1, 6, 8, 1, 360, 96000, 1536, 1024),
+  tutorial: limits(2, 6, 10, 1, 600, 90000, 8192, 4096)
 };
 export type TaskClass = keyof typeof taskDefaults;
 export type TaskLimits = ReturnType<typeof limits>;
@@ -63,17 +66,16 @@ export function parseBudgets(value: unknown): BudgetOverrides {
   return Object.fromEntries(Object.entries(fields(value, tasks)).map(([task, v]) => [task, parseLimits(v)]));
 }
 export function siteBudgets(): BudgetOverrides {
-  try {
-    return parseBudgets(JSON.parse(process.env.LLMOJ_AI_TASK_BUDGETS || "{}"));
-  } catch {
-    throw new AiError("INVALID_SITE_MODEL_POLICY");
-  }
+  return aiSite().budgets;
 }
-export function siteMaximum(name: string): number {
-  const raw = process.env[name];
-  if (!raw) return Number.MAX_SAFE_INTEGER;
-  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) throw new AiError("INVALID_SITE_MODEL_POLICY");
-  return Number(raw);
+const ceilings = {
+  LLMOJ_AI_AGENT_MAX_TURNS: "turns",
+  LLMOJ_AI_AGENT_MAX_TOOL_CALLS: "toolCalls",
+  LLMOJ_AI_MAX_JOB_SECONDS: "jobSeconds",
+  LLMOJ_AI_AGENT_MAX_CONTEXT: "context"
+} as const;
+export function siteMaximum(name: keyof typeof ceilings): number {
+  return aiSite()[ceilings[name]] ?? Number.MAX_SAFE_INTEGER;
 }
 export function effectiveLimits(task: TaskClass, ...overrides: Partial<TaskLimits>[]): TaskLimits {
   if (!tasks.includes(task)) invalidSettings();

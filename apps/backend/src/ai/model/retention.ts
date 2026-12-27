@@ -1,10 +1,11 @@
+import { aiSite } from "../configuration/site";
 import { AiError } from "../ai.types";
 
 export const retentionModes = ["none", "continuation", "background"] as const;
 export type Retention = (typeof retentionModes)[number];
 
 export function siteRetention(): Retention {
-  const mode = process.env.LLMOJ_AI_PROVIDER_RETENTION || "background";
+  const mode = aiSite().providerRetention;
   if (!retentionModes.includes(mode as Retention)) throw new AiError("INVALID_SITE_MODEL_POLICY");
   return mode as Retention;
 }

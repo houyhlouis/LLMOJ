@@ -193,5 +193,98 @@ return {
     },
     invalid: "请输入允许范围内的整数。",
     saved: "AI 设置已保存并生效。"
+  },
+  rollout: {
+    title: "AI 开放范围",
+    introduction: "选择哪些账号的新任务使用图引擎和助手。已开始的任务继续使用原引擎。",
+    stopAgent: "停止新的助手任务",
+    stopGraph: "停止新的图引擎任务",
+    stop_notes:
+      "运行中的任务会继续。旧引擎能完成的新任务改用旧引擎，其余会被拒绝。关闭此开关并保存后，恢复接收新任务。",
+    stopped: {
+      agent: "已停止接收新的助手任务。",
+      graph: "已停止接收新的图引擎任务。"
+    },
+    targets: {
+      agent: "助手",
+      graph: "图引擎"
+    },
+    reasons: {
+      manual: "管理员已停止",
+      incorrectActivation: "启用了错误的测试数据",
+      publicationCheck: "发布后检查失败",
+      errors: "基础设施或协议错误",
+      cost: "费用超限",
+      time: "耗时超限",
+      submissions: "普通提交等待超过 30 秒"
+    },
+    works: {
+      import: "导入和题目信息",
+      tutorial: "题解",
+      data: "测试数据",
+      solve: "求解并验证",
+      protocol: "交互题和通信题"
+    },
+    own: "为此类任务单独设置",
+    defaults: {
+      legacy: "由站点配置决定：旧引擎。",
+      graph: "由站点配置决定：图引擎。",
+      "legacy-agent": "由站点配置决定：旧引擎，允许使用助手。",
+      "graph-agent": "由站点配置决定：图引擎，允许使用助手。"
+    },
+    administrators: "管理员",
+    listed: "指定账号",
+    accounts: "账号编号，用逗号分隔（至多 1000 个）",
+    share: "其余账号的比例",
+    sample: "抽中的账号使用",
+    choices: {
+      skip: "不单独设置",
+      legacy: "旧引擎",
+      graph: "图引擎",
+      "graph-agent": "图引擎和助手",
+      "legacy-agent": "旧引擎，允许使用助手"
+    },
+    others: "其他账号使用旧引擎，不使用助手。提高比例时，已抽中的账号保持不变。",
+    review: "生成的数据须经批准后才能启用",
+    signals: {
+      title: "最近 15 分钟的信号",
+      notes: "任何一项超过阈值时，会自动停止接收新任务。",
+      none: "暂无样本",
+      count: "{total} 个中有 {count} 个",
+      threshold: "样本至少 {minimum} 个且占比达到 {percent}% 时停止",
+      accounts: "，且至少涉及 {accounts} 个账号",
+      excluded: "另有 {excluded} 次服务商或账号自身的失败，不计入"
+    },
+    incident: {
+      open: "报告事故",
+      question: "立即停止新的助手任务和图引擎任务？",
+      reason: "发生了什么",
+      confirm: "立即停止两类任务",
+      cancel: "取消",
+      done: "已停止接收新的助手任务和图引擎任务。"
+    },
+    limits: {
+      title: "实际限制",
+      task: "任务",
+      turns: "轮次",
+      toolCalls: "工具调用",
+      context: "上下文 token",
+      workspace: "工作区",
+      jobSeconds: "每个任务的秒数",
+      jobRequests: "每个任务的请求数",
+      artifactDays: "文件保留天数",
+      traceDays: "跟踪记录保留天数",
+      verification: "验证",
+      execution: "执行方式",
+      providerRetention: "服务商保留内容",
+      tokens: "token",
+      outputTokens: "输出 token",
+      cost: "费用"
+    },
+    no_limit: "无额外限制",
+    changed: "设置已被更改，请重新加载后再保存。",
+    reload: "重新加载并放弃我的更改",
+    invalid: "请检查账号编号。",
+    saved: "已保存。新任务将按此设置执行。"
   }
 };

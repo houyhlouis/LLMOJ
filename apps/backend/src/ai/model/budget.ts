@@ -14,7 +14,7 @@ export interface BudgetRequest {
   jobId: string;
   sessionId: string;
   generationId: string;
-  policy: ModelPolicy;
+  policy: Pick<ModelPolicy, "task" | "limits" | "currency" | "startedAt" | "jobOutputTokens">;
   output: number;
   searchCredits?: number;
   sent?: boolean;
@@ -46,6 +46,9 @@ export interface BudgetLedger {
   jobOutputTokens?: number;
   entries: Entry[];
 }
+
+// Keep the public budget error code. Only this fixed detail identifies a missed deadline.
+export const attemptDeadline = "attempt deadline";
 
 function exhausted(): never {
   throw new AiError("AI_BUDGET_EXCEEDED");
@@ -81,9 +84,9 @@ export function budgetTotals(ledger: BudgetLedger) {
 function check(ledger: BudgetLedger) {
   const totals = budgetTotals(ledger);
   const { limits } = ledger;
+  if (Date.now() >= totals.deadline) throw new AiError("AI_BUDGET_EXCEEDED", attemptDeadline);
   if (
     !Number.isSafeInteger(totals.deadline) ||
-    Date.now() >= totals.deadline ||
     totals.turns > limits.turns ||
     totals.toolCalls > limits.toolCalls ||
     totals.sessions > limits.sessions ||

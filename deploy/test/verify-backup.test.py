@@ -17,6 +17,7 @@ from pathlib import Path
 import pwd
 import re
 import shutil
+import sqlite3
 import subprocess
 import tarfile
 import tempfile
@@ -120,6 +121,23 @@ class ArchiveTests(unittest.TestCase):
             self.assertFalse(outside.exists())
         self.assertEqual(list((self.base/'work').iterdir()), [], 'the temporary directory is removed')
 
+    def test_service_keys_are_unpacked_once_and_never_through_a_link(self):
+        path = self.base/'libreoj-keys.tar.gz'
+        folder = ('data/ai', None, {'uid': 7, 'gid': 8, 'mode': 0o700})
+        key = ('data/ai/master.key', 'k' * 32, {'uid': 7, 'gid': 8, 'mode': 0o600})
+        whole = [('config/backend.yaml', 'x: 1\n', {}), ('data', None, {}), folder, key, ('data/mariadb', None, {})]
+        archive(path, whole)
+        verifier, text = self.verify(path)
+        self.assertEqual(verifier.failures(), 0, text)
+        self.assertEqual(verifier.key_members, {('data', 'ai'): (7, 8, 0o700), ('data', 'ai', 'master.key'): (7, 8, 0o600)})
+        for entries in (whole + [folder], whole + [key], [('data/ai', 'x', {})],
+                        [folder, ('data/ai/master.key', None, {'type': tarfile.SYMTYPE, 'linkname': '../mariadb/x'})],
+                        [folder, ('data/ai/master.key', None, {'type': tarfile.LNKTYPE, 'linkname': 'data/mariadb/x'})]):
+            archive(path, entries)
+            verifier, text = self.verify(path)
+            self.assertIn('Invalid key directory or linked key in backup', text, entries)
+            self.assertEqual(verifier.failures(), 1)
+
     def test_not_enough_space(self):
         path = self.base/'libreoj-2.tar.gz'
         archive(path, [('config/backend.yaml', 'x: 1\n', {}), ('data/mariadb/ibdata1', 'rows', {})])
@@ -168,6 +186,10 @@ class VerificationFixture(unittest.TestCase):
                 return [[str(sum(row[1] is None for row in self.objects))]]
             if query.startswith('SELECT uuid, sha256'):
                 return [row for row in self.objects if row[1] is not None]
+            if 'FROM ai_dataset_seed s LEFT JOIN' in query:
+                return [['0']]
+            if 'FROM ai_verification_receipt' in query:
+                return [['0']] if 'COUNT(*)' in query else []
             if query.startswith('SELECT COUNT(*) FROM ai_dataset_seed'):
                 return [['0' if 'retiredAt' in query else str(self.datasets)]]
             if query.startswith('SELECT id, jobId, ownerId, datasetRevision'):
@@ -196,7 +218,7 @@ class VerificationFixture(unittest.TestCase):
         output = io.StringIO()
         tables = {'file', 'ai_configuration'}
         if self.datasets:
-            tables.add('ai_dataset_seed')
+            tables.update(['ai_dataset_seed','ai_verification_receipt'])
         with contextlib.ExitStack() as stack:
             for item in (patch.object(v.os, 'geteuid', return_value=0 if root else 1000), patch.object(v.os, 'umask'),
                          patch.object(v.signal, 'signal'), patch.object(v.Verifier, 'start_database'),
@@ -269,6 +291,259 @@ class CoverageTests(VerificationFixture):
         code, result = self.run_cli('--strict', helper=False)
         self.assertEqual((code, result['status']), (1, 'partial'))
         self.assertEqual(result['keys']['ai'], {'total': 123, 'checked': 0, 'failed': 0})
+
+
+def candidate_digest(data):
+    def digest(obj):
+        return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    item = {'filename':'1.in', 'size':len(data), 'sha256':hashlib.sha256(data).hexdigest()}
+    return digest({'version':1, 'base':'a'*64, 'data':digest({'type':'Traditional', 'judgeInfo':{}, 'testData':[item]}),
+                   'headers':[]})
+
+
+class InventoryTests(VerificationFixture):
+    def setUp(self):
+        super().setUp()
+        self.candidate = 'a1f10001-0000-8000-8000-000000000000'
+        self.mid = '10000001-0000-4000-8000-000000000000'
+        self.stored = {self.candidate: b'test-case'}
+        self.sql = sqlite3.connect(':memory:')
+        self.addCleanup(self.sql.close)
+        self.sql.executescript("""
+        CREATE TABLE user (id); INSERT INTO user VALUES(1);
+        CREATE TABLE problem (id, type); INSERT INTO problem VALUES (5,'Traditional');
+        CREATE TABLE file (uuid,sha256,size);
+        CREATE TABLE ai_job (id, ownerId, problemId); INSERT INTO ai_job VALUES(3,1,5);
+        CREATE TABLE ai_manifest_file (uuid,type,filename,size,sha256,manifestId);
+        CREATE TABLE ai_testdata_manifest(id,jobId,problemId,state,installed,base,digest,judgeInfo);
+        """)
+        data = self.stored[self.candidate]
+        self.sql.execute('INSERT INTO ai_testdata_manifest VALUES (?,3,5,?,0,?,?,?)',
+                         (self.mid,'pending','a'*64,candidate_digest(data),'{}'))
+        self.sql.execute('INSERT INTO ai_manifest_file VALUES (?,?,?,?,?,?)',
+                         (self.candidate,'TestData','1.in',len(data),hashlib.sha256(data).hexdigest(),self.mid))
+
+    def restore(self):
+        class Store:
+            def digest(inner, bucket, name, capture=None):
+                data = self.stored[name]
+                if capture is not None: capture.extend(data)
+                return hashlib.sha256(data).hexdigest(), len(data)
+        verifier = v.Verifier(self.path, self.base, self.base, strict=True, out=lambda *_: None)
+        verifier.directory, verifier.bucket, verifier.storage = self.base, 'objects', Store()
+        verifier.table_names = {row[0] for row in self.sql.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        self.sql.create_function("DATE_FORMAT",2,lambda value,pattern:value)
+        def rows(query):
+            if query.startswith('SHOW COLUMNS FROM ai_'):
+                table=query.split()[3]
+                return [[c[1]] for c in self.sql.execute(f'PRAGMA table_info({table})') if "'"+c[1]+"'" in query]
+            if query.startswith('SHOW COLUMNS'):
+                return [['sha256']]
+            stmt = query.replace('BINARY ', '').replace('<=>', ' IS ').replace('JSON_VALUE(', 'json_extract(')
+            return [[str(col) if col is not None else 'NULL' for col in row] for row in self.sql.execute(stmt)]
+        verifier.rows = rows
+        bucket = self.base/'data/minio/objects'
+        if bucket.exists():
+            shutil.rmtree(bucket)
+        bucket.mkdir(parents=True)
+        for key,data in self.stored.items():
+            (bucket/key).parent.mkdir(parents=True,exist_ok=True)
+            (bucket/key).write_bytes(data)
+        for method in ('checksum','unpack','configuration','start_database','tables','cleanup','start_storage'):
+            setattr(verifier,method,lambda: None)
+        result = verifier.run()
+        self.assertNotIn('test-case', str(verifier.items))
+        return result
+
+    def test_pending_and_sealed_recovery_requires_bytes_owner_and_exact_manifest(self):
+        for state in ('pending','sealed','staging'):
+            self.sql.execute('UPDATE ai_testdata_manifest SET state=?',(state,))
+            report = self.restore()
+            self.assertEqual(report.status, 'complete')
+            self.assertEqual(report.objects.hashed,1)
+            self.assertEqual(report.inventory['candidate']['required'],1)
+            original = self.stored.pop(self.candidate)
+            self.assertEqual(self.restore().status,'failed')
+            self.stored[self.candidate] = b'bad bytes'
+            self.assertEqual(self.restore().status,'failed')
+            self.stored[self.candidate] = original
+        for stmt in ('DELETE FROM user', 'UPDATE ai_job SET problemId=9', 'DELETE FROM ai_manifest_file',
+                     "UPDATE ai_manifest_file SET filename='changed'", "UPDATE ai_manifest_file SET manifestId='elsewhere'"):
+            self.sql.execute('SAVEPOINT original')
+            self.sql.execute(stmt)
+            self.assertEqual(self.restore().status, 'failed')
+            self.sql.execute('ROLLBACK TO original')
+        self.sql.execute("UPDATE ai_testdata_manifest SET state='discarded'")
+        self.stored.clear()
+        self.assertEqual(self.restore().status,'complete')
+
+    def test_missing_whole_manifest_and_wrong_seal_fail_even_without_members(self):
+        self.sql.execute("ALTER TABLE ai_job ADD COLUMN state")
+        digest=candidate_digest(self.stored[self.candidate])
+        seal=dict(id=self.mid,base='a'*64,digest=digest)
+        def save(**fields):
+            self.sql.execute("UPDATE ai_job SET state=?",(json.dumps(dict(testdataManifestId=self.mid,**fields)),))
+        save(graphSealed=seal)
+        self.assertEqual(self.restore().status,'complete')
+        for field in ('id','base','digest'):
+            save(graphSealed={**seal,field:'bad'})
+            self.assertEqual(self.restore().status,'failed')
+        save(graphSealed=seal)
+        self.sql.execute("DELETE FROM ai_manifest_file")
+        self.sql.execute("DELETE FROM ai_testdata_manifest")
+        self.assertEqual(self.restore().status,'failed')
+        save(testdataManifestDigest=digest)
+        self.assertEqual(self.restore().status,'failed')
+        save(testdataManifestDigest=digest,retiredManifest=dict(id=self.mid,digest=digest))
+        self.assertEqual(self.restore().status,'complete')
+
+    def test_retired_standalone_references_are_history_only(self):
+        self.sql.executescript("""
+          ALTER TABLE ai_job ADD COLUMN state;
+          ALTER TABLE ai_job ADD COLUMN action;
+          ALTER TABLE ai_job ADD COLUMN status;
+          UPDATE ai_job SET action='solve', status='completed', state='{}';
+          CREATE TABLE ai_artifact(id,jobId,ownerId,objectUuid,digest,size,revision,parentIds,sessionId,operationId,role,origin,visibility,expiresAt);
+          CREATE TABLE ai_session(jobId,ownerId,continuationArtifactId,contextArtifactId,id,role,bindingHash,model);
+          CREATE TABLE ai_operation(id,jobId,ownerId,inputArtifactId,outputArtifactId,sessionId);
+          CREATE TABLE ai_operation_dependency(operationId,artifactId,requiredDigest,upstreamId);
+          INSERT INTO ai_operation VALUES(4,3,1,5,6,NULL);
+          INSERT INTO ai_operation_dependency VALUES(4,5,'gone',NULL);
+          INSERT INTO ai_session VALUES(3,1,NULL,5,'past','solver','h','m');
+          CREATE TABLE ai_dataset_seed(jobId,ownerId,keyVersion,ciphertext,retiredAt,id,datasetRevision);
+          CREATE TABLE ai_verification_receipt(id,jobId,operationId,kind,subjectDigest,attemptId,basisDigest,summary,evidenceArtifactId);
+          INSERT INTO ai_verification_receipt VALUES('r',3,4,'proof.compile','gone',1,'d','{"receipt":{"subject":{"id":5,"digest":"gone","revision":1}}}',6);
+        """)
+        self.assertEqual(self.restore().status,'failed')
+        self.sql.execute('UPDATE ai_job SET state=?',(json.dumps(dict(graphRetired=True)),))
+        self.assertEqual(self.restore().status,'complete')
+        self.sql.execute("UPDATE ai_job SET status='running'")
+        self.assertEqual(self.restore().status,'failed')
+        self.sql.execute("UPDATE ai_job SET status='completed', action='testdata'")
+        self.assertEqual(self.restore().status,'failed')
+
+    def test_required_evidence_and_execution_output_cannot_be_omitted(self):
+        self.sql.execute('CREATE TABLE ai_observation(id,jobId,evidence,bytes,observation)')
+        self.sql.execute('CREATE TABLE ai_execution(taskId,jobId,state,operation,result,uploads,sampleFiles,operationKey,collectedAt)')
+        digest = hashlib.sha256(b'file').hexdigest()
+        artifact = dict(size=4,sha256=digest,role='input',stored=True)
+        self.sql.execute('INSERT INTO ai_observation VALUES(?,3,?,?,?)',
+                         (self.mid,'stored',4,json.dumps({'artifacts':[artifact]})))
+        files = [dict(name='2.in',sha256=digest,size=4)]
+        self.sql.execute('INSERT INTO ai_execution VALUES(?,3,?,?,?,?,?,NULL,NULL)',
+                         (self.mid,'Complete','generate',json.dumps(dict(files=files)),json.dumps(files),'[]'))
+        names = [f'temporary/ai-evidence/{self.mid}/input', f'temporary/ai-execution/{self.mid}/files/2.in']
+        self.stored.update({name:b'file' for name in names})
+        self.assertEqual(self.restore().status,'complete')
+        for name in names:
+            self.stored.pop(name)
+            self.assertEqual(self.restore().status,'failed')
+            self.stored[name]=b'file'
+        self.sql.execute("UPDATE ai_execution SET state='Queued'")
+        self.stored[f'temporary/ai-execution/{self.mid}/request.json'] = b'{}'
+        self.assertEqual(self.restore().status,'partial')
+
+    def test_bundle_binds_its_attempt_members_and_separate_objects(self):
+        self.sql.execute('CREATE TABLE ai_execution(taskId,jobId,state,operation,result,uploads,sampleFiles,operationKey,collectedAt)')
+        data = [b'ab',bytes(1048577)]
+        files = [dict(name=name,size=len(raw),sha256=hashlib.sha256(raw).hexdigest()) for name,raw in zip(['1.in','1.out'],data)]
+        identity = dict(version=1,jobId='3',operationKey='d'*64,taskId=self.mid,attemptId=self.candidate)
+        members = [dict(**item,role=role,packed=(i==0)) for i,(item,role) in enumerate(zip(files,['input','output']))]
+        packed = data[0]+json.dumps(dict(**identity,members=members),separators=(',',':')).encode()
+        bundle = dict(**identity,size=len(packed))
+        result = dict(files=files, bundle=bundle, telemetry=dict(attemptId=self.candidate), result=dict(execution=dict(attemptId=self.candidate)))
+        self.sql.execute('INSERT INTO ai_execution VALUES(?,3,?,?,?,?,?,?,NULL)',
+                         (self.mid,'Complete','generate',json.dumps(result),json.dumps([files[1],dict(name='results-v1.bundle',size=len(packed))]),'[]','d'*64))
+        root = f'temporary/ai-execution/{self.mid}/files/'
+        name = root+'results-v1.bundle'
+        self.stored.update({name:packed,root+'1.out':data[1]})
+        self.assertEqual(self.restore().status,'complete')
+        for changed in (b'ba'+packed[2:],packed[:-1]+b'!',packed[:-2]):
+            self.stored[name] = changed
+            self.assertEqual(self.restore().status,'failed')
+        self.stored[name] = packed
+        self.sql.execute("UPDATE ai_execution SET operationKey='wrong'")
+        self.assertEqual(self.restore().status,'failed')
+
+    def test_storage_receipt_is_bound_to_the_actual_job_attempt_and_operation(self):
+        self.sql.execute('CREATE TABLE ai_dataset_seed(jobId,ownerId,keyVersion,ciphertext,retiredAt)')
+        self.sql.execute('CREATE TABLE ai_verification_receipt(id,jobId,operationId,kind,subjectDigest,attemptId,basisDigest,summary)')
+        def digest(obj):
+            return hashlib.sha256(json.dumps(obj,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        key = 'e'*64
+        h = digest(dict(operationKey=key,jobId='3'))
+        op = f'{h[:8]}-{h[8:12]}-8{h[13:16]}-a{h[17:20]}-{h[20:32]}'
+        counts = {leg:dict(requests=1,bytes=20) for leg in ('upload','download','copy','readback')}
+        record = dict(version=1,kind='storage',operationKey=key,operation='generate',phase='worker',counts=counts)
+        self.sql.execute('INSERT INTO ai_verification_receipt VALUES(?,3,?,?,?,?,?,?)',(self.mid,op,'storage',key,
+            self.candidate,digest(dict(id=self.mid,attemptId=self.candidate)),json.dumps(record)))
+        self.assertEqual(self.restore().status,'complete')
+        self.sql.execute('UPDATE ai_verification_receipt SET attemptId=?',(self.mid,))
+        self.assertEqual(self.restore().status,'failed')
+
+    def test_private_artifact_requires_matching_job_content_and_file(self):
+        key = 'aa000001-0000-8000-8000-000000000000'
+        self.stored[key] = b'head'
+        sha = hashlib.sha256(self.stored[key]).hexdigest()
+        self.sql.executescript("""
+        CREATE TABLE ai_artifact(id,jobId,ownerId,objectUuid,digest,size,revision,parentIds,sessionId,operationId,role,origin,visibility,expiresAt);
+        CREATE TABLE ai_session(jobId,ownerId,continuationArtifactId,contextArtifactId,id,role,bindingHash,model);
+        CREATE TABLE ai_operation(id,jobId,ownerId,inputArtifactId,outputArtifactId,sessionId);
+        CREATE TABLE ai_operation_dependency(operationId,artifactId,requiredDigest,upstreamId);
+        INSERT INTO ai_operation VALUES(4,3,1,5,NULL,NULL);
+        """)
+        self.sql.execute("INSERT INTO file VALUES(?,?,4)",(key,sha))
+        self.sql.execute("INSERT INTO ai_artifact VALUES(5,3,1,?,?,4,1,'{\"refs\":[]}',NULL,NULL,NULL,NULL,NULL,NULL)",(key,sha))
+        self.sql.execute("INSERT INTO ai_operation_dependency VALUES(4,5,?,NULL)",(sha,))
+        self.assertEqual(self.restore().status,'complete')
+        self.sql.execute("ALTER TABLE ai_operation ADD COLUMN budget")
+        self.sql.execute("ALTER TABLE ai_operation_dependency ADD COLUMN purpose")
+        self.sql.execute("ALTER TABLE ai_operation_dependency ADD COLUMN ordinal")
+        self.sql.execute("UPDATE ai_operation SET budget=?",(json.dumps(dict(inputs=1)),))
+        self.sql.execute("UPDATE ai_operation_dependency SET purpose='input', ordinal=0")
+        self.assertEqual(self.restore().status,'complete')
+        self.sql.execute("UPDATE ai_operation SET budget=?",(json.dumps(dict(inputs=2)),))
+        self.assertEqual(self.restore().status,'failed')
+        self.sql.execute("UPDATE ai_operation SET budget=?",(json.dumps(dict(inputs=1)),))
+        self.sql.execute('UPDATE ai_artifact SET ownerId=37')
+        self.assertEqual(self.restore().status,'failed')
+        self.sql.execute('UPDATE ai_artifact SET ownerId=1')
+        self.stored.pop(key)
+        self.assertEqual(self.restore().status,'failed')
+        self.sql.execute('DELETE FROM file')
+        self.assertEqual(self.restore().status,'failed')
+
+    def test_unknown_schema_and_incomplete_inventory_do_not_pass(self):
+        deploy = self.base/'deploy'
+        deploy.mkdir()
+        inventory = deploy/'backup-inventory.json'
+        inventory.write_bytes((MODULE.parent/'backup-inventory.json').read_bytes())
+        (deploy/'release-manifest.json').write_text(json.dumps({
+            'backupInventorySha256':hashlib.sha256(inventory.read_bytes()).hexdigest()}))
+        self.assertGreater(self.restore().inventory['database']['failed'],0)
+        inventory.write_text('{"version":1,"tables":{}}')
+        self.assertEqual(self.restore().status,'failed')
+
+    def test_service_key_owner_and_mode_are_checked_before_a_complete_verdict(self):
+        for owner, mode, failures in ((7,0o600,0),(9,0o600,1),(7,0o644,1)):
+            verifier = v.Verifier(self.path, self.base, self.base, strict=True, out=lambda *_: None)
+            verifier.directory, verifier.table_names = self.base, set()
+            verifier.key_members = {('data','ai'):(7,8,0o700),('data','ai','master.key'):(owner,8,mode)}
+            verifier.keys()
+            self.assertEqual(verifier.failures(),failures)
+
+    def test_unsafe_keys_and_missing_ownership_tables(self):
+        key = self.base/'data/ai'
+        key.mkdir(parents=True)
+        self.sql.execute('CREATE TABLE ai_verification_receipt(id,jobId,operationId,kind,subjectDigest,attemptId,basisDigest,summary)')
+        self.assertEqual(self.restore().status,'failed')
+        self.sql.execute('CREATE TABLE ai_dataset_seed(jobId,ownerId,keyVersion,ciphertext,retiredAt,id,datasetRevision,policyVersion)')
+        self.sql.execute("INSERT INTO ai_dataset_seed VALUES(3,1,1,'encrypted',NULL,?,1,1)",(self.mid,))
+        self.assertEqual(self.restore().status,'failed')
+        (key/'dataset-v1.key').write_bytes(os.urandom(32))
+        self.assertEqual(self.restore().status,'failed')
+        self.sql.execute("UPDATE ai_dataset_seed SET ciphertext=NULL, retiredAt=1")
+        self.assertEqual(self.restore().status,'complete')
 
 
 class StorageHTTPTests(VerificationFixture):
@@ -437,8 +712,13 @@ security:
 ''')
         (site/'config/secrets.json').write_text('private\n')
         (site/'config/install-complete.json').write_text(json.dumps({'role': 'all', 'root': '/opt/LLMOJ', 'sourceCommit': 'abc123def4567'}))
+        (site/'data/ai').chmod(0o700)
+        for key in (site/'data/ai').glob('*.key'):
+            key.chmod(0o600)
+        cls.pending = 'a1f10001-0000-8000-8000-000000000000'
         cls.files = [f'0000000{i}-0000-4000-8000-000000000000' for i in range(3)]
         cls.contents = {uuid: os.urandom(1000 * (i + 1)) + b'end' for i, uuid in enumerate(cls.files)}
+        cls.contents[cls.pending] = os.urandom(120)
         if MINIO:
             (site/'config/minio.env').write_text(f'MINIO_ROOT_USER=llmojtest\nMINIO_ROOT_PASSWORD={SECRETS[2]}\n')
             # The service account can execute the copy even when the runner's cache is private.
@@ -447,7 +727,7 @@ security:
             cls.store(site/'data/minio', {**cls.contents, 'ffffffff-0000-4000-8000-000000000000': b'unfinished upload'})
         else:
             (site/'config/minio.env').write_text('private\n')
-            for uuid in cls.files + ['ffffffff-0000-4000-8000-000000000000']:
+            for uuid in cls.files + [cls.pending,'ffffffff-0000-4000-8000-000000000000']:
                 (site/'data/minio/oj-files'/uuid).mkdir()
                 (site/'data/minio/oj-files'/uuid/'xl.meta').write_bytes(b'XL2 ')
         datadir = site/'data/mariadb'
@@ -475,7 +755,13 @@ security:
                           for uuid in cls.files)
         sql(f'''CREATE DATABASE oj_site; USE oj_site;
 CREATE TABLE `user` (id INT PRIMARY KEY); INSERT INTO `user` VALUES (1), (2);
-CREATE TABLE problem (id INT PRIMARY KEY); INSERT INTO problem VALUES (1);
+CREATE TABLE problem (id INT PRIMARY KEY, type VARCHAR(20)); INSERT INTO problem VALUES (1,'Traditional');
+CREATE TABLE ai_job (id INT PRIMARY KEY, ownerId INT, problemId INT); INSERT INTO ai_job VALUES (1,1,1);
+CREATE TABLE ai_testdata_manifest (id CHAR(36),jobId INT,problemId INT,state VARCHAR(12),installed INT,base CHAR(64),digest CHAR(64),judgeInfo LONGTEXT);
+SET @mid=UUID();
+INSERT INTO ai_testdata_manifest VALUES (@mid,1,1,'pending',0,REPEAT('a',64),'{candidate_digest(cls.contents[cls.pending])}','{{}}');
+CREATE TABLE ai_manifest_file(uuid CHAR(36),type VARCHAR(16),filename VARCHAR(256),size INT,sha256 CHAR(64),manifestId CHAR(36));
+INSERT INTO ai_manifest_file VALUES ('{cls.pending}','TestData','1.in',120,'{hashlib.sha256(cls.contents[cls.pending]).hexdigest()}',@mid);
 CREATE TRIGGER check_copy AFTER UPDATE ON problem FOR EACH ROW SET @updated = NEW.id;
 CREATE TABLE submission (id INT PRIMARY KEY, problemId INT); INSERT INTO submission VALUES (1, 1), (2, 1), (3, 1);
 CREATE TABLE `file` (uuid CHAR(36) PRIMARY KEY, size INT, sha256 CHAR(64)); INSERT INTO `file` VALUES {files};
@@ -530,12 +816,14 @@ INSERT INTO user_two_factor VALUES (1, '{totp}'), (2, NULL);''')
         checksum(path)
         return path
 
-    def verify(self, path, language='en'):
+    def verify(self, path, language='en', strict=False):
         work = self.base/'work'
         work.mkdir(exist_ok=True)
         lines = []
         with patch.dict(os.environ, {'LLMOJ_LANG': language}):
-            code = v.Verifier(path, self.prefix, work, out=lines.append).run().exit_code(strict=False)
+            result = v.Verifier(path, self.prefix, work, out=lines.append, strict=strict).run()
+            self.recovered_objects = result.objects.hashed
+            code = result.exit_code(strict=strict)
         self.assertEqual(list(work.iterdir()), [], 'the temporary copy is removed')
         text = '\n'.join(lines)
         for secret in (*SECRETS, 'sk-model-key', 'totp-secret-bytes'):
@@ -546,15 +834,31 @@ INSERT INTO user_two_factor VALUES (1, '{totp}'), (2, NULL);''')
         code, text = self.verify(self.backup('complete'))
         self.assertEqual(code, 0, text)
         for expected in ('matches its checksum', 'The configuration is complete', 'Redis data is included',
-                         'A temporary MariaDB started', '6 tables: 2 users, 1 problems, 3 submissions, 3 files',
-                         'Every table passes CHECK TABLE', 'All 3 files the database lists are in storage',
-                         *(['The contents of all 3 files match their recorded hashes'] if MINIO else []),
+                         'A temporary MariaDB started', '9 tables: 2 users, 1 problems, 3 submissions, 3 files',
+                         'Every table passes CHECK TABLE', 'All 4 files the database lists are in storage',
+                         *(['The contents of all 4 files match their recorded hashes'] if MINIO else []),
                          '1 stored objects belong to no file', 'data/ai/master.key decrypts the saved AI settings (2 checked)',
                          'data/ai/two-factor.key decrypts the authenticator secrets (1 checked)', 'The backup can be restored' if MINIO else 'Backup verification is partial'):
             self.assertIn(expected, text)
         code, text = self.verify(self.backup('chinese'), 'zh-CN')
         self.assertEqual(code, 0, text)
         self.assertIn('此备份可以恢复' if MINIO else '备份仅通过部分验证', text)
+
+    def test_strict_restore_missing_pending_candidate(self):
+        def damage(copy):
+            shutil.rmtree(copy/'data/minio/oj-files'/self.pending)
+        code, text = self.verify(self.backup('missing-pending', damage), strict=True)
+        self.assertEqual(code, 1)
+        self.assertIn('candidate object missing from storage', text)
+        self.assertNotIn(self.pending, text)
+        if MINIO:
+            archive = self.backup('strict-complete')
+            started = time.monotonic()
+            code, text = self.verify(archive, strict=True)
+            self.assertEqual(code, 0, text)
+            print(json.dumps(dict(restoreAndVerifyMs=round(1000*(time.monotonic()-started)),
+                                  missingObjectRefused=True,lostRequiredObjects=len(self.contents)-self.recovered_objects)))
+            self.assertEqual(len(self.contents),self.recovered_objects)
 
     def test_missing_file_and_wrong_keys(self):
         def damage(copy):
@@ -563,7 +867,7 @@ INSERT INTO user_two_factor VALUES (1, '{totp}'), (2, NULL);''')
             (copy/'data/ai/two-factor.key').unlink()
         code, text = self.verify(self.backup('damaged', damage))
         self.assertEqual(code, 1)
-        self.assertIn(f'1 of 3 files are missing from storage, e.g. {self.files[1]}', text)
+        self.assertIn(f'1 of 4 files are missing from storage, e.g. {self.files[1]}', text)
         self.assertIn("data/ai/master.key doesn't decrypt 2 of 2 saved AI settings", text)
         self.assertIn('data/ai/two-factor.key is missing', text)
         self.assertIn("can't be restored as it is: 3 problems", text)

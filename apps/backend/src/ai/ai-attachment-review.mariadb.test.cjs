@@ -20,6 +20,33 @@ test(
     const db = await disposableDatabase(t, config, "ai_attachment");
     const owner = await createUser(db, "importer");
     const repo = name => db.getRepository(name);
+    await t.test("maintenance sees the review hold and waits for a transfer that rolls back",async()=>{
+      const {FileService}=require("../file/file.service.ts");
+      const {requestDeletion}=require("../file/object-deletion.ts");
+      const service=Object.assign(Object.create(FileService.prototype),{
+        fileRepository:repo("file"),minioClient:{removeObjects:async()=>assert.fail("held upload removed")}
+      });
+      const uuid=randomUUID();
+      const hold=await service.holdAiUpload(uuid);
+      const names=["staging/"+uuid,hold.archive];
+      await requestDeletion(db.manager,names.map(uuid=>({uuid})));
+      const entered=Promise.withResolvers(),rollback=Promise.withResolvers();
+      const writer=db.transaction(async m=>{
+        await hold.transfer(m);
+        entered.resolve();
+        await rollback.promise;
+        throw new Error("rolled back");
+      });
+      const aborted=assert.rejects(writer,/rolled back/);
+      await entered.promise;
+      const drain=service.deletions.drain(names);
+      rollback.resolve();
+      await aborted;
+      assert.deepEqual(await drain,{requested:0,deleted:0});
+      assert.equal(await repo("file_pin").countBy({kind:"ai-upload"}),2);
+      await hold.release();
+      assert.equal(await repo("file_pin").countBy({kind:"ai-upload"}),0);
+    });
     const { svc, user, problem, input, state, job, select, install } = fixture(t, "Traditional", owner.id);
     const record = await repo("problem").save({
       ownerId: owner.id,

@@ -531,7 +531,7 @@ test("an explicit read denial after capture blocks previews, artifacts, signing,
   const list=await service.listJobs(user);
   assert.deepEqual(list.jobs[0],detail.job);
   job.status="running";
-  service.validateStart=async()=>({});
+  service.validateStart=async()=>({run:work=>work()});
   coordinator.enqueue=async()=>job;
   coordinator.wake=()=>{};
   const existing=await service.start(user,{problemId:job.problemId,action:"testdata"});

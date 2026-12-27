@@ -1156,10 +1156,64 @@ class RecoverableWorkDowngradeTests(unittest.TestCase):
             (folder/'model/retention.js').write_text('requireRetention')
             up.assert_safe_downgrade()
 
+    def test_dormant_graph_retries_do_not_block_drain(self):
+        import sqlite3
+        db=sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE ai_job(status);
+            INSERT INTO ai_job VALUES ('failed');
+            CREATE TABLE ai_operation(status, leaseUntil, deadline);
+            INSERT INTO ai_operation VALUES ('ready',NULL,0);
+        """)
+        def sql(query, database=None):
+            if 'information_schema' in query:
+                return str(int("TABLE_NAME='ai_operation'" in query))
+            if 'FROM `ai_operation`' in query or 'FROM `ai_job`' in query:
+                return str(db.execute(query.replace("CURRENT_TIMESTAMP(3)", "100")).fetchone()[0])
+            return '0'
+        up = object.__new__(u.Upgrade)
+        up.sql=sql
+        up.assert_drained()
+        db.execute("UPDATE ai_operation SET leaseUntil=150")
+        with self.assertRaisesRegex(u.UpgradeError, 'ai_operation'):
+            up.assert_drained()
+        db.execute("UPDATE ai_operation SET leaseUntil=50")
+        up.assert_drained()
+        self.assertEqual(db.execute("SELECT status FROM ai_operation").fetchone()[0],"ready")
+        db.execute("UPDATE ai_job SET status='queued'")
+        with self.assertRaisesRegex(u.UpgradeError,'drain'):
+            up.assert_drained()
+
+    def test_active_storage_leases_prevent_drain(self):
+        up = object.__new__(u.Upgrade)
+        live = True
+        def sql(query, database=None):
+            if 'information_schema.TABLES' in query:
+                return str(int("TABLE_NAME='object_deletion'" in query))
+            if 'FROM `object_deletion`' in query:
+                self.assertIn('leaseUntil > CURRENT_TIMESTAMP', query)
+                return str(int(live))
+            return '0'
+        up.sql = sql
+        with self.assertRaisesRegex(u.UpgradeError, 'object_deletion'):
+            up.assert_drained()
+        live = False
+        up.assert_drained()
+
     def test_open_work_refuses_old_readers_until_drained(self):
         active = {}
         conditions = {
             'problem_cleanup': '1=1',
+            'object_deletion': 'completedAt IS NULL',
+            'file_pin': '1=1',
+            'ai_operation': 'graphRetired',
+            'ai_artifact': '1=1',
+            'ai_session': 'graphRetired',
+            'ai_verification_receipt': 'graphRetired',
+            'ai_operation_dependency': 'graphRetired',
+            'ai_dataset_seed': 'retiredAt IS NULL',
+            'ai_model_budget': ".confirmed",
             'submission_operation': 'acceptedAt > CURRENT_TIMESTAMP(3) - INTERVAL 30 DAY',
             'session_revocation': '1=1',
             'ai_job_action': 'expiresAt > CURRENT_TIMESTAMP(3)',
@@ -1182,6 +1236,7 @@ class RecoverableWorkDowngradeTests(unittest.TestCase):
                 return '0'
             for name, condition in conditions.items():
                 if f'FROM `{name}`' in query:
+                    if name=='ai_session' and 'graphRetired' not in query: return '0'
                     self.assertIn(condition, query)
                     return str(active.get(name, 0))
             return '0'
@@ -1196,6 +1251,25 @@ class RecoverableWorkDowngradeTests(unittest.TestCase):
                 active[table] = 0
             up.assert_safe_downgrade()
 
+
+    def test_rollout_and_unfinished_tasks_block_incompatible_workers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            up = object.__new__(u.Upgrade)
+            up.root, up.backup = Path(tmp)/'site', Path(tmp)/'backup'
+            up.role, up.manifest = 'web', {}
+            for table, flag, message in [
+                ('settings', "`key`='ai-rollout'",'AI rollout'),
+                ('ai_job', "$.settings",'admitted AI job settings'),
+                ('ai_execution', "$.bundle",'ai_execution'),
+                ('ai_response_checkpoint', "'dispatching'",'pending AI provider requests')
+            ]:
+                def sql(query, database=None):
+                    if 'information_schema' in query:
+                        return str(int(f"TABLE_NAME='{table}'" in query))
+                    return str(int(f'FROM `{table}`' in query and flag in query))
+                up.sql = sql
+                with self.subTest(table=table),self.assertRaisesRegex(u.UpgradeError,message):
+                    up.assert_safe_downgrade()
 
     def test_unfinished_imports_with_attachments_need_a_review_aware_worker(self):
         import sqlite3

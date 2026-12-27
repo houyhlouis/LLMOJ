@@ -13,6 +13,7 @@ import { ProblemEntity } from "./problem.entity";
 import type { TestDataAvailabilityDto } from "./dto/test-data-availability.dto";
 
 import { logger } from "../logger";
+import { FilePinEntity } from "../file/object-deletion.entity";
 import { FileEntity } from "../file/file.entity";
 import { FileService } from "../file/file.service";
 import { RedisService } from "../redis/redis.service";
@@ -324,6 +325,11 @@ export class TestDataRetentionService implements OnModuleInit, OnModuleDestroy {
         kept.set(keep.problemDataVersionId, keep);
     }
     const waitingTasks = await this.waitingTaskFiles(manager, uuids);
+    const pinned = new Set(
+      manager.connection.hasMetadata(FilePinEntity)
+        ? (await manager.find(FilePinEntity, { where: { uuid: In(uuids) }, select: ["uuid"] })).map(pin => pin.uuid)
+        : []
+    );
 
     return rows.map(row => {
       const removedAt = new Date(row.requestedAt).getTime();
@@ -343,6 +349,7 @@ export class TestDataRetentionService implements OnModuleInit, OnModuleDestroy {
       if (!sizes.has(row.uuid)) return decision;
 
       const reasons: TestDataRetentionReason[] = [];
+      if (pinned.has(row.uuid)) reasons.push({ kind: TestDataRetentionReasonKind.Kept });
       const keepUntil = (until: number, reason: Omit<TestDataRetentionReason, "until">) => {
         if (until > now) reasons.push({ ...reason, until: new Date(until) });
       };
@@ -381,7 +388,7 @@ export class TestDataRetentionService implements OnModuleInit, OnModuleDestroy {
   /**
    * Deletes the removed test data files nothing keeps any more, at most `SWEEP_BATCH`.
    *
-   * @return How many files were deleted.
+   * @return How many removals were requested. Physical outcomes are tracked separately.
    */
   async sweepDeferredFiles(now = Date.now()): Promise<number> {
     const due = new Date(now - DEFERRED_DELETION_GRACE);

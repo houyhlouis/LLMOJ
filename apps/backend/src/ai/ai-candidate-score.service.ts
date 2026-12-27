@@ -43,7 +43,6 @@ import { SubmissionProgress } from "../submission/submission-progress.interface"
 
 const PREFIX = "a1ca5e01";
 const priority = JudgeTaskPriorityType.Lowest;
-const enabled = () => process.env.LLMOJ_AI_TESTDATA_MANIFEST !== "0";
 
 type Subject = { submission: SubmissionEntity; detail: SubmissionDetailEntity } | "revoked" | "failed";
 type Task = { manifest: AiTestdataManifestEntity; problem: ProblemEntity; subject: Subject };
@@ -179,21 +178,19 @@ export class AiCandidateScoreService implements ShadowSubmissionHandler, OnModul
   }
 
   async active() {
-    if (!enabled()) return [];
     return (await this.db.manager.find(AiCandidateScoreEntity, { where: { active: true }, select: ["taskId"] })).map(
       ({ taskId }) => ({ taskId, priority })
     );
   }
   async failed(taskId: string) {
-    if (enabled())
-      await this.db.manager.update(
-        AiCandidateScoreEntity,
-        { taskId, active: true },
-        {
-          active: false,
-          after: { outcome: "failed" }
-        }
-      );
+    await this.db.manager.update(
+      AiCandidateScoreEntity,
+      { taskId, active: true },
+      {
+        active: false,
+        after: { outcome: "failed" }
+      }
+    );
   }
 
   private async stop(manager: EntityManager, score: AiCandidateScoreEntity, outcome: "failed" | "revoked") {
@@ -258,7 +255,6 @@ export class AiCandidateScoreService implements ShadowSubmissionHandler, OnModul
   }
 
   async prepare(taskId: string, taskPriority: number) {
-    if (!enabled()) return null;
     return await this.withTask(taskId, async (manager, score, { manifest, problem, subject }) => {
       if (typeof subject === "string") {
         await this.stop(manager, score, subject);
@@ -302,7 +298,6 @@ export class AiCandidateScoreService implements ShadowSubmissionHandler, OnModul
   }
 
   async progress(taskId: string, progress: SubmissionProgress, completion?: JudgeTaskCompletion) {
-    if (!enabled()) return false;
     if (progress.progressType !== SubmissionProgressType.Finished)
       return await this.db.manager.existsBy(AiCandidateScoreEntity, { taskId, active: true });
     if (!completion) return false;

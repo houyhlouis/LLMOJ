@@ -5,6 +5,8 @@ import { DataSource, EntityManager, In, IsNull, LessThanOrEqual, MoreThan } from
 import { collectible, type Inventory } from "./references";
 import { AiArtifactEntity as Artifact } from "./artifact.entity";
 
+import { releaseArtifacts } from "../../file/object-deletion";
+
 import { afterPrimary } from "../../database/primary-key";
 
 import { transactionWithRetry } from "../../database/transaction-retry";
@@ -123,6 +125,7 @@ async function retireFiles(m: EntityManager, files: Pick<FileService, "deleteFil
     const file = byId.get(row.objectUuid);
     check(file && !file.uploadUuid && file.sha256 === row.digest && Number(file.size) === Number(row.size));
   }
+  await releaseArtifacts(m, rows);
   await m.delete(Artifact, { id: In(rows.map(a => a.id)) });
   const aliases = await m.find(Artifact, { select: ["objectUuid"], where: { objectUuid: In(ids) } });
   const referenced = new Set(aliases.map(a => a.objectUuid));

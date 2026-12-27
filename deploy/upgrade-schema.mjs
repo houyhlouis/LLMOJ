@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { OBJECT_DELETION_SQL, validateObjectDeletionSchema } from './object-deletion-schema.mjs';
 import { SITE_PROJECTION_SQL, validateSiteProjectionSchema } from './site-projection-schema.mjs';
 // Deliberately imports entity metadata only: no Nest application or background jobs.
 import path from 'node:path';
@@ -233,7 +234,7 @@ export function validateQueries(queries) {
         !DATA_RETENTION_SQL.includes(sql) && !AI_EVIDENCE_SQL.includes(sql) && !AI_OPERATION_SQL.includes(sql) && !AI_WORKSPACE_SQL.includes(sql) && !AI_USAGE_IDENTITY_SQL.includes(sql) && !AI_LIFECYCLE_SQL.includes(sql) &&
         !CONTEST_VIRTUAL_SQL.includes(sql) && !JOB_SESSION_STATE_SQL.includes(sql) &&
         !CONTEST_REJUDGE_SQL.includes(sql) && !PROBLEM_ARCHIVE_PLAN_SQL.includes(sql) && !PROBLEM_ARCHIVE_UPLOAD_SQL.includes(sql) && !JUDGING_SQL.includes(sql) && !JUDGING_TRIGGERS.includes(sql) && !PROBLEM_AUTHORING_SQL.includes(sql) && !AI_MEASUREMENTS_SQL.includes(sql) &&
-        !SITE_PROJECTION_SQL.includes(sql) && !CONTEST_SCORE_SQL.includes(sql) && sql !== SCORE_OWNER_SQL && sql !== ATTEMPT_SQL && !SUBMISSION_INTEGRITY_SQL.includes(sql) && !REVIEW_PUBLICATION_SQL.includes(sql) && !communityCreateSql.has(normalizeGeneratedIndexes(sql))) {
+        !OBJECT_DELETION_SQL.includes(sql) && !SITE_PROJECTION_SQL.includes(sql) && !CONTEST_SCORE_SQL.includes(sql) && sql !== SCORE_OWNER_SQL && sql !== ATTEMPT_SQL && !SUBMISSION_INTEGRITY_SQL.includes(sql) && !REVIEW_PUBLICATION_SQL.includes(sql) && !communityCreateSql.has(normalizeGeneratedIndexes(sql))) {
       throw new SchemaCompatibilityError('Existing schema is outside this upgrader compatibility contract');
     }
   }
@@ -315,6 +316,7 @@ export async function auditSchema(connection) {
   await validateSubmissionIntegritySchema(connection, queries, SchemaCompatibilityError);
   await validateContestScoreSchema(connection, queries, SchemaCompatibilityError);
   await validateAiMeasurementsSchema(connection, queries, SchemaCompatibilityError);
+  await validateObjectDeletionSchema(connection, queries, SchemaCompatibilityError);
   await validateSiteProjectionSchema(connection, queries, SchemaCompatibilityError);
   await validateAiModelSchema(connection, queries, SchemaCompatibilityError);
   const migration = await inspectLegacyRegistration(connection);
@@ -364,6 +366,7 @@ export async function applySchema(connection) {
   await validateProblemArchiveUploadSchema(connection, [], SchemaCompatibilityError);
   await validateProblemAuthoringSchema(connection, [], SchemaCompatibilityError);
   await validateAiMeasurementsSchema(connection, [], SchemaCompatibilityError);
+  await validateObjectDeletionSchema(connection, [], SchemaCompatibilityError);
   await validateSiteProjectionSchema(connection, [], SchemaCompatibilityError);
   await validateSubmissionIntegritySchema(connection, [], SchemaCompatibilityError);
   await validateContestScoreSchema(connection, [], SchemaCompatibilityError);

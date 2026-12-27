@@ -66,8 +66,8 @@ test("each route is known to be harmless, or is named like a change", () => {
     ...["submission/prepareFileUpload", "team/joinPreview", "team/prepareFileUpload", "team/prepareFileUploadPart"],
     ...["twoFactor/completeLogin"]
   ];
-  // Not named like changes: one makes a job, the other pays for the questions it asks a model
-  const others = ["ai/v2/jobs", "ai/checkModel"];
+  // Not named like changes: one makes a job, one pays for the questions it asks a model, one stops the AI engines
+  const others = ["ai/v2/jobs", "ai/checkModel", "site-management/reportAiIncident"];
   for (const { method, route } of routes) {
     const named = others.includes(route) || changing.test(route.split("/").at(-1));
     const change = method === "post" && named && !exceptions.includes(route);
