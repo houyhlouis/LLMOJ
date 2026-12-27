@@ -17,7 +17,7 @@ import { AI_EXECUTION_SQL, validateAiExecutionSchema } from './ai-execution-sche
 import { SEALED_UPLOAD_SQL, validateSealedUploadSchema } from './sealed-upload-schema.mjs';
 import { DATA_RETENTION_SQL, validateDataRetentionSchema } from './data-retention-schema.mjs';
 import { AI_EVIDENCE_SQL, validateAiEvidenceSchema } from './ai-evidence-schema.mjs';
-import { AI_OPERATION_SQL, validateAiOperationSchema } from './ai-operation-schema.mjs';
+import { AI_OPERATION_SQL, validateAiOperationSchema, AI_WORKSPACE_SQL, validateAiWorkspaceSchema } from './ai-operation-schema.mjs';
 import { AI_USAGE_IDENTITY_SQL, validateAiUsageIdentitySchema } from './ai-usage-identity-schema.mjs';
 import { AI_LIFECYCLE_SQL, validateAiLifecycleSchema, recordSchemaMigration } from './ai-lifecycle-schema.mjs';
 import { JOB_SESSION_STATE_SQL, validateJobSessionStateSchema } from './job-session-state-schema.mjs';
@@ -27,6 +27,7 @@ import { CONTEST_REJUDGE_SQL, validateContestRejudgeSchema } from './contest-rej
 import { PROBLEM_ARCHIVE_PLAN_SQL, validateProblemArchivePlanSchema } from './problem-archive-plan-schema.mjs';
 import { AI_MEASUREMENTS_SQL, validateAiMeasurementsSchema } from './ai-measurements-schema.mjs';
 import { ATTEMPT_ADD, ATTEMPT_SQL, CONTEST_SCORE_SQL, SCORE_OWNER_SQL, validateContestScoreSchema } from './contest-score-schema.mjs';
+import { AI_MODEL_SQL, validateAiModelSchema } from './ai-model-schema.mjs';
 import { SUBMISSION_INTEGRITY_SQL, validateSubmissionIntegritySchema } from './submission-integrity-schema.mjs';
 import { JUDGING_SQL, JUDGING_TRIGGERS, REQUIREMENTS_ADD, REQUIREMENTS_SQL, judgingGuardPlan, validateJudgingSchema } from './judging-schema.mjs';
 import { PROBLEM_AUTHORING_SQL, validateProblemAuthoringSchema, backfillPrivateTestData, backfillGeneratedFiles } from './problem-authoring-schema.mjs';
@@ -228,8 +229,8 @@ export function validateQueries(queries) {
     } else if (!foreign && !applicationForeign && sql !== PRIVILEGE_EXPANSION_SQL &&
         sql !== SUBMISSION_FAKE_EXPANSION_SQL && sql !== CONTEST_RULE_EXPANSION_SQL && sql !== CONTEST_RULE_OPTIONS_SQL && sql !== HACK_STANDARD_CONTENT_SQL && sql !== DISCUSSION_TYPE_ADD_SQL &&
         sql !== DISCUSSION_TYPE_INDEX_SQL && !TEAM_STORAGE_SQL.includes(sql) && !TWO_FACTOR_SQL.includes(sql) && !JUDGE_QUEUE_SQL.includes(sql) && sql !== JUDGE_CLIENT_DRAINING_SQL &&
-        !DATA_VERSION_SQL.includes(sql) && !AI_BUDGET_SQL.includes(sql) && !RUNTIME_IDENTITY_SQL.includes(sql) && !AI_EXECUTION_SQL.includes(sql) && !SEALED_UPLOAD_SQL.includes(sql) &&
-        !DATA_RETENTION_SQL.includes(sql) && !AI_EVIDENCE_SQL.includes(sql) && !AI_OPERATION_SQL.includes(sql) && !AI_USAGE_IDENTITY_SQL.includes(sql) && !AI_LIFECYCLE_SQL.includes(sql) &&
+        !DATA_VERSION_SQL.includes(sql) && !AI_BUDGET_SQL.includes(sql) && sql !== AI_MODEL_SQL && !RUNTIME_IDENTITY_SQL.includes(sql) && !AI_EXECUTION_SQL.includes(sql) && !SEALED_UPLOAD_SQL.includes(sql) &&
+        !DATA_RETENTION_SQL.includes(sql) && !AI_EVIDENCE_SQL.includes(sql) && !AI_OPERATION_SQL.includes(sql) && !AI_WORKSPACE_SQL.includes(sql) && !AI_USAGE_IDENTITY_SQL.includes(sql) && !AI_LIFECYCLE_SQL.includes(sql) &&
         !CONTEST_VIRTUAL_SQL.includes(sql) && !JOB_SESSION_STATE_SQL.includes(sql) &&
         !CONTEST_REJUDGE_SQL.includes(sql) && !PROBLEM_ARCHIVE_PLAN_SQL.includes(sql) && !PROBLEM_ARCHIVE_UPLOAD_SQL.includes(sql) && !JUDGING_SQL.includes(sql) && !JUDGING_TRIGGERS.includes(sql) && !PROBLEM_AUTHORING_SQL.includes(sql) && !AI_MEASUREMENTS_SQL.includes(sql) &&
         !SITE_PROJECTION_SQL.includes(sql) && !CONTEST_SCORE_SQL.includes(sql) && sql !== SCORE_OWNER_SQL && sql !== ATTEMPT_SQL && !SUBMISSION_INTEGRITY_SQL.includes(sql) && !REVIEW_PUBLICATION_SQL.includes(sql) && !communityCreateSql.has(normalizeGeneratedIndexes(sql))) {
@@ -301,6 +302,7 @@ export async function auditSchema(connection) {
   await validateDataRetentionSchema(connection, queries, SchemaCompatibilityError);
   await validateAiEvidenceSchema(connection, queries, SchemaCompatibilityError);
   await validateAiOperationSchema(connection, queries, SchemaCompatibilityError);
+  await validateAiWorkspaceSchema(connection, queries, SchemaCompatibilityError);
   await validateAiUsageIdentitySchema(connection, queries, SchemaCompatibilityError);
   await validateAiLifecycleSchema(connection, queries, SchemaCompatibilityError);
   await validateJobSessionStateSchema(connection, queries, SchemaCompatibilityError);
@@ -314,6 +316,7 @@ export async function auditSchema(connection) {
   await validateContestScoreSchema(connection, queries, SchemaCompatibilityError);
   await validateAiMeasurementsSchema(connection, queries, SchemaCompatibilityError);
   await validateSiteProjectionSchema(connection, queries, SchemaCompatibilityError);
+  await validateAiModelSchema(connection, queries, SchemaCompatibilityError);
   const migration = await inspectLegacyRegistration(connection);
   const solutions = await inspectVerifiedSolutions(connection);
   const teamStorage = await inspectTeamStorage(connection);
@@ -350,6 +353,7 @@ export async function applySchema(connection) {
   await validateDataRetentionSchema(connection, [], SchemaCompatibilityError);
   await validateAiEvidenceSchema(connection, [], SchemaCompatibilityError);
   await validateAiOperationSchema(connection, [], SchemaCompatibilityError);
+  await validateAiWorkspaceSchema(connection, [], SchemaCompatibilityError);
   await validateAiUsageIdentitySchema(connection, [], SchemaCompatibilityError);
   await validateAiLifecycleSchema(connection, [], SchemaCompatibilityError);
   await validateJobSessionStateSchema(connection, [], SchemaCompatibilityError);
@@ -363,6 +367,7 @@ export async function applySchema(connection) {
   await validateSiteProjectionSchema(connection, [], SchemaCompatibilityError);
   await validateSubmissionIntegritySchema(connection, [], SchemaCompatibilityError);
   await validateContestScoreSchema(connection, [], SchemaCompatibilityError);
+  await validateAiModelSchema(connection, [], SchemaCompatibilityError);
   await backfillPrivateTestData(connection);
   await backfillGeneratedFiles(connection);
   const migration = await migrateLegacyRegistration(connection);

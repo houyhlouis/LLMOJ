@@ -5,6 +5,9 @@ import {
   aiContractDigest,
   parseAiReplayRuns,
   taskCapabilityGaps,
+  validDevelopmentReport,
+  type DevelopmentPlan,
+  type DevelopmentReport,
   type AiRunnerCapabilities,
   type AiTaskContract,
   type AiCheckRequest,
@@ -14,13 +17,16 @@ import {
 } from "@libreoj/judge-protocol";
 import { EntityManager, In } from "typeorm";
 
+import { compilerExit, interrupted, type CompilerExit } from "./tools/development-evidence";
 import { checkEvidence, verifyOrigins, type VerificationResult } from "./ai-check-receipts";
 import { currentExecution } from "./ai-operation";
+
 import { AiVerificationReceiptEntity } from "./ai-verification-receipt.entity";
 import type { AiWorkflowState } from "./ai-workflow-state";
 import type { AiJobEntity } from "./ai.entity";
 import { AiError } from "./ai.types";
 
+import { retryTransaction, transactionWithRetry } from "../database/transaction-retry";
 import type { AiRequiredFeature } from "../judge/ai-requirements";
 
 export function executionCapabilityGaps(
@@ -105,6 +111,7 @@ export function buildPolicy(
 }
 
 interface Request extends AiCheckRequest {
+  development?: DevelopmentPlan;
   jobId: string;
   operation?: string;
   replay?: AiReplayRequest;
@@ -123,6 +130,7 @@ interface Request extends AiCheckRequest {
 }
 
 function programs(request: Request): [string, string][] {
+  if (request.operation === "development") return Object.entries(request.development.programs);
   if (request.operation === "replay") {
     const { replay } = request;
     if (replay.check === "compile")
@@ -158,8 +166,9 @@ export function executionReceipts(
   operationKey: string,
   result: VerificationResult & {
     execution?: unknown;
-    validation?: { profiles?: string; selfEvalProfiles?: string };
+    validation?: { profiles?: string; selfEvalProfiles?: string; compiler?: CompilerExit };
     replay?: { runs?: unknown };
+    development?: DevelopmentReport;
   },
   incomplete = false
 ): AiVerificationReceiptEntity[] {
@@ -179,6 +188,16 @@ export function executionReceipts(
     throw invalid();
   const { contract, qualityPolicy, receiptVersion, attemptId, runtime, startedAt, finishedAt } = execution;
   const compile = request.operation === "replay" && request.replay.check === "compile";
+  const dev = request.operation === "development" ? result.development : undefined;
+  if (
+    request.operation === "development" &&
+    (request.verification || !validDevelopmentReport(request.development, dev))
+  )
+    throw invalid();
+  const short = dev && (dev.status === "limit" || dev.failure?.verdict === "compile");
+  const compiler = dev && compilerExit(result.validation?.compiler);
+  const inconclusive =
+    incomplete || interrupted(dev, compiler) || (dev && ["limit", "unstable", "unreproduced"].includes(dev.status));
   const runs = compile ? parseAiReplayRuns(result.replay?.runs, request.replay.repeat) : null;
   const expected = programs(request);
   const ordinary = needsSelfEvalProbe(request) ? selfEvalProfiles(request.profiles) : null;
@@ -199,13 +218,14 @@ export function executionReceipts(
   if (
     (compile && !incomplete && !runs) ||
     (policy.admission && (!compile || (!incomplete && runs.length !== 1))) ||
-    (incomplete ? expected.length < builds.items.length : expected.length !== builds.items.length) ||
+    (incomplete || short ? expected.length < builds.items.length : expected.length !== builds.items.length) ||
     freshBuilds !== execution.work.freshBuilds ||
     builds.items.length - freshBuilds !== execution.reuse.builds
   )
     throw invalid();
 
   const capability = {
+    ...(dev && { compoundExecution: 1 as const }),
     buildReceipts: policy.version,
     ...(request.verification && { verificationReceipts: 1 as const })
   };
@@ -220,6 +240,7 @@ export function executionReceipts(
     expiresAt: null
   };
   const summary = {
+    ...(dev && { phase: dev.phase }),
     version: 1 as const,
     operationKey,
     operation: request.operation || "generate",
@@ -240,7 +261,7 @@ export function executionReceipts(
       contract,
       builds.testlib
     );
-    const passed = incomplete ? !!item.binary : !compile || runs[ordinal].outcome === "passed";
+    const passed = incomplete || short ? !!item.binary : !compile || runs[ordinal].outcome === "passed";
     const steps = subject.dependencies.grader ? (subject.dependencies.abi ? 4 : 3) : 1;
     if (
       item.role !== subject.role ||
@@ -248,7 +269,7 @@ export function executionReceipts(
       (subject.profile.testlib && !builds.testlib) ||
       (compile && !policy.admission && item.reused) ||
       !!item.binary !== passed ||
-      (!passed && !incomplete && runs[ordinal].kind !== "compile_error") ||
+      (!passed && !incomplete && !short && runs[ordinal].kind !== "compile_error") ||
       (!item.reused && (item.steps > steps || (passed && item.steps !== steps)))
     )
       throw invalid();
@@ -260,7 +281,7 @@ export function executionReceipts(
       basisDigest: aiContractDigest({ operationKey, ordinal }),
       profileHash: aiContractDigest(subject.profile),
       fresh: Number(!item.reused),
-      outcome: passed ? "pass" : incomplete ? "inconclusive" : "fail",
+      outcome: passed ? "pass" : inconclusive ? "inconclusive" : "fail",
       summary: { ...summary, kind: "build", ordinal, subject, item }
     };
   });
@@ -282,6 +303,7 @@ export function executionReceipts(
     });
   }
   const failed =
+    (dev && dev.status !== "ok") ||
     rows.some(row => row.kind === "build" && row.outcome !== "pass") ||
     !!result.qualification?.baselines?.length ||
     !!result.qualification?.rejected?.length ||
@@ -293,11 +315,21 @@ export function executionReceipts(
     subjectDigest: operationKey,
     basisDigest: aiContractDigest(builds),
     profileHash: aiContractDigest(request.profiles),
-    fresh: Number(freshBuilds > 0 || !!evidence?.counters.programLaunches || !!evidence?.counters.comparisons),
-    outcome: incomplete ? "inconclusive" : failed ? "fail" : "pass",
+    fresh: Number(
+      freshBuilds > 0 || !!dev?.counts.cases || !!evidence?.counters.programLaunches || !!evidence?.counters.comparisons
+    ),
+    outcome: inconclusive ? "inconclusive" : failed ? "fail" : "pass",
     summary: {
       ...summary,
       kind: "operation",
+      ...(dev && {
+        experiment: {
+          status: dev.status,
+          counts: dev.counts,
+          report: aiContractDigest(dev),
+          ...(compiler && { compiler })
+        }
+      }),
       ...(request.dataset && { dataset: request.dataset }),
       ...(request.replay?.generatorDraw && { generatorDraw: request.replay.generatorDraw }),
       runtime,
@@ -338,9 +370,9 @@ export async function storeExecutionReceipts(manager: EntityManager, rows: AiVer
   await verifyOrigins(manager, rows);
   const chunks = Array.from({ length: Math.ceil(rows.length / 250) }, (_, i) => rows.slice(i * 250, (i + 1) * 250));
   try {
-    if (chunks.length === 1) await manager.insert(AiVerificationReceiptEntity, rows);
+    if (chunks.length === 1) await retryTransaction(() => manager.insert(AiVerificationReceiptEntity, rows));
     else
-      await manager.transaction(async tx => {
+      await transactionWithRetry(manager, "READ COMMITTED", async tx => {
         for (const batch of chunks) {
           // eslint-disable-next-line no-await-in-loop -- Same transaction and bounded parameter count.
           await tx.insert(AiVerificationReceiptEntity, batch);

@@ -234,6 +234,23 @@ test("page loads learn the marker of a cookie session, and only of one", async (
   assert.equal((await info({}, undefined)).sessionMarker, undefined);
 });
 
+test("session preferences expose only the effective solution switch, even with stale preference keys", async t => {
+  const service = auth(sessions());
+  const before = process.env.LLMOJ_AI_AGENT_ENABLED;
+  t.after(() => {
+    if (before === undefined) delete process.env.LLMOJ_AI_AGENT_ENABLED;
+    else process.env.LLMOJ_AI_AGENT_ENABLED = before;
+  });
+  const preference = service.configService.preferenceConfigToBeSentToUser;
+  for (const enabled of ["0", "1", "true"]) {
+    process.env.LLMOJ_AI_AGENT_ENABLED = enabled;
+    preference.misc = { appLogo: "logo", aiSolutions: enabled !== "1" };
+    const info = await service.getSessionInfo({}, {});
+    assert.deepEqual(info.serverPreference.misc, { appLogo: "logo", aiSolutions: enabled === "1" });
+    assert.equal(preference.misc.aiSolutions, enabled !== "1");
+  }
+});
+
 test("page loads learn which C and C++ architectures the site's judge machines build", async () => {
   const service = sessions();
   const fleet = async judgeClientService =>

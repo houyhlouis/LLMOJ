@@ -37,7 +37,22 @@ The upgrader accepts only these changes, each in its exact expected form. Anythi
 
 **AI budgets:** the table `ai_reservation`.
 
-**AI runs on judge machines:** the table `ai_execution`.
+**AI model budgets and response pricing (`deploy/ai-model-schema.mjs`, `deploy/ai-lifecycle-schema.mjs`):**
+- `ai_model_budget`: InnoDB table (`jobId varchar(36)` PK, `ownerId int`, `ledger longtext`) tracking lifetime per-job model/tool/token/cost spend separately from 48-hour rolling `ai_reservation` rows.
+- `ai_response_checkpoint.pricing longtext NULL`: stores the model and dated rates captured when a background/recoverable generation was claimed (never synthesized for old rows).
+
+Apply these additive additions before starting backend and judge workers. No new Redis key, dependency, encryption key or required setting is added. Existing unmarked `ai_configuration` rows remain readable; rows saved with owner preferences use the `models1:` prefix outside the encrypted envelope and block rollback to incompatible backends (see [Upgrading](Upgrade.md#rolling-back)). Older judges cannot run compound development checks.
+
+**AI runs on judge machines:** the table `ai_execution` (plus nullable `operationKey char(64)`, `operation varchar(20)` and `collectedAt datetime(3)` added by `deploy/ai-operation-schema.mjs`).
+
+**AI operation graph, artifacts, sessions and job admission keys (`deploy/ai-operation-schema.mjs`):** four additive InnoDB tables (plain IDs, no SQL foreign keys to `ai_job`) plus two nullable columns and one unique index on `ai_job` —
+- `ai_session` (`UQ_ai_session_role`, `IDX_ai_session_owner`, `IDX_ai_session_expiry`): model session bindings and continuation references.
+- `ai_artifact` (`UQ_ai_artifact_revision`, `IDX_ai_artifact_digest`, `IDX_ai_artifact_object`, `IDX_ai_artifact_operation`, `IDX_ai_artifact_expiry`): immutable server-object metadata (`objectUuid` registered in `file` with size and SHA-256, covered by existing file backup verification).
+- `ai_operation` (`UQ_ai_operation_logical`, `IDX_ai_operation_ready`, `IDX_ai_operation_lease`, `IDX_ai_operation_owner`, `IDX_ai_operation_job`, `IDX_ai_operation_expiry`): durable logical operations with leases and fences.
+- `ai_operation_dependency` (`PRIMARY (operationId, ordinal)`, `IDX_ai_dependency_upstream`, `IDX_ai_dependency_artifact`): ordered input and upstream dependency edges.
+- `ai_job.clientOperationId varchar(36) NULL`, `ai_job.requestDigest char(64) NULL`, and unique index `UQ_ai_job_owner_operation (ownerId, clientOperationId)` (existing `NULL` keys coexist).
+
+Apply this schema before starting new backend workers, and deploy a socket-capable judge (`operationWorkspace=1`) before enabling `LLMOJ_AI_ENGINE=graph` on local workers (upgrade all gateways for durable positive remote stop confirmations). `LLMOJ_AI_ENGINE` defaults to `legacy`. Existing jobs without `input.engine` stay readable and finish on `legacy`. **Solve and verify** (`LLMOJ_AI_AGENT_ENABLED=1`) needs no additional DDL, only this existing schema plus the updated backend and judge deployed together. Let active `graph` jobs finish or cancel before rolling back to a release without graph support; see [Upgrading](Upgrade.md#rolling-back).
 
 **Content hashes and judge runtimes:** the table `judge_runtime`, and the nullable `file.sha256`, `judge_job_attempt.judgeRuntimeId`, `submission.judgeRuntimeId` and `submission_result_history.judgeRuntimeId`. Existing files get their hashes in the background after the upgrade.
 

@@ -21,8 +21,18 @@ import { AiReplayService } from "./ai-replay.service";
 import { AiTestdataManifestService } from "./ai-testdata-manifest.service";
 import { AiCandidateScoreService } from "./ai-candidate-score.service";
 import { AiCandidateScoreEntity, AiTestdataManifestEntity, AiManifestFileEntity } from "./ai-testdata-manifest.entity";
+import { AiJobLifecycle } from "./events/lifecycle";
+import { AiJobMaintenance } from "./events/maintenance";
+import { AiJobStreams } from "./events/streams";
+import { AiJobReader } from "./v2/read";
+import { AiJobActions } from "./v2/actions";
+import { AiJobsController } from "./v2/jobs.controller";
+import { AiStartController } from "./agent/start.controller";
+import { SolutionAdmission } from "./agent/admission";
 import { AiController } from "./ai.controller";
+import { AiModelSettingsController } from "./ai-model-settings.controller";
 
+import { AuthModule } from "../auth/auth.module";
 import { AuditModule } from "../audit/audit.module";
 import { ProblemModule } from "../problem/problem.module";
 import { UserModule } from "../user/user.module";
@@ -37,6 +47,7 @@ import { RedisModule } from "../redis/redis.module";
 
 @Module({
   imports: [
+    forwardRef(() => AuthModule),
     AuditModule,
     SettingsModule,
     MetricsModule,
@@ -63,6 +74,12 @@ import { RedisModule } from "../redis/redis.module";
     RedisModule
   ],
   providers: [
+    AiJobLifecycle,
+    AiJobMaintenance,
+    AiJobStreams,
+    AiJobReader,
+    SolutionAdmission,
+    AiJobActions,
     AiConfigurationService,
     AiJobCoordinator,
     AiArtifactPublisher,
@@ -77,7 +94,7 @@ import { RedisModule } from "../redis/redis.module";
     AiTestdataManifestService,
     AiCandidateScoreService
   ],
-  controllers: [AiController],
+  controllers: [AiController, AiJobsController, AiModelSettingsController, AiStartController],
   exports: [AiService]
 })
 export class AiModule {}

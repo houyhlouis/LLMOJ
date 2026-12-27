@@ -195,6 +195,7 @@ function componentHarness(file, options = {}) {
       Link: { name: "Link" }
     },
     "@/utils/formatFileSize": { __esModule: true, default: size => `${size} B` },
+    "@/utils/readBrowserFile": { readBrowserFile: async () => new ArrayBuffer(0) },
     // Saving a file in the browser: tests that check it pass their own
     "@/utils/downloadFile": { __esModule: true, default() {}, saveBlob() {} },
     "@/utils/formatDateTime": { __esModule: true, default: date => [`short ${date}`, `long ${date}`] },

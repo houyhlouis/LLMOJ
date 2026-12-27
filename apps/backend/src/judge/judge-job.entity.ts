@@ -77,6 +77,8 @@ export class JudgeJobEntity {
 export enum JudgeJobAttemptOutcome {
   Finished = "Finished",
   Canceled = "Canceled",
+  // The exact cancelled assignment acknowledged that execution has stopped.
+  Stopped = "Stopped",
   // The connection closed before a result
   Disconnected = "Disconnected",
   // The lease wasn't renewed in time (e.g. its backend process stopped)

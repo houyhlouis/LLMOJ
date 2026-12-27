@@ -104,6 +104,23 @@ const resultText = (result?: string) =>
       ? aiText("之后的完整运行通过", "the run after it passed")
       : aiText(`之后的运行：${failureKindName(result)}`, `the run after it: ${failureKindName(result)}`);
 
+/** A unified diff, with what was added and removed in colour as well */
+export function DiffText({ text, truncated }: { text: string; truncated: boolean }) {
+  return (
+    <pre className={style.repairDiff} tabIndex={0} aria-label={aiText("修改", "Change")}>
+      {text.split("\n").map((line, index) => (
+        <span
+          key={index}
+          className={line.startsWith("+") ? style.diffAdded : line.startsWith("-") ? style.diffRemoved : undefined}
+        >
+          {`${line}\n`}
+        </span>
+      ))}
+      {truncated && aiText("……（修改过长，只显示开头）", "… (a long change: only its start is shown)")}
+    </pre>
+  );
+}
+
 /** What a repair changed in its program, read when the owner asks for it (review Part III, §8.1). */
 export function RepairChange({ jobId, revision }: { jobId: string; revision: AiRepairRevision }) {
   const [change, setChange] = useState<{ text: string; truncated: boolean }>(null),
@@ -130,19 +147,7 @@ export function RepairChange({ jobId, revision }: { jobId: string; revision: AiR
           : aiText(`查看修改（+${added} −${removed}）`, `Show change (+${added} −${removed})`)}
       </Button>
       {error && <span className={style.jobError}> {error}</span>}
-      {open && change && (
-        <pre className={style.repairDiff}>
-          {change.text.split("\n").map((line, index) => (
-            <span
-              key={index}
-              className={line.startsWith("+") ? style.diffAdded : line.startsWith("-") ? style.diffRemoved : undefined}
-            >
-              {`${line}\n`}
-            </span>
-          ))}
-          {change.truncated && aiText("……（修改过长，只显示开头）", "… (a long change: only its start is shown)")}
-        </pre>
-      )}
+      {open && change && <DiffText {...change} />}
     </>
   );
 }

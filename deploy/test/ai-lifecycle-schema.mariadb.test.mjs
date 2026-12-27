@@ -17,6 +17,8 @@ import { CONTEST_VIRTUAL_SQL } from '../contest-virtual-schema.mjs';
 import { JOB_SESSION_STATE_SQL } from '../job-session-state-schema.mjs';
 import { CONTEST_REJUDGE_SQL } from '../contest-rejudge-schema.mjs';
 import { PROBLEM_ARCHIVE_PLAN_SQL } from '../problem-archive-plan-schema.mjs';
+import { AI_WORKSPACE_SQL } from '../ai-operation-schema.mjs';
+import { AI_MODEL_SQL } from '../ai-model-schema.mjs';
 import { AI_RECEIPT_SQL } from '../ai-execution-schema.mjs';
 import { AI_MEASUREMENTS_SQL } from '../ai-measurements-schema.mjs';
 import { JUDGING_SQL, JUDGING_TRIGGERS, REQUIREMENTS_ADD, REQUIREMENTS_SQL } from '../judging-schema.mjs';
@@ -28,7 +30,7 @@ import { ATTEMPT_ADD, ATTEMPT_SQL, CONTEST_SCORE_SQL } from '../contest-score-sc
 import { SUBMISSION_INTEGRITY_SQL } from '../submission-integrity-schema.mjs';
 const expectedPlan = [...SITE_PROJECTION_SQL, ...AI_LIFECYCLE_SQL, ...CONTEST_VIRTUAL_SQL, ...JOB_SESSION_STATE_SQL,
   ...CONTEST_REJUDGE_SQL, ...PROBLEM_ARCHIVE_PLAN_SQL, ...PROBLEM_ARCHIVE_UPLOAD_SQL, ...REVIEW_PUBLICATION_SQL,
-  ...AI_MEASUREMENTS_SQL, ...AI_RECEIPT_SQL, ...SUBMISSION_INTEGRITY_SQL, ...CONTEST_SCORE_SQL, ATTEMPT_SQL, ...PROBLEM_AUTHORING_SQL, ...JUDGING_SQL, ...JUDGING_TRIGGERS];
+  ...AI_MEASUREMENTS_SQL, AI_MODEL_SQL, ...AI_RECEIPT_SQL, ...AI_WORKSPACE_SQL, ...SUBMISSION_INTEGRITY_SQL, ...CONTEST_SCORE_SQL, ATTEMPT_SQL, ...PROBLEM_AUTHORING_SQL, ...JUDGING_SQL, ...JUDGING_TRIGGERS];
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const require = createRequire(path.join(root, 'apps/backend/package.json'));
 const configPath = process.env.LLMOJ_SCHEMA_TEST_DB_CONFIG;
@@ -47,6 +49,8 @@ async function prepareLegacySchema(ds) {
   await ds.query('DROP TABLE `submission_subtask_score`, `contest_score_backfill`, `contest_grade_generation`, `contest_grade_delta`, `contest_grade_release`');
   await ds.query('DROP TABLE `contest_score_revision`, `contest_score_change`, `problem_cleanup`, `submission_operation`');
   await ds.query('ALTER TABLE `problem` DROP COLUMN `isArchived`');
+  await ds.query('DROP TABLE `ai_operation_dependency`, `ai_operation`, `ai_artifact`, `ai_session`, `ai_model_budget`');
+  await ds.query('ALTER TABLE `ai_job` DROP INDEX `UQ_ai_job_owner_operation`, DROP COLUMN `requestDigest`, DROP COLUMN `clientOperationId`');
   await ds.query('DROP TABLE `ai_job_event`, `ai_verification_receipt`, `ai_dataset_seed`');
   await ds.query('DROP INDEX `IDX_ai_usage_owner_job_created` ON `ai_usage`');
   await ds.query('ALTER TABLE `ai_usage` DROP COLUMN `accounting`');
@@ -126,9 +130,9 @@ for (const external of [false, true]) {
       owned = true;
       await ds.initialize();
       assert.equal((await ds.query('SHOW TABLES')).length, 0);
-      assert.equal(AI_LIFECYCLE_COLUMNS.length, 18);
-      assert.equal(AI_LIFECYCLE_SQL.length, 19);
-      assert.equal(new Set(AI_LIFECYCLE_SQL).size, 19);
+      assert.equal(AI_LIFECYCLE_COLUMNS.length, 19);
+      assert.equal(AI_LIFECYCLE_SQL.length, 20);
+      assert.equal(new Set(AI_LIFECYCLE_SQL).size, 20);
       let tables;
       if (external) {
         tables = await loadSchemaOnly(ds, schemaPath);

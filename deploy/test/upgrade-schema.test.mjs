@@ -1,5 +1,34 @@
 import test from 'node:test';
+import { AI_MODEL_SQL, validateAiModelSchema } from '../ai-model-schema.mjs';
+import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
+test('model reservations have exactly one additive schema and refuse drift', async () => {
+  const backend = createRequire(new URL('../../apps/backend/package.json', import.meta.url));
+  backend('reflect-metadata');
+  const { DataSource, Table } = backend('typeorm');
+  const { AiModelBudgetEntity } = backend('./dist/ai/ai-model-budget.entity.js');
+  const ds = new DataSource({ type: 'mariadb', database: 'metadata_only', entities: [AiModelBudgetEntity] });
+  await ds.buildMetadatas();
+  const sql = ds.createQueryRunner().createTableSql(Table.create(ds.getMetadata(AiModelBudgetEntity), ds.driver), false);
+  assert.deepEqual(validateQueries([sql]), [AI_MODEL_SQL]);
+  assert.throws(() => validateQueries([AI_MODEL_SQL.replace('longtext', 'text')]));
+  const empty = { query: async () => [] };
+  await validateAiModelSchema(empty, [sql]);
+  await assert.rejects(validateAiModelSchema(empty, []));
+  await assert.rejects(validateAiModelSchema(empty, [sql, sql]));
+  const collation = 'utf8mb4_unicode_ci';
+  const columns = [['jobId','varchar(36)'],['ownerId','int(11)'],['ledger','longtext']].map(([name,type]) =>
+    ({name,type,nullable:'NO',initial:null,extra:'',comment:'',collation:name === 'ownerId' ? null : collation}));
+  const fixture = { query: async query =>
+    query.includes('schema.TABLES') ? [{kind:'BASE TABLE', engine:'InnoDB',collation}] :
+    query.includes('schema.COLUMNS') ? columns :
+    query.includes('schema.STATISTICS') ? [{name:'PRIMARY',col:'jobId',nonUnique:0,prefix:null,type:'BTREE',direction:'A'}] :
+    [{kind:'PRIMARY KEY'}] };
+  await validateAiModelSchema(fixture, []);
+  await assert.rejects(validateAiModelSchema(fixture, [sql]));
+  columns[2].nullable = 'YES';
+  await assert.rejects(validateAiModelSchema(fixture, []));
+});
 import { validateQueries, validatePrivilegeSchema, LEGACY_PRIVILEGES, REVIEW_PRIVILEGE, CURRENT_PRIVILEGES, PRIVILEGE_EXPANSION_SQL } from '../upgrade-schema.mjs';
 const create = "CREATE TABLE `registration_review` (`userId` int NOT NULL, `status` enum ('pending', 'approved', 'rejected') NOT NULL DEFAULT 'pending', `createdAt` datetime NOT NULL, `reviewedAt` datetime NULL, `reviewedBy` int NULL, `reason` varchar(500) NULL, INDEX `IDX_a74ed8c7d42252b6ece8a0833c` (`status`, `createdAt`), UNIQUE INDEX `REL_9ae4f649115581773289397754` (`userId`), PRIMARY KEY (`userId`)) ENGINE=InnoDB";
 const foreign = 'ALTER TABLE `registration_review` ADD CONSTRAINT `FK_9ae4f6491155817732893977546` FOREIGN KEY (`userId`) REFERENCES `user`(`id`) ON DELETE CASCADE ON UPDATE NO ACTION';

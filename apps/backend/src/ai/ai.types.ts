@@ -58,6 +58,7 @@ export interface AiStatementText {
 export type AiRetryFrom = "validate-samples" | "std" | "replace-scoring" | "repair" | "regenerate";
 
 export class AiError extends Error {
+  retryAfterSeconds?: number;
   providerDiagnostics?: {
     httpStatus?: number;
     providerCode?: string;

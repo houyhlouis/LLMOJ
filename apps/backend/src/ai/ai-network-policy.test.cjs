@@ -582,6 +582,7 @@ test("approved AI endpoints are enforced for every provider request of an accoun
     const coordinator = Object.assign(Object.create(AiJobCoordinator.prototype), {
       usage: { context: ownerId => ({ ownerId, record: async () => {} }) },
       endpointPolicies: { current: async () => policy },
+      privileges: { userHasPrivilege: async () => true },
       db: { getRepository: () => ({ findOneBy: async () => ({ isAdmin: administrator }) }) }
     });
     const asAccount = work => coordinator.withRuntime(2, undefined, work);

@@ -196,7 +196,7 @@ curl -s https://oj.example.com/api/problem/queryProblemSet \
 | `ai/start` | 手动发起的任务（`{action, problemId?, ...}`；即使与进行中任务合并也会记录任务 UUID） | `{job}` |
 
 - 回执保留 **30 天**（每个后端每分钟最多清理 5,000 条过期记录），按所有者、操作类型和 UUID 隔离，不设级联删除外键，因此删除已创建的记录后重放也不会重建。过期后重试可能创建新记录。
-- 重放会重新校验对原记录的当前访问权限并返回原接口响应结构。`ai/start` 导入重试在 30 天内沿用原请求和 `operationId`（仍省略 `problemId`）：即使草稿题目已创建或暂存上传已过期，通过权限校验后仍返回原 `job.id` 和已分配的 `job.problemId`（任务已删除返回 `NO_SUCH_JOB`，题目已删除返回 `NO_SUCH_PROBLEM`，撤权返回 `PERMISSION_DENIED`）。新写入照常执行权限、会话、验证码和工作量证明校验。
+- 重放会重新校验对原记录的当前访问权限并返回原接口响应结构。`ai/start` 导入重试在 30 天内沿用原请求和 `operationId`（仍省略 `problemId`）：即使草稿题目已创建或暂存上传已过期，只要草稿仍存在且可编辑，通过权限校验后仍返回原 `job.id` 和已分配的 `job.problemId`（任务已删除返回 `NO_SUCH_JOB`，题目已删除返回 `NO_SUCH_PROBLEM`，撤权返回 `PERMISSION_DENIED`）。新写入照常执行权限、会话、验证码和工作量证明校验。
 - `expectedOwnerId` 不匹配返回 HTTP 409 `OPERATION_OWNER_CHANGED`；同一 key 用于不同内容返回 HTTP 409 `OPERATION_CONFLICT`。切换账号、失去权限或记录已删除时不要自动重发；发起新修改请换用新 UUID。未传键时沿用旧行为（结果不明的写入请先核对再重发）。题面编辑仍使用 `revision` 和 `STATEMENT_CHANGED`。
 
 ## 题面、AI 导入、预估与发布
@@ -244,3 +244,73 @@ curl -s https://oj.example.com/api/problem/queryProblemSet \
 ```
 
 - **受保护证据。** `ai/failures` 中受保护的条目返回 `protected: true`、`evidence: "unavailable"`、空附件数组和固定摘要，不含正文、差异、名称、预览或重放；`ai/failureArtifact`、`ai/downloadFailureArtifact`、`ai/repairChange`、`ai/replayFailure` 和 `ai/exportDiagnostic` 均不返回受保护内容。
+
+## AI 任务接口（`api/ai/v2/jobs/{id}`）
+
+基础路径为 `/api/ai/v2/jobs/{id}`（小写 UUID）。读取返回 HTTP `200`，写入返回 HTTP `201`，响应头均带 `Cache-Control: private, no-store`。所有接口都只允许已登录的**任务所有者**调用（管理员同样受限；查看他人任务的用量仍使用 `POST /api/ai/jobDetail`），并要求具备 `ViewSite`、AI、题目编辑与证据读取权限。同源 Cookie 请求需携带 `X-Session-Mode: cookie`，外部来源使用 `Authorization: Bearer <token>`；收到 `X-Session-Ended: 1` 时视为会话已结束。旧有路由（`ai/start`、`ai/jobs`、`ai/jobsSummary`、`ai/jobDetail`、`ai/candidate`、`ai/approveCandidate`、`ai/discardCandidate`、`ai/failures`、`ai/failureArtifact`、`ai/downloadFailureArtifact`、`ai/replayFailure`、`ai/repairChange`、`ai/correctTutorial`、`ai/exportDiagnostic`）继续保留。
+
+| 方法与路径 | 查询参数 / 请求体 | 响应 DTO | 说明 |
+| --- | --- | --- | --- |
+| `GET /api/ai/v2/jobs/{id}` | 可选 `?ifRevision=<正整数>` | `AiJobStatusV2Dto` 或 `AiUnchangedV2Dto` | 先鉴权再比对 `ifRevision`；命中时跳过历史扫描并返回 `{version, id, revision, unchanged: true}`。页面重新聚焦、操作后以及审核/暂停/发布期间每 30 秒应发起一次不带 `ifRevision` 的完整读取 |
+| `GET /api/ai/v2/jobs/{id}/events` | `?cursor=<游标>` 或 `Last-Event-ID`（后者优先；省略或为 `0` 时从快照开始） | `text/event-stream`（`AiJobEventDto`、`AiJobStatusV2Dto`） | 返回 `Cache-Control: private, no-store, no-transform` 与 `X-Accel-Buffering: no`。约每 12 秒发送 `: heartbeat`，约每 2 秒检查 SQL 修订号，`retry: 3000` |
+| `GET /api/ai/v2/jobs/{id}/artifacts` | 无 | `AiArtifactsV2Dto` | 最多返回 128 项（超出时 `truncated: true`）。顶层 `expired: true` 表示工作区已退役。仅作者可读项返回 `ref`、`bytes` 与 `expiresAt`；受保护项元数据为 `null`，状态为 `retained`、`legacy`、`expired` 或 `missing` |
+| `GET /api/ai/v2/jobs/{id}/verification` | 无 | `AiVerificationV2Dto` | 含 `obligations`、`publication`、`coverage`、`agreement`（`passed`、`failed`、`unknown`）、按 `build`/`run`/`comparison`/`operation`/`storage`/`qualification`/`final` 分组的 `receipts`（跨类型勿相加；`fresh` 与结果列重叠）、`evidence`（`retained`、`expired`）与 `expired` |
+| `GET /api/ai/v2/jobs/{id}/retry` | `?mode=<方式>`（仅 `mode=repair` 时必填 `&role=<程序角色>`） | `AiRetryPreviewV2Dto` | 只读预览。可选 `mode`：`continue`、`validate-samples`、`std`、`replace-scoring`、`regenerate`、`repair`。返回 `previewDigest`、`keep`、`repeat` 与 `paid`（`minimum`、`ordinary`、`maximum`、`uncertain`、`resumable`、`heldTokens`）。仅 `mode=replace-scoring` 另返回 `proposedDigest`（64 位小写十六进制 SHA-256）：只有在相同所有者、任务与修订号的新鲜授权详情满足 `scoringReview.proposedDigest === preview.proposedDigest` 时才展示方案并允许确认 |
+| `POST /api/ai/v2/jobs/{id}/retry` | `AiRetryV2Dto`：`{mode, role?, expectedRevision, previewDigest}` | `AiRetriedV2Dto`（`{version, id, revision, queued, previewDigest}`） | 确认时必须原样带回预览返回的 `revision`（作为 `expectedRevision`）与 `previewDigest`（不要附加额外摘要字段）。同一修订号下 `replace-scoring` 方案变更会返回 `RETRY_PREVIEW_CHANGED`。保留期内重发完全相同的请求体可幂等重放原始入队回执（即使任务已开始运行） |
+| `POST /api/ai/v2/jobs/{id}/cancel` | `AiCancelV2Dto`：`{expectedRevision}` | `AiCancelledV2Dto`（`{version, id, revision, status, cancellation, publication}`） | 幂等操作：传入当时看到的修订号（切勿自动换成更新的修订号）；重复取消返回当前事实而不产生第二个栅栏。已完成的任务返回当前状态、`cancellation: null` 与实际 `publication` |
+
+### `null` 的含义、游标与事件格式
+
+- **`null` 表示未知，绝不代表 0。** 已知为零时会返回 `0`。`expiresAt: null` 表示没有固定清理时间。旧的取消记录可能返回 `state: "unknown"`、`fence: null` 与空的 `facts`。
+- **游标**为十进制字符串，上限 `9223372036854775807`（请用 `BigInt` 比较）。ID 之间存在空洞属正常现象。
+- **SSE 事件：**
+  - `change`：携带 `AiJobEventDto`（`{id, jobId, createdAt, payload}`）。`payload.kind` 为 `phase`（`phase`、`obligation?`、`blocker?`、`resumable?`）、`progress`（`obligation`、`count`、`total: number | null`——可替换，勿在客户端累加）、`operation`（`operationId`、`operationKind`、`status`、`outcome?`）、`workspace`（`revisionNumber`）或 `cancellation`（`fact`）。同一任务尝试与职责的相邻进度事件会合并。
+  - `snapshot`：建立连接及状态更新时下发的完整 `AiJobStatusV2Dto`；即使 ID 与修订号相同也应应用。
+  - `reset`：游标缺失、过期、属于他人或落后超过 64 条变更时下发完整 `AiJobStatusV2Dto`，客户端须替换全部本地状态与游标（可能返回游标 `0`）。
+- **流限制与重连：** 跨进程每账号最多 4 个并发连接（Redis `ai:v2:streams:<ownerId>`，30 秒租约），每后端进程最多 64 个。每次发送前都会重新核验会话与权限；权限撤销会直接关闭连接。意外断开或连续 25 秒无字节时，应遮蔽敏感面板、立即发起一次授权 `GET`，再按 3、6、12、24、30 秒退避重连（HTTP `429` 至少等待 30 秒）。
+
+### 取消事实字段
+
+`cancellation.state` 取值为 `requested`、`stopping`、`stopped` 或 `unknown`。`fence` 为阻止后续发布的修订号。`provider` 取值为 `pending`、`confirmed`、`unknown` 或 `none`；`remote` 取值为 `pending`、`acknowledged`、`expired`、`unknown` 或 `none`（租约过期绝不构成确认；`acknowledged` 要求原评测机连接以相同任务和栅栏确认已停止，或任务原本已完成）。`cleanup` 与 `settled` 相互独立。有序的 `facts` 取自 `requested`、`stopping`、`local-stopped`、`remote-acknowledged`、`provider-confirmed`、`provider-unknown`、`cleanup-complete`、`accounting-complete`。
+
+### 错误码
+
+预期错误返回 `{"error":"<错误码>","message":"<错误码>"}`（`409` 使用 `AiConflictV2Dto`）。出错后切勿回退调用旧版写入路由。
+
+| HTTP | 错误码与处理 |
+| --- | --- |
+| `400` | `INVALID_AI_CONTRACT`、`INVALID_JOB_CURSOR`（清空游标一次并重新拉取快照）、`INVALID_RETRY_MODE` 或安全的 AI 拒绝码 |
+| `403`、`404` | `PERMISSION_DENIED`、`NO_SUCH_JOB`、`NO_SUCH_PROBLEM`（停止重连、清空缓存数据并重新核对登录状态） |
+| `409` | `STALE_REVISION`、`RETRY_PREVIEW_CHANGED`、`AI_JOB_BUSY`、`PROBLEM_AI_BUSY`、`JOB_NOT_FAILED`、`AI_PAUSED`、`ARTIFACT_UNAVAILABLE`、`WORKSPACE_QUOTA`（刷新任务并重新获取预览后再确认） |
+| `429` | `STREAM_LIMIT`、`TOO_MANY_ACTIVE_JOBS`（退避并保持单个轮询循环） |
+| `5xx` / 网络中断 | 保留 `X-Request-Id`；读取需重新鉴权，不确定的写入在发出新请求前应先用原请求体核对或重放回执 |
+
+## AI 模型设置、兼容性检查与费用
+
+以下接口均为 `/api/ai/` 下的 `POST`，成功返回 HTTP `201`。预期内的业务错误也返回 HTTP `201` 且结构为 `{"error":"<错误码>","message":"<错误码>"}`（应先检查 `error`）；DTO 参数校验失败返回 HTTP `400`。均要求 `ManageAiConfiguration` 权限（或管理员身份）。仅 `previewModelCheck` 和 `checkModel` 接受可选的 `ownerId`（仅限本人或管理员，且始终使用目标账号已保存的密钥、地址与网络权限，绝不接受浏览器传入的凭据或地址）。
+
+- **`POST /api/ai/saveConfiguration`** 新增 `resetRoles: Role[]`（缺失视为空数组）。切换服务商类型或地址时会清除不兼容的 `preferences.roles` 覆盖项，使这些角色改回默认模型；用量上限、留存策略和回退方式保持不变。
+- **`POST /api/ai/modelSettings`**（请求体 `{}`）：返回 `{revision, adapterRevision, preferences, resetRoles, siteRetention, retention, fallback, runningUntil, roles, budgets}`，其中 `adapterRevision` 为 `4`。每个角色（`default`、`solver`、`verifier`、`generator`、`validator`、`checker`、`tutorial`、`extraction`、`metadata`、`difficulty`、`repair`）返回 `{role, provider, endpoint, model, reasoning, configured, prices, status, check}`，`status` 表示新鲜度（`unchecked`、`current`、`stale`、`expired`）而非通过与否。`resetRoles` 会一直保留到下次成功调用 `saveModelSettings`。`budgets` 返回 9 类任务（`solve`、`data`、`complete`、`verify`、`repair`、`extraction`、`metadata`、`difficulty`、`tutorial`）的 `{task, site, effective}`。
+- **`POST /api/ai/saveModelSettings`**（`{revision, preferences}`）：替换当前账号的完整偏好并返回最新设置（同时清空 `resetRoles`）。传入 `preferences: {}` 可恢复站点默认值。`preferences` 支持 `retention`（`none`、`continuation`、`background`，不得高于 `siteRetention`）、`fallback`（`action`、`refuse`）、`currency`（设置任何 `cost` 时须与站点价格表一致的三位大写币种）、`roles`（模型 1–200 字符、推理设置 ≤50 字符）和 `budgets`（`0`–`1000000000` 整数，`cost` 可为小数或 `null`；`0` 表示禁止使用）。未知字段会被拒绝。
+- **`POST /api/ai/previewModelCheck`**（`{role, ownerId?}`）：不向服务商发请求。返回 `{confirmation, expiresAt, plan}`，其中 `expiresAt` 为 5 分钟后到期的毫秒时间戳，`plan` 包含 `{provider, endpoint, model, reasoning, retention, background, budget: {generations: 14, inputTokens: 24576, outputTokens: 1792, seconds: 60}, sends, estimate, capabilities, revision: 4, validDays: 7}`。
+- **`POST /api/ai/checkModel`**（`{role, ownerId?, confirmation, expiresAt}`）：禁用自动重试；认领时即消费确认令牌（90 秒 `runningUntil` 租约）。每次付费请求前重新核验权限，遇到 HTTP `429` 立即停止后续检查项，单次回复上限 128 个输出 token（数值推理预算 ≥128 时跳过推理和原生工具检查，记为 `untested`/`blocked`），返回有效期 **7 天**的 `{revision, checkedAt, expiresAt, retention, results}`。完成后请重新拉取 `modelSettings` 获取最新 `revision`。
+- **`POST /api/ai/usage`**（`{"days": 30}`，整数 `1`–`366`）：新增 `accounting`（`{requests, covered, complete, truncated, input, uncached, read, write, output, visible, reasoning, searchCredits, cost, currency, priceTableVersion}`）。请使用互不重叠的分项（`uncached + read + write` 与 `visible + reasoning`），切勿与总计重复相加。`null` 表示未知；周期内传输记录超过 2,000 条时标记 `truncated: true` 并将总计置为未知。恢复与取消沿用认领时保存的模型与价格快照（`ai_response_checkpoint.pricing`）。
+
+常见错误码：`MODEL_SETTINGS_CHANGED`、`INVALID_MODEL_SETTINGS`、`INVALID_SITE_MODEL_POLICY`、`AI_BUSY`、`AI_PAUSED`、`AI_BUDGET_EXCEEDED`、`AI_REQUEST_EXCEEDS_BUDGET`、`AI_JOB_REQUEST_LIMIT`、`AI_TOOL_LIMIT`、`AI_CAPABILITY_REQUIRED`、`PROVIDER_RETENTION_DENIED`、`AI_PRICE_UNKNOWN`、`RESPONSE_PROVIDER_BINDING_CHANGED`、`PROVIDER_MODEL_CHANGED`、`PROVIDER_OUTPUT_LIMIT_EXCEEDED`、`PROVIDER_DATA_BLOCKED`、`PROVIDER_RATE_LIMITED`、`PROVIDER_ACKNOWLEDGEMENT_UNKNOWN`、`PROVIDER_RESULT_UNRECOVERABLE`、`RESPONSE_RECOVERY_EXPIRED`、`RESPONSE_RECOVERY_INTERRUPTED`、`RESPONSES_RECOVERY_UNSUPPORTED`、`INVALID_RESPONSES_RECOVERY`、`PROVIDER_CANCEL_UNSUPPORTED`、`INVALID_TOOL_CALL`、`CONTINUATION_UNAVAILABLE`、`CONTINUATION_TOO_LARGE`、`AI_TOOL_RESULT_LIMIT`、`TURN_IDENTITY_CONFLICT`、`TOOL_RESULT_MISMATCH`。
+
+## 启动与读取“求解并验证”（`api/ai/v2/estimate`、`api/ai/v2/jobs`）
+
+从 `/api/auth/getSessionInfo` 读取只读布尔值 `serverPreference.misc.aiSolutions`（仅在 `LLMOJ_AI_AGENT_ENABLED=1` 时为 `true`）。通过 `POST /api/problem/getProblem`（带 `localizedContentsOfAllLocales: true`）获取已保存的题目，并将完整的 `statementRevision`（含 `.digest`）作为 `expectedRevision` 传入。`expectedOwnerId` 必须是当前登录账号。写入返回 HTTP `201`，带 `Cache-Control: private, no-store`。
+
+- **`POST /api/ai/v2/estimate`**（`AiEstimateV2Dto` → `AiEstimateViewV2Dto`）：可重复调用，不付费、不占预留、不写对象。支持 `solve`、`verify` 和 `data` 三个目标：
+  - `solve`：`{goal: "solve", problemId, expectedOwnerId, expectedRevision, independent?: boolean, reading?: string, limits?: {...}}`。`independent` 默认 `true`；设为 `false` 时至少需要 1 个公开样例。可选的 `reading`（非空 UTF-8、≤512 字符、不含 NUL）作为所有者提供的题意说明发送给两个角色。
+  - `verify`：`{goal: "verify", problemId, expectedOwnerId, expectedRevision, source, limits?: {...}}`。要求非空 UTF-8 C++ 源码（不含 NUL，≤256 KiB）；`independent` 不能为 `false`。
+  - `data`：`{goal: "data", problemId, expectedOwnerId, expectedRevision, fromSolution: {id, revision, digest}, count}`（`count` 为 `5`–`1000`）。在独立的 `graph` 任务中运行正式验证并强制候选审核；不接受 `source`、`independent` 或 `limits`。
+  - `solve`/`verify` 的可选 `limits` 只能收紧 `turns`、`toolCalls`、`sessions`、`wallSeconds`、`tokens`、`outputTokens`、`reasoningTokens`、`costMicros`（非负整数；使用默认值时请省略而非传 `0`）。
+  - 返回 `scopeDigest`、`engine`（`hybrid` 或 `graph`）、`review`（`private` 或 `candidate`）、`permissions`、`obligations`、`samples`、`cases`、`assurance`（`samples`、`independent-small`、`official-candidate`）、`models`、`context`、`retentionDays`、`execution`、`requires`、`generations`（`{minimum, ordinary, maximum}`）、`budget` 与可空的 `price`（`{currency, date, maximumMicros}`）。
+- **`POST /api/ai/v2/jobs`**（`AiStartV2Dto` → `AiAdmittedV2Dto` `{version, id, revision: 1}`）：原样回传 `estimate` 的选择内容，并附加 `optIn: true`、每次确认生成的 UUID `clientOperationId` 以及返回的 `scopeDigest`。重复提交完全相同的请求体仍返回创建回执（`revision: 1`），即使任务已开始或完成；实时状态请拉取 `GET /api/ai/v2/jobs/{id}`。切勿回退调用 `ai/start`。
+- **现有接口中的 `solution` 字段：**
+  - `GET /api/ai/v2/jobs/{id}`（及 SSE 快照）新增可选的 `solution`（`{sessions, turns, tools, operations, maxOperations, checks, repairs, plannedCases, compiled, samples, differential, error, result}`），且 `engine` 为 `"hybrid"`。封存前 `result` 为 `null`；`error` 为安全错误码或 `null`。
+  - `GET /api/ai/v2/jobs/{id}/verification` 新增 `resources`（`{assignments, wallMs, cpuMs, cases, comparisons, launches, bytes, storedBytes, artifacts, costMicros, currency}`）和 `solution`（无结果或已过期时为 `null`）：含 `verdict`（`passed`、`counterexample`、`rejected`、`review`）、`reason`（`request`、`attribution`、`repeat`、`limit`、`unstable`、`inconclusive`、`similar`、`coverage`）、`assurance`（`samples`、`independent-small`、`none`）、`digest`（仅通过时有值）、`samples`、`confirmations`、`differential`（`{checked, distinct, compared}` 或 `null`）、`decision`（`reason: "request"` 时的 `{question, alternatives}`）、`reading`、`explanation`、`complexity`、`explanationCurrent`、`checks[]`（`phase`、`kind`、`subject`、`current`、`requested`、`passed`、`cases`、`comparisons`、`outcome`、`failure`）与 `repairs[]`（`before`、`after`、`check`、`diff`、`added`、`removed`、`truncated`）。所有文本与差异须按不可信纯文本渲染。
+- **`GET /api/ai/v2/jobs/{id}/solution?digest={digest}`**：仅在已完成通过、摘要匹配、封存保留且作者仍有权限时返回 `application/octet-stream`（`solution.cpp`）。登出或切换账号时中止下载，保存前再次核对会话。
+- **补充错误码：** `AI_SOLUTION_DISABLED`、`AI_INDEPENDENT_REQUIRED`、`AI_SCOPE_CHANGED`、`AI_OPERATION_CONFLICT`、`SOLUTION_UNAVAILABLE`、`AI_NO_PROGRESS`、`AI_UNCHANGED_PATCH`、`AI_PROPOSAL_REQUIRED`、`AI_REVIEW_REQUIRED`、`AI_CAPABILITY_UNSUPPORTED`、`SANDBOX_UNAVAILABLE`、`INVALID_TOOL_CALL`、`AI_HELPER_SETTINGS_UNSUPPORTED`、`INVALID_AI_FILE_IO`、`AI_MANIFEST_DISABLED`。

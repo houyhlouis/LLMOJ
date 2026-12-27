@@ -27,7 +27,7 @@ const receipt = {
 
 const unique = name => name === "PRIMARY" || name.startsWith("UQ_");
 const quote = name => "`" + name + "`";
-function createTable(table) {
+export function createTable(table) {
   const columns = Object.entries(table.columns).map(([name, type]) =>
     quote(name) + " " + type + (table.nullable.includes(name) ? " NULL" : " NOT NULL")
   );
@@ -69,7 +69,7 @@ export async function validateAiExecutionSchema(ds, queries, ErrorType = Error) 
   for (const table of additions) await verifyTable(ds, table, queries, ErrorType);
 }
 
-async function verifyTable(ds, table, queries, ErrorType) {
+export async function verifyTable(ds, table, queries, ErrorType) {
   const read = sql => ds.query(sql + " WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?", [table.name]);
   const check = ok => {
     if (!ok) throw new ErrorType("Unsupported AI execution table schema for " + table.name);
@@ -88,7 +88,7 @@ async function verifyTable(ds, table, queries, ErrorType) {
   for (const column of columns) {
     const nullable = table.nullable.includes(column.name);
     check(column.name === fields[Number(column.position) - 1] &&
-      column.type.replace(/^(int|tinyint)\(\d+\)$/, "$1") === table.columns[column.name] &&
+      column.type.replace(/^(int|tinyint|bigint)\(\d+\)$/, "$1") === table.columns[column.name] &&
       column.nullable === (nullable ? "YES" : "NO") &&
       (column.initial === null || (nullable && column.initial === "NULL")) &&
       column.extra === "" && column.comment === "" &&

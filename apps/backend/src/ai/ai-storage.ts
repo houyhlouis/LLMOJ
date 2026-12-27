@@ -8,6 +8,8 @@ import { storageMeter } from "./ai-storage-meter";
 import { AiVerificationReceiptEntity, type TransferSummary } from "./ai-verification-receipt.entity";
 import { AiError } from "./ai.types";
 
+import { retryTransaction } from "../database/transaction-retry";
+
 type Binding = { jobId: string; operationKey: string; operation: string; taskId?: string };
 
 /** Storage can precede completion, span claims and continue after the
@@ -43,7 +45,10 @@ export async function appendTransfers(
     createdAt: new Date(),
     expiresAt: null
   };
-  await manager.insert(AiVerificationReceiptEntity, [row]);
+  const insert = () => manager.insert(AiVerificationReceiptEntity, [row]);
+  // Worker progress is part of a fenced transaction. Only the enclosing transaction may retry it.
+  if (manager.queryRunner?.isTransactionActive) await insert();
+  else await retryTransaction(insert);
 }
 
 export async function withTransfers<T>(

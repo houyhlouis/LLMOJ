@@ -73,6 +73,7 @@ import { SOCKET_IO_MAX_MESSAGE_SIZE } from "../socket-io.constants";
 // A task sent to a judge client connection, under the lease with this fence.
 interface JudgeTaskAssignment extends LeasedJudgeTask {
   finished?: boolean;
+  cancelled?: boolean;
   aiProgress?: AiProgressWindow;
   waitForCleanupAck?: boolean;
   cleanupWatchdog?: ReturnType<typeof setTimeout>;
@@ -383,7 +384,11 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
     const client = this.mapTaskIdToSocket.get(taskId);
     if (!client) return;
 
-    this.mapSessionIdToJudgeClient.get(client.id)?.assignedTasks.get(taskId)?.aiProgress?.cancel();
+    const current = this.mapSessionIdToJudgeClient.get(client.id)?.assignedTasks.get(taskId);
+    if (current?.task.type === JudgeTaskType.AiExecution) {
+      current.cancelled = true;
+      current.aiProgress?.cancel();
+    }
     client.emit("cancel", taskId);
   }
 
@@ -904,6 +909,10 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
       `Judge client ${client.id} (${state.judgeClient.name}) acknowledged task { taskId: ${task.taskId}, type: ${task.type} }`
     );
     if (assignment.cleanupWatchdog) clearTimeout(assignment.cleanupWatchdog);
+    if (task.type === JudgeTaskType.AiExecution && (!assignment.finished || assignment.cancelled))
+      this.judgeQueueService
+        .acknowledgeStopped(task.taskId, fence, client.id)
+        .catch(() => logger.warn(`Failed to record stop of judge task ${task.taskId}`));
     // AI work and cancellations release their consumer here. Keep the
     // assignment through the grace period for late progress from old clients.
     if (!assignment.finished) {

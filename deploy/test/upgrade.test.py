@@ -1128,6 +1128,34 @@ class SchemaActivationFixture(u.Upgrade):
 
 
 class RecoverableWorkDowngradeTests(unittest.TestCase):
+    def test_rollback_preserves_encrypted_model_preferences(self):
+        import sqlite3
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE ai_configuration (encrypted TEXT)")
+        db.execute("INSERT INTO ai_configuration VALUES ('legacy')")
+        def sql(query, database=None):
+            if 'information_schema.' in query:
+                return str(int("TABLE_NAME='ai_configuration'" in query))
+            if 'FROM `ai_configuration`' in query:
+                return str(db.execute(query).fetchone()[0])
+            return '0'
+        with tempfile.TemporaryDirectory() as tmp:
+            up = object.__new__(u.Upgrade)
+            up.root, up.backup = Path(tmp)/'site', Path(tmp)/'backup'
+            up.role, up.manifest, up.sql = 'web', {}, sql
+            folder = up.backup/'previous/apps/backend/dist/ai'
+            (folder/'model').mkdir(parents=True)
+            up.assert_safe_downgrade()
+            db.execute("INSERT INTO ai_configuration VALUES ('models1:protected')")
+            with self.assertRaisesRegex(u.UpgradeError, 'AI model preferences'):
+                up.assert_safe_downgrade()
+            (folder/'ai-configuration.service.js').write_text('models1:')
+            with self.assertRaisesRegex(u.UpgradeError, 'AI model preferences'):
+                up.assert_safe_downgrade()
+            (folder/'model/retention.js').write_text('requireRetention')
+            up.assert_safe_downgrade()
+
     def test_open_work_refuses_old_readers_until_drained(self):
         active = {}
         conditions = {

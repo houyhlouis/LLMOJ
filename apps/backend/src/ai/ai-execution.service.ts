@@ -35,12 +35,13 @@ import {
 import {
   AI_RUNNER_CAPABILITIES,
   currentRunnerCapabilities,
+  validDevelopment,
   taskCapabilityGaps,
   type AiRunnerCapabilities,
   type AiTaskContract
 } from "@libreoj/judge-protocol";
 
-import { DataSource, EntityManager, In, IsNull, LessThan, Not } from "typeorm";
+import { DataSource, EntityManager, In, IsNull, LessThan, Not, Raw } from "typeorm";
 
 import { measure, currentSpan, judgeSeries } from "./observability/trace";
 import { observeAssignment, collectedSeries } from "./observability/remote";
@@ -58,6 +59,9 @@ import { appendTransfers, difference, withTransfers } from "./ai-storage";
 import { takeReads } from "./ai-storage-meter";
 import { unpackResults } from "./ai-bundle";
 import { AiCompletion } from "./ai-completion";
+import { currentNode } from "./graph/context";
+import { lockLease } from "./operation/lease";
+import { AiOperationEntity } from "./operation/operation.entity";
 import { drawValues, sweepDatasets, verifyDrawInputs } from "./ai-dataset";
 import { AiExecutionEntity, AiExecutionState } from "./ai-execution.entity";
 import { AiJobEntity } from "./ai.entity";
@@ -68,6 +72,10 @@ import { AiError } from "./ai.types";
 import { aiCancellationError, awaitAiActive, currentAiRuntime, waitForAiDelay } from "./ai-runtime";
 import { AiEvidenceService, EvidenceSource, RecordOptions } from "./ai-evidence.service";
 import { AI_RESULT_RETENTION, aiOperationKey, AiExecutionProvenance, currentExecution } from "./ai-operation";
+
+import { afterPrimary } from "../database/primary-key";
+
+import { retryTransaction, transactionWithRetry } from "../database/transaction-retry";
 
 import { logger } from "../logger";
 import {
@@ -130,7 +138,12 @@ const JOB_CHECK_INTERVAL = 2000;
 const QUEUE_WAIT_LIMIT = 15 * 60 * 1000;
 const SWEEP_INTERVAL = 10 * 60 * 1000;
 // Failed and canceled runs and their objects are deleted this much later; their AI job has collected them by then.
-// A completed run stays until its job acknowledges it, or for AI_RESULT_RETENTION.
+// A failed data job can recollect its current unsealed final. Qualifications and
+// other predecessors already have durable reports and need no physical files.
+const graphOutputPin = `JSON_VALUE(j.input, '$.engine') = 'graph'
+  AND (j.status IN ('queued','running') OR (j.status = 'failed' AND j.action = 'testdata'))
+  AND JSON_VALUE(j.state,'$.graphRetired') IS NULL
+  AND JSON_VALUE(j.state,'$.testdataManifestId') IS NULL AND JSON_VALUE(j.state,'$.solutionResult.ref.id') IS NULL`;
 const FINISHED_RETENTION = 60 * 60 * 1000;
 // Longer than any run's execution budget (4 hours) and wait
 const ACTIVE_LIMIT = 5 * 60 * 60 * 1000;
@@ -142,7 +155,7 @@ const requestObject = (taskId: string) => `${OBJECT_PREFIX}${taskId}/request.jso
 // A replay's kept files, as objects and their content (the judge gets links to them when it takes the task)
 const transfersObject = (taskId: string) => `${OBJECT_PREFIX}${taskId}/transfers.json`;
 // Runs of a job's own steps; a replay runs beside them
-const WORKFLOW_OPERATIONS = ["generate", "validate-reference", "qualify"];
+const WORKFLOW_OPERATIONS = ["generate", "validate-reference", "qualify", "development"];
 const REPLAY_DIRECTORY = () => process.env.HYHOJ_AI_SAMPLE_INPUTS_DIR || "/opt/LLMOJ/data/ai-sample-inputs";
 const fileObject = (taskId: string, name: string) => `${OBJECT_PREFIX}${taskId}/files/${name}`;
 // A failed run's evidence, uploaded by the judge before it reports the failure
@@ -161,6 +174,7 @@ const MAX_FAILURE_FILE = 1024 * 1024;
 
 /** How long a run may take: from its number of program runs, as the AI runner computes its own budget. */
 export function aiExecutionBudget(request: RunnerRequest): number {
+  if (request.operation === "development") return request.development.limits.wallMs;
   if (request.operation === "capabilities") return 10000;
   return Math.min(
     4 * 60 * 60 * 1000,
@@ -231,6 +245,8 @@ export class AiExecutionService
     this.judgeQueueService.registerTaskType(JudgeTaskType.AiExecution, this);
     this.sweepTimer = setInterval(() => {
       this.sweepTurn().catch(() => logger.error(`Failed to clean up AI runs on judge machines`));
+      if (defaultAiExecutionMode() === "local")
+        this.sweepLocalOutputs().catch(() => logger.error("Failed to clean local AI outputs"));
       // This host's input directory isn't shared with the backend that wins the distributed sweep.
       pruneSampleInputs(id => this.connection.manager.existsBy(AiJobEntity, { id, status: "running" })).catch(() =>
         logger.error(`Failed to clean up local AI samples`)
@@ -270,12 +286,21 @@ export class AiExecutionService
       operationKey: Not(IsNull()),
       state: AiExecutionState.Complete
     });
-    if (completed)
-      this.deferredChecks.set(job, async () => {
-        await check();
-        this.deferredChecks.delete(job);
+    if (completed) {
+      let pending: Promise<void>;
+      this.deferredChecks.set(job, () => {
+        pending ||= check().then(async () => {
+          await this.coordinator.assertJob(job);
+          this.deferredChecks.delete(job);
+        });
+        return pending;
       });
+    }
     return completed;
+  }
+
+  async beforeFreshDispatch(job: AiJobEntity) {
+    await this.deferredChecks.get(job)?.();
   }
 
   private async judgeCapabilities(
@@ -311,6 +336,17 @@ export class AiExecutionService
     return available;
   }
 
+  /** Admission probes have no execution lease or persisted mode. They answer for this moment and wait for no judge. */
+  async admissionCapabilities() {
+    const id = randomUUID();
+    try {
+      if (this.mode(id) === "judges") return await this.judgeGateway.availableAiCapabilities();
+      return await this.availableCapabilities({ id } as AiJobEntity);
+    } finally {
+      this.modes.delete(id);
+    }
+  }
+
   async availableCapabilities(job: AiJobEntity, verified?: AiTaskContract): Promise<AiRunnerCapabilities[]> {
     if (this.mode(job.id) === "judges") return await this.judgeCapabilities(job, verified);
     try {
@@ -326,6 +362,18 @@ export class AiExecutionService
     } catch {
       return [];
     }
+  }
+
+  private async requireDevelopmentWorker(job: AiJobEntity) {
+    if (
+      !(await this.availableCapabilities(job)).some(
+        worker =>
+          worker.compoundExecution === 1 &&
+          worker.buildReceipts === 1 &&
+          (!job.state?.wholeProgram || worker.wholeProgram === 1)
+      )
+    )
+      throw new AiError("AI_CAPABILITY_UNSUPPORTED");
   }
 
   /** The directory a generation's files are in on this server. */
@@ -347,6 +395,11 @@ export class AiExecutionService
     progress: (value: RunnerMessage) => Promise<void>,
     checkJob: () => Promise<unknown>
   ): Promise<RunnerMessage> {
+    if (
+      request.operation === "development" &&
+      (!validDevelopment(request.development) || request.dataset || request.verification || !request.buildReceipts)
+    )
+      throw new AiError("AI_CAPABILITY_UNSUPPORTED");
     if (
       request.caseValues !== undefined ||
       (request.dataset && (request.dataset.id !== job.state?.dataset?.id || request.dataset.version !== 1)) ||
@@ -439,6 +492,10 @@ export class AiExecutionService
     try {
       if (this.mode(job.id) === "local") {
         await this.harvestLocal(job);
+        if (request.operation === "development") {
+          await this.requireDevelopmentWorker(job);
+          await checkJob();
+        }
         const { reused, ...message } = await this.runLocal(
           job,
           {
@@ -682,14 +739,19 @@ export class AiExecutionService
 
   // The local AI runner
 
-  private cleanupLocal(jobId: string): Promise<void> {
+  private cleanupLocal(jobId: string, localOperationId?: string): Promise<void> {
     return new Promise(resolve => {
+      // A separate verb keeps older judges from interpreting this as whole-job cleanup.
+      const request =
+        localOperationId === undefined
+          ? { operation: "cleanup", jobId }
+          : { operation: "cleanup-operation", jobId, localOperationId };
       const socket = createConnection(localRunnerSocket());
       const timer = setTimeout(() => {
         socket.destroy();
         resolve();
       }, 10000);
-      socket.on("connect", () => socket.write(`${JSON.stringify({ operation: "cleanup", jobId })}\n`));
+      socket.on("connect", () => socket.write(`${JSON.stringify(request)}\n`));
       const frames = new AiFrames();
       socket.on("data", chunk => {
         try {
@@ -714,6 +776,9 @@ export class AiExecutionService
     });
   }
 
+  // Only present on an operation-scoped view. Transport paths never enter the logical request key.
+  private readonly localOperationId?: string;
+
   private runLocal(
     job: AiJobEntity,
     request: RunnerRequest,
@@ -726,6 +791,7 @@ export class AiExecutionService
         reject(aiCancellationError(signal));
         return;
       }
+      if (this.localOperationId) request = { ...request, localOperationId: this.localOperationId };
       const serialized = `${JSON.stringify(request)}\n`;
       const maximum = request.dataset ? MAX_REQUEST * 2 : MAX_REQUEST;
       if (Buffer.byteLength(serialized) > maximum) {
@@ -813,6 +879,7 @@ export class AiExecutionService
             if (!admitted) {
               if (
                 message.type !== "capabilities" ||
+                (this.localOperationId && message.aiCapabilities?.operationWorkspace !== 1) ||
                 !(message.protocolVersion >= AI_EXECUTION_PROTOCOL_VERSION) ||
                 !currentRunnerCapabilities(message.aiCapabilities) ||
                 aiRequirements(request).some(name => skippedAiRequirements(message.aiCapabilities).includes(name)) ||
@@ -850,7 +917,7 @@ export class AiExecutionService
   // Judge machines
 
   private async dispatchWorkflow(job: AiJobEntity, request: RunnerRequest) {
-    await this.deferredChecks.get(job)?.();
+    await this.beforeFreshDispatch(job);
     const protect = protectedInputs(request.sampleSnapshot).length > 0;
     const required = requiredAiFeatures(request);
     const available =
@@ -937,6 +1004,10 @@ export class AiExecutionService
       for (const execution of same.filter(row => row.state === AiExecutionState.Failed))
         // eslint-disable-next-line no-await-in-loop -- Few
         await this.harvestFailed({ taskId: execution.taskId });
+      if (request.operation === "development") {
+        await this.requireDevelopmentWorker(job);
+        await checkJob();
+      }
       taskId = await this.dispatchWorkflow(job, request);
       result = "new";
     }
@@ -965,7 +1036,17 @@ export class AiExecutionService
       if (transfers)
         await this.fileService.putTemporaryObject(transfersObject(taskId), Buffer.from(JSON.stringify(transfers)));
     });
-    await this.connection.transaction("READ COMMITTED", async manager => {
+    await transactionWithRetry(this.connection, "READ COMMITTED", async manager => {
+      const graph = currentNode();
+      if (graph) {
+        if (jobId !== graph.lease.jobId || graph.operation.kind !== "judge") throw new AiError("OPERATION_LEASE_LOST");
+        const { row } = await lockLease(manager, graph.lease);
+        // A crash can separate delivery from the report commit. Pin only this attempt.
+        if (row.budget.node === "final" && operation === "generate")
+          await manager.update(AiOperationEntity, row.id, { executionId: taskId });
+      }
+      // The fresh UUID is private to this transaction. Submit to the queue and notify
+      // only once the task exists, with no second upload or external dispatch on retry.
       await manager.insert(AiExecutionEntity, {
         taskId,
         jobId,
@@ -1053,7 +1134,7 @@ export class AiExecutionService
     } catch (error) {
       // A job that lost its lease (another backend runs it now) attaches to the run again; otherwise nobody waits for
       // it any more. A no-op once it has finished.
-      if (!(error instanceof AiError && error.code === "JOB_LEASE_LOST"))
+      if (!(error instanceof AiError && ["JOB_LEASE_LOST", "OPERATION_LEASE_LOST"].includes(error.code)))
         await this.cancelExecution(taskId).catch(() => logger.error(`Failed to cancel AI run ${taskId}`));
       throw error;
     }
@@ -1082,7 +1163,8 @@ export class AiExecutionService
       });
     }
     if (error.observationId) await this.removeExecution(execution.taskId);
-    else await this.repository.update({ taskId: execution.taskId }, { collectedAt: new Date() });
+    else
+      await retryTransaction(() => this.repository.update({ taskId: execution.taskId }, { collectedAt: new Date() }));
     throw error;
   }
 
@@ -1099,6 +1181,35 @@ export class AiExecutionService
     return await measure("collect", { logicalId: execution.operationKey }, () =>
       this.collectFiles(job, request, execution, result)
     );
+  }
+
+  /** Re-materialize an already verified final on a different coordinator. Never dispatch from this path. */
+  async recollectFinal(job: AiJobEntity, saved: RunnerMessage): Promise<RunnerMessage> {
+    const { key: operationKey, task: taskId } = saved.operation;
+    if (!job.runToken || !operationKey || !taskId) throw new AiError("INVALID_SANDBOX_RESPONSE");
+    const execution = await this.repository.findOneBy({
+      taskId,
+      jobId: job.id,
+      operation: "generate",
+      operationKey,
+      state: AiExecutionState.Complete
+    });
+    if (!execution) throw new AiError("ARTIFACT_UNAVAILABLE");
+    await loadResult(this.fileService, proofPrefix(taskId), execution);
+    const attempt = currentExecution(saved);
+    if (!attempt || currentExecution(execution.result.result)?.attemptId !== attempt.attemptId)
+      throw new AiError("INVALID_SANDBOX_RESPONSE");
+    const request = { operation: "generate", operationKey, jobId: job.id };
+    const restored = await withTransfers(this.connection.manager, execution, "backend", () =>
+      this.collectFiles(job, request, execution, "collected-again")
+    );
+    // Use the attested logical report, not a replacement of its corpus or counters.
+    return {
+      ...saved,
+      directory: restored.directory,
+      [PROMOTIONS]: restored[PROMOTIONS],
+      [VERIFIED_FILES]: restored[VERIFIED_FILES]
+    };
   }
 
   private async collectFiles(
@@ -1217,7 +1328,9 @@ export class AiExecutionService
         throw new AiError("INVALID_SANDBOX_FILE");
     }
     if (!execution.collectedAt)
-      await this.repository.update({ taskId: execution.taskId, collectedAt: IsNull() }, { collectedAt: new Date() });
+      await retryTransaction(() =>
+        this.repository.update({ taskId: execution.taskId, collectedAt: IsNull() }, { collectedAt: new Date() })
+      );
     const operation: RunnerOperation = {
       key: execution.operationKey,
       origin: "judge",
@@ -1295,7 +1408,11 @@ export class AiExecutionService
     const keyed = { ...request, operationKey: key, cases: [] };
     if (this.mode(job.id) === "local") {
       if (transfers.length) await this.coordinator.assertReplayAccess(job.id);
-      const directory = path.join(REPLAY_DIRECTORY(), job.id);
+      // Replays use fixed evidence names. A separate input UUID also isolates a reclaimed lease.
+      const isolated = this.localOperationId && transfers.length;
+      const bucket = isolated ? randomUUID() : job.id;
+      if (isolated) Object.assign(keyed, { replayInputId: bucket });
+      const directory = path.join(REPLAY_DIRECTORY(), bucket);
       await fs.mkdir(directory, { recursive: true, mode: 0o700 });
       try {
         for (const transfer of transfers) {
@@ -1317,9 +1434,11 @@ export class AiExecutionService
         await this.confirmExecution(job, request, key, message);
         return { ...message, operation };
       } finally {
-        for (const transfer of transfers)
-          // eslint-disable-next-line no-await-in-loop -- At most three
-          await fs.rm(path.join(directory, transfer.name), { force: true });
+        if (isolated) await fs.rm(directory, { recursive: true, force: true });
+        else
+          for (const transfer of transfers)
+            // eslint-disable-next-line no-await-in-loop -- At most three
+            await fs.rm(path.join(directory, transfer.name), { force: true });
       }
     }
     const serialized = Buffer.from(JSON.stringify(keyed));
@@ -1328,7 +1447,7 @@ export class AiExecutionService
     // replay on the judge machine at once (review Part III, H09)
     const signal = currentAiRuntime()?.signal;
     if (signal?.aborted) throw aiCancellationError(signal);
-    await this.deferredChecks.get(job)?.();
+    await this.beforeFreshDispatch(job);
     const taskId = await this.dispatch(job.id, key, "replay", serialized, [], transfers);
     try {
       return await this.waitFor(
@@ -1364,11 +1483,27 @@ export class AiExecutionService
 
   // Stops an unfinished run, also on the judge machine running it
   private async cancelExecution(taskId: string): Promise<void> {
-    const { affected } = await this.connection.transaction("READ COMMITTED", async manager => {
+    const { affected } = await transactionWithRetry(this.connection, "READ COMMITTED", async manager => {
+      const node = currentNode();
+      if (node) {
+        await lockLease(manager, node.lease);
+        if (!(await manager.existsBy(AiExecutionEntity, { taskId, jobId: node.lease.jobId })))
+          throw new AiError("OPERATION_LEASE_LOST");
+      }
+      const runtime = currentAiRuntime();
+      if (!node && runtime?.runToken) {
+        const job = await manager.findOne(AiJobEntity, {
+          where: { id: runtime.jobId },
+          select: ["runToken", "ownerId", "status"],
+          lock: { mode: "pessimistic_write" }
+        });
+        if (!job || job.ownerId !== runtime.ownerId || job.runToken !== runtime.runToken || job.status !== "running")
+          throw new AiError("JOB_LEASE_LOST");
+      }
       await this.judgeQueueService.cancel(taskId, manager, JudgeTaskType.AiExecution);
       return await manager.update(
         AiExecutionEntity,
-        { taskId, state: In(ACTIVE_STATES) },
+        { taskId, ...afterPrimary(manager, { state: In(ACTIVE_STATES) }) },
         { state: AiExecutionState.Canceled, finishedAt: new Date() }
       );
     });
@@ -1379,7 +1514,7 @@ export class AiExecutionService
   }
 
   private async removeExecution(taskId: string): Promise<void> {
-    await this.connection.transaction("READ COMMITTED", async manager => {
+    await transactionWithRetry(this.connection, "READ COMMITTED", async manager => {
       await this.judgeQueueService.cancel(taskId, manager);
       await manager.delete(AiExecutionEntity, { taskId });
     });
@@ -1431,29 +1566,37 @@ export class AiExecutionService
       (request.requiredReceiptVersion !== undefined && request.requiredReceiptVersion !== AI_RECEIPT_VERSION)
     )
       throw new AiError("AI_CAPABILITY_UNSUPPORTED");
-    if (request.dataset) Object.assign(request, await drawValues(this.connection.manager, request));
-    // A replay's kept files: links for this judge, signed now
-    const transfers: AiExecutionExtraInfo["transfers"] = [];
+    // A private compile also uses replay, with no kept evidence.
+    let pending: AiReplayTransfer[] = [];
     if (execution.operation === "replay") {
-      const pending = JSON.parse(
-        (await this.fileService.readObject(transfersObject(taskId), 64 * 1024)).toString()
-      ) as AiReplayTransfer[];
-      if (pending.length) await this.coordinator.assertReplayAccess(execution.jobId);
-      for (const transfer of pending)
-        transfers.push({
-          name: transfer.name,
-          size: transfer.size,
-          sha256: transfer.sha256,
-          // eslint-disable-next-line no-await-in-loop -- At most three
-          url: await this.fileService.signDownloadLink({
-            uuid: transfer.object,
-            downloadFilename: null,
-            expiresSeconds: JUDGE_FILE_DOWNLOAD_EXPIRE_TIME,
-            signFor: MinioSignFor.Judge
-          })
-        });
+      pending = JSON.parse((await this.fileService.readObject(transfersObject(taskId), 64 * 1024)).toString());
+      if (!Array.isArray(pending)) throw new AiError("AI_CAPABILITY_UNSUPPORTED");
     }
-    await this.repository.update({ taskId, state: AiExecutionState.Queued }, { state: AiExecutionState.Running });
+    // Permissions may have changed while this assignment waited in the queue.
+    if (execution.operation === "development" || pending.length)
+      await this.coordinator.assertReplayAccess(execution.jobId);
+    else await this.coordinator.assertJob({ id: execution.jobId });
+    if (request.dataset) Object.assign(request, await drawValues(this.connection.manager, request));
+    const transfers: AiExecutionExtraInfo["transfers"] = [];
+    for (const transfer of pending)
+      transfers.push({
+        name: transfer.name,
+        size: transfer.size,
+        sha256: transfer.sha256,
+        // eslint-disable-next-line no-await-in-loop -- At most three
+        url: await this.fileService.signDownloadLink({
+          uuid: transfer.object,
+          downloadFilename: null,
+          expiresSeconds: JUDGE_FILE_DOWNLOAD_EXPIRE_TIME,
+          signFor: MinioSignFor.Judge
+        })
+      });
+    await retryTransaction(() =>
+      this.repository.update(
+        { taskId, ...afterPrimary(this.connection, { state: AiExecutionState.Queued }) },
+        { state: AiExecutionState.Running }
+      )
+    );
     return new JudgeTask<AiExecutionExtraInfo>(
       taskId,
       JudgeTaskType.AiExecution,
@@ -1478,7 +1621,7 @@ export class AiExecutionService
     if (progress.finished !== true) {
       if (completion) return false;
       const repository = progressManager?.getRepository(AiExecutionEntity) || this.repository;
-      const where = { taskId, state: In(ACTIVE_STATES) };
+      const where = { taskId, ...afterPrimary(this.connection, { state: In(ACTIVE_STATES) }) };
       const current = await repository.findOne({
         where,
         select: { taskId: true, progress: true, jobId: true, operationKey: true, operation: true }
@@ -1552,11 +1695,11 @@ export class AiExecutionService
         this.fileService.putTemporaryObject(proofPrefix(taskId) + large.metadata.payload.sha256, large.data)
       );
     }
-    const committed = await this.connection.transaction("READ COMMITTED", async manager => {
-      if (completion && !(await completion.confirm(manager))) return false;
+    const committed = await transactionWithRetry(this.connection, "READ COMMITTED", async (manager, afterCommit) => {
+      if (completion && !(await completion.confirm(manager, afterCommit))) return false;
       if (telemetry && (result.storage?.upload.requests || result.storage?.download.requests)) {
         const active = await manager.findOne(AiExecutionEntity, {
-          where: { taskId, state: In(ACTIVE_STATES) },
+          where: { taskId, ...afterPrimary(manager, { state: In(ACTIVE_STATES) }) },
           lock: { mode: "pessimistic_write" }
         });
         if (!active) return false;
@@ -1564,7 +1707,7 @@ export class AiExecutionService
       }
       const { affected } = await manager.update(
         AiExecutionEntity,
-        { taskId, state: In(ACTIVE_STATES) },
+        { taskId, ...afterPrimary(manager, { state: In(ACTIVE_STATES) }) },
         {
           state: result.status === "Complete" ? AiExecutionState.Complete : AiExecutionState.Failed,
           // With the runtime the backend recorded for the judge machine
@@ -1613,10 +1756,10 @@ export class AiExecutionService
   }
 
   async onTaskFailed(taskId: string, message: string): Promise<void> {
-    const result = await this.connection.transaction("READ COMMITTED", manager =>
+    const result = await transactionWithRetry(this.connection, "READ COMMITTED", manager =>
       manager.update(
         AiExecutionEntity,
-        { taskId, state: In(ACTIVE_STATES) },
+        { taskId, ...afterPrimary(manager, { state: In(ACTIVE_STATES) }) },
         {
           state: AiExecutionState.Failed,
           result: { finished: true, status: "Failed", message: runnerStatus(message) || "AI execution failed" },
@@ -1660,7 +1803,12 @@ export class AiExecutionService
       ...(execution.uploads || []).filter(upload => upload.name.startsWith(EVIDENCE_UPLOAD)),
       ...requested
     ];
-    await this.repository.update({ taskId, state: AiExecutionState.Running }, { uploads });
+    await retryTransaction(() =>
+      this.repository.update(
+        { taskId, ...afterPrimary(this.connection, { state: AiExecutionState.Running }) },
+        { uploads }
+      )
+    );
     return await Promise.all(
       requested.map(async ({ name, size }) => {
         const signed = await this.fileService.signJudgeUpload(fileObject(taskId, name), size);
@@ -1700,7 +1848,12 @@ export class AiExecutionService
       ...(execution.uploads || []).filter(upload => !upload.name.startsWith(EVIDENCE_UPLOAD)),
       ...files.map(({ name, size }) => ({ name: `${EVIDENCE_UPLOAD}${name}`, size }))
     ];
-    await this.repository.update({ taskId: execution.taskId, state: AiExecutionState.Running }, { uploads });
+    await retryTransaction(() =>
+      this.repository.update(
+        { taskId: execution.taskId, ...afterPrimary(this.connection, { state: AiExecutionState.Running }) },
+        { uploads }
+      )
+    );
     return await Promise.all(
       files.map(async ({ name, size }) => {
         const signed = await this.fileService.signJudgeUpload(evidenceUploadObject(execution.taskId, name), size);
@@ -1726,6 +1879,48 @@ export class AiExecutionService
     if (turn) {
       await this.sweep();
       await sweepDatasets(this.connection);
+    }
+  }
+
+  // The local judge cannot infer job retention from directory age. It owns deletion, and
+  // only the backend can release a graph pin. Repeat failed cleanup on the next sweep.
+  private async sweepLocalOutputs(now = Date.now()) {
+    const root = process.env.HYHOJ_AI_GENERATED_DIR || "/opt/LLMOJ/data/ai-generated";
+    const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+    const cutoff = now - AI_RESULT_RETENTION;
+    const entries = await fs.readdir(root, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !uuid.test(entry.name)) continue;
+      const directory = path.join(root, entry.name);
+      // eslint-disable-next-line no-await-in-loop -- Bound the sweep to one cleanup request at a time.
+      const stat = await fs.lstat(directory).catch(() => null);
+      if (!stat?.isDirectory()) continue;
+      // eslint-disable-next-line no-await-in-loop -- A failed database read must leave the output intact.
+      const pinned = await this.connection.manager
+        .createQueryBuilder(AiJobEntity, "j")
+        .select("j.status", "status")
+        .addSelect("JSON_VALUE(j.state,'$.graphLocal')", "isolated")
+        .addSelect("JSON_VALUE(j.state,'$.graphLinks.final.operationId')", "finalId")
+        .where("j.id = :id", { id: entry.name })
+        .andWhere(
+          `(j.status IN ('running','queued') OR (${graphOutputPin} AND JSON_VALUE(j.state,'$.graphLinks.final.operationId') IS NOT NULL))`
+        )
+        .getRawOne<{ status: string; isolated: number | string; finalId: string }>();
+      if (!pinned) {
+        // eslint-disable-next-line no-await-in-loop -- The local runner excludes active work.
+        if (stat.mtimeMs < cutoff) await this.cleanupLocal(entry.name);
+        continue;
+      }
+      if (pinned.status !== "failed" || Number(pinned.isolated) !== 1 || !uuid.test(pinned.finalId)) continue;
+      // Adding a later attempt changes the parent's mtime. Age each older workspace independently.
+      // eslint-disable-next-line no-await-in-loop -- One job at a time.
+      for (const operation of await fs.readdir(directory, { withFileTypes: true })) {
+        if (!operation.isDirectory() || !uuid.test(operation.name) || operation.name === pinned.finalId) continue;
+        // eslint-disable-next-line no-await-in-loop -- Bound filesystem and runner work.
+        const output = await fs.lstat(path.join(directory, operation.name)).catch(() => null);
+        // eslint-disable-next-line no-await-in-loop -- The runner locks each workspace separately.
+        if (output?.isDirectory() && output.mtimeMs < cutoff) await this.cleanupLocal(entry.name, operation.name);
+      }
     }
   }
 
@@ -1758,7 +1953,16 @@ export class AiExecutionService
       finishedAt: LessThan(new Date(now - FINISHED_RETENTION)),
       ...(retried.length ? { taskId: Not(In(retried)) } : {})
     });
+    const jobs = this.connection.driver.escape(this.connection.getMetadata(AiJobEntity).tableName);
+    const operations = this.connection.driver.escape(this.connection.getMetadata(AiOperationEntity).tableName);
     await this.repository.delete({
+      jobId: Raw(
+        column => `NOT EXISTS (SELECT 1 FROM ${jobs} j WHERE j.id = ${column} AND ${graphOutputPin}
+          AND (j.status <> 'failed' OR (operation = 'generate' AND taskId = (
+            SELECT o.executionId FROM ${operations} o WHERE o.jobId = j.id AND o.kind = 'judge'
+              AND JSON_VALUE(o.budget,'$.node') = 'final'
+            ORDER BY o.createdAt DESC, o.id DESC LIMIT 1))))`
+      ),
       state: AiExecutionState.Complete,
       finishedAt: LessThan(new Date(now - AI_RESULT_RETENTION))
     });

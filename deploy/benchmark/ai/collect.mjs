@@ -50,7 +50,7 @@ export function storageTotals(events) {
 }
 
 export function remoteOperations(events, attempts) {
-  // A disposable run has one job. Workflow execution calls on that job are serial.
+  // A task may finish after any number of younger siblings.
   const tasks = [];
   for (const event of events) {
     if (event.taskId) {
@@ -68,9 +68,27 @@ export function remoteOperations(events, attempts) {
         .digest("hex");
       tasks.push({ taskId, operation, leaseTask, attempts: task, state: task.at(-1)?.outcome ?? null });
     }
-    if (event.completed && tasks.length && !tasks.at(-1).completed) Object.assign(tasks.at(-1), event);
+    if (event.completed) {
+      const pending = tasks.filter(t => !t.completed);
+      const match = event.completedTaskId
+        ? pending.find(t => t.taskId === event.completedTaskId)
+        : pending.length === 1
+          ? pending[0]
+          : null;
+      if (match) Object.assign(match, event);
+    }
   }
   return tasks;
+}
+
+export function leaseWait(attempts) {
+  const prior = new Map();
+  return attempts.map(row => {
+    const start = prior.has(row.taskId) ? prior.get(row.taskId) : row.queuedAt;
+    const ms = start && row.startedAt ? +new Date(row.startedAt) - new Date(start) : null;
+    prior.set(row.taskId, row.endedAt);
+    return { ...row, queueMs: Number.isFinite(ms) && ms >= 0 ? ms : null };
+  });
 }
 
 export async function collect(stack, id, execution, offset) {
@@ -111,13 +129,13 @@ export async function collect(stack, id, execution, offset) {
     const attempts = !ids.length
       ? []
       : await stack.query(
-          "SELECT id, taskId, fence, judgeClientId, judgeRuntimeId, startedAt, endedAt, outcome" +
-            " FROM judge_job_attempt WHERE taskId IN (" +
+          "SELECT a.id, a.taskId, a.fence, a.judgeClientId, a.judgeRuntimeId, a.startedAt, a.endedAt, a.outcome, j.createdAt AS queuedAt" +
+            " FROM judge_job_attempt a LEFT JOIN judge_job j ON j.taskId=a.taskId WHERE a.taskId IN (" +
             ids.map(() => "?").join(",") +
-            ") ORDER BY id",
+            ") ORDER BY a.id",
           ids
         );
-    judgeOperations = ids.length ? remoteOperations(events, attempts) : null;
+    judgeOperations = ids.length ? remoteOperations(events, leaseWait(attempts)) : null;
   }
   return {
     attempts: Number(job.attempt),
@@ -135,6 +153,7 @@ export async function collect(stack, id, execution, offset) {
       Object.entries(usage).map(([key, value]) => [key, value == null ? null : Number(value)])
     ),
     storage: storageTotals(events),
+    statusPolls: events.filter(e => e.statusPoll).map(e => e.bytes),
     judgeOperations,
     observedCheckpoints: !stateWrites.length
       ? null
@@ -162,6 +181,7 @@ export async function receiptTotals(stack, id) {
     ["upload", "download", "copy", "readback"].map(leg => [leg, { requests: 0, bytes: 0 }])
   );
   const work = {
+    freshBuilds: 0,
     compilerSteps: 0,
     programLaunches: 0,
     isolatedComparisons: 0,

@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "async_hooks";
 import { createHash } from "crypto";
 
-import { usageSnapshot, requestAccounting, type Accounting } from "./observability/accounting";
+import { prices, usageSnapshot, requestAccounting, type Accounting } from "./observability/accounting";
 import { measure } from "./observability/trace";
 import { AiError } from "./ai.types";
 import type { ProviderResponse } from "./ai-provider";
@@ -17,6 +17,8 @@ export interface AiRequestMetadata {
   provider: string;
   host: string;
   model?: string;
+  /** Snapshot from generation intent. An unpriced historical handle stays unpriced. */
+  price?: ReturnType<typeof prices>;
   operation: string;
   /** The most tokens a billable request can use: its output limit plus an upper estimate of its input. */
   reserveTokens?: number;
@@ -29,6 +31,8 @@ export interface AiRequestMetadata {
   stageId?: string;
   /** Internal credential/account binding; never stored in usage rows or returned by APIs. */
   accountBinding?: string;
+  /** Internal journal identity for a recoverable background POST. */
+  backgroundRequestHash?: string;
 }
 /** Model generations and searches; polls, model listings and MCP handshakes aren't billed by providers. */
 export function isBillableRequest(metadata: Pick<AiRequestMetadata, "target" | "operation">): boolean {
@@ -80,6 +84,7 @@ export interface AiResponseCheckpoint {
   requestAttempts?: number;
   stageId?: string;
   bindingHash?: string;
+  pricing?: { model: string; price: AiRequestMetadata["price"] };
   lifecycle?: "prepared" | "dispatching" | "pending" | "terminal" | "legacy";
   terminalStatus?: string;
 }
@@ -92,9 +97,17 @@ export interface RetainedStageUsage {
   output: number | null;
 }
 export interface AiRuntimeContext {
+  modelPolicy?: (
+    task: import("./model/limits").TaskClass,
+    role: import("./model/settings").Role
+  ) => Promise<import("./model/settings").ModelPolicy>;
+  retention?: () => Promise<import("./model/settings").Retention>;
+  invalidateProof?: (binding: string, proofId: string) => Promise<void>;
+  reserveTools?: (request: import("./model/budget").BudgetRequest, count: number) => Promise<void>;
   recoverStageUsage?: (stageId: string) => Promise<RetainedStageUsage | undefined>;
   ownerId: number;
   jobId?: string;
+  runToken?: string;
   signal?: AbortSignal;
   /** Whether the owner may reach private and local provider addresses not listed in HYHOJ_AI_PRIVATE_HOSTS. */
   allowPrivateNetwork?: () => Promise<boolean>;
@@ -137,8 +150,16 @@ export function currentAiPurpose(): string | undefined {
 export function currentAiRuntime() {
   return runtime.getStore();
 }
+/** Convert refresh failures at their source. A generic abort supplied by a caller
+ * remains an explicit cancellation, while database failures can never become one. */
+export function renewalError(error: unknown) {
+  return error instanceof AiError ? error : new AiError("OPERATION_RENEWAL_FAILED");
+}
 export function aiCancellationError(signal: AbortSignal): AiError {
-  return signal.reason instanceof AiError ? signal.reason : new AiError("JOB_CANCELLED");
+  const { reason } = signal;
+  if (reason instanceof AiError) return reason;
+  if (reason instanceof Error && reason.name === "TimeoutError") return new AiError("OPERATION_DEADLINE");
+  return new AiError("JOB_CANCELLED");
 }
 /** Race only read-only waits; side-effecting operations must finish their own cleanup. */
 export function awaitAiActive<T>(work: Promise<T>, signal = currentAiRuntime()?.signal): Promise<T> {
@@ -211,6 +232,7 @@ export async function meterProviderRequest<T extends { data: ProviderResponse }>
   if (!context || !metadata) return await work();
   const captured = {
     ...metadata,
+    ...(metadata.target === "search" && { price: prices("") }),
     purpose: (metadata.purpose === undefined ? currentAiPurpose() : metadata.purpose)?.slice(0, 20),
     stageId: metadata.stageId === undefined ? context.stageId?.() : metadata.stageId
   };
@@ -223,6 +245,7 @@ export async function meterProviderRequest<T extends { data: ProviderResponse }>
   try {
     const request = { ...captured };
     delete request.reserveTokens;
+    delete request.price;
     const start = Date.now();
     let result: T;
     let failure: unknown;
@@ -265,7 +288,7 @@ export async function meterProviderRequest<T extends { data: ProviderResponse }>
       metadata.provider === "responses" &&
       typeof response?.id === "string" &&
       /^[A-Za-z0-9_-]{1,255}$/.test(response.id) &&
-      response?.object === "response";
+      (response?.object === "response" || !!metadata.backgroundRequestHash);
     await context.record(
       {
         ...request,

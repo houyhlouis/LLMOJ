@@ -5,11 +5,23 @@ import { InjectDataSource } from "@nestjs/typeorm";
 
 import { DataSource, EntityManager, LessThan } from "typeorm";
 
+import { currentNode } from "./graph/context";
+import { dispatchIntent } from "./graph/transport";
 import { AiReservationEntity } from "./ai-reservation.entity";
-import { AiAdmission, AiRequestMetadata, AiUsageRecord, aiCancellationError, isBillableRequest } from "./ai-runtime";
+import { reserveTask, taskRequest } from "./model/budget";
+import {
+  AiAdmission,
+  AiRequestMetadata,
+  AiUsageRecord,
+  aiCancellationError,
+  currentAiRuntime,
+  isBillableRequest
+} from "./ai-runtime";
 import { AiError } from "./ai.types";
 
 import { AiPolicy, AiPolicyService } from "../settings/ai-policy.service";
+import { transactionWithRetry } from "../database/transaction-retry";
+import { afterPrimary } from "../database/primary-key";
 import { UserEntity } from "../user/user.entity";
 
 export const AI_BUDGET_WINDOW_MS = 24 * 3600 * 1000;
@@ -74,7 +86,9 @@ export class AiAdmissionService {
     metadata: AiRequestMetadata,
     signal?: AbortSignal
   ): Promise<AiAdmission> {
+    signal = currentAiRuntime()?.signal ?? signal;
     let policy = await this.policies.get();
+    let waited = false;
     // Jobs wait for a free slot; a request someone is waiting for in the browser is refused instead.
     for (;;) {
       if (signal?.aborted) throw aiCancellationError(signal);
@@ -83,6 +97,7 @@ export class AiAdmissionService {
       if (!jobId) throw new AiError("AI_BUSY");
       // eslint-disable-next-line no-await-in-loop -- Waiting for a slot; each pass re-reads the policy.
       await this.wait(signal);
+      waited = true;
       // eslint-disable-next-line no-await-in-loop -- See above.
       policy = await this.policies.get();
     }
@@ -104,6 +119,8 @@ export class AiAdmissionService {
       for (const wake of waiting) wake();
     };
     try {
+      // Permission may have changed while waiting in the provider queue.
+      if (waited) await currentAiRuntime()?.checkActive?.();
       if (billable && jobId) {
         if (policy.jobRequests) {
           const used = (await this.jobRequestCount(ownerId, jobId)) + (this.jobRequests.get(jobId) || 0);
@@ -112,9 +129,7 @@ export class AiAdmissionService {
         this.jobRequests.set(jobId, (this.jobRequests.get(jobId) || 0) + 1);
         counted = true;
       }
-      const reservationId = billable
-        ? await this.reserve(ownerId, jobId, metadata.reserveTokens || 0, policy)
-        : undefined;
+      const reservationId = billable ? await this.reserve(ownerId, jobId, metadata, policy) : undefined;
       this.cleanup();
       return { reservationId, release };
     } catch (error) {
@@ -147,18 +162,35 @@ export class AiAdmissionService {
     return Number(row?.count) || 0;
   }
 
-  private async reserve(ownerId: number, jobId: string | undefined, tokens: number, policy: AiPolicy) {
-    if (!policy.userDailyTokens && !policy.userDailyRequests) return undefined;
+  private async reserve(ownerId: number, jobId: string | undefined, metadata: AiRequestMetadata, policy: AiPolicy) {
+    const tokens = metadata.reserveTokens || 0;
+    const task = taskRequest.getStore();
+    const graph = currentNode()?.operation.kind === "model" ? currentNode() : undefined;
+    if (!task && !graph && !policy.userDailyTokens && !policy.userDailyRequests) return undefined;
     if (policy.userDailyTokens && tokens > policy.userDailyTokens) throw new AiError("AI_REQUEST_EXCEEDS_BUDGET");
-    return await this.db.transaction(async manager => {
+    return await transactionWithRetry(this.db, graph ? "READ COMMITTED" : undefined, async manager => {
+      // Acquire the job and lease before the owner, as in publication. The intent rolls back
+      // with a refused reservation. The transport cannot start until this transaction commits.
+      if (graph) await dispatchIntent(manager, metadata);
       // Usage recording takes the same lock, so simultaneous requests can't all pass the check.
-      await manager.findOne(UserEntity, { where: { id: ownerId }, lock: { mode: "pessimistic_write" } });
+      if (!(await manager.findOne(UserEntity, { where: { id: ownerId }, lock: { mode: "pessimistic_write" } })))
+        throw new AiError("PERMISSION_DENIED");
+      if (graph) {
+        const [counts] = await manager.query(
+          `SELECT (SELECT COUNT(*) FROM ai_usage WHERE ownerId = ? AND jobId = ? AND ${BILLABLE_USAGE_SQL}) +
+          (SELECT COUNT(*) FROM ai_reservation WHERE ownerId = ? AND jobId = ? AND settledAt IS NULL) AS requests`,
+          [ownerId, jobId, ownerId, jobId]
+        );
+        if (Number(counts.requests) >= Math.min(policy.jobRequests || Infinity, graph.operation.limits.modelTurns))
+          throw new AiError("AI_JOB_REQUEST_LIMIT");
+      }
       const used = await this.usage(ownerId, manager);
       if (
         (policy.userDailyRequests && used.requests + 1 > policy.userDailyRequests) ||
         (policy.userDailyTokens && used.tokens + tokens > policy.userDailyTokens)
       )
         throw new AiError("AI_BUDGET_EXCEEDED");
+      if (task) await reserveTask(manager, ownerId, jobId, metadata, task, policy.jobRequests);
       const id = randomUUID();
       await manager.insert(AiReservationEntity, { id, ownerId, jobId: jobId || null, tokens, responseHash: null });
       return id;
@@ -222,10 +254,10 @@ export class AiAdmissionService {
       return;
     }
     if (confirmed || record.target === "search" || UNBILLED_ERRORS.has(record.errorCode))
-      await reservations.delete({ id: reservationId, ownerId });
+      await reservations.delete({ id: reservationId, ...afterPrimary(manager, { ownerId }) });
     else
       await reservations.update(
-        { id: reservationId, ownerId },
+        { id: reservationId, ...afterPrimary(manager, { ownerId }) },
         {
           settledAt: new Date(),
           ...(reportedTokens ? { tokens: () => `GREATEST(0, tokens - ${reportedTokens})` } : {}),

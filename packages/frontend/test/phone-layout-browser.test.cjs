@@ -45,7 +45,7 @@ const PAGES = [
   ["/contest/3/ranklist", /Export CSV|导出 CSV/],
   ["/contest/3/problem/1", /Source code|源代码/],
   ["/ai/import", /This job will use|此任务将使用/],
-  [`/ai/jobs/${JOB_ID}`, /Timing and usage|耗时与用量/],
+  [`/ai/jobs/${JOB_ID}`, /Cases in use 20|正在使用 20 个测试点/],
   // The pages that used to ask for a 1024 pixel wide screen
   ["/p/1001/judge-settings", /Subtask\s+#2|子任务\s+#2/],
   ["/homepage-settings", /Announcements|公告/],

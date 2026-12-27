@@ -1,5 +1,6 @@
 // Loaded only by the disposable backend. Keep observations independent of product telemetry.
 import fs from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { channel } from "node:diagnostics_channel";
@@ -35,7 +36,36 @@ export function observeStorage(request, response, port, promotion, sizes = new M
   return null;
 }
 
+// Attribute SQL rows to the HTTP request that issued the query, even on a shared database socket.
+export function statusMeter(record) {
+  const scope = new AsyncLocalStorage();
+  const reads = new WeakMap();
+  return {
+    request({ request, response }) {
+      if (request.method !== "GET" || !/^\/api\/ai\/v2\/jobs\/[a-f0-9-]{36}(?:\?|$)/.test(request.url)) return;
+      const poll = { statusPoll: true, selects: 0, bytes: 0 };
+      scope.enterWith(poll);
+      response.once("finish", () => {
+        if (response.statusCode === 200) record({ ...poll, bytes: poll.selects ? poll.bytes : null });
+      });
+    },
+    beforeQuery({ query, queryRunner }) {
+      const poll = scope.getStore();
+      if (poll && queryRunner && /^\s*SELECT\b/i.test(query)) reads.set(queryRunner, poll);
+    },
+    afterQuery({ queryRunner, rawResults }) {
+      const poll = reads.get(queryRunner);
+      if (!poll) return;
+      reads.delete(queryRunner);
+      poll.selects++;
+      if (!Array.isArray(rawResults)) poll.bytes = null;
+      else if (poll.bytes !== null) poll.bytes += Buffer.byteLength(JSON.stringify(rawResults));
+    }
+  };
+}
+
 export function subscriber(record, stop) {
+  const completed = new WeakMap();
   const pending = new WeakMap();
   function changed({ metadata, entity: row, queryRunner: runner }) {
     if (!row) return;
@@ -57,6 +87,7 @@ export function subscriber(record, stop) {
       const attemptId = row.result.result?.execution?.attemptId;
       record({
         completed: true,
+        completedTaskId: completed.get(runner) ?? null,
         attemptId: uuid(attemptId) ? attemptId : null,
         uploadCount: row.result.storage?.upload?.requests ?? files.length,
         uploadBytes: row.result.storage?.upload?.bytes ?? files.reduce((total, f) => total + Number(f.size), 0)
@@ -73,7 +104,11 @@ export function subscriber(record, stop) {
   return {
     // AfterUpdate still references the mutable workflow. Another model call can
     // finish while the database is accepting the earlier, already bound string.
-    beforeQuery({ query, parameters }) {
+    beforeQuery({ query, parameters, queryRunner }) {
+      if (queryRunner && /^UPDATE `ai_execution` SET .*?`result` = \?/i.test(query)) {
+        const taskId = parameters.find(uuid);
+        if (taskId) completed.set(queryRunner, taskId);
+      }
       const fields = /^UPDATE `ai_job` SET (.+?) WHERE /i.exec(query)?.[1];
       if (!fields || !fields.includes("`projection` = ?") || fields.includes("`status` = ?")) return;
       const position = fields.indexOf("`state` = ?");
@@ -129,13 +164,15 @@ function install() {
   });
   const require = createRequire(path.join(process.cwd(), "package.json"));
   const { DataSource } = require("typeorm");
+  const meter = statusMeter(record);
+  channel("http.server.request.start").subscribe(meter.request);
   const initialize = DataSource.prototype.initialize;
   DataSource.prototype.initialize = async function (...args) {
     const source = await initialize.apply(this, args);
     if (source.options.database === "llmoj_dev") {
       if (process.env.LLMOJ_AI_BENCHMARK_DRAFT === draftPolicy) source.subscribers.push(draftSetup());
       if (process.env.LLMOJ_AI_BENCHMARK_QUEUE === "1") source.subscribers.push(queueClock(record));
-      source.subscribers.push(subscriber(record, stop));
+      source.subscribers.push(subscriber(record, stop), meter);
       record({ observer: 1 });
     }
     return source;

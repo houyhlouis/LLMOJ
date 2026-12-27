@@ -66,8 +66,11 @@ test("each route is known to be harmless, or is named like a change", () => {
     ...["submission/prepareFileUpload", "team/joinPreview", "team/prepareFileUpload", "team/prepareFileUploadPart"],
     ...["twoFactor/completeLogin"]
   ];
+  // Not named like changes: one makes a job, the other pays for the questions it asks a model
+  const others = ["ai/v2/jobs", "ai/checkModel"];
   for (const { method, route } of routes) {
-    const change = method === "post" && changing.test(route.split("/").at(-1)) && !exceptions.includes(route);
+    const named = others.includes(route) || changing.test(route.split("/").at(-1));
+    const change = method === "post" && named && !exceptions.includes(route);
     assert.equal(isChange(route, method), change, `Say in src/utils/transport.ts whether ${route} is harmless`);
   }
   // Attachments are added by a route that isn't named like it, and a prediction set is made by one named "prepare"

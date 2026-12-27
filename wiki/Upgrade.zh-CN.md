@@ -163,11 +163,12 @@ sudo bash /opt/LLMOJ/deploy/upgrade.sh --prefix /opt/LLMOJ \
   - `contest_grade_release` 表仍非空（大型待确认比赛重测尚未把结果全部拷回普通表），且目标后端不支持发布指针读取（`dist/contest/contest-publication.js`）——请先等复制完成、`contest_grade_release` 清空后再回滚；
   - 仍有带上传附件、附件尚未安装且状态为排队中、运行中或失败的 AI 导入任务（失败的任务同样阻止回滚，因为其所有者可以重试；上传令牌过期也不能解除此限制）：请先在当前版本上让任务完成、重试完成或取消后再回滚；
   - 新旧后端写入进程可能混跑而接触到新的 `evidence.comparisons` JSON（旧版可能误判并批准未完成对比的候选数据）；
-  - 仍有使用 v2 格式（`v2:...`）计分修订基线或发布的待处理或已发布候选重测，且目标后端的 `contestCandidateRejudge` 低于版本 2（请先放弃待处理候选、撤销已发布候选，或保留当前版本）。
+  - 仍有使用 v2 格式（`v2:...`）计分修订基线或发布的待处理或已发布候选重测，且目标后端的 `contestCandidateRejudge` 低于版本 2（请先放弃待处理候选、撤销已发布候选，或保留当前版本）；
+  - 仍有任意 `ai_configuration` 记录保存了高级模型偏好（加密值以 `models1:` 开头），且目标后端不支持该偏好格式（切勿手动剥离前缀或覆盖数据行；请保留当前版本，或由相关账号先点击 **使用站点默认值** 并保存后再回滚）。
 
   切换失败触发自动回滚时（包括仅更新锁文件的依赖升级），原本在升级前已停止或被屏蔽的服务仍保持停止状态。
 
-保持 `LIBREOJ_SCHEMA_SYNC=0` 时，新增的 `problem_active_data`、`ai_verification_receipt` 与 `ai_dataset_seed` 表、`submission.judgePriority`、`submission.judgePriorityTaskId` 与 `judge_job.requirements` 列（已有队列使用 `ALGORITHM=INSTANT` 就地添加；请先应用升级再启动新版后端）以及十个失效触发器会在回滚后安全保留：旧写入方会忽略这些新增结构（启动检查将 `requirements` 归为 `extra`，旧代码插入 `NULL` 并在按列名更新任务时保留原值），但其写入仍会使指针失效。回滚后端前先让依赖新执行特性的 AI 任务排空，在所有提供服务的后端保留 `data/ai/dataset-v1.key`，并保留增量表、AI 状态目录和对象文件。不要开启旧版自动结构同步或删除触发器。再次升级时请使用新版本的升级器（旧版升级器会把这些触发器视为自定义结构而拒绝）；补装缺失触发器前会先使所有现有指针行失效，再重新启用命中。
+保持 `LIBREOJ_SCHEMA_SYNC=0` 时，新增的 `problem_active_data`、`ai_verification_receipt`、`ai_dataset_seed`、`ai_model_budget`、`ai_session`、`ai_artifact`、`ai_operation` 与 `ai_operation_dependency` 表，`ai_response_checkpoint.pricing`、`ai_job.clientOperationId`、`ai_job.requestDigest`（`UQ_ai_job_owner_operation`）、`submission.judgePriority`、`submission.judgePriorityTaskId` 与 `judge_job.requirements` 列（已有队列使用 `ALGORITHM=INSTANT` 就地添加；请先应用表结构再启动新版后端）以及十个失效触发器会在回滚后安全保留：旧写入方会忽略这些新增结构（启动检查将新增表和列归为 `extra`，旧代码插入 `NULL` 并在按列名更新任务时保留原值），但其写入仍会使指针失效。升级或重启期间恢复的在途模型生成会沿用原检查点记录的模型、请求哈希和带日期的 `pricing` 快照，不会重复付费；缺少 `pricing` 的旧句柄保持未计价。回滚时请保留 `ai_model_budget`、`ai_response_checkpoint.pricing` 与未结算预留（无新增 Redis 键、依赖或加密密钥）。没有 `input.engine` 的旧任务仍保持可读并按 `legacy` 完成。**求解并验证**不新增数据表、列、Redis 键、依赖或评测协议版本，但请同步部署新版后端与评测机（用于 `inputIdentity=tokens` 与编译测量值），并在已有图引擎表结构与兼容评测机就绪前保持 `LLMOJ_AI_AGENT_ENABLED=0`。如果只想停止接收新的 `graph` 任务而不回滚二进制，可将 `LLMOJ_AI_ENGINE` 设为 `legacy` 并重启后端工作进程。在装有本机评测机的服务器上，须同步更新后端与评测机，因为现在由后端负责释放已完成的 AI 结果目录。回滚到不支持 `graph` 的旧版本前，请先让已按 `LLMOJ_AI_ENGINE=graph` 启动的任务完成或取消，因为旧版本无法恢复或回收 `ai_operation`/`ai_artifact`/`ai_session` 上的图执行任务。回滚后端前先让依赖新执行特性的 AI 任务排空，在所有提供服务的后端保留 `data/ai/dataset-v1.key`，并保留增量表、AI 状态目录和对象文件。不要开启旧版自动结构同步或删除触发器。再次升级时请使用新版本的升级器（旧版升级器会把这些触发器视为自定义结构而拒绝）；补装缺失触发器前会先使所有现有指针行失效，再重新启用命中。
 
 ## Redis 锁
 

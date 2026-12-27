@@ -68,7 +68,8 @@ const localRedis = {
 async function fixture(t, durableQueue = false, recordEvents = false) {
   const { database } = JSON.parse(fs.readFileSync(configPath, "utf8")).services;
   const entities = durableQueue ? [AiExecutionEntity, JudgeJobEntity, JudgeJobAttemptEntity] : [AiExecutionEntity];
-  entities.push(AiVerificationReceiptEntity,AiDatasetSeedEntity,AiJobEntity);
+  entities.push(AiVerificationReceiptEntity,AiDatasetSeedEntity,AiJobEntity,
+    require("./operation/operation.entity.ts").AiOperationEntity);
   if (recordEvents) entities.push(AiJobEventEntity);
   const ds = new DataSource({ ...database, entities, synchronize: true, dropSchema: true, logging: false });
   await ds.initialize();
@@ -127,6 +128,7 @@ async function fixture(t, durableQueue = false, recordEvents = false) {
   };
   const gateway = { canceled: [], notifyCancellation: taskId => gateway.canceled.push(taskId) };
   const service = new AiExecutionService(ds, files, queue, gateway, localRedis);
+  service.coordinator = { assertJob: async () => {}, assertReplayAccess: async () => {} };
   service.onModuleInit();
   t.after(() => service.onModuleDestroy());
   const row = async taskId => await ds.getRepository(AiExecutionEntity).findOneBy({ taskId });
@@ -223,6 +225,7 @@ test("a fresh backend measures the second queue interval from the durable requeu
   t.after(() => restarted.destroy());
   const next = new JudgeQueueService(restarted, notifications, metrics);
   const resumed = new AiExecutionService(restarted, files, next, gateway, localRedis);
+  resumed.coordinator = { assertJob: async () => {}, assertReplayAccess: async () => {} };
   resumed.onModuleInit();
   t.after(() => resumed.onModuleDestroy());
   // The turns are counted per kind of judge: this one takes AI tasks, on every architecture

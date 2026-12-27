@@ -39,9 +39,11 @@ export async function beginCreate(
   if (receipt && +receipt.acceptedAt <= Date.now() - CREATE_RECEIPT_AGE)
     await manager.delete(CreateOperationEntity, key);
   else if (receipt && receipt.digest !== digest) throw new ConflictException({ error: "OPERATION_CONFLICT" });
-  else if (receipt) return { actor, recordId: receipt.recordId, save: null };
+  else if (receipt) return { actor, operationId: key.operationId, digest, recordId: receipt.recordId, save: null };
   return {
     actor,
+    operationId: key.operationId,
+    digest,
     recordId: null,
     save: async (id: number | string) => {
       await manager.insert(CreateOperationEntity, { ...key, digest, recordId: String(id), acceptedAt: new Date() });

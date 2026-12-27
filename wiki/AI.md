@@ -62,6 +62,34 @@ These are the fields the configuration page saves. Both the model and the search
 
 Saved keys are never sent back to the browser; the page only shows whether one is saved. **Delete saved key** removes the key of the current tab.
 
+### Compatibility check and advanced settings
+
+The basic form above is enough to start using AI: **Ready to use. Compatibility checks are optional.** You never need to run a check or open **Advanced** before your first job, and LLMOJ never starts paid compatibility requests automatically.
+
+**Compatibility check (`Check compatibility`).** Save any changes to your provider, key, model or reasoning first (**Save your changes before checking this model.**). Clicking **Check compatibility** opens **Review compatibility check** before sending anything:
+
+- It names **Charged account · {owner}** and **Send to {endpoint} · {model}**.
+- It sends short test prompts, a simulated tool definition and a one-pixel image—never your problems, files or search queries. When continuation is allowed, it also sends a simulated tool result back with the previous reply; when background generation is enabled, the provider may temporarily store a test response to test retrieval and cancellation. Only capability results and usage are saved, not reply text.
+- Allowance: up to **14 generations** in **60 seconds**, **24,576** estimated input tokens and **1,792** output tokens (at most 128 output tokens per reply; if your numeric reasoning budget is 128 or more, reasoning and native tool checks are skipped).
+- It shows the estimated cost at the full allowance using the site's dated price table, or **Cost unknown. A price is missing. The provider may charge for this check.** Only clicking **Run check · may incur charges** starts the check (the preview expires after 5 minutes and is consumed once claimed). An HTTP 429 stops the remaining checks.
+- Results stay valid for **7 days** (**{passed} capabilities verified · Checked {time} · Expires {expiry}**). Each capability shows **Verified**, **Not verified**, **Not tested** or **Disabled by retention settings**. Results become stale (**The settings, model or adapter changed. Check again to verify capabilities.**) whenever the endpoint, API format, key, model, reasoning, adapter revision (`4`), or a provider-reported model/fingerprint changes. These small tests don't prove maximum context length, output size or cache hit rate.
+
+If a check reply is lost, the page shows **Check status unknown. Refresh before starting another paid check.** Click **Refresh** before requesting a new preview.
+
+**Advanced** (closed by default; saved together with **Save advanced settings**, or cleared with **Use site defaults**; saving the basic form preserves your retention, fallback and task-limit settings):
+
+- **Models by role:** pick another model (and optional reasoning setting) from the **same provider** for any role (**Solution**, **Independent verification**, **Data generator**, **Input validator**, **Answer checker**, **Tutorial**, **Extraction**, **Metadata**, **Difficulty rating**, **Repair**). Leaving a role empty uses the **Default model**. If you switch to a different API format or endpoint (or an older override becomes invalid), those role overrides reset to the default model and the page shows **{roles} now use the default model. Your limits and retention settings are unchanged.** with a **View models by role** button. Your limits and retention settings stay as you set them.
+- **Provider retention:** you can choose a stricter setting than the site allows (the provider's own data policy still applies):
+  - **No stored replies or private continuation** (`none`): every request stands alone; tool calls that need continuation run one action at a time instead.
+  - **Allow short-lived continuation** (`continuation`): required response items are encrypted locally for up to 10 minutes and returned only to the same provider account.
+  - **Also allow background generation** (`background`): the provider may temporarily retain a response for recovery, and explicit cache controls are allowed. (`responses` always sends `store=false`.)
+- **When a capability is unverified:** **Use one validated action at a time when possible** (default) or **Stop before spending**. Jobs with mandatory requirements stop regardless if those capabilities are unavailable.
+- **Limits by task:** set optional lower limits for each task class (`Solution`, `Official data`, `Complete authoring`, `Verify`, `Repair`, `Extraction`, `Metadata`, `Difficulty rating`, `Tutorial`). Leave a field empty to inherit the site limit; enter `0` to disallow it. The lowest of site, personal and job limits applies, and all sessions of a job share its limits (including pending charges). Editable fields are **Target turns**, **Maximum turns**, **Tool calls**, **Sessions per job**, **Elapsed time (seconds)**, **Total tokens**, **Output tokens per turn**, **Numeric reasoning budget per turn** and **Spending limit**.
+- **Why a spending limit needs prices:** a spending limit can only be set and enforced when the site has a complete price table in the matching currency (**No complete price table. Ask the administrator before setting a spending limit.**). Token and turn limits still work without prices, and an existing spending cap can always be cleared.
+- **How session tools work** (folded, administrators only): a read-only description of the tools the server selects per task and role. No tools are turned on or invoked from this page.
+
+On the **Usage** tab, **Estimated cost** shows exclusive usage categories (**Uncached input**, **Cache read**, **Cache write**, **Visible output**, **Reasoning tokens**, **Search credits**) alongside the site price date and currency. **Unknown** means a rate or usage count is missing, inconsistent, still provisional, or the selected period exceeded 2,000 transport records (**Choose a shorter period to see detailed costs.**)—never zero. The provider's bill is what counts.
+
 ### API formats and presets
 
 | Format | Endpoint and authentication | Output limit and reasoning |
@@ -96,7 +124,7 @@ A preset only fills in the format and address: it doesn't mean every model of th
 
 ### Connection recovery
 
-With **Connection recovery**, a `responses` request runs in the background at the provider (`background: true`, `store: false`), and LLMOJ saves the response ID and polls for the result. If the connection drops, the job can pick up the same response instead of paying for a new one; LLMOJ never resends the original request when only its reply was lost. `auto` uses this only with the official `api.openai.com`; `background` turns it on for another provider that supports it (not `api.deepseek.com`); `off` turns it off.
+With **Connection recovery**, a `responses` request runs in the background at the provider (`background: true`, `store: false`), and LLMOJ saves the response ID and polls for the result. If the connection drops, the job can pick up the same response instead of paying for a new one; LLMOJ never resends the original request when only its reply was lost. `auto` uses this only with the official `api.openai.com`; `background` turns it on for another provider that supports it (not `api.deepseek.com`); `off` turns it off. The **Provider retention** setting under **Advanced** (and the server's `LLMOJ_AI_PROVIDER_RETENTION`) can restrict this further to short-lived continuation only or no retention at all.
 
 Each logical model operation records an immutable dispatch identity (role, purpose, prompt version, rendered input digest and requested model) before checkpointing, so later edits to your model or purpose routing don't misroute or double-bill an in-flight job. A paid background response resumes only under its original provider address, account and model: if the saved Base URL or key changed while a response is pending, recovery stops with `RESPONSE_PROVIDER_BINDING_CHANGED`; if dispatch acknowledgement was uncertain, LLMOJ stops with `PROVIDER_ACKNOWLEDGEMENT_UNKNOWN` instead of sending a second paid request; and if the provider confirms with HTTP 404 or 410 that a response handle expired, the handle is retired.
 
@@ -118,7 +146,7 @@ Source discovery is optional by default: if the search service fails (for exampl
 | Import a problem, including its ZIP attachment | `UseAi`, `ImportProblem`, `GenerateTestdata` and permission to create problems |
 | See or cancel jobs and usage | Your own only. Administrators can't see other users' keys. |
 
-Permissions are checked again before anything is written. If someone edits the statement, samples or judge settings, or your permission is removed, while a job runs, the job stops with a conflict or permission error instead of overwriting the changes.
+Permissions are checked again before anything is written; losing site access (`ViewSite`) alone already stops a job from spending more or installing anything. If someone edits the statement, samples or judge settings, or your permission is removed, while a job runs, the job stops with a conflict or permission error instead of overwriting the changes.
 
 - A job reads your configuration when it starts, and uses it throughout. Changes apply to jobs started (or retried) afterwards.
 - At most 8 jobs run on the site at once, and one per problem. Each user has up to **Maximum concurrent AI jobs** running and at most 100 running or queued. Lowering your limit doesn't stop jobs already running.
@@ -270,7 +298,7 @@ Validated test data is staged as private server-owned objects (`ai_testdata_mani
 
 - A job is created only after its files have uploaded successfully. **Cancel upload** stops a preparation or upload, and leaving the page cancels them. Once the server has accepted a job, closing the page doesn't stop it: cancel it in **My AI jobs**. If starting a job timed out, look at **My AI jobs** before importing again.
 - Cancelling can't undo what the provider has already charged or what the job has already published.
-- Cancelling also asks the model provider to cancel a background response that's still running, where the provider supports it (OpenAI's background responses do). The job details show the two apart: *cancel requested locally* for this site, and for each model generation whether the provider confirmed it, wasn't asked because the answer had already finished, can't cancel, or the request failed. You can cancel a failed job too, because its background response may still be running; cancelling an already cancelled job again retries the provider cancellation. When a backend restarts and another one takes over a job, the job recovers its running generation under the same identity instead of cancelling or repeating it.
+- Cancelling also asks the model provider to cancel a background response that's still running, where the provider supports it (OpenAI's background responses do). The job page shows each stop stage apart: **Local work stopped**, **Judge confirmed** (or **Waiting for the judge**, **Judge lease expired without confirmation**, **Judge status unknown**), **Provider work resolved** (or **Waiting for the provider**, **Provider status unknown. Charges may apply.**), **Cleanup complete**, and **Usage settled** or **Usage pending**. Individual provider outcomes stay under **Usage and history**; for a cancelled job that still has an unfinished provider answer, **Ask the provider to cancel again** retries provider cancellation (**Cancel the provider's unfinished answer** on a failed or completed job). You can also click **Stop retrying** on a failed job to abandon retries and close it. When a backend restarts and another one takes over a job, the job recovers its running generation under the same identity instead of cancelling or repeating it.
 - Cancelling a job that's generating test data stops the program it's running at once (a compiler, a solution, or an interactive problem's solution and interactor together), on this server or on a judge machine, and none of its programs starts afterwards, even one that was waiting for its turn. A cancelled run isn't a failure: none of it is kept as failure evidence, and none of it is published.
 - When a program fails while generating test data, the job repairs the one program it wrote that's at fault, runs the same programs again, or stops for your decision: see [When generation fails](#when-generation-fails). Uploaded checkers, interactors, managers and graders are never rewritten, and keep their own compile options and limits.
 - Solutions are checked for claims about sources and scoring before they're published; this doesn't replace reviewing their algorithms yourself.
@@ -292,7 +320,7 @@ What a judge keeps for this (each job's compiled programs and each generator's i
 
 ## When generation fails
 
-**When the testing plan is rejected.** Before any program is written, the job asks the model for a differential and adversarial testing plan: correct methods, an oracle for small inputs and the wrong or slow solutions to catch. An answer that is complete JSON can still break the plan's rules, for example a reason over 2,000 characters, a subtask written as `"1"` instead of `1`, or a kind that isn't exactly `wrong` or `slow` (target IDs are assigned by the server, so the model's own IDs never matter). The job keeps the rejected plan privately, lists each field with the rule it broke (its path, the limit and the actual size, never the text), and asks the model once to rewrite only those fields, as described in [Testing plan repair](#execution-models-plans-and-qualification). If the repaired plan still breaks the rules, or that one repair was already used, the job stops with **The testing plan has N invalid fields**. No program has run. **Retry** checks the same plan again; **Start over with a new method and programs** asks for a new one. A provider that cut the answer short (*output truncated*) or an answer that isn't JSON at all are reported as such, not as an invalid plan.
+**When the testing plan is rejected.** Before any program is written, the job asks the model for a differential and adversarial testing plan: correct methods, an oracle for small inputs and the wrong or slow solutions to catch. An answer that is complete JSON can still break the plan's rules, for example a reason over 2,000 characters, a subtask written as `"1"` instead of `1`, or a kind that isn't exactly `wrong` or `slow` (target IDs are assigned by the server, so the model's own IDs never matter). The job keeps the rejected plan privately, lists each field with the rule it broke (its path, the limit and the actual size, never the text), and asks the model once to rewrite only those fields, as described in [Testing plan repair](#execution-models-plans-and-qualification). If the repaired plan still breaks the rules, or that one repair was already used, the job stops with **The testing plan has N invalid fields**. No program has run. **Review retry** checks the same plan again; **Redesign test data** (under **Other options** when more than one choice is offered) asks for a new one. A provider that cut the answer short (*output truncated*) or an answer that isn't JSON at all are reported as such, not as an invalid plan.
 
 When a program of a test data job fails, the job decides what to do from what failed (see [Failure details](#failure-details)) instead of writing every program again:
 
@@ -316,11 +344,11 @@ When a program of a test data job fails, the job decides what to do from what fa
   - a repair didn't change the failure, the model proposed the same program or one that isn't valid, or the job used its repairs.
 - **Limits.** A job makes at most 3 repairs by itself and 8 in all. Restarts and retries don't reset these counts. Each repair is one model request, counted in your budgets like any other.
 
-On its [details page](#job-details), a job that stopped says why, with **Repair** for each program involved, and **Write all programs again**, which writes every program again from the same plan (what retrying did before). **Run the same programs again** retries with the programs as they are, for example after the infrastructure recovered. **Repairs** lists each repair: the program, the failure it repaired, whether the job made it or you chose it, whether it passed the kept failure, and how the next run ended; a replay that tested a repair says so under **Failure details**. A finished job says how many repairs its data was made after, and `data.yaml` records the SHA-256 of every program the data was made and checked with, and the repairs (`generation.revision`). Repairs are recorded in the audit log (`ai.job.repair`).
+On its [details page](#job-details), a stopped job says why and offers the suggested retry as the primary button, with any remaining choices (**Repair {program}**, **Redesign test data**, **Check samples again**, **Rewrite reference solution**, **Approve new scoring**, or **Review retry**) under **Other options**. Every retry opens an inline **Review before retrying** preview before anything runs. **Repairs** lists each repair: the program, the failure it repaired, whether the job made it or you chose it, whether it passed the kept failure, and how the next run ended; a replay that tested a repair says so under **Checks**. A finished job says how many repairs its data was made after, and `data.yaml` records the SHA-256 of every program the data was made and checked with, and the repairs (`generation.revision`). Repairs are recorded in the audit log (`ai.job.repair`).
 
 The model is never sent the problem's own sample files whole. What it learns of them follows **What the model may learn from uploaded samples** (see [Uploaded samples](#execution-models-plans-and-qualification)): by default nothing; with *Failure previews allowed*, a repair request may include a short preview of a program's failure on one. Configured keys are removed from everything it's sent.
 
-**When the runner's result is rejected (`INVALID_SANDBOX_RESPONSE`).** If a job fails at `testdata.candidate-preflight` with `INVALID_SANDBOX_RESPONSE: The runner didn't report how it made its result` (shown on the job page as **"The sandbox response or test-data validation is incomplete."**), the runner returned a result without saying how it was made. That is usually an outdated judge runner rather than a problem with the job's programs: ask a site administrator to update the runners and then use the job's ordinary **Retry** (**Retry failed step**). See the [Runbook](Runbook.md#ai).
+**When the runner's result is rejected (`INVALID_SANDBOX_RESPONSE`).** If a job fails at `testdata.candidate-preflight` with `INVALID_SANDBOX_RESPONSE: The runner didn't report how it made its result` (on the job page, `INVALID_SANDBOX_RESPONSE` shows **"The sandbox response or test-data validation is incomplete."**), the runner returned a result without saying how it was made. That is usually an outdated judge runner rather than a problem with the job's programs: ask a site administrator to update the runners and then use **Review retry** (**Retry failed step** when test data is withheld or from **My AI jobs**). See the [Runbook](Runbook.md#ai).
 
 ## Failure details
 
@@ -351,24 +379,129 @@ The evidence is stored with the site's files, as temporary objects under `tempor
 
 ## Job details
 
-Each job has its own page, **/ai/jobs/ID**. It starts with what stops the job, in its own terms: for example *Unsupported persistent two-role session* with the capabilities needed and available, *N testing plan fields need repair* with the fields and the repair left, *Proposed challenge already rejected by an uploaded validation sample*, *Alternative solution timed out* with its limits and input size, or the provenance rule. If the owner has an explicit `ReadProblemData` **Deny**, the page shows **You may not read this problem's test data, so the job's data, programs, checks and failure details aren't shown here.** and leaves out the data, programs, checks, failures, candidate panel, usage details and diagnostics export, while keeping state, times, counts, tutorials, translation suggestions, cancel and ordinary retry. Then:
+Each job has its own page, **/ai/jobs/ID**, starting with the back link **← My AI jobs** and the localized action name and problem title. Job ID, attempt number, engine (`graph` or `legacy`) and revision live under **Technical details**.
 
-- **Options**: the retries the job offers, with what a retry reuses and what it checks again, and an approval for a change of case counts (**Approve and continue** requeues it; permissions and the problem are checked again before publishing). Clicking any retry button first calls `POST /api/ai/retryPreview` — an owner-authorized advisory read that runs the same eligibility and lock checks as `ai/retry` without creating an `ai_job_action` reservation or modifying the job — and opens a **Retry** dialog showing **Estimated model generations** (**Routine steps**, **Added if needed** with each conditional step's upper bound, and **At most, this attempt**; `0` for **Run the same programs again**, which reuses existing sources), **These steps run again** (with each step's reason, such as the requested step, a missing artifact, unverified dependencies, runtime or input checks, witness revalidation, unfinished publication, a pending plan or provider recovery), and **Reused as they are**. When `LLMOJ_AI_DEPENDENCY_RECEIPTS=1` is enabled on the backend ([AI environment](AI-Environment.md#workflow-switches)), a targeted reference-solution (`std`) retry can reuse compatible, verifiable independent quality programs while still running the active judging and publication checks; when `LLMOJ_AI_SHARED_QUALIFICATION=1` is enabled, Traditional built-in-checker jobs on compatible runners qualify wrong and slow candidates together in one shared preflight operation while keeping independent solvers, private final cases and twice-confirmed time/memory witnesses. Confirming a retry, case-count approval or tutorial correction uses the same durable SQL reservation as replays, returning `AI_JOB_BUSY` if a replay or another mutation holds the job or if its status, revision or problem changed since the page loaded.
-- **Translation suggestions**: when a review-mode translation job has proposals, the job page shows a link (**Review and choose them in the editor**) to `/p/.../edit?suggestions=<jobId>`.
-- **Counts**: test cases **requested**, **planned**, **generated**, **qualified** and **active now** (`unknown` when live publication evidence is unavailable; pending, discarded, stale, expired and superseded attempts show `0`); model generations apart from the polls that fetch background answers; failed provider requests, rejected plans, invalid candidates and failed qualifications, each counted apart. Reported tokens are shown as reported: usage a provider didn't report is unknown, not zero.
-- **Cancellation**: see [Uploads, cancelling and failures](#uploads-cancelling-and-failures).
-- **Timeline**: every attempt at every step, with the model and search requests made in it (model, purpose, requests, polls, failures, and what it reused or checked again). A request recovered after a restart is marked as a recovery, not a new generation. Times are wall-clock, including waiting for the model.
-- **Usage**: a collapsible per-role usage table (`metrics` on `POST /api/ai/jobDetail`, absent on older jobs) listing each **Role** (`role · purpose`), **Model**, **Generations / resumed / retried**, **Searches / polls**, and **Tokens (input / cached / output)** using `reportedTokens` (`?` marks an unreported token component, and `not reported` means the provider reported none; prompt byte estimates are never shown as token billing). For jobs with timing records, this table sits inside **View operation details** under **Timing and usage**; older jobs without those records show it directly. Below the table, phase summaries report queue wait (`queueWaitMs`), model elapsed time (`providerMs`, summed across requests including recovery and backoff, so parallel roles can overlap), first usable draft (`firstDraftMs`), settings activation (`activationMs`), compilations (`fresh` / `reused`), data generation runs (`seedRuns`: `fresh` / `reused`), backend-measured `objectBytes`, and `unmeasuredRuns` from older judges (`priceTableVersion` mirrors the single configured `LLMOJ_AI_PRICE_TABLE` date when available, or `null`). On interrupted leases, the legacy `compilations` and `seedRuns` pairs withhold partial counts (`null`) while complete physical telemetry can restore compilation totals on owner detail. Compare jobs by `reportedTokens`, unknown markers and physical compilation/run counts. An administrator without access to the problem's content (after recent two-factor verification) sees a dedicated **AI job usage** view displaying *"You don't have access to this job's content, so only its usage is shown."* with only the collapsible **Usage** table (or *"No usage was recorded."*), and no summary, measurements, prompts or failure evidence. **Diagnostic bundle** includes redacted `metrics` for named AI jobs (`metricsOmitted: true` if trimmed for size).
-- **Timing and usage**: on jobs that have trace or accounting records (`measurements` on `POST /api/ai/jobDetail`), the job page summarizes where time and cost went. **Unknown** means a value was not measured, omitted or contradicted—never zero. When records are still arriving or missing, a note says *Work is in progress. Some measurements have yet to arrive.* or *Some records are missing. The figures may be incomplete.*
-  - **Running time**: the sum of backend claim durations (`wallMs`), split into **measured operations** (`criticalPathMs`, each claim's dependency path walked backward from its end so nested time is counted once) and time **elsewhere** (`unattributedMs`, residual gaps at claim level). **Slowest operation** names the longest single contribution on that path.
-  - **Total service time**: the sum of measured top-level operations (`serviceMs`). Operations that overlap are each counted, so this can exceed **Running time**.
-  - **Time awaiting review**: shown when a job passed through **Awaiting review** to **Dataset activated**. **Pending cache invalidations** appears when judge-settings cache invalidations are still queued.
-  - **Tokens**: reported totals across retained requests, counting each durable response identity once: input (split into uncached, cache reads and cache writes when known) and output (including reasoning tokens, which are shown as a breakdown and never added again). For Chat and Responses transports, input already includes cached tokens; for Anthropic Messages, ordinary input, cache reads and cache writes are summed. An inconsistent `total_tokens`, decreasing cumulative usage reports (settled at their high-water marks for inspection with incomplete coverage), or a missing traced billable search call or generation (MCP setup calls excluded) leaves totals or cost **Unknown**.
-  - **Cost** and **Usage reports**: estimated cost using `LLMOJ_AI_PRICE_TABLE` (with its date shown as *price table of YYYY-MM-DD*); otherwise *Missing usage or prices prevent a total.* **Usage reports** shows how many calls reported their full usage, and notes *(older records left out)* when more than 1,000 ledger rows exist.
-  - **Milestones**: first observed timestamps (with time since job creation) for **Private draft created**, **First solution compiled**, **Samples passed**, **Independent verification passed**, **Dataset sealed**, **Awaiting review**, **Dataset activated**, **Cancellation requested**, **Local work stopped**, **Run resumed** and **Retry completed**. While test data is running, unreached steps show **Pending**. A historical **Dataset activated** entry is not proof that the dataset is still installed; check candidate state for current actions.
-  - **View operation details**: closed by default so normal polls stay compact. Opening it requests the expanded lists (`includeSpans: true` on `POST /api/ai/jobDetail`, showing *Loading the recorded operations…* until they arrive) and displays breakdowns for **Model and search**, **Judging** (including CPU time, peak memory, per-lease remote queue wait measured from each lease's enqueue or requeue time to dispatch, and physical judge reports including displaced leases; a report that never arrives makes affected physical work **Unknown** and the trace incomplete, while a valid report that arrives late restores completeness and adds its work without replacing accepted results) and **Storage and database** (including total checkpoint size from bound `UPDATE` parameters and SQL statement count), plus **Operations that decided the running time (critical path)** (up to 256 items), **Judge operations** (up to 128), **View attempt IDs and timings** (up to 256 spans), and the older collapsible **Usage** table. A note states how many days records are kept (`LLMOJ_AI_TRACE_RETENTION`, default 7), that totals cover retained records, and that the provider's bill is what counts.
-- **Execution model, candidates, kept failures and samples**, the source status and failed searches, difficulty evidence (`official` for an exact known Codeforces ID without calling a model, `rating_only` when the model returned a rating alone without invented rationale, or `calibrated` with its rating range, confidence, rationale, solution outline and comparison anchors; malformed partial evidence stops with `INVALID_AI_DIFFICULTY`, and an unverified source stays unverified), and the job's results, evidence, repairs and failure details as before.
-- **Technical details**: problem type and mode, where it ran, limits, each program's compiler and limits, the program revision, the final data's size, failed provider requests (HTTP status, safe code, request ID; never the provider's message or your prompt), and how long saving the data took.
+If the owner has an explicit `ReadProblemData` **Deny**, the page shows **You may not read this problem's test data, so the job's data, programs, checks and failure details aren't shown here.** and leaves out the live stream, data, programs, checks, failures, candidate panel, usage details and diagnostics export, while keeping state, times, counts, tutorials, translation suggestions, **Cancel** and **Retry failed step**. An administrator without access to the problem's content (after recent two-factor verification) sees a dedicated **AI job usage** view displaying *"You don't have access to this job's content, so only its usage is shown."* with only the usage table (or *"No usage was recorded."*).
+
+### Progress and steps
+
+Progress arrives automatically while the page is open, over a live event stream (`api/ai/v2/jobs/{id}/events`) with no need to refresh. When the stream is reconnecting or busy (for example after a temporary disconnect or stream limit), the page falls back to polling every 3 seconds while active (15 seconds in a hidden tab) and shows **Reconnecting. Showing the last progress.** Once a job is stable, it refreshes every 30 seconds while visible if a review, pause or publication is open. Older details (`Checks`, `Usage and history`, `Technical details`) load only when opened and update at most every 10 seconds while running. On `403`/`404` the page clears cached data and shows **This job is unavailable.**
+
+The top section shows one status badge, the current activity (for example **Reading the problem**, **Planning cases**, **Cases ready**), measured counts when reported (**Cases generated {n} / {total}**, **Generation tasks {m} · Judge tasks {j}** when graph operations are active, and **Elapsed {time}**), and an ordered list of steps (marked **Done**, **Visited**, **Current**, **Next**, or **Stopped here**):
+
+| Order | Step | What happens |
+| --- | --- | --- |
+| 1 | **Plan test data** | Queued, problem snapshot and test plan |
+| 2 | **Write programs** | Writing and compiling the generator, reference solution, validator, checker and test targets |
+| 3 | **Check answers** | Official samples, small-case differential checks and answer agreement |
+| 4 | **Generate and check cases** | Input validity, coverage, case checks, final cases and saving the sealed dataset |
+| Optional | **Your review** | Shown before activation when review is required or was visited |
+| 5 | **Activate data** | Activating the dataset for judging |
+
+For **import**, **tutorial**, **translation** or **metadata** jobs, a single named step is shown; for **all**, **Prepare problem** comes first (and **Write tutorial** when active), followed by the data steps.
+
+Common status badges:
+
+- **Waiting for the model**: the job is waiting for a model response (or model slot).
+- **Waiting for a judge**: the job is waiting for judge capacity to compile or run programs.
+- **Fixing a program**: the job is repairing a program after a check failed (prior failures appear under **Checks**).
+- **Jobs paused by the site**: AI is paused in **Site management**; the job waits until it resumes (you can still cancel).
+- **Your review**: a candidate dataset, allocation, scoring or repair decision is waiting for you below the steps.
+- **Cancellation requested** / **Stopping** / **Cancelled** (or **Cancelled. Stop details unavailable.** for older jobs with no recorded stop facts).
+
+Prepared cases are always shown separately from active judging data (**Cases in use {n}**, **Awaiting review. Not active.**, **Not active**, **Problem changed**, **Replaced**, **Discarded**, **Expired**, or **Activation unknown**).
+
+### Retrying and cancelling
+
+When a job has failed, the single suggested retry appears as the primary button (**Review retry** for continuing, **Check samples again**, **Rewrite reference solution**, **Approve new scoring**, **Repair {program}**, or **Redesign test data**). Any other allowed choices sit behind the **Other options** dropdown.
+
+Choosing any option does **not** start work immediately. It opens **Review before retrying** inline with:
+
+- **Keep** and **Repeat** (the steps reused vs rerun; **None** when empty);
+- **Expected new generations {min}–{ordinary}. Up to {max} with extra work.** (one number when both bounds match), plus **Pending requests {n}.** and **Reserved tokens {n}.** when positive;
+- when `uncertain` requests exist (dispatches whose acknowledgement or outcome is unknown or expired), an initially unchecked consent checkbox: **{n} requests may already have been billed. I agree to pay for new generations.**
+
+Click **Confirm retry** to queue the retry, or **Back** (or **Escape**) to dismiss. A job that hits its deadline or fails to renew its lease ends as failed (never shown as cancelled) and can be continued; a rejected initial test-data plan is generated again only when you retry on purpose, which costs one generation. **Approve new scoring** confirms the exact proposal shown and must be reviewed again if it changes. If the job or its basis changed meanwhile, the preview reloads and asks you to review again (**The job changed. Review again.**). If the reply was lost, the page checks the job first (**Checking whether the action took effect.**) before offering another attempt.
+
+While a job is queued or running, **Cancel job** appears as a secondary button (on a failed job it reads **Stop retrying**). Confirming inline warns: **You cannot resume this job after cancellation. Active data stays in use. Sent requests may be billed.** Click **Confirm cancellation** (sending the revision shown) or **Back**. Cancelling stops local work and fences future publication, asks any running judge task to stop, and requests cancellation of unfinished background provider responses. A cancelled job cannot be resumed, active data already installed stays in use, and sent provider requests may still be billed; late provider information may still complete its costs without reopening the job. After cancellation, status lines track each part separately:
+
+- **Local work stopped** once local execution is confirmed stopped;
+- **Judge confirmed** only when the judge connection confirms termination (or the task had already finished); otherwise **Waiting for the judge**, **Judge lease expired without confirmation** or **Judge status unknown**;
+- **Provider work resolved**, **Waiting for the provider**, or **Provider status unknown. Charges may apply.**;
+- **Cleanup complete** and **Usage settled** (or **Usage pending**).
+
+For legacy detail compatibility, review panels (**Generated test data**, allocation review, scoring review, **Translation suggestions** linking to `/p/.../edit?suggestions=<jobId>`, tutorial binding and **Repairs**) continue to appear above the closed sections when applicable. Clicking a repair choice opens the same inline **Review before retrying** confirmation.
+
+### Closed sections and working-file retention
+
+Below the decision and result panels sit four sections, all closed by default and loaded only when opened:
+
+1. **Checks**: aggregate counts (**Cases checked {n}**, **Small-case comparisons {n}**, **Incorrect solutions detected {n} / {total}** and agreement **Agreed** / **Disagreed** / **Unknown**), followed by coverage, judging and run summaries, evidence and **Failure details**. On failure, **View checks** near the top expands and focuses this section.
+2. **Saved files**: up to 128 saved working files (**Showing the first 128 entries.** when truncated) with role, revision (`Revision {n}`), size when known, status (**Saved**, **Legacy record**, **Expired**, or **Unavailable**) and explicit expiry date (`Kept until ...`) if set. Raw identifiers and hashes are hidden by default. Working files on graph jobs are kept for **`LLMOJ_AI_ARTIFACT_RETENTION` days** (default **30 days**) after the job settles; operations, sessions and event history are kept **30 days**, and retryable failures remain pinned until retried or abandoned. When retired, this section shows **Working files expired.**
+3. **Usage and history**: **Generation requests**, **Result polls**, **Input tokens**, **Output tokens**, **Usage unreported**, and **Reserved tokens** (with **Only reported usage is counted.**), setback counters, per-role usage metrics, provider cancellation rows (with **Ask the provider to cancel again** when a cancelled job still has unfinished provider work), and the **Timeline** (nesting dispatch entries inside their parent step until expanded).
+4. **Technical details**: job ID, attempt, engine (`graph` or `legacy`), revision, update time, problem type, compiler and limits table, program revision, final data size, failed provider requests (HTTP status, safe code, request ID), grouped verification **receipt counts** (**Passed**, **Failed**, **Inconclusive**, **Fresh** for `build`, `run`, `comparison`, `operation`, `storage`, `qualification`, `final` — do not sum across kinds), **Measurements** (loading `includeSpans: true` only when expanded), and the admin-only **Export diagnostics** button.
+
+Older graph jobs keep the exact `generation`, `revision`, `budget` and `timeline` guarantees described in [Job evidence and cost](#job-evidence-and-cost) and [Deployment identity and diagnostics](#deployment-identity-and-diagnostics).
+
+## Solve and verify
+
+**Solve and verify** writes and checks a C++17 solution for a problem; **Verify existing solution** checks C++17 code you paste or upload. Neither changes the problem, its statement, its test data or anything published.
+
+- **Supported problems:** **Traditional** batch problems with a declared built-in comparator, uniform limits, no private source files and inline public samples (sample-only checks need at least one public sample). **Verify existing solution** accepts nonempty UTF-8 source up to **256 KiB** without NUL bytes.
+- **Where to find them:** open a problem's **AI assistance** panel and look under **Run a step**. Both entries appear only for **Traditional** problems when you have `UseAi` permission and a site administrator has enabled `LLMOJ_AI_AGENT_ENABLED=1` (`serverPreference.misc.aiSolutions`). If either entry is missing, the problem isn't Traditional, you lack `UseAi`, or the site hasn't turned the feature on.
+
+### Starting a run
+
+Save the problem first (**Save the problem first.**). Opening **Solve and verify** or **Verify existing solution** shows a dialog before anything is paid for:
+
+- **Privacy:** **The provider receives the statement and public samples.** For **Verify existing solution**, **The judge runs your code. The model never receives it.** (Your code is tested on a judge and never sent to the model or the independent checker.)
+- **Estimate:** shows the number of public samples and independent comparisons, expected generations and maximum (for verify: **A compile or sample failure may need no model call.**), and an upper-bound cost estimate at current prices—or **Cost unknown. Provider charges may apply.**
+- **More options** (closed by default):
+  - **Check samples only** (`Solve and verify` only): skips the independent session (**Independent comparisons will be skipped.**). Requires at least one public sample.
+  - Optional tighter limits: **Generation limit**, **Time limit (minutes)** and (when site prices exist) **Spending limit**. Leave them blank to inherit the displayed ceilings.
+  - Read-only summary of each role's model, mode (**Tool calls** or **One action at a time**), retention, execution pool (**Local** or **Judge pool**), retention days and link to **AI settings**.
+- Click **Start solving** (or **Start checking**) to confirm that exact scope. If the reply is lost, click **Check creation**: it checks the same request ID without creating a second job.
+
+### Progress and independent checks
+
+On `/ai/jobs/ID`, solution jobs show three steps instead of the five data steps:
+
+1. **Write solution** (or **Read solution** for verify)
+2. **Compile and check samples**
+3. **Check answers independently** (shown when independent checks are in scope)
+
+Counts show `{t} turns · {u} tool calls · {c} checks`, plus `{r} repairs`, **Compiled**, `{n} public samples passed`, and `Independent comparisons {n} / {total}`. Active states read **Saving result**, **Waiting for the model**, **Waiting for a judge**, or **Repairing and rechecking**.
+
+For independent checks, a second **Independent check** session sees **only** the public statement, public samples and optional owner reading—never the candidate solution or your uploaded code. It writes its own brute-force oracle, small generator and input validator, then compares answers on legal small cases. Passing requires agreement on every case and at least `max(8, ceil(cases / 2))` distinct token sequences (whitespace differences alone do not count as distinct).
+
+### Results, counterexamples and unclear statements
+
+| Result | Meaning |
+| --- | --- |
+| **Solution passed the selected checks** | Passed either **Passed independent small-case checks** (**A separate session computed small-case answers without seeing this solution.**) or **Passed public samples only**. **Official data was not checked. Errors may remain.** It is not a mathematical proof and does not prove provider independence or full-size performance. |
+| **Counterexample found** | A failing input was found (the smallest minimized witness is shown first, with **Input**, **Expected output**, **Actual output** and **Compiler message**). On verify, this is a completed finding. |
+| **Compilation failed** | The code failed to compile (interrupted builds are reported as inconclusive, not as a code error). |
+| **Your review is needed** | Stopped for your decision: **The two solutions could not confirm each other. Check the answers.** (disagreement labels the other side **Other output**), **Repeated runs gave different results.**, **Repairs stopped. Review the code.**, **Too little evidence to decide.** (including too few distinct inputs), or **Question about the statement**. |
+
+When a model writes **Solution explanation** and **Complexity** inside **Checks**, they are labeled **Model-written, unproven.** (and warn **The explanation covers an earlier version. Check it again.** if the code changed after they were written).
+
+If the job stops with **Question about the statement**, choose an option under **Choose a reading** and click **Solve again with this reading**. You can edit **Reading for this solve** (up to 512 characters). **The models will receive this reading. The new job is billed separately. The statement stays unchanged.**
+
+The four closed sections match other jobs:
+
+1. **Checks**: summary counts, **Solution explanation** / **Complexity**, current checks and folded **Earlier checks**.
+2. **Saved files**: **Solution changes** (candidate-only diffs tied to failing check numbers) above the saved-file inventory.
+3. **Usage and history**: token budget plus **Sessions**, **Operations**, **Judge assignments**, **Launches**, **Comparisons**, **CPU time**, **Execution bytes**, **Stored size** and **Cost** (**Unknown** when incomplete or unpriced).
+4. **Technical details**: job ID, engine (**Autonomous solution development**), receipts and diagnostics.
+
+There is no in-place retry on a finished or failed solution job; start a new run from the dialog if you want more paid work. Working files follow `LLMOJ_AI_ARTIFACT_RETENTION` (default **30 days**; failed standalone jobs follow the same retention subject to safety pins). After expiry, **Working files expired. Only the result summary remains.**
+
+### Next actions after a pass
+
+A completed pass with a digest offers:
+
+- **Download solution**: downloads `solution.cpp` after rechecking your session and permissions (aborts immediately on sign-out or account change).
+- **Use as reference and generate data**: opens a separate paid candidate test-data job (**Case count (5–1000)**, default `20`; **Data generation can incur additional charges.**; **Generate candidate data**). **Prepare candidate data first. The reference and data take effect together only after approval.** Only approving the resulting candidate installs the reference and data on the problem.
 
 ## Job evidence and cost
 

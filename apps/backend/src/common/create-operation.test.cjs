@@ -33,6 +33,7 @@ test("new discussions, replies, contests, teams and jobs recover their committed
       return row;
     },
     getRepository:()=>({
+      findOne:async ({where})=>Array.from(records.values()).find(row=>row.clientOperationId===where.clientOperationId),
       findOneBy:async ({id})=>records.get(id),countBy:async()=>0,save:tx.save
     })
   };
@@ -43,7 +44,7 @@ test("new discussions, replies, contests, teams and jobs recover their committed
   const contests=bare(ContestService,{db,access:{requirePrivilege:async()=>{},get:async(_,id)=>({manager:visible,contest:records.get(id)})}});
   const teams=bare(TeamService,{db,privileges:{userHasPrivilege:async()=>true,permissionDecision:async()=>true},
     audit:{logInTransaction:async()=>{}},requireMember:async(_,id)=>({team:records.get(id)})});
-  const jobs=bare(AiJobCoordinator,{db,privileges:{userHasPrivilege:async()=>true,permissionDecision:async()=>true}});
+  const jobs=bare(AiJobCoordinator,{db,problemAccess:{userHasPermission:async()=>visible}});
   const create={operationId:crypto.randomUUID(),expectedOwnerId:owner.id};
   const inputs=[
     [r=>community.createDiscussion(owner,r.title,r.content,null,undefined,undefined,undefined,r),{title:"post",content:"text"}],
@@ -60,6 +61,16 @@ test("new discussions, replies, contests, teams and jobs recover their committed
     assert.deepEqual(await call(data),result);
     await assert.rejects(call({...data,extra:1}),e=>e.getResponse().error==="OPERATION_CONFLICT");
     await assert.rejects(call({...data,expectedOwnerId:2}),e=>e.getResponse().error==="OPERATION_OWNER_CHANGED");
+    if(index===4){
+      assert.equal(result.clientOperationId,create.operationId);
+      assert.equal(result.requestDigest,receipts.get("ai:"+create.operationId).digest);
+      result.problemId=1;
+      result.status="completed";
+      assert.equal((await call(data)).id,result.id);
+      visible=false;
+      await assert.rejects(call(data),/PERMISSION_DENIED/);
+      visible=true;
+    }
     if(index<3){
       visible=false;
       await assert.rejects(call(data),e=>e.getStatus()===403);
@@ -76,16 +87,25 @@ test("lost import responses recover one job after draft creation only with curre
   for (const attached of [false, true]) await t.test(attached ? "installed attachment" : "text", async () => {
     let receipt, job, inserts = 0, grants = true, draft = problem, reviews = 0, audits = 0;
     const repository = {
+      findOne: async ({ where, lock }) => {
+        assert.equal(lock.mode, "pessimistic_write");
+        assert.equal(where.ownerId, owner.id);
+        return where.clientOperationId === job?.clientOperationId ? { id: job.id } : null;
+      },
       countBy: async () => 0,
       save: async row => {
         inserts++;
         job = row;
         return row;
       },
-      findOneBy: async ({ id, ownerId }) => id === job?.id && ownerId === job.ownerId ? job : null
+      findOneBy: async ({ id, ownerId }) => job && id === job.id && ownerId === job.ownerId ? job : null
     };
     const tx = {
       getRepository: () => repository,
+      findOneBy: async (entity, { id }) => {
+        assert.equal(entity, require("../problem/problem.entity.ts").ProblemEntity);
+        return id === problem.id ? draft : null;
+      },
       findOne: async (entity, { where }) => {
         if (entity === UserEntity) return owner;
         assert.equal(entity, CreateOperationEntity);

@@ -83,6 +83,8 @@ export class AiResponseCheckpointEntity {
 
   @Column({ type: "varchar", length: 64, nullable: true }) bindingHash: string;
 
+  @JsonColumn({ nullable: true }) pricing: import("./ai-runtime").AiResponseCheckpoint["pricing"];
+
   @Column({ type: "varchar", length: 20, default: "legacy" }) lifecycle:
     "prepared" | "dispatching" | "pending" | "terminal" | "legacy";
 

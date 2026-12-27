@@ -24,10 +24,33 @@ const deferred = () => {
   return result;
 };
 const stub = name => ({ __esModule: true, default: { name }, [name]: { name } });
+const text = node =>
+  node == null || typeof node === "boolean"
+    ? ""
+    : typeof node !== "object"
+      ? String(node)
+      : Array.isArray(node)
+        ? node.map(text).join("")
+        : typeof node.type === "function"
+          ? text(node.type(node.props))
+          : text(node.props?.children);
 
-function jobPage(answer) {
+/** What the feed knows of the job that `detail` describes */
+const status = (fields = {}) => ({
+  ...{ id: ID, revision: 5, action: "testdata", goal: "data", status: "running", phase: "develop", attempt: 1 },
+  ...{ engine: "graph", obligation: null, blocker: null, paused: false, milestones: [], cancellation: null },
+  publication: { state: "none", activated: 0 },
+  counters: { planned: null, generated: null, qualified: null, models: 0, judges: 0 },
+  ...{ budget: {}, canCancel: true, resume: [], cursor: "0", updatedAt: "2026-12-24T00:00:00Z" },
+  ...fields
+});
+
+function jobPage(answer, job = status()) {
   let run,
+    interval,
     asked = 0;
+  const feed = { status: job, counts: new Map(), behind: false, checking: false, denied: null, reads: 0 };
+  const follows = [];
   const requests = [];
   const h = componentHarness("pages/ai/AiJobPage.tsx", {
     user: true,
@@ -46,12 +69,37 @@ function jobPage(answer) {
         stepText: value => value
       },
       "./useAiPoll": {
-        useAiPoll(callback) {
+        useAiPoll(callback, _dependencies, intervalMs) {
           run = callback;
+          interval = intervalMs;
           return () => asked++;
         }
       },
+      "./jobFeed": {
+        useJobFeed(id, enabled) {
+          follows.push(enabled);
+          const known = enabled ? feed : { ...feed, status: null, denied: null };
+          return { ...known, refresh: () => feed.reads++ };
+        }
+      },
       "./AiJobs": { elapsedText: String, problemLabel: () => "" },
+      "./AiJobProgress": { ...stub("JobProgress"), awaitsReview: ({ phase }) => phase === "review" },
+      "./AiJobDecision": stub("JobDecision"),
+      "./AiJobHistory": { ProviderCancellations: { name: "ProviderCancellations" }, Timeline: { name: "Timeline" } },
+      "./AiJobPanels": {
+        ...Object.fromEntries(
+          ["ChecksPanel", "Disclosure", "FilesPanel", "JobBudget", "ReceiptsPanel", "StopFacts"].map(name => [
+            name,
+            { name }
+          ])
+        ),
+        useJobPart: () => ({ part: null, failed: false, again() {} })
+      },
+      // Work on a solution has browser tests of its own (ai-solution-browser.test.cjs)
+      "./AiSolution": Object.fromEntries(
+        ["SolutionChanges", "SolutionChecks", "SolutionOutcome", "SolutionResources"].map(name => [name, { name }])
+      ),
+      "./jobClient": { readJobVerification: async () => ({}) },
       "./AiScoringReview": { ...stub("AiScoringReview"), AiJudgingSummary: {}, AiRunSummary: {} },
       ...Object.fromEntries(
         [
@@ -67,7 +115,10 @@ function jobPage(answer) {
           "AiCoverage",
           "AiEvidence",
           "AiFailureDetails",
-          "AiTranslationSuggestions"
+          "AiTranslationSuggestions",
+          "AiJobResults",
+          "AiJobTechnical",
+          "AiAllocationReview"
         ].map(name => [`./${name}`, stub(name)])
       )
     }
@@ -75,6 +126,9 @@ function jobPage(answer) {
   return {
     ...h,
     requests,
+    feed,
+    follows,
+    interval: () => interval,
     asked: () => asked,
     poll: () => run(new AbortController().signal),
     shown: () => h.all(node => node.type?.name === "AiMeasurements")[0]
@@ -87,8 +141,9 @@ test("opening the operation list during a poll still reads the list next", async
   await page.poll();
   await page.settle();
   const compact = page.poll();
+  const before = page.asked();
   page.shown().props.onDetails(true);
-  assert.equal(page.asked(), 1);
+  assert.equal(page.asked(), before + 1);
   // The compact answer brings a newer revision; the list was never part of it
   first.resolve(detail(6));
   await compact;
@@ -212,38 +267,108 @@ test("an administrator without access to the content sees the usage, and the job
   assert.doesNotMatch(text(), /don't have access/);
 });
 
-test("the counts keep generated test cases apart from those that judge submissions now", async () => {
-  const text = node =>
-    node == null || typeof node === "boolean"
-      ? ""
-      : typeof node !== "object"
-        ? String(node)
-        : Array.isArray(node)
-          ? node.map(text).join("")
-          : typeof node.type === "function"
-            ? text(node.type(node.props))
-            : text(node.props?.children);
-  const cases = { requested: 20, planned: 20, generated: 20, qualified: 20 };
-  for (const [activated, state, counts, result] of [
-    [0, "pending", /qualified 20 · active now 0/, /20 test cases · awaiting approval, not used for judging yet/],
-    [20, "active", /active now 20/, /20 test cases · used for judging now/],
-    [0, "superseded", /active now 0/, /20 test cases · replaced by other data since/],
-    [null, "unknown", /active now unknown/, /it's unknown whether it is used/],
-    [20, undefined, /active now 20/, /20 test cases$/]
+test("prepared test cases are kept apart from those that judge submissions now", async () => {
+  const counters = { planned: 20, generated: 20, qualified: 20, models: 0, judges: 0 };
+  for (const [state, activated, shown] of [
+    ["pending", 0, "Cases checked 20|Awaiting review. Not active."],
+    ["active", 20, "Cases in use 20"],
+    ["active", null, "Activation unknown"],
+    ["superseded", 0, "Cases checked 20|Replaced"],
+    ["stale", 0, "Cases checked 20|Problem changed"],
+    ["unknown", null, "Cases checked 20|Activation unknown"],
+    ["none", 0, "Cases checked 20|Not active"]
   ]) {
-    const page = jobPage(async () => ({
-      ...detail(8),
-      ...(state ? { publication: { state, activated } } : {}),
-      job: { id: ID, action: "testdata", result: { generatedCount: 20, requestedCount: 20 } },
-      counters: { cases: { ...cases, activated } }
-    }));
-    await page.settle();
+    const page = jobPage(
+      async () => detail(8, "completed"),
+      status({ status: "completed", phase: "completed", publication: { state, activated }, counters })
+    );
     await page.poll();
     await page.settle();
-    const part = name => text(page.all(node => node.type?.name === name)[0]);
-    assert.match(part("Counters"), counts);
-    assert.match(part("Results"), result);
+    const [outcome] = page.all(node => node.type?.name === "JobOutcome");
+    const parts = outcome.type(outcome.props).props.children.filter(Boolean);
+    assert.equal(parts.map(text).join("|"), shown);
   }
+  // Generated isn't checked
+  const stopped = jobPage(
+    async () => detail(8, "failed"),
+    status({ status: "failed", phase: "failed", counters: { ...counters, generated: 8, qualified: null } })
+  );
+  await stopped.poll();
+  await stopped.settle();
+  const [half] = stopped.all(node => node.type?.name === "JobOutcome");
+  assert.equal(
+    half.type(half.props).props.children.filter(Boolean).map(text).join("|"),
+    "Cases generated 8|Not active"
+  );
+  // Nothing to say while the job is still at work, or when it makes no data
+  const page = jobPage(async () => detail(8));
+  await page.poll();
+  await page.settle();
+  const [outcome] = page.all(node => node.type?.name === "JobOutcome");
+  assert.equal(outcome.type(outcome.props), null);
+});
+
+test("the job's progress comes from its feed, and the rest is read when there is a reason", async () => {
+  const page = jobPage(async () => detail(5));
+  assert.equal(page.interval(), 3000);
+  assert.equal(page.follows.at(-1), false, "nothing is followed before the access is known");
+  await page.poll();
+  await page.settle();
+  assert.equal(page.follows.at(-1), true);
+  assert.equal(page.interval(), null);
+  // An open section that shows more of the running job keeps it up to date
+  const section = title => page.all(node => node.type?.name === "Disclosure" && node.props.title === title)[0].props;
+  assert.equal(section("Checks").open, false);
+  section("Checks").onToggle(true);
+  await page.settle();
+  assert.equal(section("Checks").open, true);
+  assert.equal(page.interval(), 10000);
+  section("Checks").onToggle(false);
+  await page.settle();
+  assert.equal(page.interval(), null);
+  // So does the end of the job
+  const asked = page.asked();
+  page.feed.status = status({ status: "failed", phase: "failed", blocker: "ambiguity" });
+  section("Saved files").onToggle(true);
+  await page.settle();
+  assert.equal(page.asked(), asked + 1);
+  page.feed.behind = true;
+  section("Saved files").onToggle(false);
+  await page.settle();
+  assert.match(
+    JSON.stringify(page.all(node => node.type === "p").map(text)),
+    /Reconnecting\. Showing the last progress/
+  );
+});
+
+test("a job that is no longer there for the account leaves nothing on the page", async () => {
+  const page = jobPage(async () => detail(5));
+  await page.poll();
+  await page.settle();
+  Object.assign(page.feed, { status: null, denied: { code: "NO_SUCH_JOB" } });
+  page.all(node => node.type?.name === "Disclosure")[0].props.onToggle(true);
+  await page.settle();
+  assert.equal(page.shown(), undefined);
+  assert.equal(page.all(node => node.type?.name === "JobProgress").length, 0);
+  assert.deepEqual(
+    page.all(node => node.type?.name === "Message").map(({ props }) => props.content),
+    ["This job is unavailable."]
+  );
+});
+
+test("a repair that a panel suggests opens the same confirmation as the main button", async () => {
+  const page = jobPage(
+    async () => ({ ...detail(5, "failed"), job: { id: ID, status: "failed", result: {} } }),
+    status({ status: "failed", phase: "failed", resume: [{ mode: "continue" }] })
+  );
+  await page.poll();
+  await page.settle();
+  page.all(node => node.type?.name === "AiRepairs")[0].props.onRetry("repair", "std");
+  await page.settle();
+  const decision = () => page.all(node => node.type?.name === "JobDecision")[0].props;
+  assert.deepEqual(plain(decision().choice), { retry: { mode: "repair", role: "std" } });
+  decision().onDone();
+  assert.equal(page.feed.reads, 1);
 });
 
 test("a candidate read that began before the owner's approval doesn't show it as waiting again", async () => {

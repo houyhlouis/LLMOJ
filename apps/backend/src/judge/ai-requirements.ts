@@ -9,6 +9,7 @@ const features = [
   "selfEvalProbe",
   "filteredQualification",
   "sharedQualification",
+  "compoundExecution",
   "holdoutExclusion",
   "protectedSamples",
   "resultBundle"
@@ -16,6 +17,7 @@ const features = [
 export type AiRequiredFeature = (typeof features)[number];
 type Request = {
   selfEvalProbe?: 1;
+  operation?: string;
   buildReceipts?: unknown;
   verification?: { developmentCases?: number };
   dataset?: unknown;
@@ -41,6 +43,7 @@ export function skippedAiRequirements(worker: AiRunnerCapabilities) {
 /** Mandatory semantics are durable. Result packing is optional on each delivery. */
 export function requiredAiFeatures(request: Request = {}) {
   const required: AiRequiredFeature[] = [];
+  if (request.operation === "development") required.push("compoundExecution");
   if (request.buildReceipts) required.push("buildReceipts");
   if (request.selfEvalProbe) required.push("selfEvalProbe");
   if (request.verification) required.push("verificationReceipts");

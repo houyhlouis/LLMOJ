@@ -56,6 +56,7 @@ import { SandboxResult, SandboxStatus } from "simple-sandbox";
 import { bindInvocation, invocationId, judgeTelemetry, startTiming, timed, traceInvocation } from "./aiTelemetry";
 import { AiChecks, inputIdentity, recordMeasure } from "./aiChecks";
 import { checkBatch, waitForPreparation } from "./aiBatch";
+import { runDevelopment, validateDevelopment } from "./aiDevelopment";
 import { verifySelfEval } from "./aiSelfEval";
 import { preparations } from "./aiPreparation";
 import { AiCohorts } from "./aiCohorts";
@@ -83,6 +84,7 @@ import { caseInputPipe, Disposer } from "./posixUtils";
 import { CompileResultSuccess } from "./compile";
 import { AiQuality, QualityRequest, QualityVerdict, qualitySources, validateQuality } from "./aiQuality";
 import { describe, detailsOf, reclassify, within } from "./aiFailure";
+import { LocalOperations, operationDirectory, pruneScratchOutputs } from "./aiLocalOperations";
 import { CancelScope, runInTurn } from "./cancelScope";
 import { CanceledError } from "./error";
 import { keepFailure, pinEvidence, profileOf, sourceHashesOf } from "./aiEvidence";
@@ -111,7 +113,8 @@ export interface Request {
   holdoutExclusion?: AiHoldoutExclusion;
   dataset?: AiDataset;
   caseValues?: AiCaseValues;
-  operation?: "generate" | "cleanup" | "validate-reference" | "replay" | "capabilities" | "qualify";
+  operation?: "generate" | "cleanup" | "validate-reference" | "replay" | "capabilities" | "qualify" | "development";
+  development?: import("@libreoj/judge-protocol").DevelopmentPlan;
   taskContract?: AiTaskContract;
   qualification?: "candidate";
   sharedQualification?: 1;
@@ -165,10 +168,12 @@ const RETENTION_MS = 24 * 60 * 60 * 1000;
 const MAX_REQUEST = 16 * 1024 * 1024;
 // The admitted runs, by key, and whether each one's requester is gone (canceled, or its connection closed)
 const active = new Map<string, () => boolean>();
+const local = new LocalOperations();
+const localCapabilities = { ...AI_RUNNER_CAPABILITIES, operationWorkspace: 1 };
 // A new request of a run whose requester is gone (its backend restarted) waits this long for it to stop
 const STOPPING_WAIT_MS = 60 * 1000;
-// Admit eight backend jobs; three pipelines share the same seven execution slots as submissions.
-const generationQueue = new Queue(3);
+// The scheduler arbitrates compiler and sandbox reservations. Avoid a second, smaller cap on large workers.
+const generationQueue = new Queue(Math.min(8, Math.max(3, executionScheduler?.aiSlots ?? 3)));
 // Every execution produces its own buffer or file handle. Even equal bytes
 // from parallel roles, retries and cache hits have distinct object identities.
 const outputMeasures = new WeakMap<Buffer | { path: string }, AiExecutionMeasure>();
@@ -403,7 +408,10 @@ export function validate(request: Request) {
     throw new Error("Invalid holdout exclusion");
   if (request.taskContract && taskCapabilityGaps(request.taskContract, AI_RUNNER_CAPABILITIES).length)
     throw new Error("Unsupported task contract");
-  if (request.operation && !["generate", "validate-reference", "replay", "qualify"].includes(request.operation))
+  if (
+    request.operation &&
+    !["generate", "validate-reference", "replay", "qualify", "development"].includes(request.operation)
+  )
     throw new Error("Invalid operation");
   if (
     request.operationKey != null &&
@@ -476,6 +484,11 @@ export function validate(request: Request) {
         (!Number.isSafeInteger(request.checker.precision) || request.checker.precision <= 0)))
   )
     throw new Error("Invalid reference checker");
+  if (request.operation === "development") {
+    validateDevelopment(request);
+    return;
+  }
+  if (request.development !== undefined) throw new Error("Unexpected development operation");
   if (replaying) {
     if (request.sampleSnapshot != null) throw new Error("Invalid replay snapshot");
     validateReplay(request, protocol);
@@ -757,14 +770,18 @@ async function buildSource(
             .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
             .trim()
             .slice(0, 12000);
+          const rejected =
+            result.termination === "exited" &&
+            result.code > 0 &&
+            (result.status === SandboxStatus.OK || result.status === SandboxStatus.RuntimeError);
           throw describe(
             referenceError(
               `${step.label} compilation failed (${diagnostics}): ${output || "No compiler output"}`,
-              step.candidate && result.termination === "exited"
+              step.candidate && rejected
             ),
             {
               caseOrigin: "program_source",
-              kind: result.status === SandboxStatus.Unknown ? "infrastructure_error" : "compile_error",
+              kind: rejected ? "compile_error" : "infrastructure_error",
               role: step.label === "grader" ? "grader" : name,
               execution: measureOf(result),
               data: { diagnostics: message.subarray(0, MAX_DIAGNOSTICS) }
@@ -1180,6 +1197,15 @@ export async function generate(
       );
     const hashes = lease?.hashes || (temporary ? await create(temporary) : []);
     materialized();
+    if (request.operation === "development") {
+      const { details, ...result } = await runDevelopment(request, layout.outputRoot, checkCanceled, {
+        compile: compileSource,
+        execute,
+        compare: compareOutputs
+      });
+      emit({ type: "complete", files: [], ...result, execution: executionRecord(details) });
+      return undefined;
+    }
     if (request.operation === "replay") return await replayFailure(request, emit, checkCanceled, temporary, layout);
     const result = await generateWithSamples(
       request,
@@ -1201,6 +1227,7 @@ export async function generate(
       error &&
       typeof error === "object" &&
       request.operation !== "replay" &&
+      request.operation !== "development" &&
       !error.partialExecution?.verification?.discovery
     )
       error.failure = await keepRunFailure(request, error, phase, layout);
@@ -2410,9 +2437,8 @@ function runScope(cancel: AiRunCancel): CancelScope {
 }
 
 /**
- * Runs a generation within the runner's limits: at most 8 are admitted at once, 3 run while the others wait, and each
- * has an execution budget from its number of program runs. `key` names it among the admitted ones (the job ID for the
- * local runner, the task ID for a queued task). Its programs run in the run's cancellation scope (see cancelScope.ts).
+ * At most eight generations are admitted at once. The local key names a job and optional operation,
+ * the remote key a task. Each pipeline has its own execution budget and cancellation scope.
  */
 export async function runGeneration(
   request: Request,
@@ -2472,6 +2498,7 @@ async function runTraced(
     // A replay's runs: its program, the one it's compared with, and the checker
     const replayExecutions = request.replay ? request.replay.repeat * 3 : 0;
     const executionBudgetMs = Math.min(
+      request.operation === "development" ? request.development.limits.wallMs : Infinity,
       4 * 60 * 60 * 1000,
       180000 +
         (baseExecutions + qualityExecutions + replayExecutions + boundaryExecutions) *
@@ -2507,29 +2534,7 @@ async function runTraced(
   }
 }
 
-async function pruneAbandonedOutputs() {
-  for (const entry of await fs.promises.readdir(config.aiGeneratedDirectory, { withFileTypes: true })) {
-    if (
-      (!UUID.test(entry.name) && !/^\.(?:samples|reference|replay)-[A-Za-z0-9]+$/.test(entry.name)) ||
-      !entry.isDirectory() ||
-      active.has(entry.name)
-    )
-      continue;
-    const directory = path.join(config.aiGeneratedDirectory, entry.name);
-    const stat = await fs.promises.lstat(directory).catch(error => {
-      if (error.code === "ENOENT") return null;
-      throw error;
-    });
-    if (
-      stat &&
-      !active.has(entry.name) &&
-      stat.uid === process.getuid() &&
-      !stat.isSymbolicLink() &&
-      Date.now() - stat.mtimeMs > RETENTION_MS
-    )
-      await fs.promises.rm(directory, { recursive: true, force: true });
-  }
-}
+const pruneAbandonedOutputs = () => pruneScratchOutputs(config.aiGeneratedDirectory, RETENTION_MS);
 
 // Deletes old builds, inputs and workspaces of AI runs, also on a judge without the local runner
 function pruneCheckpoints() {
@@ -2588,7 +2593,7 @@ export async function startAiRunner() {
     emit({
       type: "capabilities",
       protocolVersion: AI_EXECUTION_PROTOCOL_VERSION,
-      aiCapabilities: AI_RUNNER_CAPABILITIES,
+      aiCapabilities: localCapabilities,
       aiQualityPolicyVersions: [AI_QUALITY_POLICY_VERSION],
       aiReceiptVersions: [AI_RECEIPT_VERSION]
     });
@@ -2608,43 +2613,93 @@ export async function startAiRunner() {
       received = true;
       socket.setTimeout(0);
       (async () => {
-        let request: Request;
+        let request: Request & { localOperationId?: string; replayInputId?: string };
         try {
-          request = JSON.parse(line);
-          if (Buffer.byteLength(line) > MAX_REQUEST && !request.dataset)
+          const incoming: typeof request | { operation: "cleanup-operation"; jobId: string; localOperationId: string } =
+            JSON.parse(line);
+          if (
+            Buffer.byteLength(line) > MAX_REQUEST &&
+            (incoming.operation === "cleanup-operation" || !incoming.dataset)
+          )
             throw new Error("Request exceeds the 16 MiB limit");
+          if (incoming.operation === "cleanup-operation") {
+            await local.discardOutput(
+              config.aiGeneratedDirectory,
+              incoming.jobId,
+              incoming.localOperationId,
+              config.aiRunnerGid
+            );
+            emit({ type: "complete", cleaned: true });
+            return;
+          }
+          request = incoming;
           validate(request);
           if (request.operation === "capabilities") {
             emit({
               type: "complete",
               protocolVersion: AI_EXECUTION_PROTOCOL_VERSION,
-              capabilities: AI_RUNNER_CAPABILITIES
+              capabilities: localCapabilities
             });
             return;
           }
-          if (request.operation === "cleanup" && active.has(request.jobId)) throw new Error("Job already running");
+          const { jobId, localOperationId, replayInputId } = request;
+          delete request.localOperationId;
+          delete request.replayInputId;
           if (request.operation === "cleanup") {
-            await fs.promises.rm(path.join(config.aiGeneratedDirectory, request.jobId), {
-              recursive: true,
-              force: true
+            await local.hold(jobId, undefined, async () => {
+              await fs.promises.rm(path.join(config.aiGeneratedDirectory, jobId), {
+                recursive: true,
+                force: true
+              });
+              await discardJob(jobId);
+              await discardSampleSnapshots(jobId);
             });
-            // And the job's builds and inputs
-            await discardJob(request.jobId);
-            await discardSampleSnapshots(request.jobId);
             emit({ type: "complete", cleaned: true });
-          } else
-            // The backend closes the connection to cancel the run
-            await runGeneration(request, emit, {
-              isCanceled: () => socket.destroyed,
-              onCancel: callback => {
-                if (socket.destroyed) {
-                  callback();
-                  return () => undefined;
+            return;
+          }
+          await local.hold(
+            jobId,
+            localOperationId,
+            async () => {
+              const layout = localLayout(jobId);
+              if (localOperationId) {
+                if (!request.operationKey) throw new Error("Missing AI operation key");
+                layout.snapshotRoot = layout.outputRoot;
+                layout.outputRoot = await operationDirectory(
+                  layout.outputRoot,
+                  jobId,
+                  localOperationId,
+                  layout.outputGroup
+                );
+                layout.evidenceDirectory = path.join(layout.outputRoot, "failure");
+                if (replayInputId !== undefined) {
+                  if (request.operation !== "replay" || typeof replayInputId !== "string" || !UUID.test(replayInputId))
+                    throw new Error("Invalid replay input");
+                  layout.openSample = name => launcher().openSample(replayInputId, name);
                 }
-                socket.once("close", callback);
-                return () => socket.off("close", callback);
               }
-            });
+              await runGeneration(
+                request,
+                emit,
+                {
+                  isCanceled: () => socket.destroyed,
+                  onCancel: callback => {
+                    if (socket.destroyed) {
+                      callback();
+                      return () => undefined;
+                    }
+                    socket.once("close", callback);
+                    return () => socket.off("close", callback);
+                  }
+                },
+                layout,
+                localOperationId ? `${jobId}/${localOperationId}` : jobId
+              );
+              if (localOperationId && request.operation && request.operation !== "generate")
+                await fs.promises.rm(layout.outputRoot, { recursive: true, force: true });
+            },
+            () => socket.destroyed
+          );
         } catch (error) {
           emit({
             type: "error",

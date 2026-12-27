@@ -11,6 +11,11 @@ on:
         description: Compare judging and AI execution with this commit instead of running the tests, e.g. 965f1b4
         type: string
         default: ''
+      only:
+        description: With a baseline, which comparisons to run. The engines are two arms of this version.
+        type: choice
+        options: [judging and execution, judging, execution, engines]
+        default: judging and execution
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}${{ inputs.baseline && '-benchmark' || '' }}
@@ -390,7 +395,7 @@ jobs:
   # See wiki/Capacity.md for the numbers and what they can decide.
   judging-benchmark:
     name: Judging benchmark (${{ matrix.execution }}, ${{ matrix.rate }}/s)
-    if: ${{ inputs.baseline }}
+    if: ${{ inputs.baseline && contains(inputs.only, 'judging') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -504,7 +509,7 @@ jobs:
 
   ai-benchmark:
     name: AI execution benchmark (${{ matrix.scenario }})
-    if: ${{ inputs.baseline }}
+    if: ${{ inputs.baseline && contains(inputs.only, 'execution') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     strategy:
@@ -541,4 +546,46 @@ jobs:
         with:
           name: ai-execution-${{ matrix.scenario }}
           path: ${{ runner.temp }}/results/*.json
+          if-no-files-found: error
+
+  engine-benchmark:
+    name: AI engine benchmark (${{ matrix.scenario }})
+    if: ${{ inputs.baseline && inputs.only == 'engines' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [cold-local, warm-local, cold-remote, warm-remote, failover]
+    steps:
+      - *benchmark-setup-1
+      - *benchmark-setup-2
+      - *benchmark-setup-3
+      - *benchmark-setup-4
+      - *benchmark-setup-5
+      - *benchmark-setup-6
+      - *benchmark-setup-7
+      - *benchmark-setup-8
+      - *benchmark-setup-9
+      - *benchmark-setup-10
+      - *benchmark-setup-11
+      - name: Run the same jobs on both engines, with simulated model answers
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          set -euo pipefail
+          stacks=$(mktemp -d /var/tmp/llmoj-ai-XXXXXXXX)
+          chmod 0711 "$stacks"
+          mkdir "$RUNNER_TEMP/results"
+          status=0
+          timeout --kill-after=45s 55m node deploy/benchmark/ai/engines.mjs --tree "$PWD" --build "$RUNNER_TEMP/current" \
+            --account llmoj-dev-judge --rootfs "$(realpath runtime/sandbox-rootfs)" --dir "$stacks" --base-port 28840 \
+            --scenario "$SCENARIO" --seed 1 --repetitions 5 --time-scale 8 --out "$RUNNER_TEMP/results/engines-$SCENARIO.json" || status=1
+          sudo find "$stacks" -maxdepth 3 -name '*.log' -exec tail -n 60 {} + > "$RUNNER_TEMP/results/logs.txt" 2>&1
+          exit "$status"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: ai-engines-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/results
           if-no-files-found: error

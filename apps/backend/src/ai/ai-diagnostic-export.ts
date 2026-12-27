@@ -2,14 +2,14 @@ import { operationRole } from "./observability/role";
 import { validDate } from "./observability/accounting";
 import { retentionDays } from "./observability/events";
 import { KINDS, numericFields, CAUSES, REUSE } from "./observability/trace";
-import { AI_ACTIONS, AI_JOB_STATUSES, type AiJobEntity } from "./ai.entity";
+import { AI_JOB_ACTIONS, AI_JOB_STATUSES, type AiJobEntity } from "./ai.entity";
 
 /** The shared job identity in both AI diagnostics and site administrator bundles. */
 export function diagnosticJobIdentity(job: Pick<AiJobEntity, "id" | "revision" | "action" | "status">, id = job.id) {
   return {
     id,
     revision: job.revision,
-    action: AI_ACTIONS.includes(job.action) ? job.action : null,
+    action: AI_JOB_ACTIONS.includes(job.action) ? job.action : null,
     status: AI_JOB_STATUSES.includes(job.status) ? job.status : null
   };
 }
@@ -60,7 +60,7 @@ const labels = new Set<string>([
   ...KINDS,
   ...CAUSES,
   ...REUSE,
-  ...AI_ACTIONS,
+  ...AI_JOB_ACTIONS,
   ...AI_JOB_STATUSES,
   "llm",
   "chat",

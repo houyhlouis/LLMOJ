@@ -39,6 +39,7 @@ export async function saveGenerationProgress(
   await coordinator.progress(
     job,
     `testdata.${phase === "validate-sample-inputs" ? "validate-samples" : phase || "generate"}`,
-    Math.max(job.progress, range.base + range.share * stage)
+    Math.max(job.progress, range.base + range.share * stage),
+    { completed, total }
   );
 }

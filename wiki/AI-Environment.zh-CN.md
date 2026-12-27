@@ -19,6 +19,17 @@
 | `HYHOJ_AI_PRIVATE_HOSTS` | 后端 | 无 | 在[站点管理中批准的地址](AI.zh-CN.md#账号可以使用哪些地址)之外，为所有账号批准的主机，用逗号或空格分隔，可带端口，例如 `llm.lan, 10.0.0.5:8000, [fd00::5]:8080`。建议使用站点管理：无需重启，并能看到谁在使用哪些地址 |
 | `LLMOJ_AI_TRACE_RETENTION` | 后端 | `7` | AI 耗时追踪批次在 `ai_job_event` 中保留的整天数（`1`～`90`）。非整数或超出范围的值回退为 `7`。见[耗时追踪与价格表](#耗时追踪与价格表) |
 | `LLMOJ_AI_PRICE_TABLE` | 后端 | 无 | 可选的 JSON 价格表，用于根据服务商报告的 token 和检索额度计算估算费用。见[耗时追踪与价格表](#耗时追踪与价格表) |
+| `LLMOJ_AI_ENGINE` | 后端 | `legacy` | 在任务入队时选择 AI 执行引擎：`legacy`（默认）或 `graph`。`graph` 仅用于具备 `dispatch` 能力、关联题目且不要求强制原题检索的传统题直接 `testdata` 任务；其余任务仍使用 `legacy`。已有任务始终沿用入队时记录的引擎 |
+| `LLMOJ_AI_ARTIFACT_RETENTION` | 后端 | `30` | `graph` 任务结束后工作文件的保留天数（`1`～`3650`）。操作、会话和事件记录固定保留 30 天 |
+| `LLMOJ_AI_WORKSPACE_QUOTA` | 后端 | `268435456` | 每个 `graph` 任务的工作区字节配额（默认 256 MiB） |
+| `LLMOJ_AI_AGENT_MAX_TURNS` | 后端 | `24` | `graph` 任务入队时记录的模型轮次上限（`1`～`100000`）；同时受 **网站管理** 中 **每个任务的模型和搜索请求数** 约束 |
+| `LLMOJ_AI_MAX_JOB_SECONDS` | 后端 | `2700` | `graph` 任务入队时记录的总时限（秒，`1`～`604800`，默认 45 分钟） |
+| `LLMOJ_AI_AGENT_MAX_TOOL_CALLS` | 后端 | `100` | `graph` 任务入队时记录的工具/评测/校验操作上限（`1`～`100000`） |
+| `LLMOJ_AI_PROVIDER_RETENTION` | 后端 | `background` | 服务商数据保留的站点上限：`none`、`continuation` 或 `background`。用户可选择更严格的级别 |
+| `LLMOJ_AI_TASK_BUDGETS` | 后端 | `{}` | 可选的 JSON 对象，按任务类别（`solve`、`data`、`complete`、`verify`、`repair`、`extraction`、`metadata`、`difficulty`、`tutorial`）覆盖默认上限 |
+| `LLMOJ_AI_AGENT_MAX_CONTEXT` | 后端 | `32768`（独立任务 `49152`） | 可选的上下文长度上限覆盖值；服务器在组装请求时会按固定顺序缩短输出额度或省去可选工具 |
+| `LLMOJ_AI_AGENT_ENABLED` | 后端 | `0`（关闭） | 设为 `1` 后在 `/api/ai/v2/estimate` 和 `/api/ai/v2/jobs` 开启**求解并验证**与**验证已有解法**。`getSessionInfo` 仅以只读字段 `serverPreference.misc.aiSolutions` 返回 |
+| `LLMOJ_AI_VERIFICATION_POLICY` | 后端 | `default` | `default` 允许独立核对或仅检查样例；`independent` 强制要求独立核对会话 |
 
 这些都是绝对的文件系统路径，不是 URL。设置它们不会移动已有数据，也不会修改另一个服务的配置；`HYHOJ_ROOT` 在运行时不会改变它们。
 
@@ -45,6 +56,26 @@
 | `LLMOJ_AI_DEVELOPMENT_CASES` | `16` | 不同的合法开发阶段抽样数（`16`～`64`；非整数或越界时回退为 `16`）。每子任务至少 2 组的下限可能会提高预算 |
 | `LLMOJ_AI_DATASET_SEEDS` | `1`（开启） | 开启每个任务独立的确定性私有数据集根种子（`ai_dataset_seed`，由 `dataset-v1.key` 加密）和无熵的 `testlib` `registerGen` v1 生成器规则。灰度期间设为 `0` 可为新任务保留旧版随机熵策略 |
 
+**启用与退回 `LLMOJ_AI_ENGINE=graph`。** 启动新版后端前须先应用增量表结构（`deploy/ai-operation-schema.mjs`）；在本机工作进程上启用 `graph` 前，须先部署支持 `operationWorkspace=1` 的评测机（并升级全部网关以获得持久化的远端停止确认）。`LLMOJ_AI_ENGINE=graph` 仅作用于新入队、具备 `dispatch` 能力、无强制原题检索的传统题直接 `testdata` 任务；导入、组合、非传统题及未记录引擎的任务均保留在 `legacy`，修改环境变量不会切换已有任务。如需停止接收新 `graph` 任务，请在所有后端工作进程将 `LLMOJ_AI_ENGINE` 设为 `legacy`（或移除）并重启 `libreoj-backend`。回滚到不支持 `graph` 的旧版本前，请先让现有 `graph` 任务完成或取消。
+
+**启用与停止“求解并验证”（`LLMOJ_AI_AGENT_ENABLED`）。** 该功能默认**关闭**。设置 `LLMOJ_AI_AGENT_ENABLED=1` 并重启 `libreoj-backend` 前，须先部署已有图引擎表结构并同步更新后端和评测机（无新增 DDL、Redis 键、依赖或评测协议版本；新版评测机上报 `inputIdentity=tokens` 与可选编译测量值，用于区分输入多样性和判定真正的编译错误）。执行机须声明 `compoundExecution`、`buildReceipts`，并在启用完整程序编译时声明 `wholeProgram`；旧版评测机仍可承担普通评测。`LLMOJ_AI_DEVELOPMENT_CASES` 控制独立对拍组数（`16`～`64`，默认 `16`）。默认上限为：`solve` 4 目标 / 12 最大轮数、40 项操作、2 个会话、15 分钟、3 次修复、180,000 token；`verify` 3 目标 / 8 最大轮数、30 项操作、2 个会话、15 分钟、120,000 token；上下文上限最高 `49152`（或更低的 `LLMOJ_AI_AGENT_MAX_CONTEXT`）；每任务开发评测上限为 2,000 个测试点、1,200,000 CPU ms（20 分钟）、64 MiB 请求与执行字节和工作区配额内的 512 个产物。停止放量时将 `LLMOJ_AI_AGENT_ENABLED` 设为 `0`（或移除）并重启后端；现有任务结算前请保留工作进程、密钥、私有产物、预留与队列。如需在无真实服务商下运行离线配对基准（需已构建代码及 `g++`），可执行 `node deploy/benchmark/ai/solve.mjs --profile fast` 或 `--profile realistic`。
+
+### 操作池、事件流与清理回收
+
+在 `graph` 引擎下，所有任务的就绪操作共享三个基于 SQL 的操作队列，租约时长 30 秒（每 10 秒续期），池级咨询锁仅持有至领取事务 `COMMIT`：
+
+| 操作池 | 操作类型 | 全站槽位 | 单用户槽位 |
+| --- | --- | ---: | ---: |
+| `model` | `model`、`search` | `16` | `8` |
+| `judge` | `judge`、`verify` | `8` | `4` |
+| `local` | `tool`、`seal`、`publish` | `8` | `4` |
+
+在小型服务器上，实际物理并发仍同时受 **网站管理** 的 **同时进行的 AI 请求数** 与评测槽位限制。声明 `operationWorkspace=1` 的本机评测机可并发处理多个 `graph` 请求（包括同一用户的多个请求）；旧版套接字或 `legacy` 本机任务保持单目录与单请求互斥。池满时任务留在 SQL 队列中按公平顺序等待（当前占用最少的账号优先、最早就绪优先）。工作进程停止或重启时，租约在 30 秒后到期并退回 `ready`；派发确认状态不确定的模型操作会保持 `blocked`（`uncertain`）并继续占用预算预留，直到所有者显式重试。
+
+作者端实时事件流（`/api/ai/v2/jobs/{id}/events`）跨后端进程限制**每个账号最多 4 个并发连接**（通过 Redis 有序集合 `ai:v2:streams:<ownerId>` 维护 30 秒租约、每 10 秒续期），**每个后端进程最多 64 个连接**，约每 12 秒发送心跳、约每 2 秒检查 SQL 修订号，重放超过 64 条变更时改发 `reset` 快照。每次输出数据块前都会重新核验会话与权限。
+
+后台清理任务（`AiJobMaintenance`）**每分钟**运行一次。操作、会话与历史事件在任务终态结算后保留 **30 天**，工作文件按 **`LLMOJ_AI_ARTIFACT_RETENTION` 天**（默认 30 天）保留。可重试的失败任务会一直固定相关文件，直到重试或放弃。活动操作预留、租约、执行、响应检查点、预算预留、观察记录、待审核候选、对比评测、待刷新的缓存失效、已安装清单及保留的数据版本都会保护关联文件及其父子依赖链；物理文件删除在事务提交后通过 `problem_cleanup` 队列完成。
+
 ### 测试数据发布与审核开关
 
 与上面在入队时快照的单任务工作流开关不同，以下两个后端变量实时控制全站 AI 测试数据清单的暂存、安装与候选审核行为。多工作进程部署请保持配置一致，修改后需重启 `libreoj-backend`：
@@ -69,7 +100,9 @@ AI 任务会把结构化耗时记录写入 `ai_job_event`，把纯数字用量�
   {"date":"2026-12-24","currency":"USD","models":{"chat/fixture-v1":{"input":2,"read":0.2,"write":2.5,"output":6}},"searchCredit":0.01}
   ```
 
-- **未知用量与费用。** 推理 token 包含在报告的输出 token 中，不会重复计费。如果未配置价格表或格式无效、缺少必需单价，或者服务商未报告用量或报告矛盾（包括自相矛盾的 `total_tokens`，或累计轮询用量出现回落——回落时保留各分项高水位供排查，但标记覆盖不完整），相关总计或费用会留空显示为“未知”（`null`），绝不当作 0。缺少被追踪的可计费检索或生成记录（不含 MCP 初始化调用）同样会让总数和费用变为未知。后台响应轮询携带的是累计快照；单个任务的汇总对同一持久响应身份只计入一次。仅统计保留下来的记录，实际账单以服务商为准。
+- **未知用量与费用。** 推理 token 包含在报告的输出 token 中，不会重复计费。如果未配置价格表或格式无效、缺少必需单价（省略 `reasoning` 时继承 `output`），或者服务商未报告用量或报告矛盾（包括自相矛盾的 `total_tokens`，或累计轮询用量出现回落——回落时保留各分项高水位供排查，但标记覆盖不完整），相关总计或费用会留空显示为“未知”（`null`），绝不当作 0。缺少被追踪的可计费检索或生成记录（不含 MCP 初始化调用）同样会让总数和费用变为未知。后台响应轮询携带累计快照；恢复与取消始终沿用认领该次生成时记录的模型与价格快照（`ai_response_checkpoint.pricing`），因此没有价格快照的旧句柄保持未计价。仅统计保留下来的记录，实际账单以服务商为准。
+- **服务商协议、数据保留与存储时长。** `responses` 始终发送 `store=false`，在保留策略允许时支持原生 `function_call`/`function_call_output`、后台恢复与加密续接项；`chat`（含 DeepSeek 思考保留）使用 `tool_calls` 和 `stream_options.include_usage`；`anthropic` 使用 `tool_use`/`tool_result` 以及互不重叠的 `input`、`cache_read_input_tokens` 与 `cache_creation_input_tokens`。原生工具能力未经验证或保留策略为 `none` 时，会话会回退为每轮一个经过校验的 JSON 操作（`mode: "action"`），除非设为 `fallback: "refuse"` 或存在必需能力。兼容性检查仅保存能力结果和用量 **7 天**（不保存回复正文）。本机加密续接项（基于 `master.key` 派生密钥的 AES-256-GCM，最大 **4 MiB**）最多保留 **10 分钟**，且独立于待审核候选或待结算费用被清理。`ai_model_budget` 单独记录任务全生命周期支出，不受 48 小时滚动 `ai_reservation` 清理影响。
+- **任务默认上限与运维手动检查。** 各任务默认上限（`softTurns`/`turns`/`toolCalls`/`sessions`/`wallSeconds`/`tokens`/`outputTokens`/`reasoningTokens`）为：`solve` `4/12/40/2/900/180000/8192/4096`、`data` `7/24/100/2/2700/400000/12288/6144`、`complete` `10/32/150/3/3600/600000/16384/8192`、`verify` `3/8/30/2/900/120000/8192/4096`、`repair` `2/6/20/1/600/90000/8192/4096`、`extraction` `1/3/6/1/300/56000/8192/2048`、`metadata` `1/4/8/1/240/32000/2048/1024`、`difficulty` `1/2/2/1/120/20000/1536/1024`、`tutorial` `2/5/10/1/600/90000/8192/4096`（`cost` 默认为 `null`）。`LLMOJ_AI_AGENT_MAX_TURNS`、`LLMOJ_AI_AGENT_MAX_TOOL_CALLS` 和 `LLMOJ_AI_MAX_JOB_SECONDS` 也会同时约束这些上限。每次付费请求前都会重新执行已批准地址与权限校验（兼容性检查使用账号已保存的地址/密钥/网络权限，不接受浏览器传入地址或密钥；管理员可为指定账号发起经确认的兼容性检查，但不能读取或修改他人偏好或预算）。如需执行**仅限运维手动**的真实服务商检查（切勿在 CI 中运行），请在取得账号所有者同意后于可信终端运行 `node deploy/benchmark/ai/run.mjs --check-provider <responses|chat|deepseek|anthropic> --site-access "$OWNER_JSON" --max-cost USD:0.10`。
 - **采集上限与时钟同步。** 追踪批次经由进程级 FIFO 队列（最多暂存 128 批）异步写入，使用主连接池之外的专用短连接（连接与单语句超时 250 ms、整次写入超时 750 ms、关闭时最多等待刷写 400 ms；超时或中止时直接销毁 TCP 连接）。每次刷写最多包含 64 条观测记录（必要时另附一条终态根记录），并由按任务加锁的咨询锁把每个任务保留的批次数限制在 128 批以内。队列繁忙或超出上限时只丢弃批次并累加省略计数（缺失的批次序号另行计入 `sequenceGaps`），不会阻塞任务；进程崩溃或写入繁忙可能丢失尚未刷写的尾部记录。`stateBytes` 汇总实际绑定到检查点 `UPDATE` 语句的序列化 `state` 参数的 UTF-8 字节长度。远程排队等待（`remoteQueue`）按每次租约独立计量（从该租约自身的入队或重入队时间 `availableAt` 到派发）；始终未到达的评测报告（`judgeReport`）会使受影响的物理工作统计变为未知且追踪不完整，而迟到的有效报告会恢复完整性并补入其工作统计，不会覆盖已接受结果。后端总耗时基于后端单调时钟，评测机时钟仅用于分项明细；请由运维保证后端与评测机主机之间的时钟同步。
 
 ## 目录、密钥与 socket
@@ -145,7 +178,7 @@ sudo systemctl is-active libreoj-backend.service
 | 测试数据检查 | 至少 64 组小数据（AI 任务接受 64～1000 组）、一个另外的解法（接受 1～3 个）、1～4 个挑战程序，以及最多 16 次额外的反例构造（接受 32 次） |
 | 辅助程序 | 小数据生成器和 oracle 每次运行 5 秒、512 MiB；另一个解法和挑战程序使用题目自己的限制 |
 | 等待 AI 任务 | 随数据组数和检查数量增加，总计最多 4 小时。这不是生成的程序可以运行的时长 |
-| 临时结果 | 保留 24 小时，每小时清理一次。已发布的题目数据另外保存 |
+| 临时结果 | 保留 24 小时，每小时清理一次。已完成但仍待封存的 `graph` 结果会保留更久，避免仅因超过 24 小时就丢弃唯一副本（由后端决定本地目录清理）。已发布的题目数据另外保存 |
 | 预算占用记录 | 保留 48 小时后删除；只在最近 24 小时内计入 |
 | 修复失败的程序 | 每个任务在整个生命周期内最多自动修复 3 次、总共修复 8 次；评测环境故障后最多用同样的程序重新运行 2 次，直到你重试 |
 | 重试与重放预留 | 30 分钟 SQL 租约（`ai_job_action`，以数据库时间为准）；每个任务、每个账号同时最多 1 个活动重放（`AI_REPLAY_BUSY`），且与重试、测试点数量确认和题解修正互斥（`AI_JOB_BUSY`） |

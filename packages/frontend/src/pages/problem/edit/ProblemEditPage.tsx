@@ -635,6 +635,7 @@ let ProblemEditPage: React.FC<ProblemEditPageProps> = props => {
               <AiProblemPanel
                 problemId={problemId}
                 problemType={props.problem.meta.type}
+                unsaved={modified}
                 onCompleted={job => void onAiCompleted(job)}
               />
             )}

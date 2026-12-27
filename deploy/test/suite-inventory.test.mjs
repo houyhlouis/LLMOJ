@@ -246,7 +246,7 @@ test('the requested groups require the same database variables CI provisions and
   assert.deepEqual(missingRequiredServices(['judge', 'wiki', 'frontend'], env), []);
   assert.deepEqual(missingRequiredServices(['ai'], env),
     ['HYHOJ_AI_TEST_DB_CONFIG', 'LLMOJ_AI_ATTACHMENT_TEST_DB_CONFIG', 'LLMOJ_AI_BUDGET_TEST_DB_CONFIG', 'LLMOJ_AI_JOB_ACTION_TEST_DB_CONFIG',
-      'LLMOJ_AI_MANIFEST_TEST_DB_CONFIG', 'LLMOJ_AI_SCHEDULER_TEST_DB_CONFIG', 'LLMOJ_OPERATIONS_TEST_DB_CONFIG']);
+      'LLMOJ_AI_MANIFEST_TEST_DB_CONFIG', 'LLMOJ_AI_SCHEDULER_TEST_DB_CONFIG', 'LLMOJ_AI_WORKSPACE_TEST_DB_CONFIG', 'LLMOJ_OPERATIONS_TEST_DB_CONFIG']);
   assert.deepEqual(missingRequiredServices(['deploy'], env),
     ['HYHOJ_COMMUNITY_SCHEMA_TEST_DB_CONFIG', 'LLMOJ_FAKE_TEST_DB_CONFIG', 'LLMOJ_SCHEMA_TEST_DB_CONFIG',
       'LIBREOJ_ADMIN_TEST_SOCKET', 'LLMOJ_MINIO_BINARY']);

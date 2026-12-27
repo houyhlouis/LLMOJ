@@ -155,7 +155,7 @@ test("the new warnings have messages and are listed with the job", () => {
   const source = name => fs.readFileSync(path.join(__dirname, "../src/pages/ai", name), "utf8");
   const api = source("api.ts");
   // Listed on the job's details page (review Part V, R7)
-  const jobs = source("AiJobPage.tsx");
+  const jobs = source("AiJobResults.tsx");
   const start = jobs.indexOf("GENERATED_DATA_REVIEW_RECOMMENDED");
   const shown = jobs.slice(start, jobs.indexOf("];", start));
   for (const warning of ["CASE_CAPACITY_ADJUSTED", "DIFFERENTIAL_INPUTS_REPEATED", "FINAL_CASES_REPEATED"]) {

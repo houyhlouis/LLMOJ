@@ -1,4 +1,5 @@
 import http from "node:http";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { setTimeout as pause } from "node:timers/promises";
 
@@ -8,6 +9,14 @@ export const scriptedModel = "fixture-v1";
 const { tokenModel, timingPresets } = frozen.scripted;
 export const defaultTiming = Object.freeze({ ...tokenModel, ...timingPresets.fast });
 
+// Role and scripted output are stable across different dispatch orders and random candidate IDs.
+export function answerDelay(seed,role,value,timeScale) {
+  if(!Number.isSafeInteger(seed) || !Number.isFinite(timeScale) || timeScale<=0)
+    throw new Error("INVALID_PROVIDER_TIMING");
+  const hash=createHash("sha256").update(JSON.stringify([seed,role,value])).digest();
+  return Math.round((8000 + hash.readUInt32BE(0)%32001)/timeScale);
+}
+
 export function timingOptions(timingPreset = "realistic", timeScale = 1) {
   if (!Object.hasOwn(timingPresets, timingPreset) || !Number.isFinite(timeScale) || timeScale <= 0)
     throw new Error("INVALID_PROVIDER_TIMING");
@@ -15,7 +24,7 @@ export function timingOptions(timingPreset = "realistic", timeScale = 1) {
 }
 
 // Delay only. The visible artifact, token consumption and tariff are never scaled.
-function simulation(body, answer, adapter, difficulty, clock) {
+export function simulation(body, answer, adapter, difficulty, clock) {
   const input = Math.ceil(Buffer.byteLength(JSON.stringify(body)) / clock.bytesPerToken);
   const cachedInput = Math.floor(input * clock.cachedFraction);
   const cacheWrites = adapter === "anthropic" ? Math.floor(input * clock.cacheWriteFraction) : 0;
@@ -352,6 +361,7 @@ export function frames(adapter, body) {
 export function responder({
   fixture,
   failures = [],
+  delaySeed,
   timingPreset = "fast",
   timeScale = 1,
   timing = {},
@@ -439,6 +449,11 @@ export function responder({
         row.injected = "broken";
       }
       const report = simulation(body, answer, adapter, fixture.difficulty, clock);
+      if (delaySeed != null) {
+        const total = answerDelay(delaySeed, answer.role, answer.value, timeScale);
+        report.firstTokenMs = Math.min(report.firstTokenMs, total);
+        report.decodeMs = total - report.firstTokenMs;
+      }
       const usage = usageFor(adapter, report);
       const data = envelope(adapter, "resp_" + generations, answer, usage);
       if (adapter === "responses" && body.background) {

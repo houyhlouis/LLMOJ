@@ -103,7 +103,7 @@ async function fixture(t, mode = "judges") {
   const { database } = JSON.parse(fs.readFileSync(configPath, "utf8")).services;
   const ds = new DataSource({
     ...database,
-    entities: [AiExecutionEntity, AiObservationEntity, AiJobEntity],
+    entities: [AiExecutionEntity, AiObservationEntity, AiJobEntity, require("./operation/operation.entity.ts").AiOperationEntity],
     synchronize: true,
     dropSchema: true,
     logging: false
@@ -133,10 +133,10 @@ async function fixture(t, mode = "judges") {
   const gateway = { canceled: [], notifyCancellation: taskId => gateway.canceled.push(taskId) };
   const evidence = new AiEvidenceService(ds, files);
   // A backend: what restarting it makes anew
-  const backend = () => new AiExecutionService(ds, files, queue, gateway, {
+  const backend = () => Object.assign(new AiExecutionService(ds, files, queue, gateway, {
     takeTurn: async () => true,
     getClient: () => ({ on() {}, subscribe: async () => {}, publish: async () => {}, disconnect() {} })
-  }, evidence);
+  }, evidence), { coordinator: { assertJob: async () => {}, assertReplayAccess: async () => {} } });
   const jobs = ds.getRepository(AiJobEntity);
   const job = async (values = {}) =>
     await jobs.save({

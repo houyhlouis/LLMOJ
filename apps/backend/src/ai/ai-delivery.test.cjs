@@ -721,6 +721,7 @@ function deliveryStorage(f) {
   const objects = new Map();
   const execution = f.workflow.execution;
   const queued = [];
+  execution.coordinator = { assertJob: noop, assertReplayAccess: noop };
   execution.connection.getRepository = () => ({ update: async () => ({ affected: 1 }) });
   execution.connection.transaction = async (_, run) => run({ insert: async (_, row) => queued.push(row) });
   execution.judgeQueueService = {

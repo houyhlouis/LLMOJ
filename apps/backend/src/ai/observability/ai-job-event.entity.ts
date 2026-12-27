@@ -16,14 +16,14 @@ export interface TraceBatch {
 @Entity("ai_job_event")
 @Index("IDX_ai_job_event_expiry", ["expiresAt"])
 @Index("IDX_ai_job_event_job", ["jobId", "id"])
-export class AiJobEventEntity {
+export class AiJobEventEntity<T = TraceBatch> {
   @PrimaryGeneratedColumn({ type: "bigint" }) id: string;
 
   @Column({ type: "varchar", length: 36 }) jobId: string;
 
   @Column({ type: "varchar", length: 24 }) kind: string;
 
-  @JsonColumn() payload: TraceBatch;
+  @JsonColumn() payload: T;
 
   @Column({ type: "datetime", precision: 3 }) createdAt: Date;
 

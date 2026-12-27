@@ -27,6 +27,7 @@ import { AiUsageService } from "./ai-usage.service";
 import { AiAdmissionService } from "./ai-admission.service";
 import { AiConfigurationService } from "./ai-configuration.service";
 import { AiJobCoordinator } from "./ai-job-coordinator.service";
+import { hydrateGraph } from "./graph/state";
 import { AiWorkflowService } from "./ai-workflow.service";
 import { AiEvidenceService } from "./ai-evidence.service";
 import { AiReplayService } from "./ai-replay.service";
@@ -264,7 +265,7 @@ export class AiService {
       autoOnSave: false
     };
     await this.requireApprovedEndpoints(user, config);
-    await this.configuration.save(user.id, config);
+    const resetRoles = await this.configuration.save(user.id, config);
     await this.coordinator.recordAiAudit(user, "configuration.save", undefined, {
       llmType: config.llm.type,
       searchType: config.search.type,
@@ -272,6 +273,7 @@ export class AiService {
     });
     return {
       ...(await this.getConfiguration(user)),
+      resetRoles: resetRoles ?? [],
       ...(value.llm.maxTokens != null && value.llm.maxTokens !== llm.maxTokens
         ? { adjustments: { maxTokens: { requested: value.llm.maxTokens, applied: llm.maxTokens } } }
         : {})
@@ -436,14 +438,22 @@ export class AiService {
     // Old browser tabs must not re-enable the removed automatic-on-save workflow.
     if (input.automatic) return { skipped: true };
     await this.validateStart(user, input);
-    const job = await this.coordinator.enqueue(
-      user,
-      input,
-      input.action === "import" && input.attachmentToken
-        ? async () => checkedSelection(await this.reviewAttachment(user, input), input.attachmentSelection)
-        : undefined
-    );
-    this.coordinator.wake();
+    const attachment = input.action === "import" && input.attachmentToken;
+    const replay =
+      input.action === "import" && input.operationId && (await this.coordinator.existingImport(user, input));
+    const job =
+      replay ||
+      (await this.coordinator.enqueue(
+        user,
+        input,
+        attachment
+          ? checkedSelection(await this.reviewAttachment(user, input), input.attachmentSelection)
+          : input.attachmentSelection
+      ));
+    if (!replay) {
+      await this.coordinator.recordAiAudit(user, "job.queue", job);
+      this.coordinator.wake();
+    }
     // An idempotent start may have found an already running job with completed data panels.
     const panel = serializeAiJob(job, this.workflow);
     return { job: job.problemId && !(await this.coordinator.canReadEvidence(user)) ? withholdJobData(panel) : panel };
@@ -462,6 +472,7 @@ export class AiService {
     if (!job) throw new AiError("NO_SUCH_JOB");
     await this.coordinator.assertEvidenceAccess(user, job);
     if (!this.evidence) throw new AiError("EVIDENCE_UNAVAILABLE");
+    if (job.input?.engine === "graph") await hydrateGraph(job, this.jobs.manager.connection, this.files, true);
     return job;
   }
 

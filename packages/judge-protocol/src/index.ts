@@ -15,6 +15,7 @@ export * from "./ai-frames";
 export * from "./ai-progress";
 export * from "./ai-telemetry";
 export * from "./ai-task-contract";
+export * from "./ai-development";
 export * from "./ai-abi";
 export * from "./testcase-pairing";
 export * from "./point-allocation";

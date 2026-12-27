@@ -156,7 +156,9 @@ test("a repair's change is read when asked for, and shown as a diff", async () =
   await h.click("Button");
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ method: "repairChange", body: { jobId: "j", round: 2 } }]);
   // One line each (the harness has no styles: removed and added lines get their colours from Ai.module.less)
-  assert.deepEqual(h.all(node => node.type === "span").map(text), [
+  const { type: DiffText, props } = h.all(node => node.type?.name === "DiffText")[0];
+  const lines = [].concat(...DiffText(props).props.children).filter(node => node?.type === "span");
+  assert.deepEqual(lines.map(text), [
     "@@ -1,2 +1,2 @@\n",
     " #include <cstdio>\n",
     "-slow();\n",
@@ -188,7 +190,7 @@ test("My AI jobs counts the jobs that need attention and can show only them", ()
   assert.match(source, /jobs need"\} your attention\./);
   assert.match(source, /"Show only these"/);
   const page = fs.readFileSync(path.join(__dirname, "../src/pages/ai/AiJobPage.tsx"), "utf8");
-  assert.match(page, /<AiEvidence job=\{job\} \/>/);
+  assert.match(page, /<AiEvidence job=\{record\} \/>/);
 });
 
 // Review Part IV, W01: generations apart from the polls that recover background answers, rejected plans, and the

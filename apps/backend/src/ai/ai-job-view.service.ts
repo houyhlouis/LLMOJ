@@ -11,6 +11,7 @@ import { AiUsageEntity } from "./ai-usage.entity";
 import { jobMeasurements } from "./observability/measurements";
 import { diagnosticMetrics } from "./ai-job-metrics";
 import { mergeStageUsage, type AiStageAttempt } from "./ai-workflow-state";
+import { unchangedLegacy } from "./v2/access";
 import { AiJobEntity } from "./ai.entity";
 import { tutorialBindingsOf } from "./ai-tutorial-binding";
 import { serializeAiJobs, withholdJobData } from "./ai-job-serialization";
@@ -377,6 +378,12 @@ export class AiJobViewService {
   async detail(user: UserEntity, query: AiJobDetailDto, exportProvenance = false) {
     let job: AiJobEntity;
     try {
+      if (
+        query.ifRevision != null &&
+        this.db.createQueryBuilder &&
+        (await unchangedLegacy(this.db, this.coordinator, user, query.id, query.ifRevision))
+      )
+        return { unchanged: true, id: query.id, revision: query.ifRevision };
       job = await this.authorizedJob(user, query.id);
     } catch (error) {
       if (!user?.isAdmin || !(error instanceof AiError) || error.code !== "NO_SUCH_JOB") throw error;

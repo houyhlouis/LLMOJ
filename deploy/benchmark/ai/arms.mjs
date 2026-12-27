@@ -29,6 +29,8 @@ const checkoutArms = {
 };
 
 export function settingsFor(arm, identity, variant = "B0") {
+  if (arm === "legacy" || arm === "graph")
+    return { ...settingsFor("execution", identity, variant), LLMOJ_AI_ENGINE: arm };
   if (Object.hasOwn(frozen.arms, arm)) {
     if (identity.commit !== frozen.commit || identity.modified) throw new Error("FROZEN_ARM_TREE_MISMATCH");
     variant = arm;

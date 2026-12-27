@@ -48,6 +48,11 @@ declare namespace ApiTypes {
     currency: string | null;
     priceTableVersion: string | null;
   }
+  export interface AiAdmittedV2Dto {
+    version: 1;
+    id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    revision: number;
+  }
   export interface AiAllocationApprovalDto {
     digest: string; // ^[a-f0-9]{64}$
     id: string;
@@ -78,6 +83,53 @@ declare namespace ApiTypes {
     status: "available" | "missing" | "truncated";
     basis: string;
     provenance: ApiTypes.BuildProvenanceDto;
+  }
+  export interface AiArtifactsV2Dto {
+    version: 1;
+    id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    revision: number;
+    expired: boolean;
+    artifacts: {
+      role:
+        | "statement"
+        | "specification"
+        | "settings"
+        | "sample"
+        | "header"
+        | "plan"
+        | "solution"
+        | "oracle"
+        | "generator"
+        | "small-generator"
+        | "validator"
+        | "checker"
+        | "challenge"
+        | "alternative"
+        | "grader"
+        | "manager"
+        | "interactor"
+        | "input"
+        | "answer"
+        | "build"
+        | "comparison"
+        | "evidence"
+        | "report"
+        | "manifest"
+        | "workspace"
+        | "proposal"
+        | "patch"
+        | "context"
+        | "tutorial";
+      ref: {
+        id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+        revision: number;
+        digest: string; // ^[a-f0-9]{64}$
+      } | null;
+      bytes: null | number;
+      availability: "retained" | "legacy" | "expired" | "missing";
+      expiresAt: string | null; // date-time
+    }[];
+    truncated: boolean;
   }
   export interface AiAttachmentEntryDto {
     id: string;
@@ -115,6 +167,37 @@ declare namespace ApiTypes {
     provenance: ApiTypes.BuildProvenanceDto;
     capturedAt: string; // date-time
   }
+  export interface AiCancelV2Dto {
+    expectedRevision: number;
+  }
+  export interface AiCancelledV2Dto {
+    version: 1;
+    id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    revision: number;
+    status: "queued" | "running" | "completed" | "failed" | "cancelled";
+    cancellation: {
+      state: "requested" | "stopping" | "stopped" | "unknown";
+      fence: null | number;
+      facts: (
+        | "requested"
+        | "stopping"
+        | "local-stopped"
+        | "remote-acknowledged"
+        | "provider-confirmed"
+        | "provider-unknown"
+        | "cleanup-complete"
+        | "accounting-complete"
+      )[];
+      provider: "confirmed" | "unknown" | "pending" | "none";
+      remote: "acknowledged" | "expired" | "pending" | "none" | "unknown";
+      cleanup: boolean;
+      settled: boolean;
+    } | null;
+    publication: {
+      state: "none" | "pending" | "active" | "stale" | "superseded" | "discarded" | "expired" | "unknown";
+      activated: null | number;
+    };
+  }
   export interface AiCandidateApprovalDto {
     jobId: string;
     digest: string; // ^[a-f0-9]{64}$
@@ -130,6 +213,32 @@ declare namespace ApiTypes {
   export interface AiComparisonWaiverDto {
     digest: string;
     reason: string;
+  }
+  export interface AiConflictV2Dto {
+    error:
+      | "AI_SCOPE_CHANGED"
+      | "AI_OPERATION_CONFLICT"
+      | "SOLUTION_UNAVAILABLE"
+      | "STALE_REVISION"
+      | "RETRY_PREVIEW_CHANGED"
+      | "AI_JOB_BUSY"
+      | "PROBLEM_AI_BUSY"
+      | "JOB_NOT_FAILED"
+      | "AI_PAUSED"
+      | "ARTIFACT_UNAVAILABLE"
+      | "WORKSPACE_QUOTA";
+    message:
+      | "AI_SCOPE_CHANGED"
+      | "AI_OPERATION_CONFLICT"
+      | "SOLUTION_UNAVAILABLE"
+      | "STALE_REVISION"
+      | "RETRY_PREVIEW_CHANGED"
+      | "AI_JOB_BUSY"
+      | "PROBLEM_AI_BUSY"
+      | "JOB_NOT_FAILED"
+      | "AI_PAUSED"
+      | "ARTIFACT_UNAVAILABLE"
+      | "WORKSPACE_QUOTA";
   }
   export interface AiDeploymentIdentityResponseDto {
     backend?: ApiTypes.AiBackendIdentityDto;
@@ -194,6 +303,110 @@ declare namespace ApiTypes {
      */
     customEndpoints: "public" | "approved";
     endpoints: ApiTypes.AiApprovedEndpointDto[];
+  }
+  export interface AiEstimateV2Dto {
+    goal: "solve" | "verify" | "data";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    independent?: boolean;
+    reading?: string;
+    source?: string;
+    limits?: {
+      turns?: number;
+      toolCalls?: number;
+      sessions?: number;
+      wallSeconds?: number;
+      tokens?: number;
+      outputTokens?: number;
+      reasoningTokens?: number;
+      costMicros?: number;
+    };
+    fromSolution?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      digest: string; // ^[a-f0-9]{64}$
+    };
+    count?: number;
+  }
+  export interface AiEstimateViewV2Dto {
+    version: 1;
+    goal: "solve" | "verify" | "data";
+    scopeDigest: string; // ^[a-f0-9]{64}$
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    engine: "hybrid" | "graph";
+    review: "private" | "candidate";
+    permissions: ("site" | "ai" | "modify" | "readEvidence" | "generate" | "editData")[];
+    obligations: (
+      | "snapshot"
+      | "plan"
+      | "solution"
+      | "oracle"
+      | "generator"
+      | "validator"
+      | "checker"
+      | "challenge"
+      | "compile"
+      | "samples"
+      | "legality"
+      | "differential"
+      | "agreement"
+      | "controls"
+      | "coverage"
+      | "performance"
+      | "qualification"
+      | "final"
+      | "seal"
+      | "review"
+      | "publication"
+      | "tutorial"
+      | "metadata"
+      | "repair"
+    )[];
+    samples: number;
+    cases: number;
+    assurance: "samples" | "independent-small" | "official-candidate";
+    models: {
+      role: "solver" | "verifier" | "data";
+      model: string;
+      mode: "action" | "native" | "graph";
+      reasoning: string | null;
+      retention: "none" | "continuation" | "background";
+      outputTokens: number;
+    }[];
+    context: null | number;
+    retentionDays: number;
+    execution: "local" | "judges";
+    requires: ("compoundExecution" | "wholeProgram" | "buildReceipts")[];
+    generations: {
+      minimum: number;
+      ordinary: number;
+      maximum: number;
+    };
+    budget: {
+      version: 1;
+      wallMs: number;
+      modelTurns: number;
+      tools: number;
+      sessions: number;
+      repairs: number;
+      cpuMs: number;
+      networkBytes: number;
+      storedBytes: number;
+      artifacts: number;
+      cases: number;
+      outputTokens: number;
+      totalTokens: number;
+      repeatedFailures: number;
+      costMicros: null | number;
+    };
+    price: {
+      currency: string; // ^[A-Z]{3}$
+      date: string;
+      maximumMicros: number;
+    } | null;
   }
   export interface AiFailureArtifactDto {
     jobId: string;
@@ -301,6 +514,146 @@ declare namespace ApiTypes {
         error: string;
         message?: string;
       };
+  export interface AiJobEventDto {
+    id: string; // ^(0|[1-9][0-9]*)$
+    jobId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    createdAt: string; // date-time
+    payload:
+      | {
+          version: 1;
+          revision: number;
+          attempt: number;
+          kind: "phase";
+          phase:
+            | "created"
+            | "admitted"
+            | "snapshot"
+            | "prepare"
+            | "develop"
+            | "wait-model"
+            | "wait-tool"
+            | "repair"
+            | "verify"
+            | "qualify"
+            | "sealed"
+            | "review"
+            | "activate"
+            | "completed"
+            | "failed"
+            | "cancelled";
+          obligation?:
+            | "snapshot"
+            | "plan"
+            | "solution"
+            | "oracle"
+            | "generator"
+            | "validator"
+            | "checker"
+            | "challenge"
+            | "compile"
+            | "samples"
+            | "legality"
+            | "differential"
+            | "agreement"
+            | "controls"
+            | "coverage"
+            | "performance"
+            | "qualification"
+            | "final"
+            | "seal"
+            | "review"
+            | "publication"
+            | "tutorial"
+            | "metadata"
+            | "repair";
+          blocker?:
+            | "configuration"
+            | "ambiguity"
+            | "permission"
+            | "budget"
+            | "stale-input"
+            | "provider"
+            | "judge"
+            | "review"
+            | "uncertain";
+          resumable?: boolean;
+        }
+      | {
+          version: 1;
+          revision: number;
+          attempt: number;
+          kind: "operation";
+          operationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+          operationKind: "model" | "search" | "tool" | "judge" | "verify" | "seal" | "publish";
+          status: "ready" | "claimed" | "running" | "blocked" | "completed" | "failed" | "expired" | "cancelled";
+          outcome?:
+            | "success"
+            | "invalid"
+            | "inconclusive"
+            | "uncertain"
+            | "conflict"
+            | "budget"
+            | "permission"
+            | "unavailable"
+            | "deadline"
+            | "cancelled";
+        }
+      | {
+          version: 1;
+          revision: number;
+          attempt: number;
+          kind: "progress";
+          obligation:
+            | "snapshot"
+            | "plan"
+            | "solution"
+            | "oracle"
+            | "generator"
+            | "validator"
+            | "checker"
+            | "challenge"
+            | "compile"
+            | "samples"
+            | "legality"
+            | "differential"
+            | "agreement"
+            | "controls"
+            | "coverage"
+            | "performance"
+            | "qualification"
+            | "final"
+            | "seal"
+            | "review"
+            | "publication"
+            | "tutorial"
+            | "metadata"
+            | "repair";
+          count: number;
+          total: null | number;
+        }
+      | {
+          version: 1;
+          revision: number;
+          attempt: number;
+          kind: "cancellation";
+          fact:
+            | "requested"
+            | "stopping"
+            | "local-stopped"
+            | "remote-acknowledged"
+            | "provider-confirmed"
+            | "provider-unknown"
+            | "cleanup-complete"
+            | "accounting-complete";
+        }
+      | {
+          version: 1;
+          revision: number;
+          attempt: number;
+          kind: "workspace";
+          revisionNumber: number;
+        };
+  }
   export interface AiJobIdDto {
     id: string;
   }
@@ -337,6 +690,179 @@ declare namespace ApiTypes {
     startedAt: string | null; // date-time
     elapsedMs: number | null;
     step: string;
+  }
+  export interface AiJobStatusV2Dto {
+    version: 1;
+    id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    revision: number;
+    solution?: {
+      sessions: number;
+      turns: number;
+      tools: number;
+      operations: number;
+      maxOperations: number;
+      checks: number;
+      repairs: number;
+      plannedCases: number;
+      compiled: boolean;
+      samples: number;
+      differential: number;
+      error: string | null;
+      result: {
+        verdict: "passed" | "counterexample" | "rejected" | "review";
+        assurance: "samples" | "independent-small" | "none";
+      } | null;
+    };
+    unchanged: "false";
+    action:
+      | "metadata"
+      | "tags"
+      | "source"
+      | "difficulty"
+      | "translate"
+      | "tutorial"
+      | "testdata"
+      | "all"
+      | "import"
+      | "solve"
+      | "verify";
+    goal:
+      | "import"
+      | "metadata"
+      | "solve"
+      | "verify"
+      | "data"
+      | "strengthen"
+      | "validator"
+      | "checker"
+      | "tutorial"
+      | "complete"
+      | "repair";
+    engine: "legacy" | "graph" | "hybrid";
+    problemId: null | number;
+    attempt: number;
+    status: "queued" | "running" | "completed" | "failed" | "cancelled";
+    phase:
+      | "created"
+      | "admitted"
+      | "snapshot"
+      | "prepare"
+      | "develop"
+      | "wait-model"
+      | "wait-tool"
+      | "repair"
+      | "verify"
+      | "qualify"
+      | "sealed"
+      | "review"
+      | "activate"
+      | "completed"
+      | "failed"
+      | "cancelled";
+    obligation:
+      | "snapshot"
+      | "plan"
+      | "solution"
+      | "oracle"
+      | "generator"
+      | "validator"
+      | "checker"
+      | "challenge"
+      | "compile"
+      | "samples"
+      | "legality"
+      | "differential"
+      | "agreement"
+      | "controls"
+      | "coverage"
+      | "performance"
+      | "qualification"
+      | "final"
+      | "seal"
+      | "review"
+      | "publication"
+      | "tutorial"
+      | "metadata"
+      | "repair";
+    blocker:
+      | "configuration"
+      | "ambiguity"
+      | "permission"
+      | "budget"
+      | "stale-input"
+      | "provider"
+      | "judge"
+      | "review"
+      | "uncertain";
+    milestones: {
+      phase:
+        | "created"
+        | "admitted"
+        | "snapshot"
+        | "prepare"
+        | "develop"
+        | "wait-model"
+        | "wait-tool"
+        | "repair"
+        | "verify"
+        | "qualify"
+        | "sealed"
+        | "review"
+        | "activate"
+        | "completed"
+        | "failed"
+        | "cancelled";
+      at: string; // date-time
+    }[];
+    paused: boolean;
+    publication: {
+      state: "none" | "pending" | "active" | "stale" | "superseded" | "discarded" | "expired" | "unknown";
+      activated: null | number;
+    };
+    counters: {
+      planned: null | number;
+      generated: null | number;
+      qualified: null | number;
+      models: number;
+      judges: number;
+    };
+    budget: {
+      generations: null | number;
+      polls: null | number;
+      inputTokens: null | number;
+      outputTokens: null | number;
+      unreported: null | number;
+      heldTokens: number;
+      outstanding: number;
+      maxTurns: null | number;
+      maxWallMs: null | number;
+    };
+    cancellation: {
+      state: "requested" | "stopping" | "stopped" | "unknown";
+      fence: null | number;
+      facts: (
+        | "requested"
+        | "stopping"
+        | "local-stopped"
+        | "remote-acknowledged"
+        | "provider-confirmed"
+        | "provider-unknown"
+        | "cleanup-complete"
+        | "accounting-complete"
+      )[];
+      provider: "confirmed" | "unknown" | "pending" | "none";
+      remote: "acknowledged" | "expired" | "pending" | "none" | "unknown";
+      cleanup: boolean;
+      settled: boolean;
+    } | null;
+    canCancel: boolean;
+    resume: {
+      mode: "continue" | "validate-samples" | "std" | "replace-scoring" | "repair" | "regenerate";
+      role?: string; // ^(?:make|std|checker|validator|interactor|manager|quality-small-make|quality-oracle|quality-alt-[0-9]{1,2}|quality-challenge-[0-9]{1,2})$
+    }[];
+    cursor: string; // ^(0|[1-9][0-9]*)$
+    createdAt: string; // date-time
+    updatedAt: string; // date-time
   }
   export interface AiJobSummaryDto {
     publication?: ApiTypes.AiPublicationDto;
@@ -634,6 +1160,13 @@ declare namespace ApiTypes {
     jobId: string;
     id: string;
   }
+  export interface AiRetriedV2Dto {
+    version: 1;
+    id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    revision: number;
+    queued: boolean;
+    previewDigest: string; // ^[a-f0-9]{64}$
+  }
   export interface AiRetryExplanationDto {
     options: string[];
     roles: string[];
@@ -654,8 +1187,85 @@ declare namespace ApiTypes {
     message?: string;
     unchanged?: boolean;
   }
+  export interface AiRetryPreviewV2Dto {
+    version: 1;
+    id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    revision: number;
+    choice: {
+      mode: "continue" | "validate-samples" | "std" | "replace-scoring" | "repair" | "regenerate";
+      role?: string; // ^(?:make|std|checker|validator|interactor|manager|quality-small-make|quality-oracle|quality-alt-[0-9]{1,2}|quality-challenge-[0-9]{1,2})$
+    };
+    previewDigest: string; // ^[a-f0-9]{64}$
+    proposedDigest?: string; // ^[a-f0-9]{64}$
+    keep: (
+      | "snapshot"
+      | "plan"
+      | "solution"
+      | "oracle"
+      | "generator"
+      | "validator"
+      | "checker"
+      | "challenge"
+      | "compile"
+      | "samples"
+      | "legality"
+      | "differential"
+      | "agreement"
+      | "controls"
+      | "coverage"
+      | "performance"
+      | "qualification"
+      | "final"
+      | "seal"
+      | "review"
+      | "publication"
+      | "tutorial"
+      | "metadata"
+      | "repair"
+    )[];
+    repeat: (
+      | "snapshot"
+      | "plan"
+      | "solution"
+      | "oracle"
+      | "generator"
+      | "validator"
+      | "checker"
+      | "challenge"
+      | "compile"
+      | "samples"
+      | "legality"
+      | "differential"
+      | "agreement"
+      | "controls"
+      | "coverage"
+      | "performance"
+      | "qualification"
+      | "final"
+      | "seal"
+      | "review"
+      | "publication"
+      | "tutorial"
+      | "metadata"
+      | "repair"
+    )[];
+    paid: {
+      minimum: number;
+      ordinary: number;
+      maximum: number;
+      uncertain: number;
+      resumable: number;
+      heldTokens: number;
+    };
+  }
   export interface AiRetryStepDto {
     step: string;
+  }
+  export interface AiRetryV2Dto {
+    mode: "continue" | "validate-samples" | "std" | "replace-scoring" | "repair" | "regenerate";
+    role?: string; // ^(?:make|std|checker|validator|interactor|manager|quality-small-make|quality-oracle|quality-alt-[0-9]{1,2}|quality-challenge-[0-9]{1,2})$
+    expectedRevision: number;
+    previewDigest: string; // ^[a-f0-9]{64}$
   }
   /**
    * Measured AI import work.
@@ -802,6 +1412,34 @@ declare namespace ApiTypes {
     reuses?: string[];
     invalidates?: string[];
   }
+  export interface AiStartV2Dto {
+    goal: "solve" | "verify" | "data";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    independent?: boolean;
+    reading?: string;
+    source?: string;
+    limits?: {
+      turns?: number;
+      toolCalls?: number;
+      sessions?: number;
+      wallSeconds?: number;
+      tokens?: number;
+      outputTokens?: number;
+      reasoningTokens?: number;
+      costMicros?: number;
+    };
+    fromSolution?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      digest: string; // ^[a-f0-9]{64}$
+    };
+    count?: number;
+    optIn: "true";
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+  }
   export interface AiTestDto {
     target: "llm" | "search";
   }
@@ -825,8 +1463,134 @@ declare namespace ApiTypes {
   export interface AiTutorialStatusDto {
     discussionId: number;
   }
+  export interface AiUnchangedV2Dto {
+    version: 1;
+    id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    revision: number;
+    unchanged: "true";
+  }
   export interface AiUsageQueryDto {
     days?: number;
+  }
+  export interface AiVerificationV2Dto {
+    version: 1;
+    id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    revision: number;
+    solution?: {
+      verdict: "passed" | "counterexample" | "rejected" | "review";
+      assurance: "samples" | "independent-small" | "none";
+      decision: {
+        question: string;
+        alternatives: string[];
+      } | null;
+      reading: string | null;
+      reason: "request" | "repeat" | "limit" | "attribution" | "unstable" | "inconclusive" | "similar" | "coverage";
+      digest: string | null; // ^[a-f0-9]{64}$
+      explanation: string | null;
+      complexity: string | null;
+      explanationCurrent: boolean;
+      samples: number;
+      confirmations: number;
+      differential: {
+        checked: number;
+        distinct: number;
+        compared: number;
+      } | null;
+      checks: {
+        phase: "admission" | "preflight" | "final" | "replay";
+        kind:
+          "compile" | "run_samples" | "validate_cases" | "differential_test" | "minimize_failure" | "replay_failure";
+        subject: "solution" | "oracle" | "validator" | "generator" | "small-generator";
+        current: boolean;
+        requested: number;
+        passed: number;
+        cases: number;
+        comparisons: number;
+        outcome: "pass" | "fail" | "inconclusive";
+        failure: {
+          verdict: "compile" | "invalid" | "generator" | "oracle" | "mismatch" | "runtime" | "time" | "memory";
+          input: string | null;
+          expected: string | null;
+          actual: string | null;
+          diagnostic: string | null;
+          truncated: boolean;
+          withheld: boolean;
+        } | null;
+      }[];
+      repairs: {
+        before: string; // ^[a-f0-9]{64}$
+        after: string; // ^[a-f0-9]{64}$
+        check: number;
+        diff: string | null;
+        added: number;
+        removed: number;
+        truncated: boolean;
+      }[];
+    } | null;
+    resources?: {
+      costMicros: null | number;
+      currency: string | null; // ^[A-Z]{3}$
+      wallMs: null | number;
+      assignments: number;
+      cpuMs: null | number;
+      cases: null | number;
+      bytes: null | number;
+      comparisons: null | number;
+      launches: null | number;
+      storedBytes: null | number;
+      artifacts: null | number;
+    };
+    obligations: (
+      | "snapshot"
+      | "plan"
+      | "solution"
+      | "oracle"
+      | "generator"
+      | "validator"
+      | "checker"
+      | "challenge"
+      | "compile"
+      | "samples"
+      | "legality"
+      | "differential"
+      | "agreement"
+      | "controls"
+      | "coverage"
+      | "performance"
+      | "qualification"
+      | "final"
+      | "seal"
+      | "review"
+      | "publication"
+      | "tutorial"
+      | "metadata"
+      | "repair"
+    )[];
+    publication: {
+      state: "none" | "pending" | "active" | "stale" | "superseded" | "discarded" | "expired" | "unknown";
+      activated: null | number;
+    };
+    coverage: {
+      planned: null | number;
+      generated: null | number;
+      qualified: null | number;
+      differential: null | number;
+      targets: null | number;
+      detected: null | number;
+    };
+    agreement: "passed" | "failed" | "unknown";
+    receipts: {
+      kind: "build" | "run" | "comparison" | "operation" | "storage" | "qualification" | "final";
+      passed: number;
+      failed: number;
+      inconclusive: number;
+      fresh: number;
+    }[];
+    evidence: {
+      retained: number;
+      expired: number;
+    };
+    expired: boolean;
   }
   /**
    * Measured AI import work.
@@ -2125,7 +2889,8 @@ declare namespace ApiTypes {
     validatorLanguage?: string;
   }
   export interface HeaderParameters {
-    "X-Proof-Of-Work": ApiTypes.Parameters.XProofOfWork;
+    "last-event-id": ApiTypes.Parameters.LastEventId;
+    "Last-Event-ID"?: ApiTypes.Parameters.LastEventID;
   }
   export interface HomepageSettings {
     notice: ApiTypes.HomepageSettingsNotice;
@@ -2464,6 +3229,9 @@ declare namespace ApiTypes {
     error?: "ALREADY_LOGGEDIN" | "NO_SUCH_USER" | "WRONG_PASSWORD" | "ALREADY_MIGRATED" | "DUPLICATE_USERNAME";
     token?: string;
   }
+  export interface ModelCheckDto {}
+  export interface ModelCheckPreviewDto {}
+  export interface ModelPreferencesDto {}
   export interface MoveSessionToCookieResponseDto {
     token?: string;
   }
@@ -2472,22 +3240,29 @@ declare namespace ApiTypes {
   }
   namespace Parameters {
     export type ContestId = number;
+    export type Cursor = string;
+    export type Digest = string;
     export type Email = string; // email
     export type ExpectedOwnerId = number;
     export type GroupId = string;
     export type Hacker = string;
     export type HackerId = number;
     export type Id = number;
+    export type IfRevision = number;
     export type InputData = string;
     export type Jsonp = string;
+    export type LastEventID = string;
+    export type LastEventId = string;
     export type Locale = "en_US" | "zh_CN";
     export type MaintainceKey = string;
     export type Mine = string;
+    export type Mode = "continue" | "validate-samples" | "std" | "replace-scoring" | "repair" | "regenerate";
     export type OperationId = string; // uuid
     export type Page = number;
     export type ProblemId = number;
     export type Query = string;
     export type ReferenceSubmissionId = number;
+    export type Role = string;
     export type StandardCode = string;
     export interface StandardCompileAndRunOptions {
       [name: string]: string;
@@ -2529,6 +3304,9 @@ declare namespace ApiTypes {
     attestationObject: string;
     transports?: string[];
   }
+  export interface PathParameters {
+    id: ApiTypes.Parameters.Id; // uuid
+  }
   export interface PreferenceConfig {
     siteName: string;
     copyrightNotice: string;
@@ -2537,6 +3315,7 @@ declare namespace ApiTypes {
     misc: ApiTypes.PreferenceConfigMisc;
   }
   export interface PreferenceConfigMisc {
+    readonly aiSolutions: boolean;
     appLogo: string;
     appLogoForTheme: {};
     googleAnalyticsId: string;
@@ -3083,6 +3862,9 @@ declare namespace ApiTypes {
     export interface $200 {}
     export interface $201 {}
     export interface $403 {}
+    export interface $404 {}
+    export type $409 = ApiTypes.AiConflictV2Dto;
+    export interface $429 {}
   }
   export interface ReviewRegistrationRequestDto {
     applicationId: number;

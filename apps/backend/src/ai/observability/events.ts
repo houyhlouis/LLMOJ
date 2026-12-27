@@ -64,7 +64,7 @@ export class AiQuerySubscriber implements EntitySubscriberInterface {
 export async function sweepEvents(db: DataSource) {
   const repository = db.getRepository(AiJobEventEntity);
   const expired = await repository.find({
-    where: { expiresAt: LessThan(new Date()) },
+    where: { kind: In(["trace", "external"]), expiresAt: LessThan(new Date()) },
     select: { id: true },
     take: 1000
   });
@@ -119,7 +119,7 @@ export async function withJobEvents<T>(
 
 export async function readEvents(db: DataSource, jobId: string) {
   if (!db?.hasMetadata?.(AiJobEventEntity)) return [];
-  return await db.getRepository(AiJobEventEntity).find({
+  return await db.getRepository<AiJobEventEntity>(AiJobEventEntity).find({
     where: { jobId, kind: In(["trace", "external"]), expiresAt: MoreThan(new Date()) },
     order: { id: "ASC" },
     take: BATCHES

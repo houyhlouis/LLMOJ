@@ -3,6 +3,7 @@ import { observer } from "mobx-react";
 import { Button, Form, Header, Message, Table } from "semantic-ui-react";
 import { appState } from "@/appState";
 import { aiCall, aiText } from "./api";
+import { formatCount, formatMoney } from "./modelSettings";
 import style from "./Ai.module.less";
 
 interface UsageTotals {
@@ -33,8 +34,25 @@ interface UsageBudget {
   usedRequests: number;
   heldTokens: number;
 }
+/** What was used and what it cost, in categories that don't overlap; null is unknown, never zero. */
+interface UsageAccounting {
+  requests: number;
+  covered: number;
+  complete: boolean;
+  truncated: boolean;
+  uncached: number | null;
+  read: number | null;
+  write: number | null;
+  visible: number | null;
+  reasoning: number | null;
+  searchCredits: number | null;
+  cost: number | null;
+  currency: string | null;
+  priceTableVersion: string | null;
+}
 interface UsageResponse {
   periodDays: number;
+  accounting?: UsageAccounting;
   budget?: UsageBudget;
   totals: UsageTotals;
   byProvider: UsageProvider[];
@@ -145,6 +163,7 @@ export default observer(function AiUsage() {
               </Table>
             </div>
           )}
+          {usage.accounting?.requests > 0 && <Costs accounting={usage.accounting} />}
           {usage.totals.unknownTokenRequests > 0 && (
             <p className={style.notes}>
               {aiText(
@@ -200,6 +219,54 @@ export default observer(function AiUsage() {
     </>
   );
 });
+
+function Costs({ accounting }: { accounting: UsageAccounting }) {
+  const { truncated, cost, currency, priceTableVersion } = accounting;
+  const unknown = truncated || cost == null;
+  const amount = unknown ? aiText("未知", "Unknown") : formatMoney(cost, currency ?? "");
+  const rows: [string, number | null][] = [
+    [aiText("未缓存输入", "Uncached input"), accounting.uncached],
+    [aiText("缓存读取", "Cache read"), accounting.read],
+    [aiText("缓存写入", "Cache write"), accounting.write],
+    [aiText("可见输出", "Visible output"), accounting.visible],
+    [aiText("推理 token", "Reasoning tokens"), accounting.reasoning],
+    [aiText("搜索点数", "Search credits"), accounting.searchCredits]
+  ];
+  return (
+    <details className={style.foldout}>
+      <summary>
+        {aiText("预估费用", "Estimated cost")}: {amount}
+      </summary>
+      {truncated ? (
+        <p className={style.notes}>
+          {aiText("请选择更短的时间范围以查看费用明细。", "Choose a shorter period to see detailed costs.")}
+        </p>
+      ) : (
+        <>
+          <Table basic="very" unstackable compact className={style.costs}>
+            <Table.Body>
+              {rows.map(([name, value]) => (
+                <Table.Row key={name}>
+                  <Table.HeaderCell scope="row">{name}</Table.HeaderCell>
+                  <Table.Cell textAlign="right">{formatCount(value)}</Table.Cell>
+                </Table.Row>
+              ))}
+            </Table.Body>
+          </Table>
+          <p className={style.notes}>
+            {(cost == null || !accounting.complete) &&
+              `${aiText("用量或价格信息不全，总费用未知。", "Some usage or rates are missing. The total cost is unknown.")} `}
+            {priceTableVersion &&
+              aiText(
+                `站点价格 · ${currency} · ${priceTableVersion}。实际账单以服务商为准。`,
+                `Site prices · ${currency} · ${priceTableVersion}. The provider's bill is what counts.`
+              )}
+          </p>
+        </>
+      )}
+    </details>
+  );
+}
 
 /** The site's limits and what this account has used of them; the configuration page shows a pause itself. */
 function Budget({ budget, number }: { budget: UsageBudget; number: (value: number) => string }) {

@@ -27,8 +27,11 @@ import { JudgeJobAttemptEntity, JudgeJobAttemptOutcome, JudgeJobEntity, JudgeJob
 import { preparedAiRequirements, selfEvalRequirements } from "./ai-requirements";
 import { taskArchitectures } from "./judge-architecture";
 
+import { afterPrimary } from "../database/primary-key";
+
 import { logger } from "../logger";
 import { ContestRejudgeItemEntity } from "../contest/contest-rejudge.entity";
+import { transactionWithRetry } from "../database/transaction-retry";
 import { sqlIdEquals } from "../database/database.utils";
 import { type GradeAssignment, gradeSubmission } from "../submission/submission-grade";
 import type { SubmissionFinishedProgress } from "../submission/submission-progress.interface";
@@ -403,7 +406,7 @@ export class JudgeQueueService implements OnModuleInit, OnApplicationBootstrap, 
   async retryFailedJob(manager: EntityManager, taskId: string): Promise<void> {
     const change = await manager.update(
       JudgeJobEntity,
-      { taskId, state: JudgeJobState.Failed },
+      { taskId, ...afterPrimary(manager, { state: JudgeJobState.Failed }) },
       {
         state: JudgeJobState.Queued,
         availableAt: () => "NOW(3)",
@@ -543,7 +546,7 @@ export class JudgeQueueService implements OnModuleInit, OnApplicationBootstrap, 
           judgeClientId: owner.judgeClientId,
           leaseUntil: () => `NOW(3) + INTERVAL ${LEASE_SECONDS} SECOND`
         })
-        .where("taskId = :taskId AND state = :queued AND fence = :previousFence", {
+        .where("taskId = :taskId AND CASE WHEN state = :queued THEN 1 ELSE 0 END = 1 AND fence = :previousFence", {
           taskId: job.taskId,
           queued: JudgeJobState.Queued,
           previousFence: fence - 1
@@ -694,7 +697,9 @@ export class JudgeQueueService implements OnModuleInit, OnApplicationBootstrap, 
   ): Promise<boolean> {
     const terminal = state !== JudgeJobState.Queued;
     const expiry =
-      outcome === JudgeJobAttemptOutcome.Expired ? " AND leaseUntil = :expiredAt AND leaseUntil <= NOW(3)" : "";
+      outcome === JudgeJobAttemptOutcome.Expired
+        ? " AND CASE WHEN leaseUntil = :expiredAt AND leaseUntil <= NOW(3) THEN 1 ELSE 0 END = 1"
+        : "";
     const { affected } = await manager
       .createQueryBuilder()
       .update(JudgeJobEntity)
@@ -707,13 +712,16 @@ export class JudgeQueueService implements OnModuleInit, OnApplicationBootstrap, 
       })
       // Compare the deadline in the same write that ends the attempt. A stale
       // reconciliation scan must not queue or permanently fail a renewed lease.
-      .where(`taskId = :taskId AND fence = :fence AND state = :leased AND leaseOwner = :connectionId${expiry}`, {
-        taskId,
-        fence,
-        leased: JudgeJobState.Leased,
-        connectionId,
-        expiredAt
-      })
+      .where(
+        `taskId = :taskId AND fence = :fence AND CASE WHEN state = :leased THEN 1 ELSE 0 END = 1 AND leaseOwner = :connectionId${expiry}`,
+        {
+          taskId,
+          fence,
+          leased: JudgeJobState.Leased,
+          connectionId,
+          expiredAt
+        }
+      )
       .execute();
     if (affected !== 1) return false;
     await this.endAttempt(manager, taskId, fence, outcome);
@@ -877,10 +885,16 @@ export class JudgeQueueService implements OnModuleInit, OnApplicationBootstrap, 
       if (type !== JudgeTaskType.AiExecution) return await taskService.onTaskProgress(taskId, progress);
       // Buffered progress can outlive a connection. Lock in the same order as
       // completion so a reclaimed lease cannot overwrite the new owner's work.
-      return await this.connection.transaction("READ COMMITTED", async manager => {
+      return await transactionWithRetry(this.connection, "READ COMMITTED", async manager => {
         const held = await manager.findOne(JudgeJobEntity, {
           select: { taskId: true },
-          where: { taskId, type, state: JudgeJobState.Leased, fence: lease.fence, leaseOwner: lease.connectionId },
+          where: {
+            taskId,
+            type,
+            ...afterPrimary(manager, { state: JudgeJobState.Leased }),
+            fence: lease.fence,
+            leaseOwner: lease.connectionId
+          },
           lock: { mode: "pessimistic_write" }
         });
         if (!held) return false;
@@ -974,6 +988,16 @@ export class JudgeQueueService implements OnModuleInit, OnApplicationBootstrap, 
     return await taskService.signUploads(taskMeta.taskId, files, evidence);
   }
 
+  /** A socket acknowledgement can arrive after cancellation has released the queue slot. */
+  async acknowledgeStopped(taskId: string, fence: number, connectionId: string) {
+    const attempt = await this.connection.manager.update(
+      JudgeJobAttemptEntity,
+      { taskId, fence, leaseOwner: connectionId, outcome: JudgeJobAttemptOutcome.Canceled },
+      { outcome: JudgeJobAttemptOutcome.Stopped, endedAt: () => "CURRENT_TIMESTAMP(3)" }
+    );
+    return attempt.affected === 1;
+  }
+
   /** Cancels a task's job, e.g. when its submission is rejudged or deleted. */
   async cancel(taskId: string, transaction?: EntityManager, type?: JudgeTaskType): Promise<void> {
     const cancel = async (manager: EntityManager) => {
@@ -1022,8 +1046,8 @@ export class JudgeQueueService implements OnModuleInit, OnApplicationBootstrap, 
           taskId,
           leaseOwner: connectionId,
           fence,
-          leaseUntil: Raw(column => `${column} > NOW(3)`),
-          state: JudgeJobState.Leased
+          leaseUntil: Raw(column => `CASE WHEN ${column} > NOW(3) THEN 1 ELSE 0 END = 1`),
+          ...afterPrimary(this.connection, { state: JudgeJobState.Leased })
         }))
       )
       .execute();

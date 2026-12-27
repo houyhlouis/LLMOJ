@@ -37,7 +37,22 @@ LLMOJ 在原版 LibreOJ 之外增加的功能，例如团队、题解、Fake 处
 
 **AI 预算：** `ai_reservation` 表。
 
-**评测机上的 AI 运行：** `ai_execution` 表。
+**AI 模型预算与响应价格快照（`deploy/ai-model-schema.mjs`、`deploy/ai-lifecycle-schema.mjs`）：**
+- `ai_model_budget`：InnoDB 表（`jobId varchar(36)` 主键、`ownerId int`、`ledger longtext`），独立于 48 小时滚动 `ai_reservation` 记录任务全生命周期的模型/工具/token/费用支出。
+- `ai_response_checkpoint.pricing longtext NULL`：保存可恢复后台生成认领时的模型与带日期单价（不为旧记录合成价格）。
+
+请在启动新版后端和评测机前先应用上述增量变更。无新增 Redis 键、依赖、加密密钥或必填配置。不带前缀的旧 `ai_configuration` 记录仍保持可读；保存了高级偏好的记录在加密信封外带 `models1:` 前缀，会阻止回滚到不兼容的旧后端（见[回滚](Upgrade.zh-CN.md#回滚)）。旧版评测机不能执行组合开发测试。
+
+**评测机上的 AI 运行：** `ai_execution` 表（另由 `deploy/ai-operation-schema.mjs` 添加可空列 `operationKey char(64)`、`operation varchar(20)` 和 `collectedAt datetime(3)`）。
+
+**AI 操作图、产物、会话与任务准入键（`deploy/ai-operation-schema.mjs`）：** 四张增量 InnoDB 表（使用普通 ID，不对 `ai_job` 设 SQL 外键），以及 `ai_job` 上的两个可空列和一个唯一索引——
+- `ai_session`（`UQ_ai_session_role`、`IDX_ai_session_owner`、`IDX_ai_session_expiry`）：模型会话绑定与续写引用。
+- `ai_artifact`（`UQ_ai_artifact_revision`、`IDX_ai_artifact_digest`、`IDX_ai_artifact_object`、`IDX_ai_artifact_operation`、`IDX_ai_artifact_expiry`）：不可变服务端对象元数据（`objectUuid` 以大小和 SHA-256 登记在 `file` 表中，纳入现有文件备份校验）。
+- `ai_operation`（`UQ_ai_operation_logical`、`IDX_ai_operation_ready`、`IDX_ai_operation_lease`、`IDX_ai_operation_owner`、`IDX_ai_operation_job`、`IDX_ai_operation_expiry`）：带租约与栅栏的持久化逻辑操作。
+- `ai_operation_dependency`（主键 `(operationId, ordinal)`，`IDX_ai_dependency_upstream`、`IDX_ai_dependency_artifact`）：有序输入与上游依赖边。
+- `ai_job.clientOperationId varchar(36) NULL`、`ai_job.requestDigest char(64) NULL` 及唯一索引 `UQ_ai_job_owner_operation (ownerId, clientOperationId)`（已有的 `NULL` 值可共存）。
+
+启动新版后端工作进程前须先应用此表结构；在本机工作进程开启 `LLMOJ_AI_ENGINE=graph` 前须先部署支持 `operationWorkspace=1` 的评测机（并升级全部网关以获得持久化的远端停止确认）。`LLMOJ_AI_ENGINE` 默认为 `legacy`。没有 `input.engine` 的旧任务保持可读并按 `legacy` 完成。**求解并验证**（`LLMOJ_AI_AGENT_ENABLED=1`）不新增 DDL，只需配合已有表结构并同步部署新版后端与评测机。回滚到不支持 `graph` 的旧版本前，请先让活动 `graph` 任务完成或取消；见[回滚](Upgrade.zh-CN.md#回滚)。
 
 **内容哈希与评测环境：** `judge_runtime` 表，以及可空的 `file.sha256`、`judge_job_attempt.judgeRuntimeId`、`submission.judgeRuntimeId` 和 `submission_result_history.judgeRuntimeId`。升级后，已有文件的哈希在后台计算。
 

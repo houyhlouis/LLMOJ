@@ -1,4 +1,5 @@
 import AiUsage from "./AiUsage";
+import AiModelSettings from "./AiModelSettings";
 import React, { useEffect, useState } from "react";
 import { Button, Dropdown, Form, Header, Menu, Message } from "semantic-ui-react";
 import { observer } from "mobx-react";
@@ -20,10 +21,16 @@ export const AiConfigurationPage = observer(function AiConfigurationPage() {
     [error, setError] = useState(""),
     [message, setMessage] = useState(""),
     [adjustment, setAdjustment] = useState("");
+  // The model as it is saved, and how often it was saved: the model settings below the form follow it
+  const [savedLlm, setSavedLlm] = useState({ text: "", version: 0 });
+  const llmText = (llm: any) => JSON.stringify([llm.type, llm.baseUrl, llm.model, llm.reasoning || ""]);
   useEffect(() => {
     appState.enterNewPage(aiText("AI API 配置", "AI API Configuration"), null);
     void aiCall("getConfiguration")
-      .then(setConfig)
+      .then(value => {
+        setConfig(value);
+        setSavedLlm({ text: llmText(value.llm), version: 0 });
+      })
       .catch(e => setError(e.message));
   }, []);
   const update = (section: string, key: string, value: any) =>
@@ -85,6 +92,7 @@ export const AiConfigurationPage = observer(function AiConfigurationPage() {
       clearSearchKey
     });
     setConfig(result);
+    setSavedLlm(previous => ({ text: llmText(result.llm), version: previous.version + 1 }));
     if (result.adjustments?.maxTokens)
       setAdjustment(
         aiText(
@@ -484,6 +492,13 @@ export const AiConfigurationPage = observer(function AiConfigurationPage() {
                   </Button>
                 </div>
               </Form>
+              {tab === "llm" && (
+                <AiModelSettings
+                  ready={!!config.llm.hasKey && !!config.llm.model}
+                  unsaved={!!llmKey || llmText(config.llm) !== savedLlm.text}
+                  version={savedLlm.version}
+                />
+              )}
               {appState.currentUser?.isAdmin && <AiDeploymentIdentity />}
               <div className={preferenceStyle.notes + " " + style.privacyNotes}>
                 {aiText(

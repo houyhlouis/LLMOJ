@@ -66,6 +66,8 @@ function normalizeModuleName(moduleName, forFilename) {
     const tag = (operation.get || operation.post).tags?.[0];
 
     if (!tag || skipTags.includes(tag)) continue;
+    // A route with an ID in its path has a small client of its own (e.g. pages/ai/jobClient.ts), with these types
+    if (path.includes("{")) continue;
 
     if (!tags[tag])
       tags[tag] = {

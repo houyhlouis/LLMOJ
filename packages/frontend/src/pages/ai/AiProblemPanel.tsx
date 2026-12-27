@@ -7,6 +7,7 @@ import { Link } from "@/utils/hooks";
 import { AiJobSummary, aiText, actionName, startAiJob } from "./api";
 import AiJobs from "./AiJobs";
 import AiStartOptions, { defaultStartOptions, startOptionFields } from "./AiStartOptions";
+import AiWorkDialog, { workGoals } from "./AiWorkDialog";
 import style from "./Ai.module.less";
 import { keyboardMenu } from "@/utils/keyboard";
 export { startAiAfterSave } from "./api";
@@ -31,17 +32,21 @@ const steps: { action: string; fields?: Record<string, string>; text: () => stri
 export const AiProblemPanel = observer(function AiProblemPanel({
   problemId,
   problemType,
+  unsaved,
   onCompleted
 }: {
   problemId: number;
   problemType: string;
+  /** The page has changes that the saved problem doesn't have */
+  unsaved?: boolean;
   onCompleted?: (job: AiJobSummary) => void;
 }) {
   const [count, setCount] = useState(20),
     [error, setError] = useState(""),
     [pending, setPending] = useState(false),
     [refreshKey, setRefreshKey] = useState(0),
-    [startOptions, setStartOptions] = useState(defaultStartOptions);
+    [startOptions, setStartOptions] = useState(defaultStartOptions),
+    [work, setWork] = useState<"solve" | "verify">(null);
   if (!appState.currentUserHasPrivilege("UseAi" as any)) return null;
   const generate = async (action: string, fields: Record<string, string> = {}) => {
     setPending(true);
@@ -69,6 +74,8 @@ export const AiProblemPanel = observer(function AiProblemPanel({
   const canGenerate =
     ["Traditional", "Interaction", "Communication"].includes(problemType) &&
     appState.currentUserHasPrivilege("GenerateTestdata" as any);
+  // Its answers can be compared, and the site lets a model work on a solution by itself
+  const canSolve = problemType === "Traditional" && !!appState.serverPreference.misc.aiSolutions;
   const invalidCount = !Number.isInteger(count) || count < 5 || count > 1000;
   return (
     <section className={style.problemPanel}>
@@ -127,6 +134,10 @@ export const AiProblemPanel = observer(function AiProblemPanel({
           aria-label={aiText("单步执行 AI 功能", "Run an AI step")}
         >
           <Dropdown.Menu>
+            {canSolve &&
+              (["solve", "verify"] as const).map(goal => (
+                <Dropdown.Item key={goal} text={aiText(...workGoals[goal].name)} onClick={() => setWork(goal)} />
+              ))}
             {steps
               .filter(({ action }) => action !== "testdata" || canGenerate)
               .map(({ action, fields, text }, i) => (
@@ -147,7 +158,21 @@ export const AiProblemPanel = observer(function AiProblemPanel({
           <AiStartOptions value={startOptions} onChange={setStartOptions} disabled={pending} testdata={canGenerate} />
         </Form>
       </details>
-      <AiJobs problemId={problemId} refreshKey={refreshKey} onCompleted={onCompleted} />
+      <AiJobs
+        problemId={problemId}
+        refreshKey={refreshKey}
+        // Work on a solution changes nothing about the problem
+        onCompleted={job => !["solve", "verify"].includes(job.action) && onCompleted?.(job)}
+      />
+      {work && (
+        <AiWorkDialog
+          key={work}
+          problemId={problemId}
+          order={{ goal: work }}
+          unsaved={unsaved}
+          onClose={() => setWork(null)}
+        />
+      )}
     </section>
   );
 });

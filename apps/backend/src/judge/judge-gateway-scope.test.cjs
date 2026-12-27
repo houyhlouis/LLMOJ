@@ -139,6 +139,7 @@ function fixture() {
         await new Promise(resolve => setTimeout(resolve, 2));
       },
       notifyJobsAvailable: () => notified++,
+      acknowledgeStopped: async () => false,
       release: async (...args) => released.push(args),
       releaseEarlierLeases: async (...args) => releasedEarlier.push(args),
       renewLeases: async leases => renewed.push(leases),
@@ -1037,10 +1038,13 @@ test("cancellation frees the AI slot at worker acknowledgement even without fina
     taskTypes: ["Submission", "AiExecution"],
     consumerThreads: 2, aiExecutionSlots: 1
   }));
+  const stops = [];
+  gateway.judgeQueueService.acknowledgeStopped = async (...args) => stops.push(args);
   queue.push(aiTask("stopping"));
   await gateway.onConsumeTask(client, 0);
   const acknowledge = emitted.find(([event]) => event === "task")[3];
   gateway.onCancelTask("stopping");
+  assert.deepEqual(stops, []);
   assert.deepEqual(emitted.at(-1), ["cancel", "stopping"]);
   const state = gateway.mapSessionIdToJudgeClient.get(client.id);
   let waiting;
@@ -1055,6 +1059,7 @@ test("cancellation frees the AI slot at worker acknowledgement even without fina
   assert.equal(claimOptions.at(-1).excludeBackground, true);
   queue.push(aiTask("next"));
   acknowledge();
+  assert.deepEqual(stops, [["stopping", 1, client.id]]);
   await next;
   assert.ok(claims.at(-1)[1].includes("AiExecution"));
   assert.ok(!claimOptions.at(-1).excludeBackground);

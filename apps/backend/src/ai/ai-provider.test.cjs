@@ -253,12 +253,26 @@ test("strict JSON output accepts fences but rejects surrounding text", () => {
   assert.deepEqual(parseModelJson('```json\n{"a":1}\n```'), { a: 1 });
   assert.throws(() => parseModelJson('answer {"a":1}'), /INVALID_MODEL_JSON/);
 });
-test("configuration AES-GCM and response key redaction, owner-scoped storage", async () => {
-  const stored = new Map();
+function configurationRepo(stored) {
   const repo = {
     findOneBy: async ({ userId }) => stored.get(userId),
-    save: async value => stored.set(value.userId, value)
+    save: async value => stored.set(value.userId, value),
+    manager: {
+      transaction: work =>
+        work({
+          findOne: async (_, { where, lock }) => {
+            assert.equal(lock.mode, "pessimistic_write");
+            return { id: where.id };
+          },
+          getRepository: () => repo
+        })
+    }
   };
+  return repo;
+}
+test("configuration AES-GCM and response key redaction, owner-scoped storage", async () => {
+  const stored = new Map();
+  const repo = configurationRepo(stored);
   const svc = aiServices({}, repo, {}, { userHasPrivilege: async user => !!user }, {}, {}, {});
   svc.key = require("node:crypto").randomBytes(32);
   const user = { id: 1 };
@@ -859,7 +873,7 @@ test("old 1M save requests are capped, keep both keys, and return the applied bu
   const stored = new Map();
   const svc = aiServices(
     {},
-    { findOneBy: async ({ userId }) => stored.get(userId), save: async row => stored.set(row.userId, row) },
+    configurationRepo(stored),
     {},
     { userHasPrivilege: async user => !!user },
     {},
@@ -918,10 +932,7 @@ test("HTTP save with the real controller and DTO accepts stale 1M settings on th
   const stored = new Map();
   const svc = aiServices(
     {},
-    {
-      findOneBy: async ({ userId }) => stored.get(userId),
-      save: async row => stored.set(row.userId, row)
-    },
+    configurationRepo(stored),
     {},
     { userHasPrivilege: async user => user?.id === 1 },
     {},

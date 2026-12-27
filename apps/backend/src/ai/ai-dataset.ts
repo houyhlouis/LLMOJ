@@ -18,6 +18,10 @@ import { AiDatasetSeedEntity } from "./ai-dataset-seed.entity";
 import { AiJobEntity } from "./ai.entity";
 import { AiError } from "./ai.types";
 
+import { afterPrimary } from "../database/primary-key";
+
+import { transactionWithRetry } from "../database/transaction-retry";
+
 import { loadServiceKey } from "../common/service-key";
 
 const unavailable = () => new AiError("AI_DATASET_UNAVAILABLE");
@@ -82,7 +86,7 @@ export async function admitDataset(
     return;
   }
   const datasetRevision = job.state.datasetRevision || 1;
-  const pointer = await db.transaction("READ COMMITTED", async manager => {
+  const pointer = await transactionWithRetry(db, "READ COMMITTED", async manager => {
     const owner = await assertOwner(manager);
     if (!job.runToken || owner.id !== job.ownerId) throw new AiError("JOB_LEASE_LOST");
     const where = { jobId: job.id, datasetRevision };
@@ -128,7 +132,7 @@ export async function admitDataset(
       const state: AiJobEntity["state"] = { ...job.state, datasetRevision, dataset };
       const updated = await manager.update(
         AiJobEntity,
-        { id: job.id, runToken: job.runToken, status: "running" },
+        { id: job.id, runToken: job.runToken, ...afterPrimary(manager, { status: "running" }) },
         { state }
       );
       if (updated.affected !== 1) throw new AiError("JOB_LEASE_LOST");

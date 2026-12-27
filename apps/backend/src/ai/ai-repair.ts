@@ -330,6 +330,7 @@ export function aiWrittenProgram(
   options: { tutorial?: boolean } = {}
 ): boolean {
   if (!AI_PROGRAM_ROLE.test(role) || !jobProgram(state, role)) return false;
+  if (role === "std" && state.pinnedReference) return false;
   if (((state.problemHelpers as string[]) || []).includes(role)) return false;
   if (role === "std" && (state.referenceSource as { kind?: string })?.kind === "tutorial") return !!options.tutorial;
   return true;

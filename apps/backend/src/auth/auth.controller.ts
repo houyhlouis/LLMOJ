@@ -113,6 +113,10 @@ export class AuthController {
     const result: GetSessionInfoResponseDto = {
       serverPreference: {
         ...this.configService.preferenceConfigToBeSentToUser,
+        misc: {
+          ...this.configService.preferenceConfigToBeSentToUser.misc,
+          aiSolutions: process.env.LLMOJ_AI_AGENT_ENABLED === "1"
+        },
         security: {
           ...this.configService.preferenceConfigToBeSentToUser.security,
           registrationMode: await this.registrationSettings.getRegistrationMode()

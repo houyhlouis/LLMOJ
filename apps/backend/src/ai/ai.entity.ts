@@ -24,13 +24,16 @@ export const AI_ACTIONS = [
   "all",
   "import"
 ] as const;
-export type AiAction = (typeof AI_ACTIONS)[number];
+// The legacy request and estimator still enumerate only their original actions.
+export const AI_JOB_ACTIONS = [...AI_ACTIONS, "solve", "verify"] as const;
+export type AiAction = (typeof AI_JOB_ACTIONS)[number];
 export const AI_JOB_STATUSES = ["queued", "running", "completed", "failed", "cancelled"] as const;
 export type AiJobStatus = (typeof AI_JOB_STATUSES)[number];
 
 @Entity("ai_job")
 @Index(["ownerId", "createdAt"])
 @Index(["problemId", "status"])
+@Index("UQ_ai_job_owner_operation", ["ownerId", "clientOperationId"], { unique: true })
 @Index("IDX_ai_job_owner_status_created", ["ownerId", "status", "createdAt", "id"])
 export class AiJobEntity {
   @PrimaryColumn({ type: "varchar", length: 36 }) id: string;
@@ -50,6 +53,9 @@ export class AiJobEntity {
   @Column({ type: "varchar", length: 80, default: "queued" }) step: string;
 
   @JsonColumn() input: {
+    engine?: "legacy" | "graph";
+    task?: import("./v2/contracts").Task;
+    policy?: import("./v2/contracts").Task["policy"];
     candidatePreview?: boolean;
     candidateSubmissionIds?: number[];
     translationTarget?: import("../common/locale.type").Locale;
@@ -87,6 +93,10 @@ export class AiJobEntity {
     omitted: number;
     legacyHistoryUnavailable?: boolean;
   };
+
+  @Column({ type: "varchar", length: 36, nullable: true }) clientOperationId: string;
+
+  @Column({ type: "char", length: 64, nullable: true }) requestDigest: string;
 
   @CreateDateColumn() createdAt: Date;
 

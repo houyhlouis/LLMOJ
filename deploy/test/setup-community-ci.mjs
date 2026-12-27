@@ -28,6 +28,7 @@ const fixtures = [
   ['data_version', 'llmoj_test_data_version', { LLMOJ_DATA_VERSION_TEST_DB_CONFIG: ['backend'] }],
   ['ai', 'llmoj_test_ai', { HYHOJ_AI_TEST_DB_CONFIG: ['ai'] }],
   ['session_revocation', 'llmoj_test_session_revocation', { LLMOJ_SESSION_REVOCATION_TEST_DB_CONFIG: ['backend'] }],
+  ['ai_workspace', 'llmoj_test_ai_workspace', { LLMOJ_AI_WORKSPACE_TEST_DB_CONFIG: ['ai'] }],
   ['ai_job_action', 'llmoj_test_ai_job_action', { LLMOJ_AI_JOB_ACTION_TEST_DB_CONFIG: ['ai'] }],
   ['ai_budget', 'llmoj_test_ai_budget', { LLMOJ_AI_BUDGET_TEST_DB_CONFIG: ['ai'] }],
   ['page_reads', 'llmoj_test_page_reads', { LLMOJ_PAGE_READS_TEST_DB_CONFIG: ['backend'] }],

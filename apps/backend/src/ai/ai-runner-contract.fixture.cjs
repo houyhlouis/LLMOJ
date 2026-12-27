@@ -106,6 +106,7 @@ function runnerFixture(t) {
           const source = fs.readFileSync(outside(`${SOURCE}/main.cpp`));
           calls.compiled.push(source.toString());
           await calls.compiler?.(source.toString(), options.parameters);
+          if (calls.interrupted) return { status: status.RuntimeError, code: 9, termination: "signaled", time: 2000000, memory: 2048 };
           const diagnostic = calls.linkError?.(source.toString(), options.parameters);
           if (calls.failCompile || diagnostic) {
             fs.writeFileSync(outside(`${BINARY}/message.txt`), diagnostic || "synthetic compile error");
@@ -145,7 +146,7 @@ function runnerFixture(t) {
           }
           let output;
           if (name === "make") output = `${100 + Number(options.parameters[1])}\n`;
-          else if (name === "quality-small-make") output = `${1 + (Number(options.parameters[1]) % 4)}\n`;
+          else if (name === "quality-small-make") output = `${1 + (Number(options.parameters[1]) % (calls.scenarios || 4))}\n`;
           else if (name === "validator") output = "";
           else if (name === "quality-challenge-0" && Number(input) > 10) output = "wrong\n";
           else output = `${2 * Number(input)}\n`;
@@ -364,7 +365,8 @@ function admissionFixture(t, verified = false) {
   workflowState(job.state).contract = { available: [protocol.AI_RUNNER_CAPABILITIES] };
   const rows = new Map();
   const manager = {
-    async transaction(write) {
+    async transaction(isolation, write) {
+      if (!write) write = isolation;
       return write(this);
     },
     async find(_entity, { where, skip=0, take=Infinity }) {

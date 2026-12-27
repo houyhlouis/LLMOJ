@@ -74,12 +74,21 @@ function fixture(t, type = "Traditional", ownerId = 42) {
   };
   svc.requirePrivilege = svc.wake = () => {};
   svc.assertJob = async () => user;
-  svc.problemAccess = { userHasCreateProblemPermission: async () => true };
+  svc.problemAccess = {
+    userHasCreateProblemPermission: async () => true,
+    userHasPermission: async (actor, draft, permission, _, manager) =>
+      actor.id === user.id && draft === problem && permission === "Modify" && manager === tx
+  };
   svc.config = async () => ({ llm: { model: "fixture", apiKey: randomUUID() }, search: {} });
   // Exercise the coordinator's actual receipt lookup and review callback. The
   // installation fixture owns a separate, already attached running draft.
   const receipts = new Map();
   const jobs = {
+    findOne: async ({ where, lock }) => {
+      assert.equal(lock.mode, "pessimistic_write");
+      assert.equal(where.ownerId, user.id);
+      return receipts.has(where.clientOperationId) ? { id: job.id } : null;
+    },
     countBy: async () => 0,
     findOneBy: async ({ id, ownerId }) => id === job.id && ownerId === job.ownerId ? job : null,
     save: async row => {
@@ -91,6 +100,10 @@ function fixture(t, type = "Traditional", ownerId = 42) {
   };
   const tx = {
     getRepository(entity) { assert.equal(entity, AiJobEntity); return jobs; },
+    async findOneBy(entity, { id }) {
+      assert.equal(entity, require("../problem/problem.entity.ts").ProblemEntity);
+      return id === problem.id ? problem : null;
+    },
     async findOne(entity, { where, lock }) {
       assert.equal(lock.mode, "pessimistic_write");
       if (entity === UserEntity) {
@@ -109,6 +122,7 @@ function fixture(t, type = "Traditional", ownerId = 42) {
   const admission = Object.create(svc.services.coordinator);
   admission.db = { transaction: async (_level, work) => work(tx) };
   svc.enqueue = admission.enqueue.bind(admission);
+  svc.existingImport = admission.existingImport.bind(admission);
   svc.aiAudit = {
     log: async (...entry) => state.audit.push(entry),
     logInTransaction: async (_tx, ...entry) => state.audit.push(entry)

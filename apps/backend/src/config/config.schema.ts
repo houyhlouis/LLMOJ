@@ -399,6 +399,9 @@ class PreferenceConfigPagination {
 
 // These config items will be sent to client
 class PreferenceConfigMisc {
+  @ApiProperty({ readOnly: true })
+  readonly aiSolutions: boolean;
+
   @IsString()
   @ApiProperty()
   readonly appLogo: string;

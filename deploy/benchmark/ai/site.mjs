@@ -24,9 +24,9 @@ export async function client({ url, username, password, assertOwnership }) {
     return request(...args);
   };
   const token = await login(call, { username, password }, 30000);
-  return async (route, params = {}, { signal } = {}) => {
+  return async (route, params = {}, { signal, method } = {}) => {
     const proof = actions[route] && (await actionProof(call, actions[route], 30000, token));
-    return await call(route, params, { proof, token, signal });
+    return await call(route, params, { proof, token, signal, method });
   };
 }
 
@@ -144,10 +144,27 @@ export async function startJob(api, fixture, options = {}) {
   return job.id;
 }
 
-export async function waitJob(api, id, { timeoutMs = 120000, tick, pollMs = 250 } = {}) {
+export async function waitJob(api, id, { timeoutMs = 120000, tick, pollMs = 250, engine } = {}) {
+  let revision;
   const deadline = performance.now() + timeoutMs;
   while (performance.now() < deadline) {
     await tick?.();
+    if (engine) {
+      try {
+        const response = await api("ai/v2/jobs/" + id, revision ? { ifRevision: revision } : {}, { method: "GET" });
+        if (response.id !== id || (!response.unchanged && response.engine !== engine))
+          throw new Error("ENGINE_MISMATCH");
+        revision = response.revision;
+        if (response.unchanged || ["queued", "running"].includes(response.status)) {
+          await pause(pollMs);
+          continue;
+        }
+      } catch (err) {
+        if (err.message !== "HTTP_409") throw err;
+        await pause(pollMs);
+        continue;
+      }
+    }
     const { job } = await api("ai/jobDetail", { id });
     if (job?.id !== id) throw new Error("JOB_NOT_FOUND");
     if (!["queued", "running"].includes(job.status)) return job;

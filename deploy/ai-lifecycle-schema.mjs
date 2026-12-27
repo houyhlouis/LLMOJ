@@ -9,6 +9,7 @@ const columns = [
   ['ai_response_checkpoint', 'purpose', 'varchar(20)', true, null],
   ['ai_response_checkpoint', 'requestAttempts', 'int', false, "'0'"],
   ['ai_response_checkpoint', 'bindingHash', 'varchar(64)', true, null],
+  ['ai_response_checkpoint', 'pricing', 'longtext', true, null],
   ['ai_response_checkpoint', 'lifecycle', 'varchar(20)', false, "'legacy'"],
   ['ai_response_checkpoint', 'terminalStatus', 'varchar(20)', true, null],
   ['ai_response_checkpoint', 'cancellation', 'varchar(20)', false, "'not_requested'"],

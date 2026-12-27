@@ -16,6 +16,71 @@ import { observeStorage, subscriber } from "./observe.mjs";
 import { rejectedBy } from "./evaluate.mjs";
 import { client, configure, prepareJob, scopeOf } from "./site.mjs";
 import { responder } from "./provider.mjs";
+import { checkContract, contractOptions, operatorCheck } from "./check-model.mjs";
+
+test("a single paid check requires a reviewed, priced bound and never replays a lost reply", async () => {
+  assert.throws(() => contractOptions(["--check-provider", "chat"]), /EXPLICIT_BUDGET_REQUIRED/);
+  if (!process.stdin.isTTY || process.env.CI) await assert.rejects(operatorCheck([]), /INTERACTIVE_SESSION_REQUIRED/);
+  for (const provider of ["chat", "deepseek", "responses", "anthropic"]) {
+    const options = contractOptions([
+      "--check-provider",
+      provider,
+      "--site-access",
+      "unused",
+      "--max-cost",
+      "USD:0.10"
+    ]);
+    const role = options.role,
+      expiresAt = Date.now() + 90000,
+      confirmation = "a".repeat(64);
+    const plan = {
+      endpoint: provider === "deepseek" ? "https://api.deepseek.com/v1" : "https://provider.invalid",
+      provider: provider === "deepseek" ? "chat" : provider,
+      revision: 4,
+      capabilities:
+        "text action stream single parallel arguments roundTrip structured continuation background retrieval cancellation usage cacheRead cacheWrite cacheControl outputLimit context image reasoning".split(
+          " "
+        ),
+      budget: { generations: 14, inputTokens: 24576, outputTokens: 1792, seconds: 60 },
+      estimate: { date: "2026-12-01", currency: "USD", cost: 0.1 }
+    };
+    let paid = 0,
+      lost = false;
+    const api = async (route, data) => {
+      if (route === "ai/previewModelCheck") {
+        assert.deepEqual(data, { role });
+        return { plan, confirmation, expiresAt };
+      }
+      assert.equal(route, "ai/checkModel");
+      assert.deepEqual(data, { role, confirmation, expiresAt });
+      paid++;
+      if (lost) throw new Error("LOST");
+      return { results: { ...Object.fromEntries(plan.capabilities.map(key => [key, "passed"])), debug: randomUUID() } };
+    };
+    const yes = async () => true;
+    await assert.rejects(
+      checkContract(options, api, async () => false),
+      /CONSENT_REQUIRED/
+    );
+    await assert.rejects(checkContract({ ...options, maximum: 0.09 }, api, yes), /OVER_BUDGET/);
+    await assert.rejects(checkContract({ ...options, currency: "CNY" }, api, yes), /OVER_BUDGET/);
+    const quote = plan.estimate;
+    plan.estimate = null;
+    await assert.rejects(checkContract(options, api, yes), /PRICE_UNKNOWN/);
+    plan.estimate = quote;
+    plan.budget.generations++;
+    await assert.rejects(checkContract(options, api, yes), /UNEXPECTED_CONTRACT/);
+    plan.budget.generations--;
+    assert.equal(paid, 0);
+    const result = await checkContract(options, api, yes);
+    assert.equal(result.debug, undefined);
+    assert.equal(result.text, "passed");
+    assert.equal(paid, 1);
+    lost = true;
+    await assert.rejects(checkContract(options, api, yes), /LOST/);
+    assert.equal(paid, 2);
+  }
+});
 
 function scratch(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "llmoj-benchmark-"));
@@ -871,4 +936,139 @@ test("the disposable worker counts only acknowledged starts and its counters sur
   });
   fs.truncateSync(file, 1);
   assert.throws(() => executionCounts(file), /INVALID_JUDGE_SAMPLE/);
+});
+
+test("both engines use the same tree, paired delays, profile and provenance", async t => {
+  const { enginePlans, report, measurements } = await import("./engines.mjs");
+  const { answerDelay } = await import("./provider.mjs");
+  const { leaseWait } = await import("./collect.mjs");
+  const { waitJob } = await import("./site.mjs");
+  const { statusMeter } = await import("./observe.mjs");
+  const dir = scratch(t);
+  const trials = [];
+  for (const scenario of ["cold-local", "warm-local", "cold-remote", "warm-remote", "failover"]) {
+    const plans = enginePlans([
+      "--tree",
+      "/tmp/one",
+      "--build",
+      "/tmp/one-build",
+      "--account",
+      "llmoj-dev-judge",
+      "--rootfs",
+      "/tmp/image",
+      "--dir",
+      "/var/tmp/ai-engines",
+      "--out",
+      path.join(dir, "profile.json"),
+      "--scenario",
+      scenario,
+      "--seed",
+      "5",
+      "--repetitions",
+      "2"
+    ]);
+    assert.deepEqual(
+      plans.map(p => p.engine),
+      ["legacy", "graph", "graph", "legacy"]
+    );
+    assert.deepEqual(
+      plans.map(p => p.delaySeed),
+      [5, 5, 6, 6]
+    );
+    assert.equal(new Set(plans.map(p => p.dir)).size, 4);
+    for (const plan of plans) {
+      assert.equal(plan.tree, "/tmp/one");
+      assert.equal(plan.build, "/tmp/one-build");
+      assert.equal(plan.timeScale, 8);
+      assert.equal(plan.aiBenchmark, scenario === "failover" ? "failover" : "count");
+      assert.equal(plan.execution, scenario.endsWith("local") ? "local" : "judges");
+      assert.deepEqual(settingsFor(plan.arm, {}), { ...settingsFor("execution", {}), LLMOJ_AI_ENGINE: plan.engine });
+    }
+    trials.push(plans);
+  }
+  const fixture = problem("signal");
+  const simulated = responder({ fixture, delaySeed: 5, timeScale: 8 });
+  const reply = simulated.request("POST", "/chat/completions", { messages: [{ content: "Generate ONLY std.cpp" }] });
+  assert.equal(reply.waitMs, answerDelay(5, "std", fixture.programs.std, 8));
+  assert(reply.waitMs >= 1000 && reply.waitMs <= 5000);
+  assert.notEqual(answerDelay(6, "std", fixture.programs.std, 8), reply.waitMs);
+  const id = randomUUID(),
+    other = randomUUID();
+  const leases = leaseWait([
+    { taskId: id, queuedAt: 1000, startedAt: 1010, endedAt: 1020 },
+    { taskId: other, queuedAt: 500, startedAt: 550, endedAt: 600 },
+    { taskId: id, startedAt: 1050, endedAt: 1080 }
+  ]);
+  const operations = remoteOperations(
+    [
+      { taskId: id },
+      { taskId: other },
+      { completed: true, completedTaskId: id, attemptId: 4 },
+      { completed: true, completedTaskId: other, attemptId: 2 }
+    ],
+    leases
+  );
+  assert.deepEqual(
+    operations.map(o => o.attemptId),
+    [4, 2]
+  );
+  const meterRows = [];
+  const meter = statusMeter(row => meterRows.push(row));
+  const { EventEmitter } = await import("node:events");
+  const response = Object.assign(new EventEmitter(), { statusCode: 200 });
+  const runner = {};
+  meter.request({ request: { method: "GET", url: "/api/ai/v2/jobs/" + id }, response });
+  const rows = [{ id, revision: 2 }];
+  meter.beforeQuery({ query: "SELECT id,revision", queryRunner: runner });
+  meter.afterQuery({ queryRunner: runner, rawResults: rows });
+  response.emit("finish");
+  assert.deepEqual(meterRows, [{ statusPoll: true, selects: 1, bytes: Buffer.byteLength(JSON.stringify(rows)) }]);
+  const expected = [{}, { ifRevision: 2 }, { ifRevision: 2 }];
+  const answers = [
+    { id, revision: 2, engine: "graph", status: "running" },
+    { id, revision: 2, unchanged: true },
+    { id, revision: 4, engine: "graph", status: "completed" }
+  ];
+  await waitJob(
+    async (route, body, opts) => {
+      if (route === "ai/jobDetail") return { job: { id, status: "completed" } };
+      assert.equal(opts.method, "GET");
+      assert.equal(route, "ai/v2/jobs/" + id);
+      assert.deepEqual(body, expected.shift());
+      return answers.shift();
+    },
+    id,
+    { engine: "graph", pollMs: 0 }
+  );
+  assert.equal(expected.length, 0);
+  const sample = measurements({
+    providerLog: [{ operation: "poll" }],
+    statusPolls: [30, 80],
+    execution: "judges",
+    judgeOperations: operations,
+    measurements: { criticalPathMs: 123, complete: true },
+    receipts: { operations: 2, work: { freshBuilds: 4 } }
+  });
+  assert.equal(sample.bytesPerStatusPoll, 55);
+  assert.equal(sample.polls, 1);
+  assert.equal(sample.freshCompiles, 4);
+  assert.equal(sample.queueWaitMs, 90);
+  assert.equal(sample.judgeOperations, 2);
+  const armRows = trials[2].map(p => ({
+    ...sample,
+    engine: p.engine,
+    seed: p.delaySeed,
+    valid: true,
+    modelCalls: 10,
+    wallMs: p.engine === "graph" ? 800 : 900,
+    repetition: p.repetition
+  }));
+  const checked = report(armRows);
+  assert.equal(checked.stats.legacy.criticalPathMs.p95, 123);
+  assert.equal(checked.stats.graph.wallMs.median, 800);
+  assert.equal(checked.accepted, true);
+  armRows[1].wallMs = 999;
+  assert.deepEqual(report(armRows).regressions, ["wallMs"]);
+  armRows[1].bytesPerStatusPoll = null;
+  assert.equal(report(armRows).complete, false);
 });

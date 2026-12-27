@@ -107,7 +107,7 @@ function asCurrentRunner(run) {
 
 function methodOwners(name) {
   return Object.keys(CLASSES).filter(
-    key => name !== "constructor" && Object.prototype.hasOwnProperty.call(CLASSES[key].prototype, name)
+    key => name !== "constructor" && !(name in Object.prototype) && name in CLASSES[key].prototype
   );
 }
 

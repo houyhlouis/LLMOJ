@@ -32,6 +32,7 @@ export interface AiRunnerCapabilities {
   resultBundle?: 1;
   filteredQualification?: 1;
   sharedQualification?: 1;
+  compoundExecution?: 1;
   holdoutExclusion?: 1;
   protectedSamples?: 1;
   receipts: boolean;
@@ -53,6 +54,7 @@ export const AI_RUNNER_CAPABILITIES: AiRunnerCapabilities = {
   resultBundle: 1,
   filteredQualification: 1,
   sharedQualification: 1,
+  compoundExecution: 1,
   holdoutExclusion: 1,
   protectedSamples: 1,
   receipts: true

@@ -112,7 +112,7 @@ export function validDate(value: unknown): string | null {
     : null;
 }
 
-function prices(key: string, config = process.env.LLMOJ_AI_PRICE_TABLE) {
+export function prices(key: string, config = process.env.LLMOJ_AI_PRICE_TABLE) {
   try {
     const table = JSON.parse(config || "null");
     const date = validDate(table?.date);
@@ -125,6 +125,7 @@ function prices(key: string, config = process.env.LLMOJ_AI_PRICE_TABLE) {
       read: amount(m?.read),
       write: amount(m?.write),
       output: amount(m?.output),
+      reasoning: amount(m?.reasoning === undefined ? m?.output : m.reasoning),
       searchCredit: amount(table.searchCredit)
     };
   } catch {
@@ -134,31 +135,43 @@ function prices(key: string, config = process.env.LLMOJ_AI_PRICE_TABLE) {
 
 export function requestAccounting(data: ProviderResponse, metadata: AiRequestMetadata, config?: string) {
   const { reported, normalized } = usageSnapshot(data, metadata.provider);
-  const { uncached, read, write, output, credits } = normalized;
+  const { uncached, read, write, output, reasoning, credits } = normalized;
+  const visible = output != null && reasoning != null ? count(output - reasoning) : null;
   const search = metadata.target === "search";
   const complete = search ? credits != null : normalized.complete;
-  const table = prices(`${metadata.provider}/${metadata.model}`, config);
+  const table =
+    metadata.price === undefined ? prices(`${metadata.provider}/${metadata.model}`, config) : metadata.price;
   let cost: number = null;
-  if (complete && table) {
+  const terminal = !["queued", "in_progress"].includes(data?.status);
+  if (terminal && complete && table) {
     if (search && table.searchCredit != null) cost = amount(credits * table.searchCredit);
     if (
       !search &&
       table.input != null &&
       table.output != null &&
+      table.reasoning != null &&
+      (visible != null || table.output === table.reasoning) &&
       (!read || table.read != null) &&
       (!write || table.write != null)
     )
-      cost = amount((uncached * table.input + read * table.read + write * table.write + output * table.output) / 1e6);
+      cost = amount(
+        (uncached * table.input +
+          read * table.read +
+          write * table.write +
+          (visible == null ? output * table.output : visible * table.output + reasoning * table.reasoning)) /
+          1e6
+      );
   }
   return {
     version: 1 as const,
     reported,
     normalized,
+    visible,
     complete,
     cost,
     currency: table?.currency ?? null,
     priceTableVersion: table?.date ?? null,
-    terminal: !["queued", "in_progress"].includes(data?.status)
+    terminal
   };
 }
 export type Accounting = ReturnType<typeof requestAccounting>;
@@ -210,7 +223,10 @@ function reconcileResponse(group: AiUsageEntity[]): AiUsageEntity {
     }
   }
   if (!decreased) return selected;
-  return { ...selected, accounting: { ...selected.accounting, normalized, complete: false, cost: null } };
+  return {
+    ...selected,
+    accounting: { ...selected.accounting, normalized, visible: null, complete: false, cost: null }
+  };
 }
 
 /** Retain each physical snapshot for inspection. Count only a completed response once, even across restarts. */
@@ -254,6 +270,8 @@ export function accountRequests(requests: AiUsageEntity[], truncated = false) {
       return null;
     return count(models.reduce((sum, row) => sum + row.accounting.normalized[field], 0));
   }
+  const output = total("output");
+  const reasoning = total("reasoning");
   return {
     requests: rows.length,
     covered: covered.length,
@@ -263,8 +281,9 @@ export function accountRequests(requests: AiUsageEntity[], truncated = false) {
     uncached: total("uncached"),
     read: total("read"),
     write: total("write"),
-    output: total("output"),
-    reasoning: total("reasoning"),
+    output,
+    reasoning,
+    visible: output != null && reasoning != null ? count(output - reasoning) : null,
     searchCredits:
       !truncated && searches.length && searches.every(row => amount(row.accounting?.normalized?.credits) != null)
         ? amount(searches.reduce((sum, row) => sum + row.accounting.normalized.credits, 0))

@@ -74,6 +74,8 @@
 
 ## 轮询读取、AI 进度写库与新旧构建对比
 
+在可选启用的 `LLMOJ_AI_ENGINE=graph` 模式下（默认 `legacy`），任务共享三个 SQL 操作池（`model`：16 槽位 / 每用户 8；`judge`：8 / 4；`local`：8 / 4；30 秒租约、每 10 秒续期），实时事件流限制为跨进程每账号 4 个（Redis `ai:v2:streams:<ownerId>`）、每后端进程 64 个，`GET /api/ai/v2/jobs/{id}?ifRevision=N` 命中时直接返回未变更响应而不扫描历史记录，进度写入仅携带紧凑字段而不重写完整程序源码。`deploy/benchmark/ai/engines.mjs` 用于在同一构建树上对 `legacy` 与 `graph` 进行配对对比（`--offline` 仅在内存中验证调度顺序，不涉及 SQL 或原生沙箱；此处不声称五场景或原生提速）。
+
 AI 任务队列扫描和 500 毫秒一次的运行中任务心跳只读取轻量列（`id`、`ownerId`、`problemId`、`status`、`runToken`），仅在持有咨询锁并成功抢占任务后才加载体积较大的 `input`、`state` 和 `timeline` JSON 列（例如题面图片）。AI 程序生成期间，可被替代的中间计数更新在 250 毫秒窗口内合并（最多 1 个活动写入加最多 32 个阶段的最新计数），阶段切换与最终完成或失败则立即刷写。单次运行尝试内，样例输入只准备并校验一次不可变快照供候选验证和正式生成复用；`LLMOJ_AI_REMOTE_PROMOTION` 默认开启（设为 `0` 关闭），可将符合条件的独立完整远程生成文件通过服务端条件复制直接晋升为私有清单对象。
 
 `deploy/benchmark/compare.mjs`（`node deploy/benchmark/compare.mjs [--seed 1] [--mariadb] [--live PLAN.json]`）在确定性合成夹具上并排比较审计基线版本（`efd20690c1b68b8207629aca13a087bb8b9b067f`）与当前构建：

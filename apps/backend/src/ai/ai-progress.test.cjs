@@ -57,7 +57,7 @@ async function restartedJob(verified = true) {
   job.step = "testdata";
   fleet.online = false;
   fleet.probes = steps.length = 0;
-  return { job, fleet, steps, coordinator, execution, verify: () => verify(job) };
+  return { job, fleet, steps, coordinator, execution, workflow, verify: () => verify(job) };
 }
 
 test("a verified job waits visibly for a live judge across a restart and keeps the contract", async t => {
@@ -277,6 +277,27 @@ test("the matching execution can resume and be collected with its holdout proof 
   assert.equal(collected.operation.key, operation);
   assert.equal(collected.operation.task, row.taskId);
   assert.deepEqual(rows, [row]);
+});
+
+test("a collected operation never authorizes a new model request before checking the original capabilities", async t => {
+  const { job, execution, fleet, workflow, verify } = await restartedJob();
+  const { AiJobCoordinator } = require("./ai-job-coordinator.service.ts");
+  const { currentAiRuntime } = require("./ai-runtime.ts");
+  const coordinator = Object.assign(Object.create(AiJobCoordinator.prototype), {
+    workflow, admission: { admit: () => assert.fail("paid before a compatible judge was found") }
+  });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  execution.connection.getRepository = () => ({ existsBy: async () => true });
+  await verify();
+  assert.equal(fleet.probes, 0);
+  const send = () => currentAiRuntime().admit({ operation: "generate", target: "llm" });
+  const blocked = coordinator.withRuntime(7, job, () => Promise.all([send(), send()]));
+  const refused = assert.rejects(blocked, /SANDBOX_UNAVAILABLE/);
+  await nextTurn();
+  assert.equal(fleet.probes, 1);
+  assert.equal(job.step, "judge.queued");
+  t.mock.timers.tick(15 * 60 * 1000);
+  await refused;
 });
 
 for (const operation of ["compile", "generate"]) {

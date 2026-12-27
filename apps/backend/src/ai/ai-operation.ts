@@ -25,9 +25,30 @@ export const AI_RESULT_RETENTION = 24 * 60 * 60 * 1000;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- The versioned runner wire payload
 type RunnerRequest = any;
 
+// Only this backend can bind a callback. Symbols survive the request's in-process normalization,
+// but do not enter JSON, the operation digest or a judge payload.
+const reportKey = Symbol("logical runner key");
+export function bindRunnerKey(jobId: string) {
+  let value: string;
+  return {
+    get value() {
+      return value;
+    },
+    request(request: RunnerRequest) {
+      return {
+        ...request,
+        [reportKey]: (owner: string, key: string) => {
+          if (owner !== jobId || (value && value !== key)) throw new Error("Conflicting operation binding");
+          value = key;
+        }
+      };
+    }
+  };
+}
+
 /** The key of the logical operation `request` is, for job `jobId`. */
 export function aiOperationKey(jobId: string, request: RunnerRequest): string {
-  return aiContractDigest({
+  const key = aiContractDigest({
     version: AI_OPERATION_VERSION,
     contract: AI_EXECUTION_PROTOCOL_VERSION,
     qualityPolicy: AI_QUALITY_POLICY_VERSION,
@@ -47,6 +68,8 @@ export function aiOperationKey(jobId: string, request: RunnerRequest): string {
       operationKey: undefined
     }
   });
+  request[reportKey]?.(jobId, key);
+  return key;
 }
 
 /** How a completed run was made, if it was made under the current contract; null otherwise (it isn't reused). */

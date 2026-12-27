@@ -115,9 +115,32 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 **AI 任务在 `testdata.candidate-preflight` 步骤以 `INVALID_SANDBOX_RESPONSE: The runner didn't report how it made its result` 失败**（任务页面对 `INVALID_SANDBOX_RESPONSE` 显示 **“沙箱响应或数据验证结果不完整。”**）：在预检记录修复之前构建的运行器返回结果时缺少关于结果如何生成的完整记录，后端因此正确地拒绝了该结果。这类运行器仍然声明相同的执行协议、质量规则和结果凭据版本（`9` / `2` / `1`），因此仍会接收 AI 任务：仅凭版本号无法区分旧运行器和已修复的运行器，而且构建产物摘要不是源码提交。
 1. 核查后端以及每一台可执行 AI 任务的本机和远程运行器：在网站服务器上（`all` 或 `web`）运行 `sudo /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/active-revision.mjs --prefix /opt/LLMOJ --json`，确认以退出码 `0` 返回 `"status": "verified"`，并将其中 40 位的 `"commit"` 与每台远程评测机上的 `git -C /opt/LLMOJ rev-parse HEAD` 比对（不要读取只记录初始安装、且远程评测机上不存在的 `config/install-complete.json`；早于启动 `releaseBindingSha256` 的旧版运行中后端在升级并重启前会返回 `"status": "unknown"` 和 `"reason": "unverifiable_running_backend"`）。同时查看 AI 配置页面底部的 **部署版本**（后端的摘要和来源——`源码 <提交>` 或 `源码树 <treeSha256>` **（已验证）**、**与其发布清单不符** 或 **来源未知**——以及每台评测机的 **版本** 及其是否标为 **（与本站发布版本相同）** 或 **来源未知**），以及 **评测机状态** 页面 **容量** 下的 **发布版本** 一行（**与本站发布版本相同** 或 **不是本站已验证的发布版本，来源未知**；`web` 仅网站服务器没有本机评测程序摘要，界面中远程评测机始终显示后者，必须通过 `active-revision.mjs` 与 `git rev-parse HEAD` 核对）。记录各自的摘要和来源，不要仅凭代码检出目录推断实际运行的版本。
 2. 更新并重启每一台提交或产物摘要与网站服务器已验证发布版本不一致的运行器（远程评测机见[更新远程评测机](Remote-Judge.zh-CN.md#更新远程评测机)），或在更新完成前先移出服务。保持严格校验开启，没有任何检查需要放宽。
-3. 使用任务的常规 **重试**（在任务页或 **我的 AI 任务** 中点击 **从失败步骤重试**；备选重试方式列表为空并不会禁用它）。它会保留任务的源码和程序产物，清除已生成的测试数据和质量验证结果，并重新预检现有候选程序。更换运行器后可能会重新编译程序，后续步骤也可能再次调用模型服务。
+3. 在任务页点击 **查看重试方案**（测试数据被隐藏或从 **我的 AI 任务** 操作时为 **从失败步骤重试**；备选重试方式列表为空并不会禁用它）。它会保留任务的源码和程序产物，清除已生成的测试数据和质量验证结果，并重新预检现有候选程序。更换运行器后可能会重新编译程序，后续步骤也可能再次调用模型服务。
 4. 观察新一次尝试：它应在已核明、已更新的运行器上通过 `testdata.candidate-preflight`。
 5. 分别记录两项结果：`testdata.candidate-preflight` 是否通过（确认该缺陷已在部署环境中修复），以及任务的最终结果。只有任务最终完成才代表该任务本身恢复；后续出现其他不同的失败是需要单独排查的新问题，并不意味着旧缺陷复现。请在任务页面点击 **导出诊断信息** 保留证据。
+
+**任务似乎卡住时（尤其是 `LLMOJ_AI_ENGINE=graph`）：**
+- 展开任务页的 **技术信息** 确认任务 ID、引擎（`graph` 或 `legacy`）、尝试次数、修订号与凭据计数，展开 **用量和记录** 查看未结算预留与服务商取消状态。
+- **重启或工作进程丢失：** 操作租约 30 秒到期（每 10 秒续期）后会退回 `ready`，新协调器会接管恢复，且不会重新派发已完成的远程最终运行或已保存的草稿提案。派发确认不明确的模型操作会停在 `blocked`（`uncertain`）并保留预算预留，直到所有者显式重试。
+- **操作池已满：** 就绪的 `graph` 操作共享 `model`（`16`/`8`）、`judge`（`8`/`4`）与 `local`（`8`/`4`）三个 SQL 队列（见 [AI 环境](AI-Environment.zh-CN.md#操作池事件流与清理回收)），同时受 **网站管理** 中 **同时进行的 AI 请求数** 和评测槽位约束。
+- **本机 socket 能力：** 并发本机 `graph` 任务要求本机评测机声明 `operationWorkspace=1`；若运行器失去该能力，已绑定的隔离任务会失败关闭。
+- **实时更新中断或返回 HTTP 429（`STREAM_LIMIT`）：** 检查 Redis 连通性（账号租约存于 `ai:v2:streams:<ownerId>`，跨进程每账号 4 个、每进程 64 个），并确认前置代理保留 `X-Accel-Buffering: no`、关闭缓冲且上游读取超时至少 60 秒。
+- **清理或取消延迟：** 在后端日志中查找 `AI workspace collection deferred` 或 `AI cancellation cleanup deferred`（每分钟执行一次；持续出现通常说明数据库、对象存储或评测机连接异常）。已完成但仍待封存的 `graph` 结果会保留超过通常的 24 小时缓存期，不会仅因超时被清除。
+
+**兼容性检查失败、费用显示“未知”或出现 `INVALID_SITE_MODEL_POLICY` 时：**
+- **检查卡住或提示繁忙（`AI_BUSY`）：** 每个账号同时只有一个 90 秒的检查认领租约（`runningUntil`）。等待其过期并刷新 **AI API 配置** 后再发起新的预览。
+- **检查失败或提前停止：** 确认已保存的地址在允许范围内（**站点管理** → **AI 地址**；`ENDPOINT_NOT_APPROVED` / `PRIVATE_ENDPOINT_BLOCKED`），排查是否触发 HTTP 429（会停止剩余检查项），检查数值推理预算是否达到 128 token（达到后会跳过推理和原生工具检查）；若服务商在同一模型名下上报了不同的模型或指纹，会返回 `PROVIDER_MODEL_CHANGED` 并撤销旧检查结果。
+- **费用显示“未知”或任务因 `AI_PRICE_UNKNOWN` 停止：** 检查 `LLMOJ_AI_PRICE_TABLE` JSON（`date`、三位大写 `currency`、精确的 `<provider>/<model>` 键、`input`、`read`、`write`、`output`、可选 `reasoning` 与 `searchCredit`）。缺少单价、累计报告回落、尚未终态结算的流式计数、所选周期超过 2,000 条传输记录（`truncated`）或缺少 `pricing` 的旧句柄均保持为 `null`（**未知**）。
+- **`INVALID_SITE_MODEL_POLICY`：** 核对所有后端工作进程上的 `LLMOJ_AI_PROVIDER_RETENTION`（`none`、`continuation` 或 `background`）、`LLMOJ_AI_TASK_BUDGETS` JSON，以及数值型变量 `LLMOJ_AI_AGENT_MAX_TURNS`、`LLMOJ_AI_AGENT_MAX_TOOL_CALLS` 和 `LLMOJ_AI_MAX_JOB_SECONDS`。
+
+**“求解并验证”任务停止时：**
+- `AI_SOLUTION_DISABLED`：后端未开启 `LLMOJ_AI_AGENT_ENABLED=1`。
+- `AI_INDEPENDENT_REQUIRED`：`LLMOJ_AI_VERIFICATION_POLICY=independent` 拒绝了仅检查样例的求解请求。
+- `AI_CAPABILITY_UNSUPPORTED`：没有单台在线评测机同时声明 `compoundExecution` 和 `buildReceipts`（启用完整程序编译时还需 `wholeProgram`）；请更新评测机或确认未在排空。
+- `AI_REVIEW_REQUIRED`：正常的人工核对停止，原因包括题面歧义、两份解法分歧、输入多样性不足（少于 `max(8, ceil(用例数 / 2))` 组不同记号序列）、多次运行不稳定或达到自动修复上限（3 次）。
+- `SANDBOX_UNAVAILABLE`：未改动源码的被中断构建/检查在重试 2 次后仍未完成。
+- `AI_NO_PROGRESS`、`AI_UNCHANGED_PATCH`、`INVALID_TOOL_CALL`、`AI_PROPOSAL_REQUIRED`：已安全停止并避免继续计费；如需继续请重新预估并确认。
+- `AI_SCOPE_CHANGED`、`STALE_REVISION`、`AI_OPERATION_CONFLICT`：题目、设置或源码已变化，或复用操作 ID 时内容不同；请刷新后重新确认。
 
 **清查早期 AI 导入（`deploy/ai-import-audit.mjs`）**：要排查缺少 `attachmentSelection.digest` 审核记录的历史导入任务，请运行 `node deploy/ai-import-audit.mjs --config /path/to/backend.yaml`。脚本为只读检查（需要 `ai_job`、`problem` 和 `problem_file` 的 `SELECT` 权限），在以 `ROLLBACK` 结束的 `REPEATABLE READ` 只读事务中按每批 200 行扫描。它不读取文件内容、不输出文件名、不做自动修复，也无法证明历史上由谁上传或下载。输出为 JSON Lines：每个有风险标记或题目不可用的任务输出一行（包含 `jobId`、`problemId`、`reasons` 如 `ORIGINAL_ZIP`、`ARCHIVE`、`VALIDATION_DATA`、`HELPER_OR_HEADER`、`UNCLASSIFIED`、`PROBLEM_UNAVAILABLE`，以及 `visibility`、`provenance: "unconfirmed"`、`historicalAccess: "unknown"`），最后输出汇总 `{"counts":{"scanned":...,"flagged":...,"unknown":...}}`。退出码 `0` 表示无风险项，`1` 表示存在需人工复核的条目，`2`（`IMPORT_INVENTORY_UNAVAILABLE`）表示无法连接数据库或参数无效。
 

@@ -156,7 +156,7 @@ export function challengeSteps(state: TaskState) {
   if (!targets)
     return [{ ...generation("testdata.challenge", PLAN_LIMITS.targets[0], PLAN_LIMITS.targets[1]), index: -1 }];
   return targets.map(target => {
-    const index = artifacts?.challenges?.findIndex((item: { id: string }) => item.id === target.id) ?? -1;
+    const index = artifacts?.challenges?.findIndex((item: { id: string }) => item?.id === target.id) ?? -1;
     return { ...missing("testdata.challenge", index >= 0), index };
   });
 }

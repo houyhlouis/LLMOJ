@@ -5,6 +5,26 @@ import { describeFailure, send } from "@/utils/transport";
 import type { AiPublication } from "./AiPublication";
 export const aiText = (zh: string, en: string) => (appState.locale === "zh_CN" ? zh : en);
 const errors: Record<string, [string, string]> = {
+  // Work on a solution
+  AI_SOLUTION_DISABLED: ["本站尚未启用此功能。", "This feature is off on this site."],
+  AI_INDEPENDENT_REQUIRED: ["本站要求独立核对答案。", "This site requires an independent check."],
+  UNSUPPORTED_AI_TASK_CONTRACT: [
+    "请使用统一限制和内置比较器的传统题。仅检查样例时需有公开样例。",
+    "Use a batch problem with uniform limits and a built-in comparator. Sample-only checks need a public sample."
+  ],
+  AI_SCOPE_CHANGED: [
+    "题目、解法或设置已变化，请重新确认。",
+    "The problem, solution or settings changed. Review again."
+  ],
+  AI_OPERATION_CONFLICT: [
+    "本次操作已有其他内容，请先查看任务列表。",
+    "This action already has different details. Check My AI jobs."
+  ],
+  SOLUTION_UNAVAILABLE: ["此版本不可用，请刷新任务。", "This version is unavailable. Refresh the job."],
+  AI_NO_PROGRESS: ["未取得进展，已停止。", "Stopped because no progress was made."],
+  AI_UNCHANGED_PATCH: ["未取得进展，已停止。", "Stopped because no progress was made."],
+  AI_PROPOSAL_REQUIRED: ["模型未提交可用的解法。", "The model did not submit a usable solution."],
+  AI_REVIEW_REQUIRED: ["需要你核对结果。", "The result needs your review."],
   // Review Part V (R1–R5)
   INVALID_AI_TASK_CONTRACT: [
     "无法从题面中提取有效的执行方式（接口、进程生命周期与计分方式）。",
@@ -179,6 +199,14 @@ const errors: Record<string, [string, string]> = {
   ],
   NO_SUCH_PROBLEM: ["题目不存在。", "The problem does not exist."],
   NO_SUCH_JOB: ["任务不存在。", "The job does not exist."],
+  STALE_REVISION: ["任务已更新，请重新确认。", "The job changed. Review again."],
+  RETRY_PREVIEW_CHANGED: ["任务已更新，请重新确认。", "The job changed. Review again."],
+  ARTIFACT_UNAVAILABLE: [
+    "需要的文件已不可用，请刷新后重新选择。",
+    "A file it needs is no longer available. Refresh and choose again."
+  ],
+  WORKSPACE_QUOTA: ["此任务保留的文件已达到上限。", "This job has reached its limit for saved files."],
+  INVALID_AI_CONTRACT: ["请求无效，请刷新页面后重试。", "Invalid request. Refresh the page and try again."],
   NO_SUCH_OBSERVATION: ["该失败记录不存在。", "This failure record doesn't exist."],
   EVIDENCE_UNAVAILABLE: [
     "该失败证据未保存或已过期删除。",
@@ -319,6 +347,108 @@ const errors: Record<string, [string, string]> = {
   AI_REQUEST_EXCEEDS_BUDGET: [
     "单次请求可能使用的 token 超过了站点的 24 小时上限，请调低输出 token 上限。",
     "One request could use more tokens than the site's 24-hour limit. Lower the maximum output tokens."
+  ],
+  MODEL_SETTINGS_CHANGED: ["设置已更改。请重新加载并核对修改。", "Settings changed. Reload and review your edits."],
+  INVALID_MODEL_SETTINGS: ["请检查模型名称、上限和币种。", "Check the model names, limits and currency."],
+  INVALID_SITE_MODEL_POLICY: [
+    "站点 AI 设置有误，请联系管理员。",
+    "The site's AI settings need administrator attention."
+  ],
+  AI_CAPABILITY_REQUIRED: ["尚未验证任务所需的能力。", "A required capability has not been verified."],
+  PROVIDER_RETENTION_DENIED: ["保留设置不允许此操作。", "Retention settings prevent this operation."],
+  AI_PRICE_UNKNOWN: [
+    "要应用费用上限，需要所选币种的完整价格。",
+    "The spending limit requires complete prices in the selected currency."
+  ],
+  AI_TOOL_LIMIT: ["已达到上限。已完成的工作已保留。", "Limit reached. Finished work is saved."],
+  PROVIDER_MODEL_CHANGED: [
+    "服务商已更换此名称对应的模型，请重新检查兼容性。",
+    "The provider changed the model behind this name. Check compatibility again."
+  ],
+  PROVIDER_OUTPUT_LIMIT_EXCEEDED: [
+    "服务商返回的内容超出输出上限，未执行该回复中的工具调用。",
+    "The provider exceeded the output limit. No tool ran from this reply."
+  ],
+  PROVIDER_DATA_BLOCKED: [
+    "已拦截敏感数据，请检查服务商设置。",
+    "Sensitive data was blocked. Review the provider settings."
+  ],
+  PROVIDER_RATE_LIMITED: [
+    "服务商正在限流。请先核对用量，再决定是否重试。",
+    "The provider is limiting requests. Review usage before trying again."
+  ],
+  PROVIDER_ACKNOWLEDGEMENT_UNKNOWN: [
+    "服务商可能已对此请求计费。请先核对用量，再决定是否授权新请求。",
+    "The provider may have charged for this request. Check usage before authorizing another one."
+  ],
+  PROVIDER_RESULT_UNRECOVERABLE: [
+    "无法恢复回复。再次请求可能产生额外费用。",
+    "The reply could not be recovered. A new request may cost extra."
+  ],
+  PROVIDER_CANCEL_UNSUPPORTED: ["服务商无法确认取消。", "The provider cannot confirm cancellation."],
+  PROVIDER_REPORTED_ERROR: [
+    "服务商请求失败。请先核对用量，再发送新请求。",
+    "The provider request failed. Review usage before sending another request."
+  ],
+  INVALID_MODEL_ACTION: [
+    "回复未通过校验，未执行其中的工具调用。",
+    "The reply could not be validated. No tool ran from it."
+  ],
+  INVALID_TOOL_CALL: [
+    "回复未通过校验，未执行其中的工具调用。",
+    "The reply could not be validated. No tool ran from it."
+  ],
+  CONTINUATION_UNAVAILABLE: [
+    "无法使用已保存的上下文继续此会话。",
+    "This session cannot continue with the saved context."
+  ],
+  CONTINUATION_TOO_LARGE: [
+    "无法使用已保存的上下文继续此会话。",
+    "This session cannot continue with the saved context."
+  ],
+  SESSION_UNAVAILABLE: ["无法使用已保存的上下文继续此会话。", "This session cannot continue with the saved context."],
+  AI_TOOL_RESULT_LIMIT: ["工具结果超出大小上限。", "The tool result exceeds the allowed size."],
+  WORKSPACE_CONFLICT: [
+    "草稿已更改，请先重新加载当前版本再编辑。",
+    "The draft changed. Reload the current revision before editing."
+  ],
+  AI_CAPABILITY_UNSUPPORTED: ["暂无支持此操作的评测机。", "No compatible judge is available for this operation."],
+  OPERATION_DEADLINE: ["操作已超时。", "The operation reached its time limit."],
+  JOB_LEASE_LOST: [
+    "当前工作进程已停止，请刷新查看最新状态。",
+    "This worker stopped. Refresh to see the current status."
+  ],
+  OPERATION_LEASE_LOST: [
+    "当前工作进程已停止，请刷新查看最新状态。",
+    "This worker stopped. Refresh to see the current status."
+  ],
+  TURN_IDENTITY_CONFLICT: [
+    "已保存的调用与结果不匹配，任务已停止，等待核对。",
+    "The saved call and result do not match. Work stopped for review."
+  ],
+  TOOL_RESULT_MISMATCH: [
+    "已保存的调用与结果不匹配，任务已停止，等待核对。",
+    "The saved call and result do not match. Work stopped for review."
+  ],
+  OPERATION_DEPENDENCY_CONFLICT: [
+    "已保存的调用与结果不匹配，任务已停止，等待核对。",
+    "The saved call and result do not match. Work stopped for review."
+  ],
+  INVALID_MODEL_TURN: [
+    "本轮未能完成。请先核对已保存的成果和用量，再继续。",
+    "The turn could not finish. Check saved work and usage before continuing."
+  ],
+  TURN_STORAGE_UNAVAILABLE: [
+    "本轮未能完成。请先核对已保存的成果和用量，再继续。",
+    "The turn could not finish. Check saved work and usage before continuing."
+  ],
+  MODEL_TURN_FAILED: [
+    "本轮未能完成。请先核对已保存的成果和用量，再继续。",
+    "The turn could not finish. Check saved work and usage before continuing."
+  ],
+  RESPONSE_PROVIDER_BINDING_CHANGED: [
+    "服务商配置已更改，请核对后再继续。",
+    "The provider configuration changed. Review it before continuing."
   ],
   AI_JOB_REQUEST_LIMIT: [
     "此任务的模型和搜索请求已达到站点允许的数量。",
@@ -1182,6 +1312,8 @@ export const actionName = (name: string) =>
     searching: aiText("检索题目特征", "Search problem features"),
     evaluating: aiText("分析搜索结果", "Review search results"),
     verifying: aiText("核对原题内容", "Verify candidate statement"),
+    solve: aiText("求解并验证", "Solve and verify"),
+    verify: aiText("验证已有解法", "Verify existing solution"),
     difficulty: aiText("难度", "Difficulty"),
     translate: aiText("翻译", "Translate"),
     tutorial: aiText("题解-AI", "Tutorial-AI"),

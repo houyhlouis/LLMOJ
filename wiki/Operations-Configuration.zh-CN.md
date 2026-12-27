@@ -17,7 +17,7 @@
 | `client_body_temp_path`、`proxy_temp_path` | `<root>/data/nginx/client_body` 和 `<root>/data/nginx/proxy`；`www-data` 必须能写入 |
 | `listen`、`server_name`、`root` | 安装时选择的地址和端口（默认 `0.0.0.0:80`）、`_`、`<root>/public` |
 | `map $http_upgrade $connection_upgrade` | 用于转发 WebSocket 连接 |
-| `location /api/` | 转发到后端 `http://127.0.0.1:2002`，并带上 Host、X-Real-IP、X-Forwarded-For 和 X-Forwarded-Proto 头 |
+| `location /api/` | 以 HTTP/1.1 转发到后端 `http://127.0.0.1:2002`，并带上 Host、X-Real-IP、X-Forwarded-For 和 X-Forwarded-Proto 头。对于 AI 任务事件流（`/api/ai/v2/jobs/{id}/events`），前置代理须保留 `X-Accel-Buffering: no`，关闭缓存、压缩和响应缓冲，并将上游读取超时设为至少 60 秒（服务端约每 12 秒发送一次心跳） |
 | `location /api/socket`、`location /socket.io/` | 到后端的 WebSocket 连接，最长保持一小时（`3600s`）。评测机连接 `/api/socket` 不记录访问日志，错误日志也只记录严重错误 |
 | `location /storage/` | 转发到 MinIO `http://127.0.0.1:19000/`，并设置 MinIO 下载签名所需的 Host 头，关闭缓冲 |
 | `location /` | 提供前端页面，找不到文件时返回 `/index.html`，使任意页面链接都能打开 |
@@ -170,6 +170,7 @@ sudo bash /opt/LLMOJ/deploy/doctor.sh
 | 开启邮件和邮箱验证 | 设置 `services.mail.address` 和真实的 `transport`，确认能收到邮件后再开启 `preference.security.requireEmailVerification`。默认的 `jsonTransport` 不会发送邮件 |
 | 允许更大的上传 | Nginx 及前面代理的 `client_max_body_size`、`backend.yaml` 中对应的 `resourceLimit`，以及可用磁盘空间 |
 | 为服务分配更多内存 | 分别规划 Node.js（`NODE_OPTIONS`）、Redis `maxmemory`、MariaDB 缓冲池、评测和临时文件系统；评测槽只是其中一部分 |
+| 开启**求解并验证**（`LLMOJ_AI_AGENT_ENABLED=1`） | 先部署已有图引擎表结构并同步更新后端与评测机（评测机须声明 `compoundExecution`、`buildReceipts`，以及启用时的 `wholeProgram`），再重启 `libreoj-backend` |
 
 修改后重启受影响的服务：`backend.yaml` 重启 `libreoj-backend`；MariaDB、Redis 或 MinIO 的配置在空闲时重启对应服务。然后不要只检查首页能否打开：请登录、提交一次代码、上传并下载一个小文件、确认远程评测机重新连接，并运行一个小的 AI 任务。
 
@@ -197,7 +198,7 @@ sudo bash /opt/LLMOJ/deploy/rebuild-statistics.sh --apply
 - `config/admin-credentials.json` 记录第一个管理员的密码；修改这个文件不会改变账号密码。
 - `config/install-state.json` 记录最初的安装参数和进度，不记录扩缩容等之后的修改。
 - `config/install-complete.json` 在完整站点（`all`）或仅网站（`web`）安装完成时写入一次（`root:root`，权限 `0600`），记录初始安装参数、服务器架构、沙箱 `rootfsId`（`web` 仅网站安装为 `null`）、`treeSha256`、`sourceRepository` 和 `sourceCommit`。独立的远程评测机（用 `deploy/configure-judge.py` 配置，不运行安装器）没有 `config/install-complete.json`。升级和回滚永远不会重写该文件；无论 `all` 还是 `web` 安装，要读取服务器当前生效的已验证提交，请运行 `sudo /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/active-revision.mjs --prefix /opt/LLMOJ --json`（见[升级](Upgrade.zh-CN.md#发布清单)和[远程评测机](Remote-Judge.zh-CN.md)）。
-- AI 状态目录中保存 AI 主密钥、`two-factor.key` 和 `dataset-v1.key`。它们用于解密数据库中用户的 AI 密钥（`ai_configuration.encrypted`）、身份验证器密钥（`user_two_factor`）和每个任务的私有数据集根种子（`ai_dataset_seed.ciphertext`），因此数据库备份必须配合对应的密钥才能使用（自定义了 `HYHOJ_AI_STATE_DIR` 时请显式纳入备份，并同时保留 `ai_verification_receipt`、`ai_dataset_seed` 与对象文件）。被替代的数据集修订版至少保留 90 天，只要仍被引用就继续保留；退役时清空 `ciphertext` 并写入 `retiredAt` 作为身份墓碑。移动该目录请见 [AI 环境](AI-Environment.zh-CN.md)。
+- AI 状态目录中保存 AI 主密钥、`two-factor.key` 和 `dataset-v1.key`。它们用于解密数据库中用户的 AI 密钥（`ai_configuration.encrypted`；保存了高级模型偏好的记录在 AES-256-GCM 信封外带有 `models1:` 前缀）、身份验证器密钥（`user_two_factor`）和每个任务的私有数据集根种子（`ai_dataset_seed.ciphertext`），因此数据库备份必须配合对应的密钥才能使用（自定义了 `HYHOJ_AI_STATE_DIR` 时请显式纳入备份，并同时保留 `ai_verification_receipt`、`ai_dataset_seed`、`ai_model_budget`、`ai_response_checkpoint.pricing` 与对象文件）。短时模型续接项从 `master.key` 派生加密密钥（无需新增密钥文件）。被替代的数据集修订版至少保留 90 天，只要仍被引用就继续保留；退役时清空 `ciphertext` 并写入 `retiredAt` 作为身份墓碑。移动该目录请见 [AI 环境](AI-Environment.zh-CN.md)。
 
 不要递归修改整个安装目录的所有者：沙箱镜像和评测目录需要特定的所有者和挂载。
 

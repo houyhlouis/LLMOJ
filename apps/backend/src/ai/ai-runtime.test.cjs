@@ -547,6 +547,22 @@ test("a cancelled sibling frees capacity and reducing a user's limit prevents ne
   assert.equal(fixture.jobs[1].status, "cancelled");
   assert.equal(fixture.jobs[2].status, "completed");
 });
+test("a claimed attempt clears the previous error before either cancellation path can fence it", async () => {
+  for (const remote of [false, true]) {
+    const first = { ...fakeJob(1, 1, 42), error: "EARLIER_FAILURE" };
+    const fixture = schedulerFixture([first, fakeJob(2, 1, 42)], { 1: 1 });
+    const work = fixture.service.work();
+    await poll(() => fixture.started.length === 1);
+    assert.equal(first.error, null);
+    if (remote) first.status = "cancelled";
+    else await fixture.service.cancel({ id: 1 }, first.id);
+    fixture.releaseAll();
+    await work;
+    assert.equal(first.status, "cancelled");
+    assert.equal(first.error, null);
+    assert.equal(fixture.jobs[1].status, "completed");
+  }
+});
 test("automatic requests from stale browsers do not enqueue jobs or access API configuration", async () => {
   const service = bareAiServices();
   service.config = () => {

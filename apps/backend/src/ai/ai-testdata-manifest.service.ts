@@ -12,6 +12,8 @@ import { rememberProtectedFiles } from "./ai-sample-provenance";
 import { AiObservationEntity } from "./ai-observation.entity";
 import { evidenceObject } from "./ai-evidence.service";
 import { projectJob } from "./ai-job-view";
+import { compactState } from "./graph/state";
+import { currentGraph, currentNode } from "./graph/context";
 import { AiJobEntity } from "./ai.entity";
 import { AiError } from "./ai.types";
 import { measure, milestone } from "./observability/trace";
@@ -51,6 +53,8 @@ import {
   unverifiedPublication
 } from "./ai-publication";
 
+import { afterPrimary } from "../database/primary-key";
+
 import { registerSealedProblemFiles } from "../problem/problem-file.service";
 import { ProblemEntity } from "../problem/problem.entity";
 import { ProblemFileEntity, ProblemFileType } from "../problem/problem-file.entity";
@@ -59,7 +63,7 @@ import { invalidatePreprocessedJudgeInfo } from "../problem/problem-judge-info-c
 import { ProblemTypeFactoryService } from "../problem-type/problem-type-factory.service";
 import { UserEntity } from "../user/user.entity";
 import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
-import { isTransactionConflict, transactionWithRetry } from "../database/transaction-retry";
+import { retryTransaction, transactionWithRetry } from "../database/transaction-retry";
 import { aiManifestObjectUuid } from "../file/ai-manifest-object";
 import { FileService } from "../file/file.service";
 import { ConfigService } from "../config/config.service";
@@ -116,14 +120,24 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     purpose: DevelopmentPurpose,
     action: "retire" | "develop"
   ) {
-    return await this.locked(async manager => {
+    const access = async (manager: EntityManager) => {
       const problem = await manager.findOne(ProblemEntity, { where: { id: problemId }, lock });
-      const job = await manager.findOne(AiJobEntity, { where: { id: jobId, problemId }, lock });
+      const job = await manager.findOne(AiJobEntity, {
+        where: { id: jobId, ...afterPrimary(manager, { problemId }) },
+        lock
+      });
       const user = await this.owner(manager, actor, job, problem);
       await this.coordinator.requirePrivilege(user, UserPrivilegeType.ManageProblem, manager);
       await this.coordinator.assertEvidenceRead(user, manager);
-      const row = await manager.findOne(AiObservationEntity, { where: { id: observationId, jobId }, lock });
+      const row = await manager.findOne(AiObservationEntity, {
+        where: { id: observationId, ...afterPrimary(manager, { jobId }) },
+        lock
+      });
       if (!row) throw new AiError("EVIDENCE_UNAVAILABLE");
+      return { user, job, row };
+    };
+    const request = await this.locked(async manager => {
+      const { user, job, row } = await access(manager);
       if (action === "retire") {
         if (await retireHoldout(manager, job, row, user.id, purpose)) {
           await manager.update(AiJobEntity, job.id, { state: job.state, projection: projectJob(job) });
@@ -132,9 +146,15 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
         return undefined;
       }
       if (action !== "develop") throw new AiError("EVIDENCE_UNAVAILABLE");
-      const result = await developmentCase(manager, job, row, user.id, purpose, size =>
-        this.files.readObjectRange(evidenceObject(row.id, "input"), 0, size)
-      );
+      return await developmentCase(manager, job, row, user.id, purpose);
+    });
+    if (!request) return undefined;
+    const bytes = await this.files.readObjectRange(evidenceObject(observationId, "input"), 0, request.size);
+    return await this.locked(async manager => {
+      const { user, job, row } = await access(manager);
+      const current = await developmentCase(manager, job, row, user.id, purpose);
+      if (current.identity !== request.identity) throw new AiError("EVIDENCE_UNAVAILABLE");
+      const result = current.verify(bytes);
       await this.coordinator.recordAiAudit(user, "holdout.develop", job, { observationId, purpose }, manager);
       return result;
     });
@@ -161,7 +181,7 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     const id = job.state.testdataManifestId;
     if (!id || job.problemId !== problem.id || snapshot.id !== problem.id) return;
     const row = await manager.findOne(AiTestdataManifestEntity, {
-      where: { id, jobId: job.id, problemId: problem.id, state: "pending" },
+      where: { id, ...afterPrimary(manager, { jobId: job.id, problemId: problem.id }), state: "pending" },
       lock
     });
     if (row?.evidence.baseVersion !== 2 || row.evidence.translation) return;
@@ -179,16 +199,11 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
   }
 
   private async locked<T>(work: (manager: EntityManager) => Promise<T>) {
-    for (let attempt = 0; ; attempt++) {
-      try {
-        // eslint-disable-next-line no-await-in-loop -- A serialization conflict must restart all checks.
-        return await measure("transaction", { cause: "database", attempt: attempt + 1 }, () =>
-          this.db.transaction("SERIALIZABLE", work)
-        );
-      } catch (e) {
-        if (attempt >= 3 || !isTransactionConflict(e)) throw e;
-      }
-    }
+    return await retryTransaction(attempt =>
+      measure("transaction", { cause: "database", attempt: attempt + 1 }, () =>
+        this.db.transaction("SERIALIZABLE", work)
+      )
+    );
   }
 
   private async current(manager: EntityManager, problemId: number) {
@@ -256,9 +271,13 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     info: Settings,
     sources: PublicationSource[],
     evidence: Omit<ManifestEvidence, "cases">,
-    progress?: (done: number, total: number) => Promise<void>
+    progress?: (done: number, total: number) => Promise<void>,
+    describe?: (id: string) => void
   ) {
     if (!enabled()) throw new AiError("AI_MANIFEST_DISABLED");
+    const sealing = currentNode();
+    if (job.input?.engine === "graph" && (sealing?.operation.kind !== "seal" || !describe))
+      throw new AiError("OPERATION_LEASE_LOST");
     const manifestId = randomUUID();
     const previous = await this.db.manager.findBy(ProblemFileEntity, { problemId: problem.id });
     const headers = previous.filter(f => f.type === HEADER);
@@ -279,6 +298,12 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
       }
     }
     validatePublicationFiles(sources);
+    if (
+      job.state.pinnedReference &&
+      (!needsReview(job.input) ||
+        sources.find(f => f.type === TEST && f.filename === "std.cpp")?.sha256 !== job.state.pinnedReference.digest)
+    )
+      throw new AiError("SOLUTION_UNAVAILABLE");
     const entries = sources.map(({ type, filename, size, sha256 }) => ({
       manifestId,
       uuid: aiManifestObjectUuid(),
@@ -406,8 +431,30 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
           { state: "sealed" }
         );
         if (result.affected !== 1) throw new AiError("CANDIDATE_EXPIRED");
+        if (sealing) {
+          job.state.graphSealed = {
+            id: manifestId,
+            base,
+            digest: publicationDigest(base, problem.type, filtered, entries),
+            operationId: sealing.operation.id
+          };
+          describe(manifestId);
+          // A restarted worker can commit the head and publish this exact manifest even after scratch is gone.
+          await this.coordinator.saveInTransaction(manager, job, { state: compactState(job) });
+        }
       });
     } catch (e) {
+      if (sealing && job.state.graphSealed?.id === manifestId) {
+        const sealed = await this.db.manager.existsBy(AiTestdataManifestEntity, {
+          id: manifestId,
+          jobId: job.id,
+          state: "sealed"
+        });
+        if (sealed) throw e;
+        delete job.state.testdataManifestId;
+        delete job.state.graphSealed;
+        delete job.state.generated;
+      }
       await this.abandon(manifestId);
       throw e;
     }
@@ -459,7 +506,10 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
       // eslint-disable-next-line no-await-in-loop -- The ledger survives a lost object-store response.
       await this.files.discardUnregisteredObjects(ids);
       // eslint-disable-next-line no-await-in-loop -- Remove only this terminal attempt's acknowledged UUIDs.
-      await this.db.manager.delete(AiManifestFileEntity, { manifestId: id, uuid: In(ids) });
+      await this.db.manager.delete(AiManifestFileEntity, {
+        ...afterPrimary(this.db, { manifestId: id }),
+        uuid: In(ids)
+      });
     }
   }
 
@@ -562,7 +612,7 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
       const current = await this.current(manager, job.problemId);
       const user = await this.coordinator.assertJob(job, manager, current.problem);
       const row = await manager.findOne(AiTestdataManifestEntity, {
-        where: { id, jobId: job.id, problemId: current.problem.id },
+        where: { id, ...afterPrimary(manager, { jobId: job.id, problemId: current.problem.id }) },
         lock
       });
       if (!row) throw new AiError("CANDIDATE_EXPIRED");
@@ -572,27 +622,34 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
         (row.review && ["stale", "discarded"].includes(row.state))
       )
         return false;
-      if (row.state !== "sealed" || +row.expiresAt <= Date.now()) throw new AiError("CANDIDATE_EXPIRED");
-      if (!matchesPublicationBase(row, current.snapshot, current.rows, current.problem))
-        throw new AiError("PROBLEM_CHANGED_DURING_AI");
-      if (!(await this.compatible(manager, row, current.snapshot)))
-        throw new AiError("CANDIDATE_REGENERATION_REQUIRED");
-      // The locked base already verified every judging input. Carry forward concurrent metadata without writing it.
-      const expected =
-        row.evidence.baseVersion === 2 ? { ...snapshot, ...publicationMetadata(current.snapshot) } : snapshot;
-      await this.publisher.authorizeTestdataCommit(job, expected, manager, current.problem);
-      if (row.review || needsReview(job.input)) {
-        const requests = await this.scores.enqueue(manager, job, user, current.problem, id);
-        await manager.update(AiTestdataManifestEntity, id, {
-          review: true,
-          state: "pending",
-          evidence: { ...row.evidence, comparisons: { version: 1, requests } },
-          expiresAt: new Date(+row.createdAt + 7 * DAY)
-        });
-        return true;
-      }
-      await this.install(manager, row, current.problem, current.rows, current.snapshot.samples, user);
-      return "installed";
+      const activate = async () => {
+        if (row.state !== "sealed" || +row.expiresAt <= Date.now()) throw new AiError("CANDIDATE_EXPIRED");
+        if (!matchesPublicationBase(row, current.snapshot, current.rows, current.problem))
+          throw new AiError("PROBLEM_CHANGED_DURING_AI");
+        if (!(await this.compatible(manager, row, current.snapshot)))
+          throw new AiError("CANDIDATE_REGENERATION_REQUIRED");
+        // The locked base already verified every judging input. Carry forward concurrent metadata without writing it.
+        const expected =
+          row.evidence.baseVersion === 2 ? { ...snapshot, ...publicationMetadata(current.snapshot) } : snapshot;
+        await this.publisher.authorizeTestdataCommit(job, expected, manager, current.problem);
+        if (row.review || needsReview(job.input)) {
+          const requests = await this.scores.enqueue(manager, job, user, current.problem, id);
+          await manager.update(AiTestdataManifestEntity, id, {
+            review: true,
+            state: "pending",
+            evidence: { ...row.evidence, comparisons: { version: 1, requests } },
+            expiresAt: new Date(+row.createdAt + 7 * DAY)
+          });
+          return true;
+        }
+        await this.install(manager, row, current.problem, current.rows, current.snapshot.samples, user);
+        return "installed";
+      };
+      if (job.input?.engine !== "graph") return await activate();
+      const graph = currentGraph();
+      if (!graph || row.digest !== job.state.graphSealed?.digest || id !== job.state.graphSealed.id)
+        throw new AiError("WORKSPACE_CONFLICT");
+      return await graph.install(manager, activate);
     });
     if (reviewed === "installed") milestone("active");
     else if (reviewed) {
@@ -639,7 +696,9 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
       const user = await this.owner(manager, actor, locked, current.problem);
       const attempt = locked.state.testdataManifestId;
       const row = await manager.findOne(AiTestdataManifestEntity, {
-        where: { ...displayed, problemId: current.problem.id, ...(attempt ? { id: attempt } : {}) },
+        where: attempt
+          ? { id: attempt, ...afterPrimary(manager, { ...displayed, problemId: current.problem.id }) }
+          : { ...displayed, problemId: current.problem.id },
         order: { createdAt: "DESC", id: "DESC" },
         lock
       });
@@ -650,6 +709,7 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
             (await manager.countBy(AiTestdataManifestEntity, { jobId })) !== 1))
       )
         return { error: action === "get" ? null : "NO_CANDIDATE", candidate: null, id: null };
+      const wasPending = row.state === "pending";
       const expiresAt = new Date(+row.createdAt + 7 * DAY);
       if (row.state === "pending" && +row.expiresAt <= Date.now()) await this.retire(manager, row, "expired");
       if (
@@ -711,6 +771,7 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
           );
         }
       }
+      if (wasPending && row.state !== "pending") await this.coordinator.reviewDecision?.(manager, locked, installed);
       if (!installed && row.installed && current.snapshot.submittable)
         identity = judgingIdentity(
           this.types,

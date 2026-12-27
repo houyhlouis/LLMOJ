@@ -190,6 +190,9 @@ function compileBranch(task: AiTask, attempt: Attempt, state: TaskState, type: s
       case "testdata":
         dataSteps(branch, attempt, state, type, mode, tutorialFirst);
         break;
+      case "solve":
+      case "verify":
+        throw new AiError("INVALID_AI_ACTION");
       default: {
         const invalid: never = name;
         throw new AiError("INVALID_AI_ACTION", invalid);

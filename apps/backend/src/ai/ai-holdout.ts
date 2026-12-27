@@ -220,8 +220,7 @@ export async function developmentCase(
   job: AiJobEntity,
   row: AiObservationEntity,
   actor: number,
-  purpose: DevelopmentPurpose,
-  read: (size: number) => Promise<Buffer>
+  purpose: DevelopmentPurpose
 ) {
   const retired = ledger(job).find(item => item.observationId === row.id);
   const replacement = retired?.replacement;
@@ -247,8 +246,13 @@ export async function developmentCase(
     !(await manager.existsBy(AiManifestFileEntity, { manifestId: replacement.manifestId, sha256: replacement.input }))
   )
     throw denied();
-  const bytes = await read(artifact.size);
-  if (bytes.length !== artifact.size || createHash("sha256").update(bytes).digest("hex") !== retired.input)
-    throw denied();
-  return { caseOrigin: "development" as const, purpose, input: bytes };
+  return {
+    size: artifact.size,
+    identity: aiContractDigest([retired, artifact]),
+    verify(bytes: Buffer) {
+      if (bytes.length !== artifact.size || createHash("sha256").update(bytes).digest("hex") !== retired.input)
+        throw denied();
+      return { caseOrigin: "development" as const, purpose, input: bytes };
+    }
+  };
 }

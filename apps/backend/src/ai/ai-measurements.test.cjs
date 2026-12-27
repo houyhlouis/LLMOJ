@@ -111,7 +111,9 @@ test("recovery and transient poll failures retain attempts but credit a response
     find: async ({ where }) => rows.filter(row => Object.entries(where).every(([k, v]) => row[k] === v))
   };
   const db = {
-    transaction: fn => fn({ findOne: async () => ({}), getRepository: () => repository }),
+    // The handle of a background answer is written down together with its request
+    transaction: fn =>
+      fn({ findOne: async () => ({}), update: async () => ({ affected: 1 }), getRepository: () => repository }),
     getRepository: () => ({ increment: async () => {} })
   };
   const service = new AiUsageService(db, repository, {});
@@ -1158,25 +1160,33 @@ test("two delivered leases count late work without accepting stale results or du
   const jobId = randomUUID(),
     taskId = randomUUID(),
     operationKey = "b".repeat(64);
-  const execution = { jobId, taskId, operationKey, operation: "generate", createdAt: new Date() };
+  const execution = { jobId, taskId, operationKey, operation: "generate", state: "Running", createdAt: new Date() };
+  const transfers = [];
   const taskMeta = { taskId, type: "AiExecution" };
   const events = [],
     clients = new Map();
   t.mock.method(traceWriter, "write", async row => events.push(row));
-  const queueSeconds = [], transfers = [];
+  const queueSeconds = [];
   const record = { ...taskMeta, fence: 0, priority: 0, createdAt: new Date(), availableAt: new Date() };
   const db = {
     hasMetadata: () => true,
     getRepository: () => ({ findOneBy: async () => execution }),
     query: async sql => {
-      if (sql.startsWith("SELECT TIMESTAMPDIFF")) return [{ remainingUs: 90000000 }];
+      if (sql.includes(" AS remainingUs")) return [{ remainingUs: 60000000 }];
       if (sql.includes("WHERE state = ?")) assert.match(sql, /^SELECT .*\bavailableAt\b FROM judge_job/);
       return [{ ...record }];
     },
     transaction: async (_, fn) =>
       fn({
-        findOne: async () => execution,
-        insert: async (_, rows) => transfers.push(...rows),
+        findOne: async (entity, { where, lock }) => {
+          assert.equal(entity.name, "AiExecutionEntity");
+          assert.equal(lock.mode, "pessimistic_write");
+          return where.taskId === taskId && where.state.value.includes(execution.state) ? execution : null;
+        },
+        insert: async (entity, rows) => {
+          assert.equal(entity.name, "AiVerificationReceiptEntity");
+          transfers.push(...rows);
+        },
         update: async (_type, _where, changes) => {
           Object.assign(execution, changes);
           return { affected: 1 };
@@ -1221,6 +1231,7 @@ test("two delivered leases count late work without accepting stale results or du
     const state = {
       judgeClient: { id, name: "fixture" },
       judgeRuntimeId: Promise.resolve(id),
+      preparing: new Map(),
       assignedTasks: new Map(),
       claimFinished: Promise.resolve(),
       preparing: new Map(),
@@ -1278,6 +1289,7 @@ test("two delivered leases count late work without accepting stale results or du
   assert.equal(transfers.length, 1);
   assert.equal(execution.result.fence, 2);
   assert.equal(execution.result.leaseCount, 2);
+  assert.deepEqual(transfers.map(row => row.attemptId), [second.telemetry.attemptId]);
   const job = {
     id: jobId,
     input: { features: { dispatch: 1 } },
@@ -1307,6 +1319,11 @@ test("two delivered leases count late work without accepting stale results or du
   assert.equal(await lost(late), false);
   assert.equal(await lost(late), false);
   assert.equal(execution.result.telemetry.attemptId, second.telemetry.attemptId);
+  assert.deepEqual(
+    transfers.map(row => row.attemptId),
+    [second.telemetry.attemptId]
+  );
+  assert.equal(transfers[0].summary.counts.upload.bytes, 100);
   const complete = await view();
   assert.equal(complete.complete, true);
   assert.equal(complete.durationsMs.remoteQueue, 15);

@@ -10,6 +10,8 @@ import type {
   AiCheck
 } from "@libreoj/judge-protocol";
 
+import type { Receipt } from "./v2/contracts";
+
 import { JsonColumn } from "../database/json-column";
 
 export interface TransferSummary {
@@ -23,6 +25,7 @@ export interface TransferSummary {
 }
 
 interface ExecutionSummary {
+  phase?: "development";
   version: 1;
   operationKey: string;
   operation: string;
@@ -47,6 +50,12 @@ export type CheckSummary = ExecutionSummary & {
 };
 
 export type OperationSummary = ExecutionSummary & {
+  experiment?: {
+    status: string;
+    compiler?: import("./tools/development-evidence").CompilerExit;
+    counts: import("@libreoj/judge-protocol").DevelopmentReport["counts"];
+    report: string;
+  };
   kind: "operation";
   dataset?: import("@libreoj/judge-protocol").AiDataset;
   generatorDraw?: import("@libreoj/judge-protocol").AiGeneratorDraw;
@@ -86,7 +95,8 @@ export class AiVerificationReceiptEntity {
 
   @Column({ type: "varchar", length: 36 }) operationId: string;
 
-  @Column({ type: "varchar", length: 32 }) kind: "build" | "operation" | "run" | "comparison" | "storage";
+  @Column({ type: "varchar", length: 32 }) kind:
+    "build" | "operation" | "run" | "comparison" | "storage" | `proof.${Receipt["kind"]}`;
 
   @Column({ type: "char", length: 64 }) subjectDigest: string;
 
@@ -106,7 +116,8 @@ export class AiVerificationReceiptEntity {
 
   @Column({ type: "varchar", length: 36, nullable: true }) evidenceArtifactId: string;
 
-  @JsonColumn() summary: BuildSummary | OperationSummary | CheckSummary | TransferSummary;
+  @JsonColumn() summary:
+    BuildSummary | OperationSummary | CheckSummary | TransferSummary | { version: 1; kind: "proof"; receipt: Receipt };
 
   @Column({ type: "datetime", precision: 3 }) createdAt: Date;
 

@@ -273,3 +273,77 @@ test("generated inputs bind job, generator, runtime, cohort, role, subtask and i
   await generator.keep("quality-small-make", 1, 5, input);
   assert.deepEqual(await get(generator), input);
 });
+
+test("local operations isolate outputs, exclude cleanup while draining and never release a sibling", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ai-operation-"));
+  fs.chmodSync(root, 0o2750);
+  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  const source = ts.transpileModule(fs.readFileSync(path.join(__dirname, "aiLocalOperations.ts"), "utf8"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true }
+  }).outputText;
+  const loaded = {};
+  new Function("exports", "require", source)(loaded, require);
+  const active = new loaded.LocalOperations();
+  const keys = Array.from({ length: 4 }, () => crypto.randomUUID());
+  const pending = keys.map(() => Promise.withResolvers());
+  const started = keys.map(() => Promise.withResolvers());
+  const operations = keys.map((id, i) =>
+    active.hold(JOB, id, async () => {
+      const dir = await loaded.operationDirectory(root, JOB, id, process.getgid());
+      fs.writeFileSync(path.join(dir, "result.json"), id, { flag: "wx" });
+      started[i].resolve();
+      await pending[i].promise;
+      assert.equal(fs.readFileSync(path.join(dir, "result.json"), "utf8"), id);
+    })
+  );
+  await Promise.all(started.map(s => s.promise));
+  const output = path.join(root, JOB);
+  fs.utimesSync(output, new Date(0), new Date(0));
+  const scratch = fs.mkdtempSync(path.join(root, ".samples-"));
+  const single = fs.mkdtempSync(path.join(root, "prior-"));
+  const oldJob = path.join(root, crypto.randomUUID());
+  fs.renameSync(single, oldJob);
+  for (const dir of [oldJob, scratch]) fs.utimesSync(dir, new Date(0), new Date(0));
+  await loaded.pruneScratchOutputs(root, 86400000);
+  assert(!fs.existsSync(scratch));
+  assert(fs.existsSync(oldJob));
+  assert(fs.existsSync(output));
+  for (const name of [JOB, ...keys.map(key => path.join(JOB, key))]) {
+    const stat = fs.statSync(path.join(root, name));
+    assert.equal(stat.mode & 0o2000, 0o2000, "all descendants must inherit the backend group");
+    assert.equal(stat.gid, process.getgid());
+  }
+  await assert.rejects(
+    active.hold(JOB, keys[1], async () => {}),
+    /already running/
+  );
+  await assert.rejects(
+    active.hold(JOB, undefined, async () => {}),
+    /already running/
+  );
+  pending[0].reject(Error("cancelled"));
+  await assert.rejects(operations[0], /cancelled/);
+  await assert.rejects(active.discardOutput(root, JOB, keys[1], process.getgid()), /already running/);
+  await active.discardOutput(root, JOB, keys[0], process.getgid());
+  assert(!fs.existsSync(path.join(output, keys[0])));
+  assert(fs.existsSync(path.join(output, keys[1], "result.json")));
+  await assert.rejects(
+    active.hold(JOB, undefined, async () => {}),
+    /already running/
+  );
+  for (const item of pending.slice(1)) item.resolve();
+  await Promise.all(operations.slice(1));
+  assert.equal(active.has(JOB), false);
+  await active.hold(JOB, undefined, async () =>
+    assert.rejects(
+      active.hold(JOB, keys[1], async () => {}),
+      /already running/
+    )
+  );
+  await assert.rejects(loaded.operationDirectory(root, JOB, "..", process.getgid()));
+  const alias = crypto.randomUUID();
+  fs.symlinkSync(root, path.join(root, JOB, alias));
+  await assert.rejects(loaded.operationDirectory(root, JOB, alias, process.getgid()));
+  await assert.rejects(active.discardOutput(root, JOB, alias, process.getgid()));
+  await assert.rejects(active.discardOutput(root, JOB, "..", process.getgid()));
+});

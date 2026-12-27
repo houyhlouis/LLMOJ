@@ -830,6 +830,19 @@ test("retirement, rollback, duplicate attempts, durable replacement and an autho
       return result;
     }
   });
+  let locked = false;
+  const transaction = manifest.locked;
+  manifest.locked = async work => {
+    locked = true;
+    try { return await transaction(work); } finally { locked = false; }
+  };
+  const read = files.readObjectRange;
+  let revoke = false;
+  files.readObjectRange = async (...args) => {
+    assert.equal(locked, false);
+    if (revoke) permission = false;
+    return read(...args);
+  };
   const action = mode => manifest.independentCase(user, job.problemId, job.id, row.id, "debug_generator", mode);
   await assert.rejects(action("retire"), /PERMISSION_DENIED/);
   permission = true;
@@ -880,6 +893,11 @@ test("retirement, rollback, duplicate attempts, durable replacement and an autho
   permission = false;
   await assert.rejects(action("develop"), /PERMISSION_DENIED/);
   assert.equal(reads.length, 0);
+  permission = true;
+  revoke = true;
+  await assert.rejects(action("develop"), /PERMISSION_DENIED/);
+  assert.equal(audit.length, 1);
+  revoke = false;
   permission = true;
   const released = await action("develop");
   assert.equal(released.caseOrigin, "development");

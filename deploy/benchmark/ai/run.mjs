@@ -17,10 +17,11 @@ import { client, configure, prepareJob, scopeOf, startJob, waitJob } from "./sit
 import { evaluate } from "./evaluate.mjs";
 import { collect, observationStart, receiptTotals } from "./collect.mjs";
 import { reconcile, tracedCount, judgeWorkKnown } from "./reconcile.mjs";
+import { operatorCheck } from "./check-model.mjs";
 
 const root = path.resolve(import.meta.dirname, "../../..");
 const usage = `node deploy/benchmark/ai/run.mjs --tree DIR --build DIR --dir EMPTY --base-port N --rootfs DIR --account USER --output FILE
-  [--arm current|B0|B1|B1-shared|B1-receipts|B1-promotion] [--variant B0|B1|B1-shared|B1-receipts|B1-promotion]
+  [--arm graph|legacy|execution|current|B0|B1|B1-shared|B1-receipts|B1-promotion] [--variant B0|B1|B1-shared|B1-receipts|B1-promotion]
   [--problem ledger] [--track T2|T4|T5|T7|T8|T9] [--count N] [--execution local|judges]
   [--adapter chat|responses|anthropic] [--failure 429|poll-429|timeout|truncated|broken]
   [--interrupt model|judge|transfer|sealed|publication] [--cache cold|warm] [--repetition N]
@@ -28,7 +29,14 @@ const usage = `node deploy/benchmark/ai/run.mjs --tree DIR --build DIR --dir EMP
 Realistic timing is the scripted default. The time scale divides simulated delays only.
 Use a fresh stack directory and an independent port range per process. Requires a Linux judge and a current sudo ticket.
 Provider config is opt-in outside CI only. Supply a private JSON file with allowPaid=true, budget.requests,
-budget.tokens and llm.{type,baseUrl,apiKey,model,maxTokens}. The server enforces request and token limits.`;
+budget.tokens and llm.{type,baseUrl,apiKey,model,maxTokens}. The server enforces request and token limits.
+
+For a single interactive compatibility check with site owner consent, use
+node deploy/benchmark/ai/run.mjs --check-provider responses|chat|deepseek|anthropic --site-access FILE --max-cost USD:0.10 [--role default]
+FILE must be private (0600) JSON containing the HTTPS site origin in site and its owner's site session in token.
+The signed-in owner must already have a saved model. No provider credentials on the command line.
+Review the quoted full allowance before confirming. Provider charges may differ from the site estimate.
+Results separate passed, failed, blocked and untested capabilities. No paid check runs in CI.`;
 
 function choose(value, choices) {
   if (!choices.includes(value)) throw new Error("INVALID_OPTION");
@@ -64,6 +72,7 @@ export function options(args) {
     "timeout-ms",
     "timing",
     "time-scale",
+    "delay-seed",
     "slots",
     "memory-mib",
     "ai-slots",
@@ -103,6 +112,7 @@ export function options(args) {
       interrupt ||
       v.adapter ||
       v.timing != null ||
+      v["delay-seed"] != null ||
       v["time-scale"] != null)
   )
     throw new Error("UNSAFE_PAID_RUN");
@@ -133,6 +143,8 @@ export function options(args) {
     liveFile,
     problem: v.problem ?? "ledger",
     arm: v.arm ?? "current",
+    ...(["graph", "legacy"].includes(v.arm) && { engine: v.arm }),
+    ...(v["delay-seed"] != null && { delaySeed: number(v["delay-seed"], 1, 2147483647) }),
     variant: v.variant ?? "B0",
     execution: choose(v.execution ?? "local", ["local", "judges"]),
     repetition: number(v.repetition ?? 1, 1, 100000),
@@ -284,7 +296,11 @@ export async function runJob(stack, api, fixture, plan, provider, result) {
     result.phase = "workflow";
     result.jobId = await startJob(api, fixture, { params });
     const wait = () =>
-      waitJob(api, result.jobId, { timeoutMs: Math.max(1, plan.timeoutMs - (performance.now() - started)), tick });
+      waitJob(api, result.jobId, {
+        engine: plan.engine,
+        timeoutMs: Math.max(1, plan.timeoutMs - (performance.now() - started)),
+        tick
+      });
     job = await wait();
     if (
       job.status === "failed" &&
@@ -367,6 +383,7 @@ export async function run(plan) {
     failures: plan.cache === "warm" ? [] : failures,
     timingPreset: live ? "fast" : plan.timingPreset,
     timeScale: live ? 1 : plan.timeScale,
+    delaySeed: plan.delaySeed,
     recoverFirst: plan.interrupt === "model"
   });
   const result = {
@@ -397,7 +414,9 @@ export async function run(plan) {
     pricing: live ? null : { synthetic: true, ...priceTable(plan.adapter) },
     timingPreset: live ? null : plan.timingPreset,
     timeScale: live ? null : plan.timeScale,
-    timing: live ? null : provider.timing,
+    timing: live
+      ? null
+      : { ...provider.timing, ...(plan.delaySeed && { delaySeed: plan.delaySeed, rangeMs: [8000, 40000] }) },
     cache: plan.cache,
     repetition: plan.repetition,
     fault: plan.failure,
@@ -462,7 +481,28 @@ if (import.meta.main) {
   let phase = "options";
   try {
     if (process.argv.includes("--help")) console.log(usage);
-    else {
+    else if (process.argv.slice(2).some(arg => arg === "--check-provider" || arg.startsWith("--check-provider="))) {
+      try {
+        if (!(await operatorCheck(process.argv.slice(2)))) process.exitCode = 1;
+      } catch (error) {
+        const reasons = [
+          "INTERACTIVE_SESSION_REQUIRED",
+          "CONSENT_REQUIRED",
+          "PRICE_UNKNOWN_OR_OVER_BUDGET",
+          "EXPECTED_PRIVATE_CONFIG",
+          "INVALID_SITE_ACCESS",
+          "EXPLICIT_BUDGET_REQUIRED",
+          "UNEXPECTED_CONTRACT",
+          "PREVIEW_EXPIRED"
+        ];
+        console.error(
+          reasons.includes(error.message)
+            ? error.message
+            : "Check unavailable or interrupted. Review usage and settings before retrying."
+        );
+        process.exitCode = 1;
+      }
+    } else {
       const plan = options(process.argv.slice(2));
       phase = "preflight";
       const result = await run(plan);

@@ -75,11 +75,14 @@ const HARMLESS_ROUTES = new Set([
   "ai/jobDetail",
   "ai/jobs",
   "ai/jobsSummary",
+  "ai/modelSettings",
   "ai/models",
+  "ai/previewModelCheck",
   "ai/retryPreview",
   "ai/test",
   "ai/tutorialStatus",
   "ai/usage",
+  "ai/v2/estimate",
   "auth/login",
   "auth/logout",
   "auth/moveSessionToCookie",
@@ -185,7 +188,7 @@ export async function send(request: ApiRequest, confirmed = false): Promise<ApiR
   if (signal?.aborted) return { lost: "cancelled", unconfirmed: false };
   const change = isChange(path, method);
   // A change that names its operation, or the revision it was made from, is made once however often it's sent
-  const { operationId, revision } = (body ?? {}) as { operationId?: unknown; revision?: unknown };
+  const { revision, clientOperationId, operationId = clientOperationId } = (body ?? {}) as Record<string, unknown>;
   const countsTwice = change && typeof operationId !== "string" && typeof revision !== "string";
   if (typeof operationId === "string" && isForgotten(operationId)) return { lost: "outdated", unconfirmed: false };
   const timeoutMs = request.timeoutMs || defaultTimeout(path, change);

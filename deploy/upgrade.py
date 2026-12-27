@@ -1813,6 +1813,12 @@ class Upgrade:
             overrides = self.sql("SELECT COUNT(*) FROM `settings` WHERE `key`='registration-policy' AND (COALESCE(JSON_TYPE(`value`), '') <> 'OBJECT' OR COALESCE(JSON_TYPE(JSON_EXTRACT(`value`, '$.registrationMode')), 'MISSING') <> 'NULL')", 'libreoj')
             if int(overrides):
                 fail('Rollback refused: the saved website registration policy requires this release; restore server configuration in Website Management before downgrading, or recover the new release')
+        # The marker is outside the encrypted payload. Never read credentials in a rollback check.
+        if not (supports('dist/ai/ai-configuration.service.js', 'models1:') and
+                supports('dist/ai/model/retention.js', 'requireRetention')) and requires(
+                'ai_configuration', "encrypted LIKE 'models1:%'", 'encrypted'):
+            fail(say('Rollback refused: the older backend cannot preserve the saved AI model preferences or enforce provider retention',
+                     '拒绝回滚：旧版后端无法保留已保存的 AI 模型偏好或执行服务商留存限制'))
         # An older backend ignores the AI pause and budgets: AI would resume, unlimited, after the downgrade.
         if previous_backend.exists() and not (previous_backend/'dist/settings/ai-policy.service.js').is_file():
             limited = self.sql("SELECT COUNT(*) FROM `settings` WHERE `key`='ai-policy' AND (COALESCE(JSON_TYPE(`value`), '') <> 'OBJECT' OR COALESCE(JSON_EXTRACT(`value`, '$.paused'), 'false') <> 'false' OR COALESCE(JSON_EXTRACT(`value`, '$.userDailyTokens'), '0') <> '0' OR COALESCE(JSON_EXTRACT(`value`, '$.userDailyRequests'), '0') <> '0')", 'libreoj')

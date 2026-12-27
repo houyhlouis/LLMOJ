@@ -77,6 +77,7 @@ const serverPreference = {
     redirectLegacyUrls: false,
     legacyContestsEntryUrl: false,
     homepageUserListOnMainView: true,
+    aiSolutions: true,
     sortUserByRating: false,
     renderMarkdownInUserBio: false,
     discussionReactionEmojis: [],
@@ -245,11 +246,88 @@ const failedJob = {
   updatedAt: AT,
   revision: 1
 };
+// Advanced AI settings: a verified default model, one role with a model of its own, and prices
+const modelLimits = values => ({
+  softTurns: 4,
+  turns: 12,
+  toolCalls: 40,
+  sessions: 2,
+  wallSeconds: 900,
+  tokens: 400000,
+  outputTokens: 32000,
+  reasoningTokens: 16000,
+  cost: null,
+  ...values
+});
+const CAPABILITIES =
+  "text stream single parallel arguments roundTrip structured continuation background retrieval cancellation usage cacheRead cacheWrite cacheControl outputLimit context image reasoning";
+const modelRole = (role, values = {}) => ({
+  role,
+  configured: false,
+  provider: "chat",
+  endpoint: "https://api.a-provider-with-a-long-name.example.org/v1",
+  model: "a-model-with-a-rather-long-name-2026-12-01",
+  reasoning: "high",
+  prices: {
+    date: "2026-12-24",
+    currency: "USD",
+    input: 3,
+    read: 0.3,
+    write: 3.75,
+    output: 15,
+    reasoning: null,
+    searchCredit: 0.008
+  },
+  status: "unchecked",
+  check: null,
+  ...values
+});
+const modelSettings = (values = {}) => ({
+  revision: UUID(9),
+  adapterRevision: 1,
+  preferences: { roles: { verifier: { model: "another-model", reasoning: "low" } } },
+  siteRetention: "background",
+  retention: "background",
+  fallback: "action",
+  runningUntil: null,
+  roles: [
+    modelRole("default", {
+      status: "current",
+      check: {
+        revision: 1,
+        checkedAt: AT,
+        expiresAt: "2027-01-02T03:04:05.000Z",
+        retention: "background",
+        results: Object.fromEntries(
+          CAPABILITIES.split(" ").map((name, i) => [name, ["passed", "passed", "failed", "untested", "blocked"][i % 5]])
+        )
+      }
+    }),
+    ...[
+      "solver",
+      "generator",
+      "validator",
+      "checker",
+      "tutorial",
+      "extraction",
+      "metadata",
+      "difficulty",
+      "repair"
+    ].map(role => modelRole(role)),
+    modelRole("verifier", { configured: true, model: "another-model", reasoning: "low" })
+  ],
+  budgets: ["solve", "data", "complete", "verify", "repair", "extraction", "metadata", "difficulty", "tutorial"].map(
+    task => ({ task, site: modelLimits(), effective: modelLimits() })
+  ),
+  ...values
+});
+
 const aiConfiguration = {
   llm: {
     type: "responses",
     baseUrl: "https://provider.example.com/v1",
     model: "a-model",
+    hasKey: true,
     reasoning: "high",
     maxTokens: 16384
   },
@@ -326,6 +404,7 @@ const api = {
   }),
   "judgeClient/listJudgeClients": () => ({ judgeClients: [judgeClient], hasManagePermission: true }),
   "ai/getConfiguration": () => aiConfiguration,
+  "ai/modelSettings": () => modelSettings(),
   "ai/jobsSummary": (state, { section }) => {
     const jobs = section === "attention" ? [failedJob] : [];
     return { unchanged: false, version: "1", section, total: jobs.length, paused: false, nextCursor: null, jobs };
@@ -570,7 +649,45 @@ const jobDetail = includeSpans => ({
     spansOmitted: includeSpans ? 0 : 3
   }
 });
+/** The same job as its author follows it */
+const jobStatus = (fields = {}) => ({
+  ...{ version: 1, id: UUID(1), unchanged: false, revision: 42, cursor: "100", action: "testdata", goal: "data" },
+  ...{ engine: "graph", problemId: 1, attempt: 1, status: "completed", phase: "completed", obligation: null },
+  ...{ blocker: null, paused: false, cancellation: null, canCancel: false, resume: [], createdAt: AT, updatedAt: AT },
+  milestones: ["admitted", "prepare", "develop", "verify", "qualify", "activate"].map(phase => ({ phase, at: AT })),
+  publication: { state: "active", activated: 20 },
+  counters: { planned: 20, generated: 20, qualified: 20, models: 0, judges: 0 },
+  budget: {
+    ...{ generations: 7, polls: 12, inputTokens: 123456, outputTokens: 23456, unreported: 0 },
+    ...{ heldTokens: 0, outstanding: 0, maxTurns: 24, maxWallMs: 2700000 }
+  },
+  ...fields
+});
+const jobRoute = (part = "") => `ai/v2/jobs/${UUID(1)}${part}`;
+const EXPIRES = "2026-12-31T00:00:00.000Z";
 Object.assign(api, {
+  [jobRoute()]: () => jobStatus(),
+  [jobRoute("/verification")]: () => ({
+    ...{ version: 1, id: UUID(1), revision: 42, obligations: ["plan", "solution", "qualification", "publication"] },
+    publication: { state: "active", activated: 20 },
+    coverage: { planned: 20, generated: 20, qualified: 20, differential: 128, targets: 3, detected: 3 },
+    agreement: "passed",
+    receipts: [
+      { kind: "build", passed: 8, failed: 1, inconclusive: 0, fresh: 8 },
+      { kind: "qualification", passed: 140, failed: 0, inconclusive: 2, fresh: 12 }
+    ],
+    ...{ evidence: { retained: 0, expired: 0 }, expired: false }
+  }),
+  [jobRoute("/artifacts")]: () => ({
+    ...{ version: 1, id: UUID(1), revision: 42, expired: false, truncated: true },
+    artifacts: ["solution", "small-generator", "comparison", "alternative"].map((role, i) => ({
+      role,
+      ref: i ? { id: UUID(20 + i), revision: i, digest: "0".repeat(64) } : null,
+      bytes: i ? 123456 * i : null,
+      availability: ["legacy", "retained", "expired", "missing"][i],
+      expiresAt: i === 1 ? EXPIRES : null
+    }))
+  }),
   "ai/jobDetail": (state, { ifRevision, includeSpans }) =>
     ifRevision === 42 ? { unchanged: true, id: UUID(1), revision: 42 } : jobDetail(!!includeSpans),
   "ai/candidate": () => ({ candidate: null })
@@ -596,8 +713,8 @@ function builtFrontend() {
 /** An answer that never reaches the page: the connection breaks instead */
 const LOST = Symbol("lost");
 const STATUS = Symbol("status");
-/** An answer with this HTTP status and nothing else */
-const refused = status => ({ [STATUS]: status });
+/** An answer with this HTTP status, and nothing else unless `body` says so */
+const refused = (status, body = {}) => ({ ...body, [STATUS]: status });
 
 /** Serves the built frontend with the API above (and the test's own answers). */
 async function startPhoneSite(t, answers = {}) {
@@ -606,7 +723,7 @@ async function startPhoneSite(t, answers = {}) {
     unanswered = new Set();
   const state = { signedIn: true, locale: "en_US" };
   const server = http.createServer((request, response) => {
-    const { pathname } = new URL(request.url, "http://site");
+    const { pathname, searchParams } = new URL(request.url, "http://site");
     const send = (status, type, body) => {
       response.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store" });
       response.end(body);
@@ -623,7 +740,7 @@ async function startPhoneSite(t, answers = {}) {
         response.on("close", () => (received.givenUp = !response.writableFinished));
         const answer = answers[name] || api[name];
         if (!answer) unanswered.add(name);
-        const reply = answer ? await answer(state, body) : {};
+        const reply = answer ? await answer(state, body, searchParams) : {};
         if (reply === LOST) request.socket.destroy();
         // An answer that the test writes itself, e.g. piece by piece
         else if (typeof reply === "function") reply(response);
@@ -649,4 +766,8 @@ async function startPhoneSite(t, answers = {}) {
   return { origin: `http://127.0.0.1:${server.address().port}`, requests, unanswered, state };
 }
 
-module.exports = { AT, LONG_NAME, LOST, SAMPLE, JOB_ID: UUID(1), jobDetail, refused, startPhoneSite };
+module.exports = {
+  aiConfiguration,
+  ...{ AT, LONG_NAME, LOST, SAMPLE, JOB_ID: UUID(1) },
+  ...{ jobDetail, jobRoute, jobStatus, modelLimits, modelRole, modelSettings, refused, startPhoneSite }
+};
