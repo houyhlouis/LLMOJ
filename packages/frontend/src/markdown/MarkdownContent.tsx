@@ -161,7 +161,7 @@ async function render(
 const MarkdownContent: React.FC<MarkdownContentProps> = props => {
   const [html, pending, renderError, retryRender] = useMaybeAsyncFunctionResult(
     render,
-    [props.content, props.noSanitize, props.patcher],
+    [props.content || "", props.noSanitize, props.patcher],
     [props.content]
   );
 

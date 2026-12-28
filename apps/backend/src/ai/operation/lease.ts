@@ -26,8 +26,8 @@ export function leaseWhere(lease: Lease, manager: EntityManager) {
 export const LIVE =
   "CASE WHEN status IN ('claimed','running') AND leaseUntil > CURRENT_TIMESTAMP(3) THEN 1 ELSE 0 END = 1 AND deadline > CURRENT_TIMESTAMP(3)";
 
-export async function lockLease(manager: EntityManager, lease: Lease) {
-  const job = await lockRun(manager, lease);
+/** Only after locking and checking the run in the same transaction. */
+export async function lockedOperation(manager: EntityManager, lease: Lease) {
   const row = await manager
     .createQueryBuilder(AiOperationEntity, "op")
     .where(leaseWhere(lease, manager))
@@ -35,5 +35,10 @@ export async function lockLease(manager: EntityManager, lease: Lease) {
     .setLock("pessimistic_write")
     .getOne();
   if (!row) throw new AiError("OPERATION_LEASE_LOST");
-  return { job, row };
+  return row;
+}
+
+export async function lockLease(manager: EntityManager, lease: Lease) {
+  const job = await lockRun(manager, lease);
+  return { job, row: await lockedOperation(manager, lease) };
 }

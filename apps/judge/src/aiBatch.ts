@@ -9,7 +9,7 @@ function needsIsolation(error: { qualityVerdict?: string }) {
   return ["TLE", "MLE"].includes(error?.qualityVerdict || detailsOf(error)?.verdict);
 }
 
-const current = new AsyncLocalStorage<{ failed: boolean; parallel: boolean; isolated?: boolean }>();
+const current = new AsyncLocalStorage<{ stopped?: () => boolean; parallel: boolean; isolated?: boolean }>();
 export function isolatedRetry() {
   return !!current.getStore()?.isolated;
 }
@@ -44,66 +44,80 @@ export async function waitForPreparation() {
 
 /** A sibling may have failed while this run waited for memory or a directory. */
 export function checkBatch() {
-  if (current.getStore()?.failed || concurrent.getStore()?.failed)
+  if (current.getStore()?.stopped?.() || concurrent.getStore()?.failed)
     throw new NotStarted("A sibling run failed before this launch");
 }
 
-async function settle<T>(work: (() => Promise<T>)[], runs = false) {
-  const state = { failed: false, parallel: runs && work.length > 1 };
-  const results = await current.run(state, () =>
-    Promise.allSettled(
-      work.map(async run => {
+type Failure = (index: number, error: unknown) => void;
+const propagate: Failure = (_, error) => {
+  throw error;
+};
+
+/** A failed sibling may only suppress later launches. Earlier work must
+ * finish, including an isolated resource retry, to decide the first error. */
+async function settle<T>(work: (() => Promise<T>)[], runs: boolean, reject: Failure) {
+  const parallel = runs && work.length > 1;
+  let stop = work.length;
+  const results = await Promise.allSettled(
+    work.map((run, index) =>
+      current.run({ parallel, stopped: () => index > stop }, async () => {
         try {
           return await run();
         } catch (error) {
-          if (!state.parallel || !needsIsolation(error)) state.failed = true;
+          if (!parallel || !needsIsolation(error)) stop = Math.min(stop, index);
           throw error;
         }
       })
     )
   );
   const values: T[] = [];
-  let skipped: NotStarted;
   for (const [index, result] of results.entries()) {
-    if (result.status === "rejected") {
-      if (result.reason instanceof NotStarted) {
-        skipped = result.reason;
-        continue;
-      }
-      if (!state.failed && state.parallel && needsIsolation(result.reason)) {
-        // All siblings settled. Only the isolated retry decides this check.
+    if (result.status === "fulfilled") {
+      values.push(result.value);
+      continue;
+    }
+    let error = result.reason;
+    if (parallel && needsIsolation(error)) {
+      try {
         // eslint-disable-next-line no-await-in-loop -- No compiler may overlap an isolated run.
         await waitForPreparation();
         // eslint-disable-next-line no-await-in-loop -- Resource confirmations never overlap.
-        values.push(await current.run({ failed: false, parallel: false, isolated: true }, work[index]));
+        values.push(await current.run({ parallel: false, isolated: true }, work[index]));
         continue;
+      } catch (retry) {
+        error = retry;
       }
-      if (state.parallel && needsIsolation(result.reason)) continue;
-      throw result.reason;
     }
-    values.push(result.value);
+    reject(index, error);
+    break;
   }
-  if (skipped) throw skipped;
   return values;
 }
 
 type Compare = () => Promise<void>;
 export type DevelopmentCheck = () => Promise<Compare>;
 
-/** Independent inputs within the same bounded wave. */
-export async function developmentRuns<T>(work: (() => Promise<T>)[], capacity = 1) {
+/** Return the successful prefix when a caller must settle its remaining checks first. */
+export async function developmentRuns<T>(work: (() => Promise<T>)[], capacity = 1, reject = propagate) {
   if (work.length > Math.min(capacity, 4)) throw new Error("Too many concurrent differential inputs");
-  return await settle(work, true);
+  return await settle(work, true, reject);
 }
 
-/** Independent roles or inputs. Start the comparisons together, after
- * the run barrier. No later group can start after an infrastructure failure. */
-export async function developmentChecks(work: DevelopmentCheck[], capacity = 1) {
+export async function developmentChecks(work: DevelopmentCheck[], capacity = 1, reject = propagate) {
   const width = Math.max(1, Math.min(capacity, 4));
   for (let offset = 0; offset < work.length; offset += width) {
-    // eslint-disable-next-line no-await-in-loop -- The assignment holds at most width results at a time.
-    const compare = await settle(work.slice(offset, offset + width), true);
-    // eslint-disable-next-line no-await-in-loop -- Stop before opening the next group on any failure.
-    await settle(compare);
+    let failure: { index: number; error: unknown };
+    const failed: Failure = (index, error) => {
+      failure = { index, error };
+    };
+    // A comparison in the successful prefix precedes a later launch failure.
+    // eslint-disable-next-line no-await-in-loop -- Hold at most width outputs.
+    const compare = await settle(work.slice(offset, offset + width), true, failed);
+    // eslint-disable-next-line no-await-in-loop -- Finish comparisons before opening the next group.
+    await settle(compare, false, failed);
+    if (failure) {
+      reject(offset + failure.index, failure.error);
+      break;
+    }
   }
 }

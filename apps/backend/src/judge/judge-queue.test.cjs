@@ -1630,6 +1630,39 @@ test("AI requirements route before leasing, with fenced rediscovery for older qu
   assert.equal((await claim(queue,AI_RUNNER_CAPABILITIES)).task.taskId,"carried");
 });
 
+test("a fully featured seeded final fits the queue and skips every incompatible worker", async t => {
+  const { aiRequirements, requiredAiFeatures, skippedAiRequirements } = require("./ai-requirements.ts");
+  const { AI_RUNNER_CAPABILITIES } = require("@libreoj/judge-protocol");
+  const { queue, add, stats } = waitingJobs(t);
+  const request = {
+    dataset: {},
+    buildReceipts: {},
+    verification: { official: 1, targetMeanings: 1, developmentCases: 16 },
+    quality: { smallGeneratorSearch: 1 },
+    checkerCode: "custom",
+    profiles: { roles: { generator: { wholeProgram: true } } },
+    selfEvalProbe: 1,
+    sharedQualification: 1,
+    holdoutExclusion: {}
+  };
+  const required = aiRequirements(request);
+  assert.ok(("32," + required.join(",")).length <= 255);
+  assert(required.includes("ai:smallGeneratorSearch:1"));
+  assert(required.includes("ai:targetMeanings:1"));
+  add("final", 4, 0, required.join(","), "AiExecution");
+  queue.taskServices.set("AiExecution", {
+    getTaskToBeSentToJudgeByTaskId: async taskId => ({ type: "AiExecution", taskId, extraInfo: { request } })
+  });
+  const claim = caps =>
+    queue.claim({ connectionId: "peer", judgeClientId: 1 }, ["AiExecution"], {
+      skipRequirements: skippedAiRequirements(caps)
+    });
+  for (const key of requiredAiFeatures(request))
+    assert.equal(await claim({ ...AI_RUNNER_CAPABILITIES, [key]: undefined }), null, key);
+  assert.equal(stats.leases, 0);
+  assert.equal((await claim(AI_RUNNER_CAPABILITIES)).task.taskId, "final");
+});
+
 test("only a judge supporting case values may prepare a seeded prediction set, including a legacy row", async t => {
   const { queue, add, job, stats } = waitingJobs(t);
   const type = "SelfEvalPrepare";

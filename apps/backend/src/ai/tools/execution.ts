@@ -8,11 +8,12 @@ import {
 } from "@libreoj/judge-protocol";
 
 import { deny, detail, excerpt, type Outcome, type ToolWorkspace } from "./workspace";
-import { dispatchDevelopment } from "./development";
+import { dispatchDevelopment, visibleReport } from "./development";
 import { interrupted } from "./development-evidence";
 import type { ExecutionAction, Action } from "./registry";
 
 import { AiError } from "../ai.types";
+import { workerRequirements } from "../ai-job-options";
 import type { AiProblemSnapshot } from "../ai-artifact-publisher.service";
 import { aiRunProfiles } from "../ai-run-profiles";
 import { configuredChecker } from "../ai-test-plan";
@@ -41,12 +42,12 @@ export async function problemSnapshot(s: ModelSession) {
   return snapshot;
 }
 
-export async function compoundAvailable(s: ModelSession) {
-  if (s.job.input.task.contract.mode !== "batch") return false;
-  const workers = await s.execution.availableCapabilities(s.job);
-  return workers.some(
-    c => c.compoundExecution === 1 && c.buildReceipts === 1 && (!s.job.state.wholeProgram || c.wholeProgram === 1)
-  );
+export async function compoundAvailable(s: Pick<ModelSession, "job" | "execution">) {
+  const { contract } = s.job.input.task;
+  if (contract.mode !== "batch") return false;
+  const required = workerRequirements(!!s.job.state.wholeProgram);
+  const workers = await s.execution.availableCapabilities(s.job, contract, required);
+  return workers.some(worker => required.every(key => worker[key] === 1));
 }
 
 interface RecordOfExperiment {
@@ -64,7 +65,7 @@ async function reportOf(w: ToolWorkspace, ref: Ref): Promise<RecordOfExperiment>
   const { bytes } = await w.resolve(ref, ["report"], 1024 * 1024);
   const data: RecordOfExperiment = JSON.parse(bytes.toString());
   if (data.version !== 1 || data.report?.phase !== "development") deny();
-  return data;
+  return { ...data, report: visibleReport(data.report) };
 }
 
 export async function inspect(

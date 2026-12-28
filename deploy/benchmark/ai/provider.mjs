@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { setTimeout as pause } from "node:timers/promises";
 
+import { proposal } from "./proposal.mjs";
 import frozen from "./arms.json" with { type: "json" };
 
 export const scriptedModel = "fixture-v1";
@@ -173,6 +174,8 @@ function matches(value, schema) {
 
 function turn(fixture, body, toolScript) {
   const messages = body.input || body.messages;
+  const action=Array.isArray(messages)&&proposal(fixture,messages,caseGenerator);
+  if(action)return action;
   const prompt = text(Array.isArray(messages) ? messages.at(-1) : messages);
   if (body.tools?.length && body.tool_choice !== "none") {
     const definitions = body.tools.map(tool => tool.function ?? tool);
@@ -452,7 +455,10 @@ export function responder({
       const answer = turn(fixture, body, toolScript);
       row.role = answer.role;
       if (answer.role === "make" && take("broken")) {
-        answer.value = "int main() { return missing_symbol; }";
+        const file=answer.value?.args?.files?.find?.(f=>f.name==="make");
+        const broken="int main() { return missing_symbol; }";
+        if(file) file.code=broken;
+        else answer.value=broken;
         row.injected = "broken";
       }
       const report = simulation(body, answer, adapter, fixture.difficulty, clock);

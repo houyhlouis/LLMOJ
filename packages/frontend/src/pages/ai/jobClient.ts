@@ -26,6 +26,80 @@ export type AiWorkScope = ApiTypes.AiSolveEstimateV2Dto | ApiTypes.AiVerifyEstim
 export type AiWorkEstimate = ApiTypes.AiEstimateViewV2Dto;
 export type AiWorkConfirmation = ApiTypes.AiStartV2Dto;
 
+/** How the programs of an interactive or a communication problem got on with each other, without what they wrote */
+export interface AiProtocol {
+  version: 1;
+  pin: string;
+  /** What nobody declared enough about to check it */
+  unchecked: string[];
+  roles: string[];
+  assurance: "independent" | "author-only" | "none";
+  agreement: "agree" | "disagree" | "unknown";
+  checks: {
+    kind: "inspect" | "link" | "simulate" | "malformed";
+    simulator: "author" | "draft" | "independent" | "none";
+    example: number | null;
+    fault: string | null;
+    stage: 1 | 2 | null;
+    status: "passed" | "failed";
+    diagnosis: { role: string; cause: string; declaration?: number } | null;
+    truncated: boolean;
+    transcript: {
+      stage: 1 | 2;
+      direction: "to_solution" | "to_helper";
+      atMs: number;
+      bytes: number;
+      frame: "message" | "query" | "answer" | "invalid";
+    }[];
+  }[];
+  omitted: number;
+}
+
+type VerificationOutcome = "pass" | "fail" | "inconclusive";
+/** What the site's own checks say about test data or a helper program that a job has made or looked at */
+export interface AiVerificationReport {
+  version: 1;
+  id: string;
+  revision: number;
+  goal: "data" | "strengthen" | "validator" | "checker" | "helper" | "repair";
+  /** None while nothing is decided */
+  report: {
+    protocol?: AiProtocol;
+    state: VerificationOutcome;
+    /** Solutions that should be independent look alike */
+    similar: boolean;
+    obligations: { id: string; outcome: VerificationOutcome; evidence?: string[]; missing?: string }[];
+    coverage: { id: number; cases: number; distinct: number }[];
+    targets: {
+      family: string;
+      kind: "wrong" | "slow";
+      applicable: number;
+      tested: number;
+      unknown: number;
+      kills: number;
+      /** Whether the type of defect was confirmed on its own, not only that the program fails */
+      familyVerified?: boolean;
+    }[];
+    /** Kinds of defects for which there was no realistic wrong solution */
+    uncoveredFamilies?: string[];
+    /** Small changes of the reference: a hint only, never evidence */
+    mutations?: { family: string; tested: number; rejected: number; unknown: number }[];
+    /** Numbers of cases, and of defects in the order of `targets`, both from 1 */
+    changes: {
+      added: number[];
+      removed: number[];
+      replaced: number[];
+      newlyDetected: number[];
+      surviving: number[];
+      lost: number[];
+      unknown: number;
+    } | null;
+    helper: { role: "validator" | "checker" | "interactor" | "manager"; source: string } | null;
+  } | null;
+  /** The programs that caused a failure and that a new job may repair */
+  repairs: ("validator" | "checker" | "generator" | "solution")[];
+}
+
 /** Why a request brought nothing. `code` is the server's; without one, no answer arrived. */
 export class AiJobError extends Error {
   constructor(
@@ -78,6 +152,8 @@ export const readJobArtifacts = (id: string, signal: AbortSignal) =>
   call<AiJobArtifacts>(id, "/artifacts", { method: "get", signal });
 export const readJobVerification = (id: string, signal: AbortSignal) =>
   call<AiJobVerification>(id, "/verification", { method: "get", signal });
+export const readVerificationReport = (id: string, signal: AbortSignal) =>
+  call<AiVerificationReport>(id, "/verification-report", { method: "get", signal });
 export const previewRetry = (id: string, { mode, role }: AiRetryChoice, signal: AbortSignal) =>
   call<AiRetryPlan>(id, "/retry", { method: "get", signal, params: { mode, ...(role ? { role } : {}) } });
 /** Sent again with the same body, a confirmed retry is still the same one */
@@ -86,8 +162,9 @@ export const confirmRetry = (id: string, { choice: { mode, role }, revision, pre
     method: "post",
     body: { mode, ...(role ? { role } : {}), expectedRevision: revision, previewDigest }
   });
-export const cancelJob = (id: string, expectedRevision: number) =>
-  call<unknown>(id, "/cancel", { method: "post", body: { expectedRevision } });
+/** Stops this attempt, however far it has got meanwhile */
+export const cancelJob = (id: string, expectedRevision: number, attempt: number) =>
+  call<unknown>(id, "/cancel", { method: "post", body: { expectedRevision, attempt } });
 
 /** What a piece of work would do and use. Nothing is started or paid for. */
 export const estimateWork = (body: AiWorkScope, signal: AbortSignal) =>

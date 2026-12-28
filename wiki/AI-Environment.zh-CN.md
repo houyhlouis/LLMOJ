@@ -17,7 +17,7 @@
 | `LLMOJ_AI_EXECUTION` | 后端 | 自动 | AI 任务在哪里运行程序：`local`（本机 AI 任务的 socket）或 `judges`（评测队列，由声明质量策略 2 和回执版本 1 的判题协议 9 评测机运行；见[分布式评测](Distributed-Judging.zh-CN.md#ai)）。未设置时，socket 存在则为 `local`，否则为 `judges`。评测机生成的文件在发布前先下载到后端的 `TMPDIR`（`data/tmp`），每个任务最多 8 GiB |
 | `HYHOJ_ARCHIVE_WORK_DIRECTORY` | 后端 | `/opt/LLMOJ/data/backend-archives` | 压缩包的临时空间，包括检查中的 AI ZIP 附件、题目测试数据 ZIP 和题目包 |
 | `HYHOJ_AI_PRIVATE_HOSTS` | 后端 | 无 | 在[站点管理中批准的地址](AI.zh-CN.md#账号可以使用哪些地址)之外，为所有账号批准的主机，用逗号或空格分隔，可带端口，例如 `llm.lan, 10.0.0.5:8000, [fd00::5]:8080`。建议使用站点管理：无需重启，并能看到谁在使用哪些地址 |
-| `LLMOJ_AI_TRACE_RETENTION` | 后端 | `7` | AI 耗时追踪批次在 `ai_job_event` 中保留的整天数（`1`～`90`）。非整数或超出范围的值回退为 `7`。见[耗时追踪与价格表](#耗时追踪与价格表) |
+| `LLMOJ_AI_TRACE_RETENTION` | 后端 | `7` | AI 耗时追踪批次在 `ai_job_event` 中保留的整天数（`1`～`90`）。非整数或超出范围的值会在启动时报错（输出变量名）并停止启动。见[耗时追踪与价格表](#耗时追踪与价格表) |
 | `LLMOJ_AI_PRICE_TABLE` | 后端 | 无 | 可选的 JSON 价格表，用于根据服务商报告的 token 和检索额度计算估算费用。见[耗时追踪与价格表](#耗时追踪与价格表) |
 | `LLMOJ_AI_ENGINE` | 后端 | `legacy` | 在任务入队时选择 AI 执行引擎：`legacy`（默认）或 `graph`。`graph` 仅用于具备 `dispatch` 能力、关联题目且不要求强制原题检索的传统题直接 `testdata` 任务；其余任务仍使用 `legacy`。已有任务始终沿用入队时记录的引擎 |
 | `LLMOJ_AI_ARTIFACT_RETENTION` | 后端 | `30` | `graph` 任务结束后工作文件的保留天数（`1`～`3650`）。操作、会话和事件记录固定保留 30 天 |
@@ -37,7 +37,7 @@
 
 ## 工作流开关
 
-以下可选的后端环境变量控制 AI 提示词裁剪、分派指标与试点执行路径。每个布尔开关只接受**恰好 `0` 或 `1`**；无效的变量名或取值会**阻止后端启动**，且日志只输出变量名。它们在新任务入队时读取并快照写入 `job.input.features`，因此修改后需要重启 `libreoj-backend`，且不会改变已排队或正在运行的任务（每个任务始终保留入队时的引擎、执行方式、策略、开关和上限；角色与任务偏好只能收紧上限）。依赖 `LLMOJ_AI_DISPATCH_IDENTITY` 的凭据功能在其关闭时也会保持关闭。多进程或多实例部署请保持所有后端工作进程设置一致；回滚到较早版本前，请先让启用了试点开关的任务完成。
+以下可选的后端环境变量控制 AI 提示词裁剪、分派指标与试点执行路径。每个开关**只接受 `0` 或 `1`**；其他任何取值，以及任何未知的 `LLMOJ_AI_*` 变量名（测试专用的 `*_TEST_DB_CONFIG`、`LLMOJ_AI_BENCHMARK_*` 与 `LLMOJ_AI_LIFECYCLE_TEST_SCHEMA` 除外），都会在启动时报错（消息指出变量名）并**阻止后端启动**。它们在新任务入队时读取并快照写入 `job.input.features`，因此修改后需要重启 `libreoj-backend`，且不会改变已排队或正在运行的任务（每个任务始终保留入队时的引擎、执行方式、策略、开关和上限；角色与任务偏好只能收紧上限）。依赖 `LLMOJ_AI_DISPATCH_IDENTITY` 的凭据功能在其关闭时也会保持关闭。多进程或多实例部署请保持所有后端工作进程设置一致；回滚到较早版本前，请先让启用了试点开关的任务完成。
 
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |
@@ -47,19 +47,19 @@
 | `LLMOJ_AI_COMPACT_CALIBRATION` | `1`（开启） | 使用紧凑的全锚点 Codeforces 难度校准表 |
 | `LLMOJ_AI_CALIBRATION_SHORTLIST` | `0`（关闭） | 按分数段检索候选短名单进行难度校准的试验开关（与 `LLMOJ_AI_COMPACT_CALIBRATION` 相互独立） |
 | `LLMOJ_AI_BOUNDED_SOURCE_REVIEWS` | `1`（开启） | 在固定 UTF-8 字节预算内对原题核对片段排序去重，并记录否定判定的证据摘要 |
-| `LLMOJ_AI_SOURCE_REVIEW_BYTES` | `49152` | 单次原题核对（含系统指令）的 UTF-8 字节预算（`8192`～`131072`，超出范围时回退为 `49152`） |
+| `LLMOJ_AI_SOURCE_REVIEW_BYTES` | `49152` | 单次原题核对（含系统指令）的 UTF-8 字节预算（`8192`～`131072`，无效值会在启动时报错并指出变量名） |
 | `LLMOJ_AI_WHOLE_PROGRAM` | `1`（开启） | 使用 `-fwhole-program` 编译独立的 AI GCC `testlib.h` 数据生成器与输入校验器，并在传统题发布前执行不带 `-fwhole-program` 的纯链接检查（`-O0 -D__OPTIMIZE__=1 -U__NO_INLINE__ -D_FORTIFY_SOURCE=3`；需要评测机声明 `wholeProgram` 与 `selfEvalProbe`）。入队时设为 `0` 可保留原有编译选项 |
 | `LLMOJ_AI_BUILD_RECEIPTS` | `1`（开启） | 编译准入返回绑定源码、依赖、头文件、ABI、选项、角色和运行环境的不可变构建凭据（`ai_verification_receipt`）。设为 `0` 时保持无构建凭据的旧版行为 |
 | `LLMOJ_AI_DEPENDENCY_RECEIPTS` | `0`（关闭） | 仅重生成标程（`std`）时通过可核验的依赖凭据复用兼容的独立质量验证程序（需要 `LLMOJ_AI_DISPATCH_IDENTITY=1`） |
 | `LLMOJ_AI_VERIFICATION_RECEIPTS` | `1`（开启） | 按不可变输入和执行身份复用已确认的正确性观测，绝不复用时间、内存、受保护样例或独立的 64 组最终验证（需要 `LLMOJ_AI_DISPATCH_IDENTITY=1` 和构建凭据）。设为 `0` 时保持旧版行为 |
 | `LLMOJ_AI_SHARED_QUALIFICATION` | `1`（开启） | 在兼容运行器上对传统题在一次共享预检操作中验证错误与过慢候选程序，并对超时/超内存证据做二次确认（需要 `LLMOJ_AI_DISPATCH_IDENTITY=1`）。设为 `0` 时改回逐个预检 |
-| `LLMOJ_AI_DEVELOPMENT_CASES` | `16` | 不同的合法开发阶段抽样数（`16`～`64`；非整数或越界时回退为 `16`）。每子任务至少 2 组的下限可能会提高预算 |
+| `LLMOJ_AI_DEVELOPMENT_CASES` | `16` | 不同的合法开发阶段抽样数（`16`～`64`；无效值会在启动时报错并指出变量名）。每子任务至少 2 组的下限可能会提高预算 |
 | `LLMOJ_AI_DATASET_SEEDS` | `1`（开启） | 开启每个任务独立的确定性私有数据集根种子（`ai_dataset_seed`，由 `dataset-v1.key` 加密）和无熵的 `testlib` `registerGen` v1 生成器规则。灰度期间设为 `0` 可为新任务保留旧版随机熵策略 |
 | `LLMOJ_AI_REQUIRE_VERIFIED_PROVENANCE` | `0`（关闭） | 设为 `1` 时全站均须核实原题来源后才可发布测试数据（`AI_PROVENANCE_POLICY`），覆盖个人 `sourcePolicy` |
 
 **启用与退回 `LLMOJ_AI_ENGINE=graph`。** 启动新版后端前须先应用增量表结构（`deploy/ai-operation-schema.mjs`）；在本机工作进程上启用 `graph` 前，须先部署支持 `operationWorkspace=1` 的评测机（并升级全部网关以获得持久化的远端停止确认）。`LLMOJ_AI_ENGINE=graph` 仅作用于新入队、具备 `dispatch` 能力、无强制原题检索的传统题直接 `testdata` 任务；导入、组合、非传统题及未记录引擎的任务均保留在 `legacy`，修改环境变量不会切换已有任务。如需停止接收新 `graph` 任务，请在所有后端工作进程将 `LLMOJ_AI_ENGINE` 设为 `legacy`（或移除）并重启 `libreoj-backend`。回滚到不支持 `graph` 的旧版本前，请先让现有 `graph` 任务完成或取消。
 
-**启用与停止“求解并验证”（`LLMOJ_AI_AGENT_ENABLED`）。** 该功能默认**关闭**。设置 `LLMOJ_AI_AGENT_ENABLED=1` 并重启 `libreoj-backend` 前，须先部署已有图引擎表结构并同步更新后端和评测机（无新增 DDL、Redis 键、依赖或评测协议版本；新版评测机上报 `inputIdentity=tokens` 与可选编译测量值，用于区分输入多样性和判定真正的编译错误）。执行机须声明 `compoundExecution`、`buildReceipts`，并在启用完整程序编译时声明 `wholeProgram`；旧版评测机仍可承担普通评测。`LLMOJ_AI_DEVELOPMENT_CASES` 控制独立对拍组数（`16`～`64`，默认 `16`）。默认上限为：`solve` 4 目标 / 12 最大轮数、40 项操作、2 个会话、15 分钟、3 次修复、180,000 token；`verify` 3 目标 / 8 最大轮数、30 项操作、2 个会话、15 分钟、120,000 token；上下文上限最高 `49152`（或更低的 `LLMOJ_AI_AGENT_MAX_CONTEXT`）；每任务开发评测上限为 2,000 个测试点、1,200,000 CPU ms（20 分钟）、64 MiB 请求与执行字节和工作区配额内的 512 个产物。停止放量时将 `LLMOJ_AI_AGENT_ENABLED` 设为 `0`（或移除）并重启后端；现有任务结算前请保留工作进程、密钥、私有产物、预留与队列。如需在无真实服务商下运行离线配对基准（需已构建代码及 `g++`），可执行 `node deploy/benchmark/ai/solve.mjs --profile fast` 或 `--profile realistic`。
+**启用与停止“求解并验证”（`LLMOJ_AI_AGENT_ENABLED`）。** 该功能默认**关闭**。设置 `LLMOJ_AI_AGENT_ENABLED=1` 并重启 `libreoj-backend` 前，须先部署已有图引擎表结构并同步更新后端和评测机（无新增 DDL、Redis 键、依赖或评测协议版本；新版评测机上报 `inputIdentity=tokens` 与可选编译测量值，用于区分输入多样性和判定真正的编译错误）。执行机须声明 `compoundExecution`、`buildReceipts`，并在启用完整程序编译时声明 `wholeProgram`；旧版评测机仍可承担普通评测。同一开关同时开启**传统题**经核验的测试数据与辅助程序任务（不带 `fromSolution` 的 `data`、`strengthen`、`validator`、`checker`、`repair`）以及**交互题/通信题**任务（`solve`、`verify`、`helper`、`data`），无新增环境变量、迁移、Redis 键或工作进程类型；请保持 `LLMOJ_AI_TESTDATA_MANIFEST=1`。须**先**更新共享协议包与兼容评测机，再更新后端：辅助程序要求 `buildReceipts` 和 `semanticControls` 版本 1（启用时另需 `wholeProgram`），经核验的传统题数据包另需 `verifiedTargets` 版本 1、`datasetSeeds`、`verificationReceipts`、`protectedSamples`、`sharedQualification`、`filteredQualification`、`selfEvalProbe` 与 `holdoutExclusion`，交互题与通信题任务另需 `protocolExecution: 1`（沙箱 binutils 提供 GNU `nm`），省略消息规则时还需 `protocolDefaults: 1`（协议 9、质量规则 2 和回执版本 1 继续有效；能力在消费前和实际下发时均会校验）。可选的作者核对样例（总计不超过 1 MiB）不会进入模型请求、日志或报告正文；封存清单、正反例与辅助程序草稿保持私有。备份时须同时包含数据库、私有封存对象与服务密钥。`LLMOJ_AI_DEVELOPMENT_CASES` 控制独立对拍组数（`16`～`64`，默认 `16`）。默认上限为：`solve` 4 目标 / 12 最大轮数、40 项操作、2 个会话、15 分钟、3 次修复、180,000 token；`verify` 3 目标 / 8 最大轮数、30 项操作、2 个会话、15 分钟、120,000 token；上下文上限最高 `49152`（或更低的 `LLMOJ_AI_AGENT_MAX_CONTEXT`）；每任务开发评测上限为 2,000 个测试点、1,200,000 CPU ms（20 分钟）、64 MiB 请求与执行字节和工作区配额内的 512 个产物。停止放量时将 `LLMOJ_AI_AGENT_ENABLED` 设为 `0`（或移除）并重启后端；现有任务结算前请保留工作进程、密钥、私有产物、预留与队列，回滚前须先排空新建的核验任务。如需在无真实服务商下运行离线配对基准（需已构建代码及 `g++`），可执行 `node deploy/benchmark/ai/solve.mjs --profile fast` 或 `--profile realistic`。
 
 ### 操作池、事件流与清理回收
 
@@ -125,7 +125,7 @@
 
 AI 任务会把结构化耗时记录写入 `ai_job_event`，把纯数字用量快照写入 `ai_usage.accounting`。这两类记录都不保存提示词、源码、模型回复、SQL 文本、SQL 参数或查询结果行：SQL 统计只保留语句字节数、返回或受影响行数、耗时，以及加锁语句的耗时小计。
 
-- **`LLMOJ_AI_TRACE_RETENTION`** 设置 `ai_job_event` 的保留天数，取 `1`～`90` 的整数（默认 `7`；非整数或越界时回退为 `7`）。后端每分钟清理一次过期记录，每次最多删除 1,000 行。追踪记录过期不会删除 `ai_usage` 用量账本记录。
+- **`LLMOJ_AI_TRACE_RETENTION`** 设置 `ai_job_event` 的保留天数，取 `1`～`90` 的整数（默认 `7`；非整数或越界会在启动时报错并指出变量名）。后端每分钟清理一次过期记录，每次最多删除 1,000 行。追踪记录过期不会删除 `ai_usage` 用量账本记录。
 - **`LLMOJ_AI_PRICE_TABLE`** 是可选的 JSON 对象，包含合法的 `YYYY-MM-DD` 格式 `date`、三位大写字母的 ISO `currency`（例如 `USD`）、键名为 `<传输类型>/<精确模型名>`（配置的传输类型 `chat`、`responses` 或 `anthropic`，加斜杠和精确模型编号）的 `models`，以及可选的 `searchCredit` 单价。模型单价按**每百万 token** 计算（`input`、`read`、`write`、`output`）；`searchCredit` 按单个检索额度计算。切勿在价格表中填写 API 密钥或任何机密。以下为使用虚构单价的示例：
 
   ```json
@@ -134,7 +134,7 @@ AI 任务会把结构化耗时记录写入 `ai_job_event`，把纯数字用量�
 
 - **未知用量与费用。** 推理 token 包含在报告的输出 token 中，不会重复计费。如果未配置价格表或格式无效、缺少必需单价（省略 `reasoning` 时继承 `output`），或者服务商未报告用量或报告矛盾（包括自相矛盾的 `total_tokens`，或累计轮询用量出现回落——回落时保留各分项高水位供排查，但标记覆盖不完整），相关总计或费用会留空显示为“未知”（`null`），绝不当作 0。缺少被追踪的可计费检索或生成记录（不含 MCP 初始化调用）同样会让总数和费用变为未知。后台响应轮询携带累计快照；恢复与取消始终沿用认领该次生成时记录的模型与价格快照（`ai_response_checkpoint.pricing`），因此没有价格快照的旧句柄保持未计价。仅统计保留下来的记录，实际账单以服务商为准。
 - **服务商协议、数据保留与存储时长。** `responses` 始终发送 `store=false`，在保留策略允许时支持原生 `function_call`/`function_call_output`、后台恢复与加密续接项；`chat`（含 DeepSeek 思考保留）使用 `tool_calls` 和 `stream_options.include_usage`；`anthropic` 使用 `tool_use`/`tool_result` 以及互不重叠的 `input`、`cache_read_input_tokens` 与 `cache_creation_input_tokens`。原生工具能力未经验证或保留策略为 `none` 时，会话会回退为每轮一个经过校验的 JSON 操作（`mode: "action"`），除非设为 `fallback: "refuse"` 或存在必需能力。兼容性检查仅保存能力结果和用量 **7 天**（不保存回复正文）。本机加密续接项（基于 `master.key` 派生密钥的 AES-256-GCM，最大 **4 MiB**）最多保留 **10 分钟**，且独立于待审核候选或待结算费用被清理。`ai_model_budget` 单独记录任务全生命周期支出，不受 48 小时滚动 `ai_reservation` 清理影响。
-- **任务默认上限与运维手动检查。** 各任务默认上限（`softTurns`/`turns`/`toolCalls`/`sessions`/`wallSeconds`/`tokens`/`outputTokens`/`reasoningTokens`）为：`solve` `4/12/40/2/900/180000/8192/4096`、`data` `7/24/100/2/2700/400000/12288/6144`、`complete` `10/32/150/3/3600/600000/16384/8192`、`verify` `3/8/30/2/900/120000/8192/4096`、`repair` `2/6/20/1/600/90000/8192/4096`、`extraction` `1/3/6/1/300/56000/8192/2048`、`metadata` `1/4/8/1/240/32000/2048/1024`、`difficulty` `1/2/2/1/120/20000/1536/1024`、`tutorial` `2/5/10/1/600/90000/8192/4096`（`cost` 默认为 `null`）。`LLMOJ_AI_AGENT_MAX_TURNS`、`LLMOJ_AI_AGENT_MAX_TOOL_CALLS` 和 `LLMOJ_AI_MAX_JOB_SECONDS` 也会同时约束这些上限。每次付费请求前都会重新执行已批准地址与权限校验（兼容性检查使用账号已保存的地址/密钥/网络权限，不接受浏览器传入地址或密钥；管理员可为指定账号发起经确认的兼容性检查，但不能读取或修改他人偏好或预算）。如需执行**仅限运维手动**的真实服务商检查（切勿在 CI 中运行），请在取得账号所有者同意后于可信终端运行 `node deploy/benchmark/ai/run.mjs --check-provider <responses|chat|deepseek|anthropic> --site-access "$OWNER_JSON" --max-cost USD:0.10`。
+- **任务默认上限与运维手动检查。** 各任务默认上限（`softTurns`/`turns`/`toolCalls`/`sessions`/`wallSeconds`/`tokens`/`outputTokens`/`reasoningTokens`）为：`solve` `4/12/40/2/900/180000/8192/4096`、`data` `7/24/100/2/2700/400000/12288/6144`、`complete` `10/32/150/3/3600/600000/16384/8192`、`verify` `3/8/30/2/900/120000/8192/4096`、`repair` `2/6/20/1/600/90000/8192/4096`、`extraction` `1/3/6/1/300/56000/8192/2048`、`metadata` `2/9/8/1/540/144000/8192/2048`、`difficulty` `1/6/8/1/360/96000/1536/1024`、`tutorial` `2/6/10/1/600/90000/8192/4096`（`cost` 默认为 `null`）。`LLMOJ_AI_AGENT_MAX_TURNS`、`LLMOJ_AI_AGENT_MAX_TOOL_CALLS` 和 `LLMOJ_AI_MAX_JOB_SECONDS` 也会同时约束这些上限。每次付费请求前都会重新执行已批准地址与权限校验（兼容性检查使用账号已保存的地址/密钥/网络权限，不接受浏览器传入地址或密钥；管理员可为指定账号发起经确认的兼容性检查，但不能读取或修改他人偏好或预算）。如需执行**仅限运维手动**的真实服务商检查（切勿在 CI 中运行），请在取得账号所有者同意后于可信终端运行 `node deploy/benchmark/ai/run.mjs --check-provider <responses|chat|deepseek|anthropic> --site-access "$OWNER_JSON" --max-cost USD:0.10`。
 - **采集上限与时钟同步。** 追踪批次经由进程级 FIFO 队列（最多暂存 128 批）异步写入，使用主连接池之外的专用短连接（连接与单语句超时 250 ms、整次写入超时 750 ms、关闭时最多等待刷写 400 ms；超时或中止时直接销毁 TCP 连接）。每次刷写最多包含 64 条观测记录（必要时另附一条终态根记录），并由按任务加锁的咨询锁把每个任务保留的批次数限制在 128 批以内。队列繁忙或超出上限时只丢弃批次并累加省略计数（缺失的批次序号另行计入 `sequenceGaps`），不会阻塞任务；进程崩溃或写入繁忙可能丢失尚未刷写的尾部记录。`stateBytes` 汇总实际绑定到检查点 `UPDATE` 语句的序列化 `state` 参数的 UTF-8 字节长度。远程排队等待（`remoteQueue`）按每次租约独立计量（从该租约自身的入队或重入队时间 `availableAt` 到派发）；始终未到达的评测报告（`judgeReport`）会使受影响的物理工作统计变为未知且追踪不完整，而迟到的有效报告会恢复完整性并补入其工作统计，不会覆盖已接受结果。后端总耗时基于后端单调时钟，评测机时钟仅用于分项明细；请由运维保证后端与评测机主机之间的时钟同步。
 
 ## 目录、密钥与 socket

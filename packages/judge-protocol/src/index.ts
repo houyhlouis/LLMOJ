@@ -2,6 +2,7 @@ import type { AiRunFailure } from "./ai-observation";
 
 // Failed AI runs and their evidence, as judges report them and the backend checks them
 export * from "./ai-observation";
+export * from "./ai-compiler";
 // How an AI run's programs are compiled and run, by role
 export * from "./ai-profile";
 // How a completed AI run was made (its contract, runtime and reuse) and its cases; replays of kept failures
@@ -16,6 +17,8 @@ export * from "./ai-progress";
 export * from "./ai-telemetry";
 export * from "./ai-task-contract";
 export * from "./ai-development";
+export * from "./ai-controls";
+export * from "./ai-protocol";
 export * from "./ai-abi";
 export * from "./testcase-pairing";
 export * from "./point-allocation";

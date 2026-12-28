@@ -12,7 +12,7 @@ const markdown =
   "# Addition\n\n## Description\nRead two integers and add them.\n## Input\nTwo integers.\n## Output\nThe sum.\n## Limits and hints\nBoth absolute values are at most 1000000000.\n## Sample Input\n```\n1 2\n```\n## Sample Output\n```\n3\n```\nTime limit: 1000 ms\nMemory limit: 256 MiB";
 
 async function authoring(t, track = "T8", engine = "graph", change = {}) {
-  const f = await dataFixture(t, { engine });
+  const f = await dataFixture(t, { engine, protocolType: change.protocolType });
   const { job, service, graph, config, source } = f;
   const hash = s => createHash("sha256").update(s).digest("hex");
   const owner = { id: 1 },
@@ -23,35 +23,49 @@ async function authoring(t, track = "T8", engine = "graph", change = {}) {
     calls = [],
     timing = new Map(),
     catalog = [];
+  if (change.protocolType) problem.type = source.type = change.protocolType;
   Object.assign(job, { action: "import", problemId: null });
   Object.assign(job.input, {
     authoring: 1,
     workflow: track === "T1" ? "draft_only" : "default",
     markdown,
     candidatePreview: false,
-    problemType: "Traditional",
+    problemType: problem.type,
+    ...(problem.type === "Communication" && { communicationMode: "run-twice" }),
     ...change.input
   });
   config.sourcePolicy = "off";
   Object.assign(config, change.config);
   const { store, stored } = admission();
-  job.input.task = captureTask(
-    store,
-    { ownerId: 1, jobId: job.id },
-    job.input,
-    undefined,
-    config,
-    settings,
-    job.action
-  );
-  job.input.policy = job.input.task.policy;
-  job.input.policy.execution = "judges";
-  for (const key of ["source", "settings"]) {
-    const ref = job.input.task[key];
-    graph[key] = { ref };
-    f.bodies.set(ref.id, { info: { ref, role: key === "source" ? "statement" : key }, bytes: stored.get(ref.id) });
+  if (!change.protocolType) {
+    job.input.task = captureTask(
+      store,
+      { ownerId: 1, jobId: job.id },
+      job.input,
+      undefined,
+      config,
+      settings,
+      job.action
+    );
+    job.input.policy = job.input.task.policy;
+    job.input.policy.execution = "judges";
+    for (const key of ["source", "settings"]) {
+      const ref = job.input.task[key];
+      graph[key] = { ref };
+      f.bodies.set(ref.id, { info: { ref, role: key === "source" ? "statement" : key }, bytes: stored.get(ref.id) });
+    }
+  } else {
+    assert.equal(engine, "legacy");
+    delete job.input.task;
+    delete job.input.policy;
   }
   let draftMs;
+  let agreement;
+  const stage = service.manifests.stage;
+  service.manifests.stage = async (...args) => {
+    agreement = args[6].referenceAgreement;
+    return stage(...args);
+  };
   const manager = {
     findOneBy: async type => {
       if (type.name === "ProblemJudgeInfoEntity") return { judgeInfo: source.judgeInfo };
@@ -61,7 +75,7 @@ async function authoring(t, track = "T8", engine = "graph", change = {}) {
           jobId: job.id,
           digest: hash("dataset"),
           state: "approved",
-          evidence: { referenceAgreement: { agreed: 10, total: 10 } }
+          evidence: { referenceAgreement: change.agreement || agreement }
         };
       if (type.name === "AiManifestFileEntity")
         return { sha256: hash(job.state.stdCode), size: job.state.stdCode.length };
@@ -109,7 +123,7 @@ async function authoring(t, track = "T8", engine = "graph", change = {}) {
     createProblem: async (actor, type, value, _tags, after, before) => {
       await before(manager);
       assert.equal(actor, owner);
-      assert.equal(type, "Traditional");
+      assert.equal(type, problem.type);
       statements.push(value);
       Object.assign(source, {
         statements: value.localizedContents,
@@ -205,7 +219,7 @@ async function authoring(t, track = "T8", engine = "graph", change = {}) {
     if (!reply) return original(cfg, system, prompt);
     const [, role, value] = reply;
     if (role === "tutorial.translate") assert(prompt.includes("Add in 64 bits"));
-    if (engine === "graph" && role === "difficulty") assert(prompt.includes("64-bit addition"));
+    if (engine === "graph" && role === "difficulty" && !change.agreement) assert(prompt.includes("64-bit addition"));
     calls.push({ role, bytes: Buffer.byteLength(prompt + system) });
     const interval = { start: performance.now() };
     timing.set(role, interval);
@@ -250,7 +264,21 @@ async function authoring(t, track = "T8", engine = "graph", change = {}) {
     assert.deepEqual(f.counts(), [0, 0]);
     assert.equal(documents.length, 0);
   } else {
-    assert.equal(documents.length, 2);
+    if (change.agreement) {
+      assert.deepEqual(documents, []);
+      assert(!calls.some(call => call.role.startsWith("tutorial")));
+      assert(job.state.warnings.includes("TUTORIAL_REFERENCE_UNAVAILABLE"));
+    } else assert.equal(documents.length, 2);
+    assert(job.state.completed.includes("tutorial"));
+    if (change.protocolType) {
+      assert.deepEqual(agreement, { agreed: 0, total: 0 });
+      const { tutorialViews } = require("./ai-tutorial-binding.ts");
+      const views = tutorialViews(job.state, (await service.publications()).get(job.id));
+      assert.deepEqual(
+        views.map(v => v.assurance),
+        ["data-tested", "data-tested"]
+      );
+    }
     assert.equal(source.statements.length, 2);
     assert.equal(source.difficulty, 1200);
     assert.deepEqual(source.tagIds, [1]);

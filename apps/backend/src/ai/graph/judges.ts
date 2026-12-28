@@ -110,6 +110,11 @@ export function hasEvidence(
     const proof = readProof(rows[0]);
     const execution = currentExecution(result);
     return (
+      (!rows[0].expiresAt || rows[0].expiresAt.getTime() > Date.now()) &&
+      proof.outcome ===
+        (proof.kind === "build" && parseAiReplayRuns(result.replay?.runs, 1)?.[0]?.outcome !== "passed"
+          ? "fail"
+          : "pass") &&
       proof.operationId === operation.id &&
       proof.subject.digest === digest &&
       proof.profile === profile &&
@@ -153,7 +158,9 @@ export async function judgeNode(request: Request, work: () => Promise<Message>, 
       if (request.checkerCode) parents.push(use(links["build.checker"], "build"));
     } else {
       const final = request.operation !== "qualify";
-      const roles = participants(request, job.state.qualityPlan.targets);
+      const roles = job.input.protocol
+        ? ["make", "std", "validator", request.interactorCode ? "interactor" : "manager"]
+        : participants(request, job.state.qualityPlan.targets);
       name = final ? "final" : `preflight.${roles[roles.length - 1]}`;
       kind = final ? "final" : "qualification";
       parents.push(...prerequisites(links, roles, final), use(graph.source, "sample"));

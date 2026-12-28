@@ -8,23 +8,37 @@ import { useModalFocus, useNavigationChecked } from "@/utils/hooks";
 import { newOperationId } from "@/utils/operationKey";
 import { readBrowserFile } from "@/utils/readBrowserFile";
 import { aiText } from "./api";
+import { requirementName } from "./AiBlocking";
+import { workName } from "./AiJobProgress";
+import AiProtocolFields, { AiProtocolStage, emptyStage, protocolToSend } from "./AiProtocolFields";
+import { uncheckedList } from "./AiProtocolReport";
+import AiWorkExamples, { AiExample, AiExampleKinds, examplesToSend } from "./AiWorkExamples";
 import { AiWorkConfirmation, AiWorkEstimate, AiWorkScope, estimateWork, startWork } from "./jobClient";
 import { counted, formatCount, formatMoney, retentions } from "./modelSettings";
 import style from "./Ai.module.less";
 
-/** What somebody can have done with a problem's solution, and what it's about besides the problem */
+export type AiRepairable = "validator" | "checker" | "generator" | "solution";
+
+/** What somebody can have done with a problem's programs and test data, and what it's about besides the problem */
 export type AiWorkOrder =
   /** `reading` is how the owner wants an unclear statement to be understood */
   | { goal: "solve"; reading?: string }
   | { goal: "verify" }
-  /** Test data around a solution that has passed its checks */
-  | { goal: "data"; fromSolution: ApiTypes.AiDataEstimateV2Dto["fromSolution"] };
+  /** Test data, around a solution that has passed its checks or with all programs written for it */
+  | { goal: "data"; fromSolution?: ApiTypes.AiDataEstimateV2Dto["fromSolution"] }
+  | { goal: "strengthen" | "validator" | "checker" }
+  /** The interactor or manager of an interactive or a communication problem */
+  | { goal: "helper" }
+  /** A program that a job's own checks have refused */
+  | { goal: "repair"; repair: { id: string; revision: number; artifact: AiRepairable } };
+type Kind = AiWorkOrder["goal"] | "official";
+const kindOf = (order: AiWorkOrder): Kind => (order.goal === "data" && !order.fromSolution ? "official" : order.goal);
 
 type Text = [zh: string, en: string];
 const MAX_SOURCE_BYTES = 256 * 1024;
 const MAX_READING = 512;
 
-export const workGoals: Record<AiWorkOrder["goal"], { name: Text; scope: Text; start: Text }> = {
+export const workGoals: Record<Kind, { name: Text; scope: Text; start: Text }> = {
   solve: {
     name: ["求解并验证", "Solve and verify"],
     scope: [
@@ -45,11 +59,68 @@ export const workGoals: Record<AiWorkOrder["goal"], { name: Text; scope: Text; s
       "Prepare candidate data first. The reference and data take effect together only after approval."
     ],
     start: ["确认生成候选数据", "Generate candidate data"]
+  },
+  official: {
+    name: ["生成正式数据", "Generate official data"],
+    scope: [
+      "编写数据和程序，并独立核验。你批准后才会启用。",
+      "Write the data and its programs and verify them independently. Nothing takes effect before you approve it."
+    ],
+    start: ["开始生成", "Start generating"]
+  },
+  strengthen: {
+    name: ["加强现有数据", "Strengthen existing data"],
+    scope: [
+      "检查现有数据能检出哪些错误，并提出新增或替换的测试点。你批准前，现有数据保持不变。",
+      "Check which defects the present data catches, and propose cases to add or replace. The present data stays as it is until you approve."
+    ],
+    start: ["开始加强", "Start strengthening"]
+  },
+  validator: {
+    name: ["检查或生成输入校验器", "Check or generate a validator"],
+    scope: [
+      "已有程序只会被检查，不会改写。没有时会编写一份草稿，题目不会更改。",
+      "An existing program is only checked, never rewritten. Without one, a draft is written. The problem stays unchanged."
+    ],
+    start: ["开始检查", "Start checking"]
+  },
+  checker: {
+    name: ["检查或生成答案检查器", "Check or generate a checker"],
+    scope: [
+      "已有程序只会被检查，不会改写。没有时会编写一份草稿，题目不会更改。",
+      "An existing program is only checked, never rewritten. Without one, a draft is written. The problem stays unchanged."
+    ],
+    start: ["开始检查", "Start checking"]
+  },
+  helper: {
+    name: ["检查或起草交互程序", "Check or draft the helper"],
+    scope: [
+      "已有程序只会被检查，不会改写。没有时会编写一份草稿，题目不会更改。",
+      "An existing program is only checked, never rewritten. Without one, a draft is written. The problem stays unchanged."
+    ],
+    start: ["开始检查", "Start checking"]
+  },
+  repair: {
+    name: ["修复此文件", "Repair this file"],
+    scope: [
+      "修复未通过核验的程序，然后重新完成全部核验。题目不会更改。",
+      "Repair the program that failed, then run every check again. The problem stays unchanged."
+    ],
+    start: ["开始修复", "Start the repair"]
   }
 };
+/** Which examples of the author's own help with it */
+const exampleKinds: Partial<Record<Kind, AiExampleKinds>> = {
+  official: { validator: true, checker: true },
+  strengthen: { validator: true, checker: true },
+  validator: { validator: true, checker: false },
+  checker: { validator: false, checker: true }
+};
+const MAX_SUBMISSIONS = 10;
 
 // Why nothing can be started. The job's page has texts of its own for some of these.
-const refusals: Record<string, Text> = {
+/** What a solution can be written or checked for */
+const solutionRefusals: Record<string, Text> = {
   INVALID_AI_CONTRACT: ["请检查选项和源码。", "Check the options and source."],
   ...Object.fromEntries(
     ["UNSUPPORTED_AI_TASK_CONTRACT", "AI_HELPER_SETTINGS_UNSUPPORTED", "INVALID_AI_FILE_IO"].map(
@@ -61,7 +132,10 @@ const refusals: Record<string, Text> = {
         ]
       ]
     )
-  ),
+  )
+};
+const refusals: Record<string, Text> = {
+  INVALID_AI_CONTRACT: ["请检查选项和样例。", "Check the options and examples."],
   ...Object.fromEntries(
     ["AI_TASK_NEEDS_CONFIGURATION", "INVALID_SITE_MODEL_POLICY", "AI_MANIFEST_DISABLED"].map((code): [string, Text] => [
       code,
@@ -84,45 +158,92 @@ const refusals: Record<string, Text> = {
 };
 const CHANGED = ["AI_SCOPE_CHANGED", "STALE_REVISION"];
 
-const roleNames: Record<AiWorkEstimate["models"][number]["role"], Text> = {
+const roleNames: Record<string, Text> = {
   solver: ["解题", "Solver"],
   verifier: ["独立核对", "Independent check"],
-  data: ["生成数据", "Data generation"]
+  data: ["生成数据", "Data generation"],
+  contract: ["提取协议", "Protocol extraction"]
 };
-const requirements: Record<AiWorkEstimate["requires"][number], Text> = {
-  compoundExecution: ["组合执行", "Compound execution"],
-  buildReceipts: ["编译记录", "Build receipts"],
-  wholeProgram: ["完整程序", "Whole program"]
+
+type Estimate = Omit<AiWorkEstimate, "assurance"> & {
+  assurance: string;
+  existingHelper?: boolean;
+  reviewedSubtasks?: number[];
 };
 
 /** What somebody agrees to, line by line, so that a changed line can be told from the others */
-function agreement({ goal, samples, cases, generations, price }: AiWorkEstimate): Record<string, string> {
+function agreement(estimate: Estimate): Record<string, string> {
+  const { goal, samples, cases, generations, price, existingHelper, reviewedSubtasks, assurance, models } = estimate;
+  const { unchecked = [] } = estimate;
   const { minimum, ordinary, maximum } = generations;
-  return {
-    scope:
-      goal === "data"
+  const solution = ["solve", "verify"].includes(goal);
+  const scope = () => {
+    if (assurance === "protocol" && unchecked.includes("simulation"))
+      return aiText(
+        "没有可运行的样例，只检查程序能否与题目接口一起编译，不会模拟运行，也无法独立核验。",
+        "There's no example to run. Only compiling with the problem's interface is checked. Nothing is simulated or verified independently."
+      );
+    if (assurance === "protocol" && !cases)
+      return existingHelper
+        ? aiText(
+            "使用题目现有的交互程序，并与另一会话独立编写的模拟器核对。",
+            "Checked with the problem's helper and with a simulator that a separate session writes."
+          )
+        : aiText("由独立的会话编写模拟器并核对。", "Checked with a simulator that a separate session writes.");
+    if (!solution)
+      return cases
         ? aiText(`${formatCount(cases)} 个测试点`, counted(cases, "test case"))
-        : !cases
-          ? aiText(
-              `只检查 ${formatCount(samples)} 个公开样例。`,
-              `Only ${counted(samples, "public sample")} will be checked.`
-            )
-          : samples
-            ? aiText(
-                `公开样例 ${formatCount(samples)} 个，独立对拍 ${formatCount(cases)} 组`,
-                `${counted(samples, "public sample")} · ${counted(cases, "independent comparison")}`
-              )
-            : aiText("没有公开样例，将进行独立对拍。", "No public samples. Independent comparisons will run."),
-    generations: aiText(
-      `预计生成 ${minimum === ordinary ? ordinary : `${minimum}–${ordinary}`} 次，最多 ${maximum} 次。`,
-      `Expect ${minimum === ordinary ? counted(ordinary, "generation") : `${minimum}–${ordinary} generations`}. Up to ${maximum}.`
-    ),
-    price: price
+        : existingHelper
+          ? aiText("检查已有程序，不改写它。", "The existing program will be checked and left unchanged.")
+          : aiText("根据题面编写并检查。", "Written from the statement and checked.");
+    if (!cases)
+      return aiText(
+        `只检查 ${formatCount(samples)} 个公开样例。`,
+        `Only ${counted(samples, "public sample")} will be checked.`
+      );
+    return samples
       ? aiText(
-          `按当前价格估算，最多 ${formatMoney(price.maximumMicros / 1e6, price.currency)}。`,
-          `At current prices, up to ${formatMoney(price.maximumMicros / 1e6, price.currency)}.`
+          `公开样例 ${formatCount(samples)} 个，独立对拍 ${formatCount(cases)} 组`,
+          `${counted(samples, "public sample")} · ${counted(cases, "independent comparison")}`
         )
-      : aiText("费用未知，服务商可能收费。", "Cost unknown. Provider charges may apply.")
+      : aiText("没有公开样例，将进行独立对拍。", "No public samples. Independent comparisons will run.");
+  };
+  // Without an example the first line says both already
+  const left = unchecked.includes("simulation")
+    ? unchecked.filter(key => !["simulation", "independence"].includes(key))
+    : unchecked;
+  return {
+    scope: scope(),
+    ...(left.length
+      ? { unchecked: aiText(`未检查：${uncheckedList(left)}`, `Not checked: ${uncheckedList(left)}`) }
+      : {}),
+    ...((models as { role: string }[]).some(({ role }) => role === "contract")
+      ? { contract: aiText("先提取协议，计入一次生成。", "Extracting the protocol uses one generation.") }
+      : {}),
+    ...(reviewedSubtasks?.length
+      ? {
+          examples: aiText(
+            `${reviewedSubtasks.length} 个子任务使用你的样例`,
+            `Your examples for ${counted(reviewedSubtasks.length, "subtask")}`
+          )
+        }
+      : {}),
+    generations: maximum
+      ? aiText(
+          `预计生成 ${minimum === ordinary ? ordinary : `${minimum}–${ordinary}`} 次，最多 ${maximum} 次。`,
+          `Expect ${minimum === ordinary ? counted(ordinary, "generation") : `${minimum}–${ordinary} generations`}. Up to ${maximum}.`
+        )
+      : aiText("不需要调用模型。", "No model call is needed."),
+    ...(maximum
+      ? {
+          price: price
+            ? aiText(
+                `按当前价格估算，最多 ${formatMoney(price.maximumMicros / 1e6, price.currency)}。`,
+                `At current prices, up to ${formatMoney(price.maximumMicros / 1e6, price.currency)}.`
+              )
+            : aiText("费用未知，服务商可能收费。", "Cost unknown. Provider charges may apply.")
+        }
+      : {})
   };
 }
 
@@ -220,29 +341,52 @@ function SourceEditor({
   );
 }
 
+/** The numbers of submissions somebody typed, or null if they can't be that */
+function submissionIds(text: string): number[] | null {
+  const ids = text
+    .split(/[\s,，、]+/)
+    .filter(Boolean)
+    .map(part => Number(part.replace(/^#/, "")));
+  return ids.length <= MAX_SUBMISSIONS &&
+    new Set(ids).size === ids.length &&
+    ids.every(id => Number.isSafeInteger(id) && id > 0)
+    ? ids
+    : null;
+}
+
 /**
  * Asks for one deliberate go-ahead: what will be done with the problem, what the providers get to see and what it may
  * cost, as the server counts it. Nothing is paid for before that, and afterwards nothing else than what was shown.
  */
 export default observer(function AiWorkDialog({
   problemId,
+  problemType = "Traditional",
   order,
   unsaved,
   onClose
 }: {
   problemId: number;
+  problemType?: string;
   order: AiWorkOrder;
   /** The page has changes of the problem that aren't saved, and the work is about the saved one */
   unsaved?: boolean;
   onClose: () => void;
 }) {
   const { goal } = order;
+  const kind = kindOf(order);
   const navigation = useNavigationChecked();
   const inside = useModalFocus<HTMLDivElement>(true);
   const [token] = useState(appState.token);
   const [problem, setProblem] = useState<{ title: string; revision: string }>(null),
     [source, setSource] = useState(""),
-    [count, setCount] = useState("20"),
+    // Without a number, existing data keeps its own and gets what it needs
+    [count, setCount] = useState(kind === "strengthen" ? "" : "20"),
+    [examples, setExamples] = useState<AiExample[]>([]),
+    [submissions, setSubmissions] = useState(""),
+    // One for the solution of an interactive problem, two for the two runs of a communication problem
+    [stages, setStages] = useState<AiProtocolStage[]>(() =>
+      Array.from({ length: { Interaction: 1, Communication: 2 }[problemType] ?? 0 }, emptyStage)
+    ),
     [reading, setReading] = useState((order.goal === "solve" && order.reading) || ""),
     [samplesOnly, setSamplesOnly] = useState(false),
     [limits, setLimits] = useState({ turns: "", minutes: "", cost: "" });
@@ -264,28 +408,45 @@ export default observer(function AiWorkDialog({
   const cases = Number(count);
   const asksReading = order.goal === "solve" && order.reading !== undefined;
   const wrongReading = asksReading && (!reading.trim() || reading.length > MAX_READING || reading.includes("\0"));
+  const talks = stages.length > 0;
+  const declared = protocolToSend(stages);
+  const makesData = ["data", "official", "strengthen"].includes(kind);
+  const compared = submissionIds(submissions);
+  const ownExamples = exampleKinds[kind] ? examplesToSend(examples, exampleKinds[kind]) : [];
   const invalid =
     Object.values(own).includes(null) ||
     wrongReading ||
     (goal === "verify" && !isSource(source)) ||
-    (goal === "data" && !(Number.isInteger(cases) && cases >= 5 && cases <= 1000));
+    (makesData &&
+      !(Number.isInteger(cases) && cases >= 5 && cases <= 1000) &&
+      !(kind === "strengthen" && !count.trim())) ||
+    !compared ||
+    !declared ||
+    !ownExamples;
   const scope = (problem &&
     !invalid && {
       goal,
       problemId,
       expectedOwnerId: appState.currentUser?.id,
       expectedRevision: problem.revision,
-      ...(goal === "solve" ? { independent: !samplesOnly } : {}),
+      ...(goal === "solve" && !talks ? { independent: !samplesOnly } : {}),
+      ...(talks ? declared : {}),
       ...(asksReading ? { reading } : {}),
       ...(goal === "verify" ? { source } : {}),
-      ...(order.goal === "data" ? { fromSolution: order.fromSolution, count: cases } : {}),
+      ...(order.goal === "data" && order.fromSolution ? { fromSolution: order.fromSolution } : {}),
+      ...(makesData && count.trim() ? { count: cases } : {}),
+      ...(order.goal === "repair" ? { repair: order.repair } : {}),
+      ...(ownExamples.length ? { controls: ownExamples } : {}),
+      ...(compared.length ? { candidateSubmissionIds: compared } : {}),
       ...(Object.keys(chosen).length ? { limits: chosen } : {})
     }) as AiWorkScope;
   const asked = scope && !unsaved ? JSON.stringify(scope) : "";
   const current = estimate && estimate.of === asked ? estimate.view : null;
 
-  const explain = (e: { code?: string; message: string }) =>
-    Object.prototype.hasOwnProperty.call(refusals, e.code) ? aiText(...refusals[e.code]) : e.message;
+  const explain = (e: { code?: string; message: string }) => {
+    const known = { ...refusals, ...(["solve", "verify"].includes(goal) ? solutionRefusals : {}) };
+    return Object.prototype.hasOwnProperty.call(known, e.code) ? aiText(...known[e.code]) : e.message;
+  };
 
   async function readProblem(signal?: AbortSignal) {
     const { requestCancelled, requestFailure, requestError, response } = await api.problem.getProblem(
@@ -387,12 +548,21 @@ export default observer(function AiWorkDialog({
   return (
     <Modal open size="small" closeOnDimmerClick={false} onClose={() => !sending && onClose()} aria-labelledby="ai-work">
       <Modal.Header id="ai-work">
-        {aiText(...workGoals[goal].name)}
+        {aiText(...workGoals[kind].name)}
+        {order.goal === "repair" &&
+          aiText(`：${workName(order.repair.artifact)}`, `: ${workName(order.repair.artifact)}`)}
         {problem && <div className={style.workProblem}>{problem.title}</div>}
       </Modal.Header>
       <Modal.Content scrolling>
         <div ref={inside}>
-          <p>{aiText(...workGoals[goal].scope)}</p>
+          <p>
+            {talks && goal === "solve"
+              ? aiText(
+                  "编写 C++17 解法，并与交互程序一起运行检查。题目不会更改。",
+                  "Write a C++17 solution and run it against the helper. The problem stays unchanged."
+                )
+              : aiText(...workGoals[kind].scope)}
+          </p>
           {unsaved && <Message warning content={aiText("请先保存题目。", "Save the problem first.")} />}
           <Form onSubmit={event => event.preventDefault()}>
             {goal === "verify" && (
@@ -427,11 +597,16 @@ export default observer(function AiWorkDialog({
                 </p>
               </>
             )}
-            {goal === "data" && (
+            {makesData && (
               <Form.Input
                 id="ai-work-count"
                 className={style.workCount}
-                label={aiText("测试点数量（5–1000）", "Case count (5–1000)")}
+                label={
+                  kind === "strengthen"
+                    ? aiText("测试点总数（5–1000，可不填）", "Total cases (5–1000, may be left empty)")
+                    : aiText("测试点数量（5–1000）", "Case count (5–1000)")
+                }
+                placeholder={kind === "strengthen" && last?.cases ? String(last.cases) : ""}
                 type="number"
                 min={5}
                 max={1000}
@@ -447,7 +622,12 @@ export default observer(function AiWorkDialog({
                   "你的代码由评测机运行，不会发给模型。",
                   "The judge runs your code. The model never receives it."
                 )}
-              {goal === "data" && aiText("生成数据会另行计费。", "Data generation can incur additional charges.")}
+              {kind === "data" && aiText("生成数据会另行计费。", "Data generation can incur additional charges.")}
+              {!["solve", "verify", "data"].includes(kind) &&
+                aiText(
+                  "隐藏数据、提交和你填写的样例不会发给模型。",
+                  "Hidden data, submissions and your own examples are never sent to a model."
+                )}
             </p>
 
             <div aria-live="polite">
@@ -483,9 +663,28 @@ export default observer(function AiWorkDialog({
               </Message>
             )}
 
+            {talks && <AiProtocolFields value={stages} disabled={frozen} onChange={setStages} />}
+            {exampleKinds[kind] && !talks && (
+              <AiWorkExamples value={examples} kinds={exampleKinds[kind]} disabled={frozen} onChange={setExamples} />
+            )}
             <details className={style.startOptionsToggle}>
               <summary>{aiText("更多设置", "More options")}</summary>
-              {goal === "solve" && (
+              {(kind === "official" || kind === "strengthen") && !talks && (
+                <Form.Input
+                  id="ai-work-submissions"
+                  label={aiText(
+                    "启用前要比较的提交编号（可选，至多 10 个）",
+                    "Submissions to compare before the data is used (optional, up to 10)"
+                  )}
+                  inputMode="numeric"
+                  autoComplete="off"
+                  value={submissions}
+                  disabled={frozen}
+                  error={!compared}
+                  onChange={(_e, { value }) => setSubmissions(value)}
+                />
+              )}
+              {goal === "solve" && !talks && (
                 <>
                   <Form.Checkbox
                     id="ai-work-samples"
@@ -501,7 +700,7 @@ export default observer(function AiWorkDialog({
                   )}
                 </>
               )}
-              {goal !== "data" && (
+              {["solve", "verify"].includes(goal) && !talks && (
                 <Form.Group widths="equal">
                   {limitField(
                     "turns",
@@ -536,7 +735,7 @@ export default observer(function AiWorkDialog({
                   <dl className={style.facts}>
                     {last.models.map(({ role, model, mode, reasoning, retention }) => (
                       <React.Fragment key={role}>
-                        <dt>{aiText(...roleNames[role])}</dt>
+                        <dt>{roleNames[role] ? aiText(...roleNames[role]) : workName(role)}</dt>
                         <dd>
                           {[
                             model,
@@ -553,7 +752,7 @@ export default observer(function AiWorkDialog({
                     <dt>{last.execution === "local" ? aiText("本机", "Local") : aiText("评测集群", "Judge pool")}</dt>
                     <dd>
                       {[
-                        ...last.requires.map(name => aiText(...requirements[name])),
+                        ...last.requires.map(requirementName),
                         aiText(`保留 ${last.retentionDays} 天`, `Kept for ${last.retentionDays} days`)
                       ].join(" · ")}
                     </dd>
@@ -589,7 +788,7 @@ export default observer(function AiWorkDialog({
           </Button>
         ) : (
           <Button type="button" primary disabled={!current || !!attempt} loading={sending} onClick={confirm}>
-            {sending ? aiText("正在创建任务…", "Creating job…") : aiText(...workGoals[goal].start)}
+            {sending ? aiText("正在创建任务…", "Creating job…") : aiText(...workGoals[kind].start)}
           </Button>
         )}
       </Modal.Actions>

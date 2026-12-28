@@ -16,6 +16,25 @@ test("private execution evidence matches TypeORM DDL and rejects existing schema
     entities: [fileURLToPath(new URL("../../apps/backend/dist/**/*.entity.js", import.meta.url))]
   });
   await ds.buildMetadatas();
+  const { aiRequirements } = backend("./dist/judge/ai-requirements");
+  const width = (entity, name) => Number(ds.getMetadata(entity).findColumnWithPropertyName(name).length);
+  for (const request of [
+    { operation: "controls", buildReceipts: {}, controls: { items: [{ reference: "std" }] } },
+    { operation: "protocol", buildReceipts: {}, protocol: { example: { stages: [{ multiple: true }] } } },
+    {
+      operation: "generate",
+      verification: { official: 1, developmentCases: 16 },
+      buildReceipts: {},
+      selfEvalProbe: 1,
+      profiles: { roles: { generator: { wholeProgram: true } } },
+      sharedQualification: {},
+      holdoutExclusion: {},
+      dataset: {}
+    }
+  ]) {
+    assert(request.operation.length <= width("ai_execution", "operation"));
+    assert(aiRequirements(request).join(",").length <= width("judge_job", "requirements"));
+  }
   const runner = ds.createQueryRunner();
   for (const [index, name] of ["ai_verification_receipt", "ai_dataset_seed"].entries()) {
     const table = Table.create(ds.getMetadata(name), ds.driver);

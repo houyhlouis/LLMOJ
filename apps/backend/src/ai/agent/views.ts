@@ -1,8 +1,10 @@
-import { choice, digest, flag, integer, list, nullable, object, string } from "../v2/schema";
+import { choice, digest, flag, integer, list, nullable, object, optional, string } from "../v2/schema";
+
+import { protocolView } from "../protocol/schema";
 
 const count = nullable(integer());
 const verdict = choice("passed", "counterexample", "rejected", "review");
-const assurance = choice("samples", "independent-small", "none");
+const assurance = choice("samples", "independent-small", "none", "protocol");
 const kind = choice(
   "compile",
   "run_samples",
@@ -28,6 +30,7 @@ export const progressView = object({
   result: nullable(object({ verdict, assurance }))
 });
 export const resultView = object({
+  protocol: optional(protocolView),
   verdict,
   assurance,
   decision: nullable(object({ question: string(1024), alternatives: list(string(512), 4, 1) })),

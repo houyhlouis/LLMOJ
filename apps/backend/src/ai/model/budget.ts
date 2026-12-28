@@ -5,6 +5,7 @@ import type { EntityManager } from "typeorm";
 import { effectiveLimits, quote, type TaskClass, type TaskLimits } from "./limits";
 import type { ModelPolicy } from "./settings";
 
+import { AiReservationEntity } from "../ai-reservation.entity";
 import { AiModelBudgetEntity } from "../ai-model-budget.entity";
 import type { AiRequestMetadata, AiUsageRecord } from "../ai-runtime";
 import { AiError } from "../ai.types";
@@ -17,6 +18,7 @@ export interface BudgetRequest {
   policy: Pick<ModelPolicy, "task" | "limits" | "currency" | "startedAt" | "jobOutputTokens">;
   output: number;
   searchCredits?: number;
+  author?: true;
   sent?: boolean;
   recheck?: () => Promise<void>;
 }
@@ -25,9 +27,11 @@ export const taskRequest = new AsyncLocalStorage<BudgetRequest>();
 interface Entry {
   generationId: string;
   sessionId: string;
+  workflow?: true;
   target: "llm" | "search";
   model?: string;
   priceTableVersion?: string | null;
+  proposalHold?: string;
   reservedTokens: number;
   reservedOutput?: number;
   reservedCost: number | null;
@@ -57,7 +61,12 @@ function exhausted(): never {
 export function budgetTotals(ledger: BudgetLedger) {
   const rows = ledger.entries;
   const turns = rows.filter(row => row.target === "llm").length;
-  const sessions = new Set(rows.map(row => row.sessionId)).size;
+  // Ordinary graph calls use the job as a placeholder. Contract extraction still costs a
+  // turn, but opens no extra session alongside the protocol authors.
+  const sessions = Math.max(
+    rows.length ? 1 : 0,
+    new Set(rows.filter(row => !row.workflow).map(row => row.sessionId)).size
+  );
   const toolCalls = rows.reduce((n, row) => n + (row.tools ?? 0), 0);
   const tokens = rows.reduce(
     (n, row) => n + (row.confirmed ? row.reportedTokens : Math.max(row.reservedTokens, row.reportedTokens)),
@@ -97,6 +106,26 @@ function check(ledger: BudgetLedger) {
     exhausted();
 }
 
+// Only provisional entries can be refunded here. A dispatched or uncertain
+// generation has already exchanged its hold under this same owner lock.
+export async function dropHolds(
+  manager: EntityManager,
+  ownerId: number,
+  jobId: string,
+  match: (id: string, generation: string) => boolean
+) {
+  const prior = await manager.findOneBy(AiModelBudgetEntity, { ownerId, jobId });
+  if (!prior) return;
+  const { ledger } = prior;
+  const removed = ledger.entries.filter(row => row.proposalHold && match(row.proposalHold, row.generationId));
+  if (!removed.length) return;
+  for (const row of removed)
+    // eslint-disable-next-line no-await-in-loop -- Three or fewer rows in one transaction.
+    await manager.delete(AiReservationEntity, { id: row.proposalHold, ownerId, jobId });
+  ledger.entries = ledger.entries.filter(row => !removed.includes(row));
+  await manager.update(AiModelBudgetEntity, { ownerId, jobId }, { ledger });
+}
+
 /** Called under the same owner lock as the rolling quota. The transport may run only after both inserts commit. */
 export async function reserveTask(
   manager: EntityManager,
@@ -104,7 +133,8 @@ export async function reserveTask(
   jobId: string,
   metadata: AiRequestMetadata,
   request: BudgetRequest,
-  jobRequests?: number
+  jobRequests?: number,
+  proposalHold?: string
 ) {
   const { policy, sessionId, generationId, output, searchCredits } = request;
   const tokens = metadata.reserveTokens ?? 0;
@@ -157,9 +187,11 @@ export async function reserveTask(
   ledger.entries.push({
     generationId,
     sessionId,
+    ...(sessionId === jobId && { workflow: true as const }),
     target: metadata.target,
     model: metadata.model,
     priceTableVersion: price?.date ?? null,
+    ...(proposalHold && { proposalHold, tools: 1 }),
     reservedTokens: tokens,
     reservedOutput: output,
     reservedCost: price?.currency === ledger.currency ? price.cost : null,

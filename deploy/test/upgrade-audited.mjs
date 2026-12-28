@@ -242,6 +242,14 @@ async function guardCases(ds, work, mysql, priorJob) {
   }
   assert.equal(check(), 'drained');
   if (release) return cases.length;
+  for (const field of ['protocol', 'verification']) {
+    await ds.query("INSERT INTO ai_job (id,ownerId,action,status,input,state,createdAt,updatedAt) " +
+      "VALUES (UUID(),1,'testdata','failed',?, '{}',NOW(),NOW())", [JSON.stringify({[field]: {version:1}})]);
+    assert.match(check(), new RegExp('AI ' + field));
+    await ds.query("UPDATE ai_job SET status='cancelled'");
+    assert.equal(check(), 'drained');
+    await ds.query('DELETE FROM ai_job');
+  }
   // A failed job can still be retried by an older worker. A finished
   // attachment checkpoint, cancellation or an absent upload is safe.
   await ds.query("INSERT INTO ai_job (id,ownerId,action,status,input,state,createdAt,updatedAt) " +

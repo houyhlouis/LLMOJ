@@ -151,6 +151,8 @@ export interface AiFailureObservation {
   subject?: string;
   subtask?: number;
   scenarioIndex?: number;
+  // A search input can come from either generator. The validator remains the failing check.
+  generator?: "make" | "quality-small-make";
   // Only for private replay of a generator invocation. Never store its stdin.
   generatorDraw?: AiGeneratorDraw;
   // The published helper was being checked for unresolved symbols at -O0.
@@ -472,6 +474,11 @@ function parseObservation(value: unknown, index: number): AiFailureObservation {
         : null
     ),
     ...optional(value, "generatorDraw", draw => (validGeneratorDraw(draw, value.role) ? draw : null)),
+    ...optional(value, "generator", generator =>
+      value.kind === "validator_rejection" && value.phase === "quality-search" && value.role === "validator"
+        ? oneOf(generator, ["make", "quality-small-make"] as const)
+        : null
+    ),
     ...optional(value, "scenarioIndex", scenario => (isCount(scenario, 2 ** 31) ? scenario : null)),
     ...optional(value, "verdict", verdict => oneOf(verdict, AI_FAILURE_VERDICTS)),
     ...optional(value, "expectedBasis", basis => oneOf(basis, AI_EXPECTED_BASES)),

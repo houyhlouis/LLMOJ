@@ -127,6 +127,7 @@ test("a tutorial's readers see how far its code is tested, never that its proof 
       "Code independently verified, awaiting activation",
       "info"
     ],
+    [{ status: "qualified", assurance: "data-tested" }, "Active reference, not independently verified", "info"],
     [{ status: "passed-samples", assurance: "superseded" }, "Superseded", "warning"]
   ]) {
     const calls = [];

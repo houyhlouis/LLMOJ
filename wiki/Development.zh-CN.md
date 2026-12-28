@@ -77,6 +77,16 @@ node deploy/dev/judge.mjs stop --dir "$dev"
 
 也可以按[分布式评测](Distributed-Judging.zh-CN.md)和[远程评测机](Remote-Judge.zh-CN.md)注册并连接独立评测机。要在一次性栈上运行自动化 AI 对比与容量测试（含 `--timing fast|realistic`、`--time-scale`、宿主机负载采样、容量门禁匹配与私有日志），见[容量](Capacity.zh-CN.md#ai-基准工具与容量对比)。
 
+### AI 对比脚本
+
+`deploy/benchmark/ai/` 下的三个脚本使用脚本化服务商，不需要 API 密钥（均需一次性测试栈、Linux 评测机和 `sudo`）：
+
+- `deploy/benchmark/ai/run.mjs`：运行单个 AI 任务。
+- `deploy/benchmark/ai/final.mjs`：在轨道 `T2` 和 `T4`～`T8` 上将完整任务与更早的提交进行对比（`--plan` 打印分片列表）。
+- `deploy/benchmark/ai/stops.mjs`：测量停止操作生效的速度（`--help` 列出选项）。
+
+在 GitHub Actions 中，手动触发（`workflow_dispatch`）`.github/workflows/ci.yml` 时可填写 `baseline` 输入（要与评测和 AI 执行对比的提交）。
+
 ## 测试
 
 测试套件不需要这套环境：见开发说明中的[测试](../README-DEVELOPMENT.zh-CN.md#测试)。使用数据库的套件需要自己的一次性 MariaDB（见[数据库测试](../README-DEVELOPMENT.zh-CN.md#数据库测试)）。

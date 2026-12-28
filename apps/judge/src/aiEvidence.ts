@@ -191,6 +191,7 @@ export async function keepFailure(error: unknown, phase: string, options: Eviden
       ...(item.candidate ? { candidate: item.candidate } : {}),
       ...(!item.generatorDraw && item.subject ? { subject: item.subject.slice(0, AI_EVIDENCE_LIMITS.label) } : {}),
       ...(item.subtask ? { subtask: item.subtask } : {}),
+      ...(item.generator && item.kind === "validator_rejection" && { generator: item.generator }),
       ...(item.generatorDraw && { generatorDraw: item.generatorDraw }),
       ...(item.selfEval && item.kind === "compile_error" && { selfEvalLink: true }),
       ...(item.scenarioIndex != null ? { scenarioIndex: item.scenarioIndex } : {}),

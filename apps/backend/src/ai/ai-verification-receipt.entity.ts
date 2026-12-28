@@ -29,7 +29,17 @@ interface ExecutionSummary {
   version: 1;
   operationKey: string;
   operation: string;
-  capability: { buildReceipts: 1; verificationReceipts?: 1 };
+  capability: {
+    buildReceipts: 1;
+    verificationReceipts?: 1;
+    protocolExecution?: 1;
+    protocolDefaults?: 1;
+    semanticControls?: 1;
+    verifiedTargets?: 1;
+    targetMeanings?: 1;
+    smallGeneratorSearch?: 1;
+    compoundExecution?: 1;
+  };
   startedAt: string;
   finishedAt: string;
 }
@@ -50,6 +60,17 @@ export type CheckSummary = ExecutionSummary & {
 };
 
 export type OperationSummary = ExecutionSummary & {
+  controls?: string;
+  finalDigest?: string;
+  rejectedTarget?: { role: string; reason: string };
+  protocol?: {
+    pin: string;
+    kind: import("@libreoj/judge-protocol").ProtocolPlan["kind"];
+    plan: string;
+    report: string;
+    runs: import("@libreoj/judge-protocol").ProtocolRun[];
+    diagnosis?: import("@libreoj/judge-protocol").ProtocolDiagnosis;
+  };
   experiment?: {
     status: string;
     compiler?: import("./tools/development-evidence").CompilerExit;
@@ -64,6 +85,7 @@ export type OperationSummary = ExecutionSummary & {
   draws?: string[];
   inputs?: string[];
   development?: { source: string; inputs: AiDevelopmentInput[] };
+  smallFailures?: { program: string; subtask: number }[];
   discovery?: { subtask: number; digest: string; proof: AiDomainProof };
   preparation?: AiPreparationCounts;
   counters: {

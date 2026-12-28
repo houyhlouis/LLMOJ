@@ -8,6 +8,9 @@ import { phaseOf, progressDue, type Counter } from "./phase";
 
 import { scheduleStop } from "./stopping";
 
+import { UserEntity } from "../../user/user.entity";
+import { dropHolds } from "../model/budget";
+
 import { recordOutcome } from "../rollout/signals";
 
 import { afterPrimary } from "../../database/primary-key";
@@ -49,8 +52,15 @@ async function installedVersion(manager: EntityManager, job: AiJobEntity) {
   return digest ? { publication: { problemId: row.problemId, digest } } : {};
 }
 
+/** Take the exclusive owner lock after the job, before reading the budget or checking permissions. */
+export async function lockReservationOwner(manager: EntityManager, job: AiJobEntity) {
+  if (!job.input?.verification && !job.input?.protocol) return null;
+  return await manager.findOne(UserEntity, { where: { id: job.ownerId }, lock: { mode: "pessimistic_write" } });
+}
+
 async function settle(manager: EntityManager, job: AiJobEntity, now: Date) {
   const scope = { ownerId: job.ownerId, jobId: job.id };
+  if (job.input?.verification || job.input?.protocol) await dropHolds(manager, job.ownerId, job.id, () => true);
   const sessions = await manager.find(AiSessionEntity, {
     where: { ...scope, continuationArtifactId: Not(IsNull()) },
     select: ["id", "continuationArtifactId"]
@@ -138,6 +148,7 @@ export class AiJobLifecycle {
         data
       );
       if (!result.affected) return result;
+      if (typeof data.status === "string" && terminal.includes(data.status)) await lockReservationOwner(manager, job);
       const current = await manager.findOneOrFail(AiJobEntity, {
         where: { id: job.id },
         select: ["id", "revision", "status", "attempt", "step"]
@@ -161,6 +172,8 @@ export class AiJobLifecycle {
             sealing ? (job.input?.candidatePreview ? "testdata.sealed" : "testdata.publish") : current.step,
             typeof data.error === "string" ? data.error : null
           );
+      // A site pause returns existing work to the queue without a new owner decision.
+      if (current.status === "queued") next.resumable = true;
       const latest = await manager.findOne(AiJobEventEntity<JobChange & { attempt: number }>, {
         where: { jobId: job.id, kind: "phase" },
         order: { id: "DESC" }
@@ -199,7 +212,12 @@ export class AiJobLifecycle {
     });
   }
 
-  async cancel(job: AiJobEntity, expectedRevision: number, authorize: (manager: EntityManager) => Promise<void>) {
+  async cancel(
+    job: AiJobEntity,
+    expectedRevision: number,
+    authorize: (manager: EntityManager) => Promise<void>,
+    attempt?: number
+  ) {
     return await transactionWithRetry(this.db, "READ COMMITTED", async manager => {
       await authorize(manager);
       const scope = { jobId: job.id, ownerId: job.ownerId };
@@ -211,7 +229,8 @@ export class AiJobLifecycle {
       check(before.problemId === job.problemId);
       const status = await cancelOperations(manager, scope, {
         legacy: job.input?.engine !== "graph",
-        expectedRevision
+        expectedRevision,
+        attempt
       });
       if (status.status !== "cancelled" || before.status === "cancelled") return false;
       const now = await clock(manager);

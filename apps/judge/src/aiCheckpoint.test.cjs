@@ -103,6 +103,19 @@ test("a job's builds are taken back exactly, counted, and never from another job
   assert.equal(builds.reused, 1);
 });
 
+test("a stop before the cache rename leaves neither the binary nor a temporary file", async t => {
+  const { JobBuilds, root } = load(t);
+  const directory = path.join(root, "ai-builds", JOB);
+  for (const verified of [false, true]) {
+    const builds = new JobBuilds(JOB, verified);
+    await builds.keep(KEY, Buffer.from("unfinished"), () =>
+      fs.readdirSync(directory).some(name => name.startsWith("."))
+    );
+    assert.equal(await builds.take(KEY), null);
+    assert.deepEqual(fs.readdirSync(directory), []);
+  }
+});
+
 test("a generator's inputs are replayed only for the same generator build on the same runtime", async t => {
   const { GeneratorInputs, root } = load(t);
   const first = new GeneratorInputs(JOB, KEY, RUNTIME);
@@ -300,12 +313,14 @@ test("local operations isolate outputs, exclude cleanup while draining and never
   const output = path.join(root, JOB);
   fs.utimesSync(output, new Date(0), new Date(0));
   const scratch = fs.mkdtempSync(path.join(root, ".samples-"));
+  const protocolScratch = fs.mkdtempSync(path.join(root, ".protocol-"));
   const single = fs.mkdtempSync(path.join(root, "prior-"));
   const oldJob = path.join(root, crypto.randomUUID());
   fs.renameSync(single, oldJob);
-  for (const dir of [oldJob, scratch]) fs.utimesSync(dir, new Date(0), new Date(0));
+  for (const dir of [oldJob, scratch, protocolScratch]) fs.utimesSync(dir, new Date(0), new Date(0));
   await loaded.pruneScratchOutputs(root, 86400000);
   assert(!fs.existsSync(scratch));
+  assert(!fs.existsSync(protocolScratch));
   assert(fs.existsSync(oldJob));
   assert(fs.existsSync(output));
   for (const name of [JOB, ...keys.map(key => path.join(JOB, key))]) {

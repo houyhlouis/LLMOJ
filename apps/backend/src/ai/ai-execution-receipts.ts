@@ -6,6 +6,15 @@ import {
   parseAiReplayRuns,
   taskCapabilityGaps,
   validDevelopmentReport,
+  validControlReport,
+  controlPrograms,
+  type ControlReport,
+  type ControlRequest,
+  validProtocolReport,
+  protocolCompilationFailed,
+  protocolPrograms,
+  type ProtocolRequest,
+  type ProtocolReport,
   type DevelopmentPlan,
   type DevelopmentReport,
   type AiRunnerCapabilities,
@@ -18,7 +27,7 @@ import {
 import { EntityManager, In } from "typeorm";
 
 import { compilerExit, interrupted, type CompilerExit } from "./tools/development-evidence";
-import { checkEvidence, verifyOrigins, type VerificationResult } from "./ai-check-receipts";
+import { checkEvidence, verifyOrigins, type RejectedTarget, type VerificationResult } from "./ai-check-receipts";
 import { currentExecution } from "./ai-operation";
 
 import { AiVerificationReceiptEntity } from "./ai-verification-receipt.entity";
@@ -27,7 +36,7 @@ import type { AiJobEntity } from "./ai.entity";
 import { AiError } from "./ai.types";
 
 import { retryTransaction, transactionWithRetry } from "../database/transaction-retry";
-import type { AiRequiredFeature } from "../judge/ai-requirements";
+import { requiredAiFeatures, type AiRequiredFeature } from "../judge/ai-requirements";
 
 export function executionCapabilityGaps(
   job: AiJobEntity,
@@ -38,6 +47,19 @@ export function executionCapabilityGaps(
   const gaps = contract ? taskCapabilityGaps(contract, worker) : [];
   // One worker must support both the job's pinned features and the exact request sent to the queue.
   const required = new Set(requestFeatures);
+  if (
+    contract?.mode === "batch" &&
+    job.input?.features?.datasetSeeds &&
+    job.input.features.smallGeneratorSearch &&
+    (job.input.verification ? job.input.candidatePreview : job.input.authoring || job.action === "testdata")
+  )
+    required.add("smallGeneratorSearch");
+  if (job.input?.protocol) required.add("protocolExecution");
+  if (job.input?.verification && (!job.input.protocol || job.input.candidatePreview)) {
+    required.add("semanticControls");
+    if (!job.input.protocol && job.input.candidatePreview) required.add("verifiedTargets");
+    if (job.input.verification.targetMeanings) required.add("targetMeanings");
+  }
   const { state } = job;
   if (state?.buildReceiptVersion === 1) required.add("buildReceipts");
   if (state?.verificationVersion === 1) {
@@ -47,7 +69,7 @@ export function executionCapabilityGaps(
   if (state?.developmentCases) required.add("filteredQualification");
   if (state?.wholeProgram) {
     required.add("wholeProgram");
-    if (contract?.mode === "batch") required.add("selfEvalProbe");
+    if (contract?.mode === "batch" && job.action !== "solve" && job.action !== "verify") required.add("selfEvalProbe");
   }
   if (state?.dataset) required.add("datasetSeeds");
   if (state?.sharedQualificationEnabled) required.add("sharedQualification");
@@ -111,6 +133,8 @@ export function buildPolicy(
 }
 
 interface Request extends AiCheckRequest {
+  protocol?: ProtocolRequest["protocol"];
+  controls?: ControlRequest["controls"];
   development?: DevelopmentPlan;
   jobId: string;
   operation?: string;
@@ -122,6 +146,7 @@ interface Request extends AiCheckRequest {
   interactorCode?: string;
   managerCode?: string;
   quality?: {
+    smallGeneratorSearch?: 1;
     smallMakeCode: string;
     oracleCode: string;
     alternatives: { code: string }[];
@@ -130,6 +155,8 @@ interface Request extends AiCheckRequest {
 }
 
 function programs(request: Request): [string, string][] {
+  if (request.operation === "controls") return controlPrograms(request as unknown as ControlRequest);
+  if (request.operation === "protocol") return protocolPrograms(request as ProtocolRequest);
   if (request.operation === "development") return Object.entries(request.development.programs);
   if (request.operation === "replay") {
     const { replay } = request;
@@ -166,11 +193,19 @@ export function executionReceipts(
   operationKey: string,
   result: VerificationResult & {
     execution?: unknown;
-    validation?: { profiles?: string; selfEvalProfiles?: string; compiler?: CompilerExit };
+    validation?: {
+      profiles?: string;
+      selfEvalProfiles?: string;
+      compiler?: CompilerExit;
+      protocolCasesPassed?: number;
+    };
     replay?: { runs?: unknown };
     development?: DevelopmentReport;
+    controls?: ControlReport;
+    protocol?: ProtocolReport;
   },
-  incomplete = false
+  incomplete = false,
+  rejected?: (error: RejectedTarget) => void
 ): AiVerificationReceiptEntity[] {
   const execution = currentExecution(result);
   const builds = execution?.builds;
@@ -194,10 +229,20 @@ export function executionReceipts(
     (request.verification || !validDevelopmentReport(request.development, dev))
   )
     throw invalid();
-  const short = dev && (dev.status === "limit" || dev.failure?.verdict === "compile");
   const compiler = dev && compilerExit(result.validation?.compiler);
   const inconclusive =
     incomplete || interrupted(dev, compiler) || (dev && ["limit", "unstable", "unreproduced"].includes(dev.status));
+  const controls = request.operation === "controls" ? result.controls : undefined;
+  if (
+    request.operation === "controls" &&
+    (incomplete || !validControlReport(request as unknown as ControlRequest, controls))
+  )
+    throw invalid();
+  const protocol = request.operation === "protocol" ? result.protocol : undefined;
+  if (request.operation === "protocol" && (incomplete || !validProtocolReport(request as ProtocolRequest, protocol)))
+    throw invalid();
+  const linkFailure = protocolCompilationFailed(protocol?.diagnosis);
+  const short = linkFailure || (dev && (dev.status === "limit" || dev.failure?.verdict === "compile"));
   const runs = compile ? parseAiReplayRuns(result.replay?.runs, request.replay.repeat) : null;
   const expected = programs(request);
   const ordinary = needsSelfEvalProbe(request) ? selfEvalProfiles(request.profiles) : null;
@@ -216,6 +261,11 @@ export function executionReceipts(
   }
   const freshBuilds = builds.items.filter(item => !item.reused).length;
   if (
+    (linkFailure &&
+      (builds.items[builds.items.length - 1]?.binary !== null ||
+        builds.items[builds.items.length - 1].role !==
+          (["grader", "interface"].includes(protocol.diagnosis.role) ? "std" : protocol.diagnosis.role) ||
+        builds.items.slice(0, -1).some(item => !item.binary))) ||
     (compile && !incomplete && !runs) ||
     (policy.admission && (!compile || (!incomplete && runs.length !== 1))) ||
     (incomplete || short ? expected.length < builds.items.length : expected.length !== builds.items.length) ||
@@ -224,7 +274,19 @@ export function executionReceipts(
   )
     throw invalid();
 
+  const protocolFinal =
+    !incomplete &&
+    !!request.dataset &&
+    ["Interaction", "Communication"].includes(request.problemType) &&
+    (request.operation || "generate") === "generate" &&
+    result.validation?.protocolCasesPassed > 0;
+  const features = requiredAiFeatures(request);
   const capability = {
+    ...(features.includes("semanticControls") && { semanticControls: 1 as const }),
+    ...(features.includes("verifiedTargets") && { verifiedTargets: 1 as const }),
+    ...(features.includes("targetMeanings") && { targetMeanings: 1 as const }),
+    ...(features.includes("protocolExecution") && { protocolExecution: 1 as const }),
+    ...(features.includes("protocolDefaults") && { protocolDefaults: 1 as const }),
     ...(dev && { compoundExecution: 1 as const }),
     buildReceipts: policy.version,
     ...(request.verification && { verificationReceipts: 1 as const })
@@ -240,6 +302,7 @@ export function executionReceipts(
     expiresAt: null
   };
   const summary = {
+    ...(protocol && { phase: protocol.phase }),
     ...(dev && { phase: dev.phase }),
     version: 1 as const,
     operationKey,
@@ -303,6 +366,8 @@ export function executionReceipts(
     });
   }
   const failed =
+    !!evidence?.rejection ||
+    protocol?.status === "failed" ||
     (dev && dev.status !== "ok") ||
     rows.some(row => row.kind === "build" && row.outcome !== "pass") ||
     !!result.qualification?.baselines?.length ||
@@ -316,12 +381,23 @@ export function executionReceipts(
     basisDigest: aiContractDigest(builds),
     profileHash: aiContractDigest(request.profiles),
     fresh: Number(
-      freshBuilds > 0 || !!dev?.counts.cases || !!evidence?.counters.programLaunches || !!evidence?.counters.comparisons
+      freshBuilds > 0 ||
+        !!controls ||
+        !!protocol?.runs.length ||
+        protocolFinal ||
+        !!dev?.counts.cases ||
+        !!evidence?.counters.programLaunches ||
+        !!evidence?.counters.comparisons
     ),
     outcome: inconclusive ? "inconclusive" : failed ? "fail" : "pass",
     summary: {
       ...summary,
       kind: "operation",
+      // Search changes the final operation key, not the policy for reusing sample checks.
+      ...(features.includes("smallGeneratorSearch") && { capability: { ...capability, smallGeneratorSearch: 1 } }),
+      ...(evidence?.rejection && {
+        rejectedTarget: { role: evidence.rejection.role, reason: evidence.rejection.reason }
+      }),
       ...(dev && {
         experiment: {
           status: dev.status,
@@ -330,6 +406,19 @@ export function executionReceipts(
           ...(compiler && { compiler })
         }
       }),
+      ...(protocol && {
+        protocol: {
+          kind: (request as ProtocolRequest).protocol.kind,
+          pin: protocol.pin,
+          plan: protocol.plan,
+          report: aiContractDigest(protocol),
+          runs: protocol.runs,
+          ...(protocol.diagnosis && { diagnosis: protocol.diagnosis })
+        }
+      }),
+      ...(controls && { controls: aiContractDigest(controls) }),
+      ...((request.verification?.official || protocolFinal) &&
+        !incomplete && { finalDigest: aiContractDigest([result.corpus, result.validation]) }),
       ...(request.dataset && { dataset: request.dataset }),
       ...(request.replay?.generatorDraw && { generatorDraw: request.replay.generatorDraw }),
       runtime,
@@ -337,6 +426,7 @@ export function executionReceipts(
       ...(evidence?.draws && { draws: evidence.draws }),
       ...(evidence?.inputs && { inputs: evidence.inputs }),
       ...(evidence?.development && { development: evidence.development }),
+      ...(evidence?.smallFailures && { smallFailures: evidence.smallFailures }),
       ...(execution.verification?.preparation && { preparation: execution.verification.preparation }),
       ...(execution.verification?.discovery && {
         discovery: {
@@ -355,12 +445,29 @@ export function executionReceipts(
       }),
       counters: {
         ...evidence?.counters,
+        ...(controls && {
+          programLaunches: controls.rows.reduce((n, row) => n + row.runs.filter(r => r.role !== "checker").length, 0),
+          comparisons: controls.rows.reduce((n, row) => n + row.runs.filter(r => r.verdict === "score").length, 0),
+          isolatedComparisons: controls.rows.reduce(
+            (n, row) => n + row.runs.filter(r => r.verdict === "score").length,
+            0
+          ),
+          confirmations: controls.rows.reduce(
+            (n, row) => n + row.runs.length - new Set(row.runs.map(r => r.role)).size,
+            0
+          )
+        }),
+        ...(protocol && { programLaunches: protocol.runs.reduce((n, run) => n + (run.std ? 2 : 1), 0) }),
         freshBuilds,
         reusedBuilds: execution.reuse.builds,
         compilerSteps: builds.items.reduce((sum, item) => sum + item.steps, 0)
       }
     }
   });
+  if (evidence?.rejection) {
+    if (!rejected) throw evidence.rejection;
+    rejected(evidence.rejection);
+  }
   return rows;
 }
 

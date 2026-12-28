@@ -83,7 +83,7 @@ const entities = [
     columns: { uuid: { type: String, primary: true }, problemId: { type: Number } }
   })
 ];
-const open = (options, create) => connect(options, entities, create);
+const open = (options, create, extra = []) => connect(options, [...entities, ...extra], create);
 const sha = v => createHash("sha256").update(v).digest("hex");
 const limits = {
   version: 1,

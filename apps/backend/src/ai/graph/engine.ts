@@ -133,6 +133,10 @@ export class GraphRun {
   }
 
   async text(role: GenerationRole, rendered: string, work: () => Promise<string>) {
+    // These jobs author and repair through the scoped session ledger only.
+    const extracting = role === "testdata.contract" && this.runner.job.input.protocol?.extract;
+    if (!extracting && (this.runner.job.input.verification || this.runner.job.input.protocol))
+      throw new AiError("AI_REVIEW_REQUIRED");
     const writing = !role.startsWith("testdata.") || role === "testdata.contract";
     const id = writing ? role : authoredRole.getStore() || keyFor(role);
     const { job } = this.runner;
@@ -162,8 +166,8 @@ export class GraphRun {
           ...(job.state.graphTurnRevisions?.[id] ? [job.state.graphTurnRevisions[id]] : [])
         ]
       },
-      async lease => {
-        const draft = await this.runner.proposal(lease);
+      async (lease, operation) => {
+        const draft = operation.attempt > 1 && (await this.runner.proposal(lease));
         if (draft) return draft;
         const text = await work();
         inspectProviderData(text);
@@ -198,11 +202,15 @@ export class GraphRun {
 
   // Qualifications run concurrently. Only one writer may change the common programs and
   // repair budget. A waiting failure from a replaced revision needs a new qualification.
+  serializeRepair(work: () => Promise<void>) {
+    this.repair = this.repair.then(work);
+    return this.repair;
+  }
+
   repairQualification(indexes: number[], versions: string[], work: () => Promise<void>) {
-    this.repair = this.repair.then(async () => {
+    return this.serializeRepair(async () => {
       if (indexes.every((index, ordinal) => this.fingerprint(index) === versions[ordinal])) await work();
     });
-    return this.repair;
   }
 
   async awaitRepair() {
@@ -232,6 +240,7 @@ export class GraphRun {
   }
 
   outdated(): number[] {
+    if (this.runner.job.input.protocol) return [];
     return this.runner.job.state.qualityPlan.targets.flatMap((_, i: number) =>
       this.qualified.get(i) === this.fingerprint(i) ? [] : [i]
     );
@@ -251,7 +260,12 @@ export class GraphRun {
         role: "manifest",
         origin: "publication",
         basis: [base, job.state.graphSealRevision || 0],
-        parents: [use(final, "evidence"), use(this.links.plan, "plan"), use(this.links["quality-plan"], "plan")]
+        parents: [
+          use(final, "evidence"),
+          use(this.links.plan, "plan"),
+          ...(job.input.protocol ? [] : [use(this.links["quality-plan"], "plan")]),
+          ...(job.input.verification ? [use(this.links.verified, "evidence")] : [])
+        ]
       },
       async lease => {
         const { bytes } = await this.runner.artifacts.read(lease, final.ref, "verifier");

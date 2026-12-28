@@ -8,6 +8,7 @@ import {
   checkSubject,
   closureProbes,
   permitsReuse,
+  validGeneratorDraw,
   validVerificationPolicy,
   type AiCheck,
   type AiDevelopmentInput,
@@ -22,6 +23,7 @@ import {
 import { EntityManager, In } from "typeorm";
 
 import { AiVerificationReceiptEntity, type CheckSummary } from "./ai-verification-receipt.entity";
+import { selectionRows, type Selection, type Target } from "./verification/selection";
 import { protectedInputs } from "./ai-sample-origin";
 import { AiError } from "./ai.types";
 
@@ -40,7 +42,10 @@ interface Request extends AiCheckRequest {
   sampleFiles?: { inputFile: string; outputFile: string }[];
   sampleSnapshot?: AiSampleSnapshot;
   quality?: {
+    smallGeneratorSearch?: 1;
     smallMakeCode?: string;
+    oracleCode?: string;
+    extraAttempts?: number;
     fuzzCases?: Scenario[];
     alternatives: { code: string }[];
     challenges: { id?: string; kind?: string; code: string; subtasks?: number[] }[];
@@ -48,14 +53,21 @@ interface Request extends AiCheckRequest {
 }
 export interface VerificationResult {
   corpus?: AiCorpusCase[];
+  finalCases?: Scenario[];
   replay?: { runs?: unknown };
   qualification?: {
     baselines?: { id: string; sample: number; verdict: string }[];
     rejected?: string[];
     fuzzPassed?: number;
+    reserveWidth?: number;
   };
   validation?: {
     quality?: {
+      extraAttemptsUsed?: number;
+      fuzzPassed?: number;
+      fuzzDistinct?: number;
+      search?: { attempts: number; budget: number; found: number; unplaced: number; promoted: number };
+      replacements?: { case: number; source: string; generator?: string; kills: string[]; moved: string[] }[];
       challengeResults?: { id: string; verdict: string; killedBy: number; tested: number; kills: number }[];
       matrix?: { case: number; passed: string[]; killed: string[] }[];
     };
@@ -136,17 +148,51 @@ export function generatorFeedback(request: Request, execution: AiExecutionRecord
   return `Generator too narrow for subtask ${subtask}. It made ${distinct} distinct inputs in ${draws} draws.${detail} Cover the missing legal families without hardcoding an example.`;
 }
 
+// A filtered independent run can stop at the first pass. Preserve a hint
+// from qualification for the same program without transferring its witness.
+function searchProgram(request: Request, source: string, code: string) {
+  return aiContractDigest([source, request.quality.oracleCode, request.checkerCode || request.checker, code]);
+}
+
+function smallFailures(request: Request, checks: AiCheck[]) {
+  const source = developmentSource(request);
+  const failures = request.quality.challenges.flatMap(({ code, kind }, i) => {
+    if (kind !== "wrong") return [];
+    const role = `quality-challenge-${request.buildReceipts.challenges?.[i] ?? i}`;
+    const failure = checks.find(
+      item =>
+        item.phase === "differential" &&
+        item.role === role &&
+        ((item.outcome === "WA" && item.basis === "candidate_oracle") ||
+          (!item.basis && ["RE", "TLE", "MLE"].includes(item.outcome)))
+    );
+    if (!failure) return [];
+    const subtask = Number(
+      checks.find(
+        item =>
+          item.phase === "differential" &&
+          item.role === "validator" &&
+          item.input === failure.input &&
+          item.outcome === "pass"
+      )?.args[0]
+    );
+    return subtask ? [{ program: searchProgram(request, source, code), subtask }] : [];
+  });
+  return failures.length ? failures : undefined;
+}
+
 /** Only a database-confirmed observation is a possible cache source. This list
  * is a transport hint, excluded from operation identity. Input exclusions are
  * part of the logical request and follow the job across workers. */
 export async function verificationContext(manager: EntityManager, request: Request) {
   if (!request.verification) return {};
   if (!request.buildReceipts || !validVerificationPolicy(request.verification)) throw invalid();
-  const excluded = new Set<string>();
+  const excluded = new Set<string>(request.verification.official ? request.verification.exclude : []);
   let development: AiDevelopmentInput[];
   const source = developmentSource(request);
   const confirmedAttempts: string[] = [];
   const confirmedDraws = new Set<string>();
+  const failures = new Map<string, number>();
   // Every summary can include a private development cohort. Never load the
   // entire history into memory in a single query.
   const pageSize = 16;
@@ -161,8 +207,12 @@ export async function verificationContext(manager: EntityManager, request: Reque
     });
     if (skip + prior.length > 4096) throw invalid();
     for (const { attemptId, summary } of prior) {
-      if (summary.kind !== "operation" || !summary.capability.verificationReceipts) continue;
-      confirmedAttempts.push(attemptId);
+      if (summary.kind !== "operation") continue;
+      if (!summary.capability.verificationReceipts) continue;
+      if (!!request.verification.official === !!summary.capability.semanticControls) confirmedAttempts.push(attemptId);
+      if (summary.operation === "qualify")
+        for (const { program, subtask } of summary.smallFailures || [])
+          if (!failures.has(program)) failures.set(program, subtask);
       if (summary.operation === (request.operation || "generate"))
         for (const id of summary.draws || []) {
           if (confirmedDraws.size >= 12000) break;
@@ -181,6 +231,10 @@ export async function verificationContext(manager: EntityManager, request: Reque
     }
     if (prior.length < pageSize) break;
   }
+  const hints =
+    failures.size && request.dataset && request.quality?.smallGeneratorSearch === 1
+      ? request.quality?.challenges.map(c => failures.get(searchProgram(request, source, c.code)) || 0)
+      : undefined;
   return {
     confirmedAttempts,
     confirmedDraws: [...confirmedDraws],
@@ -188,6 +242,7 @@ export async function verificationContext(manager: EntityManager, request: Reque
       ...request.verification,
       ...((request.operation || "generate") === "generate" && {
         exclude: [...excluded].sort(),
+        ...(hints?.some(Boolean) && { smallFailures: hints }),
         ...(development && { development })
       })
     }
@@ -199,14 +254,71 @@ export function observationReference(jobId: string, attempt: string, ordinal: nu
   return `${key.slice(0, 8)}-${key.slice(8, 12)}-8${key.slice(13, 16)}-a${key.slice(17, 20)}-${key.slice(20, 32)}`;
 }
 
+type TargetCheck = Pick<AiCheck, "input" | "output" | "answerDigest" | "outcome" | "expected" | "expectedMeaning">;
+export class RejectedTarget extends AiError {
+  constructor(
+    readonly role: string,
+    readonly reason: string
+  ) {
+    super("AI_TARGET_REJECTED", `${role}: ${reason}`);
+  }
+}
+
+// Keep malformed evidence separate from a valid observation of a poor target.
+function targetIssue(checks: TargetCheck[], slow = false) {
+  const inputs = new Set<string>();
+  const counts = new Map<string, number>();
+  const meanings = new Map<string, string>();
+  const passed = new Set<string>();
+  const answers = new Set<string>();
+  const canonical = new Map<string, string>();
+  let executionFailure = false;
+  for (const item of checks) {
+    if (!slow && ["RE", "TLE", "MLE"].includes(item.outcome)) {
+      if (inputs.has(item.input)) return "invalid";
+      inputs.add(item.input);
+      executionFailure = true;
+      continue;
+    }
+    if (!item.output || !item.answerDigest || inputs.has(item.input)) return "invalid";
+    if (meanings.has(item.output) && meanings.get(item.output) !== item.answerDigest) return "invalid";
+    meanings.set(item.output, item.answerDigest);
+    inputs.add(item.input);
+    counts.set(item.answerDigest, (counts.get(item.answerDigest) || 0) + 1);
+    if (item.outcome === "pass") {
+      const meaning = item.expectedMeaning ?? item.answerDigest;
+      if (item.expected) {
+        if (canonical.has(item.expected) && canonical.get(item.expected) !== meaning) return "invalid";
+        canonical.set(item.expected, meaning);
+      }
+      answers.add(meaning);
+      passed.add(item.answerDigest);
+    } else if (item.outcome !== "WA" || slow) return "invalid";
+  }
+  if (!inputs.size) return "invalid";
+  if (slow) return null;
+  if (executionFailure) return "small-case-execution-failed";
+  if ([...counts.values()].some(n => n * 10 > inputs.size * 9)) return "near-constant-output";
+  return passed.size < 2 || answers.size < 2 ? "two-distinct-correct-answers-required" : null;
+}
+
+export function credibleTarget(checks: TargetCheck[], slow = false) {
+  return !targetIssue(checks, slow);
+}
+
+type SearchDraw = { role: string; output: string; ordinal: number; repeated: boolean };
+
 function validateCoverage(
   request: Request,
   result: VerificationResult,
   groups: Map<string, AiCheck[]>,
-  repeated: Set<string>
+  searches: Map<string, SearchDraw>
 ) {
+  const strict = request.verification.official === 1;
   const preflight = request.operation === "qualify";
   const seen = new Set([...(request.holdoutExclusion?.retired || []), ...(request.verification.exclude || [])]);
+  if (strict)
+    for (const domain of request.verification.exhaustive || []) for (const input of domain.inputs) seen.add(sha(input));
   const validating = request.operation === "validate-reference";
   const quality: Request["quality"] = validating
     ? { fuzzCases: [], challenges: [], alternatives: [] }
@@ -218,7 +330,7 @@ function validateCoverage(
     for (const check of group)
       if (check.role === "validator" && !check.basis && check.outcome === "pass") {
         const key = [check.phase, ...check.args].join(":");
-        if (cases.has(key) && check.phase !== "search") throw invalid();
+        if (cases.has(key)) throw invalid();
         cases.set(key, group);
       }
   }
@@ -227,7 +339,7 @@ function validateCoverage(
     if (!group) throw invalid();
     return group;
   };
-  const requireAgreement = (group: AiCheck[], basis: AiCheck["basis"], expected?: string) => {
+  const requireAgreement = (group: AiCheck[], basis: AiCheck["basis"], expected?: string, oracleOnly = false) => {
     const wantsOracle = basis === "candidate_oracle";
     const reference = wantsOracle ? "quality-oracle" : "std";
     const answer =
@@ -237,7 +349,7 @@ function validateCoverage(
       group.some(check => check.basis === basis && check.expected !== answer && basis !== "official_sample")
     )
       throw invalid();
-    for (const name of ["std", ...alternatives, ...(wantsOracle ? [reference] : [])])
+    for (const name of oracleOnly ? [reference] : ["std", ...alternatives, ...(wantsOracle ? [reference] : [])])
       if (
         !group.some(
           item => item.role === name && item.basis === basis && item.outcome === "pass" && item.expected === answer
@@ -305,7 +417,7 @@ function validateCoverage(
       )
         throw invalid();
   }
-  if (validating) return;
+  if (validating) return undefined;
   const validatedChecker = new Set<number>();
   const probe = (group: AiCheck[], subtask: number) => {
     if (!request.checkerCode || validatedChecker.has(subtask)) return;
@@ -336,34 +448,113 @@ function validateCoverage(
   const adaptive = request.verification.developmentCases;
   const minimum = preflight && adaptive ? Math.max(adaptive, 2 * new Set(fuzz.map(c => c.subtask)).size) : fuzz.length;
   const passed = new Set<string>();
+  if (strict) {
+    const ordinary = new Set(
+      request.cases
+        .filter(c => !request.verification.exhaustive?.some(d => d.subtask === c.subtask))
+        .map(c => c.subtask)
+    );
+    if (
+      preflight ||
+      !request.dataset ||
+      !alternatives.length ||
+      !challenges.some(c => c.kind === "wrong") ||
+      (ordinary.size && fuzz.length < 64) ||
+      new Set(fuzz.map(c => c.subtask)).size !== ordinary.size ||
+      fuzz.some(c => !ordinary.has(c.subtask)) ||
+      [...ordinary].some(id => !fuzz.some(c => c.subtask === id))
+    )
+      throw invalid();
+  }
+  const credibility = new Map<string, AiCheck[]>();
+  const observe = (role: string, group: AiCheck[], basis: string) => {
+    const runs = group.filter(c => c.role === role && !c.basis);
+    const comparisons = group.filter(c => c.role === role && c.basis === basis);
+    if (runs.length !== 1 || comparisons.length > 1) throw invalid();
+    const [run] = runs;
+    const [comparison] = comparisons;
+    const list = credibility.get(role) || [];
+    if (!comparison && basis === "candidate_oracle" && !run.origin && ["RE", "TLE", "MLE"].includes(run.outcome)) {
+      list.push(run);
+      credibility.set(role, list);
+      return;
+    }
+    const referenceMeaning = request.verification.targetMeanings === 1;
+    if (
+      !comparison?.output ||
+      !!comparison.expectedMeaning !== (comparison.outcome === "pass" && referenceMeaning) ||
+      !["pass", "WA"].includes(comparison.outcome) ||
+      (request.checkerCode && comparison.outcome === "WA" && comparison.score !== 0)
+    )
+      throw invalid();
+    // An older custom or floating checker could accept different answers
+    // for the same reference without reporting their shared meaning.
+    const prior =
+      !referenceMeaning && (request.checkerCode || (request.checker as { type?: string })?.type === "floats");
+    list.push(prior ? { ...comparison, expected: undefined } : comparison);
+    credibility.set(role, list);
+  };
+  // Older workers attest full agreement on every draw. A reserve wave
+  // relaxes only the extra rows after all ordinary agreement obligations.
+  const width = result.qualification?.reserveWidth;
+  const limit = Math.max(minimum, 64);
+  if (
+    width !== undefined &&
+    (!preflight ||
+      strict ||
+      !adaptive ||
+      fuzz.length !== 256 ||
+      !Number.isSafeInteger(width) ||
+      width < 1 ||
+      width > (request.checkerCode ? 1 : 4))
+  )
+    throw invalid();
+  let wave = passed;
   const failedSlow = new Set<string>();
   let covered = 0;
   for (const [index, { subtask, seed }] of fuzz.entries()) {
+    const reserve = !!width && index >= limit;
+    if (reserve && (index - limit) % width === 0) wave = new Set(passed);
+    const previous = wave;
     const needed = challenges.filter(
       ({ role, kind, id, subtasks }) =>
         subtasks.includes(subtask) &&
         !baseline.has(id) &&
         !failedSlow.has(id) &&
-        (!adaptive ||
+        (strict ||
+          !adaptive ||
           (preflight && index < minimum) ||
           (!preflight && kind !== "wrong") ||
-          (kind === "wrong" && !passed.has(`${role}:${subtask}`)))
+          (kind === "wrong" && !previous.has(`${role}:${subtask}`)))
     );
-    if (index >= minimum && !needed.length) continue;
+    if (index >= minimum && !needed.length) {
+      if (reserve && cases.has(`${phase}:${subtask}:${seed}`)) throw invalid();
+      continue;
+    }
     covered++;
     const group = row(phase, subtask, seed);
     const { input } = group[0];
     if (unique.has(input) || (!preflight && seen.has(input)) || request.holdoutExclusion?.retired.includes(input))
       throw invalid();
+    if (strict && group[0].size > 1048576) throw invalid();
     unique.add(input);
     seen.add(input);
-    requireAgreement(group, "candidate_oracle");
+    if (
+      reserve &&
+      group.some(
+        item =>
+          !["validator", "quality-oracle"].includes(item.role) && !needed.some(target => target.role === item.role)
+      )
+    )
+      throw invalid();
+    requireAgreement(group, "candidate_oracle", undefined, reserve);
     probe(group, subtask);
     for (const { role, id, kind } of needed) {
       const outcome = group.find(
         c =>
           c.role === role && (c.basis === "candidate_oracle" || (!c.basis && ["RE", "TLE", "MLE"].includes(c.outcome)))
       )?.outcome;
+      if (strict) observe(role, group, "candidate_oracle");
       if (outcome === "pass") passed.add(`${role}:${subtask}`);
       else if (!["WA", "RE", "TLE", "MLE"].includes(outcome)) throw invalid();
       else if (kind === "slow") {
@@ -378,7 +569,7 @@ function validateCoverage(
   }
   if (preflight) {
     if (result.qualification?.fuzzPassed !== covered) throw invalid();
-    return;
+    return undefined;
   }
   const ordinary = new Set(request.cases.map(c => `${c.subtask}:${c.seed}`));
   for (const { subtask, seed } of request.boundaryCases || []) {
@@ -408,9 +599,45 @@ function validateCoverage(
   if (
     !Array.isArray(report?.matrix) ||
     !Array.isArray(report.challengeResults) ||
+    report.fuzzPassed !== covered ||
+    report.fuzzDistinct !== unique.size ||
     new Set(report.matrix.map(entry => entry.case)).size !== report.matrix.length
   )
     throw invalid();
+  if (request.dataset) {
+    const { search, replacements } = report;
+    if (
+      !Array.isArray(replacements) ||
+      search?.attempts !== searches.size ||
+      report.extraAttemptsUsed !== searches.size ||
+      search.budget !== quality.extraAttempts ||
+      searches.size > search.budget ||
+      search.promoted !== 0 ||
+      search.found > searches.size ||
+      search.found !== replacements.length + search.unplaced ||
+      replacements.some(item => item.source !== "search" || !!item.generator !== !!quality.smallGeneratorSearch)
+    )
+      throw invalid();
+    for (const [key, draw] of searches) {
+      const [subtask, seed] = key.split(":").map(Number);
+      const group = cases.get(`search:${key}`);
+      if (
+        seed < 1000000000 ||
+        ordinary.has(key) ||
+        domains.has(subtask) ||
+        !request.cases.some(c => c.subtask === subtask && c.seed > 2) ||
+        !challenges.some(c => c.subtasks.includes(subtask) && (draw.role === "make" || c.kind === "wrong")) ||
+        // Only a fully excluded small family may consume an attempt without a validated row.
+        (group
+          ? group[0].input !== draw.output
+          : draw.role !== "quality-small-make" || draw.ordinal !== 7 || !seen.has(draw.output))
+      )
+        throw invalid();
+    }
+  }
+  if (strict) selectionRows(report as Selection, challenges as Target[], request.cases, true);
+  const replaced = new Map(report.replacements?.map(r => [r.case, r]));
+  const enumeratedPasses = new Set<string>();
   for (const { id } of challenges) {
     const witness = report.challengeResults.find(item => item.id === id);
     const kills = report.matrix.filter(entry => entry.killed.includes(id));
@@ -426,10 +653,22 @@ function validateCoverage(
     const final = result.corpus[index];
     const domain = domains.get(subtask);
     const original = row(domain ? "exhaustive" : "holdout", subtask, seed);
-    const group = final.origin === "adversarial" ? row("search", subtask, final.scenarioIndex) : original;
+    const replacement = replaced.get(index + 1);
+    const adversarial = final.origin === "adversarial";
+    const group = adversarial ? row("search", subtask, final.scenarioIndex) : original;
+    const draw = searches.get(`${subtask}:${final.scenarioIndex}`);
     if (
+      final.index !== index + 1 ||
       final.subtask !== subtask ||
-      (request.dataset && final.origin === "adversarial" && !repeated.has(final.input.sha256)) ||
+      (final.caseOrigin !== undefined && final.caseOrigin !== "protected_holdout") ||
+      (result.finalCases &&
+        (result.finalCases[index]?.seed !== final.scenarioIndex || result.finalCases[index]?.subtask !== subtask)) ||
+      adversarial !== !!replacement ||
+      (!adversarial && (final.origin !== "generated" || final.generator !== undefined)) ||
+      (adversarial && (seed <= 2 || final.generator !== replacement.generator)) ||
+      (request.dataset &&
+        adversarial &&
+        (!draw?.repeated || draw.output !== final.input.sha256 || draw.role !== (final.generator ?? "make"))) ||
       final.input.sha256 !== group[0].input ||
       !group.some(item => item.role === "std" && !item.basis && item.output === final.output.sha256)
     )
@@ -447,7 +686,24 @@ function validateCoverage(
     }
     const matrix = result.validation?.quality?.matrix?.find(entry => entry.case === index + 1);
     if (final.origin === "generated" && final.scenarioIndex !== seed) throw invalid();
+    if (
+      adversarial &&
+      (!matrix?.killed.length ||
+        matrix.killed.length !== replacement.kills.length ||
+        matrix.killed.some(id => !replacement.kills.includes(id)))
+    )
+      throw invalid();
     for (const { id, role, kind, subtasks } of challenges) {
+      if (strict || adversarial) {
+        const claimed = !!(matrix?.killed.includes(id) || matrix?.passed.includes(id));
+        const evaluated = group.filter(c => c.role === role && !c.basis);
+        if (
+          evaluated.length !== Number(claimed) ||
+          (claimed && !subtasks.includes(subtask)) ||
+          (adversarial && claimed !== subtasks.includes(subtask))
+        )
+          throw invalid();
+      }
       if (
         domain &&
         subtasks.includes(subtask) &&
@@ -458,6 +714,8 @@ function validateCoverage(
           : !matrix?.passed.includes(id) && !matrix?.killed.includes(id))
       )
         throw invalid();
+      if (strict && domain && subtasks.includes(subtask)) observe(role, group, "reference_output");
+      if (domain && matrix?.passed.includes(id)) enumeratedPasses.add(`${role}:${subtask}`);
       if (
         matrix?.passed.includes(id) &&
         !group.some(c => c.role === role && c.basis === "reference_output" && c.outcome === "pass")
@@ -470,17 +728,31 @@ function validateCoverage(
             (c.basis ? c.basis === "reference_output" && c.outcome === "WA" : ["RE", "TLE", "MLE"].includes(c.outcome))
         );
         const witness = report.challengeResults.find(item => item.id === id);
-        if (!killed || (witness.killedBy === index + 1 && witness.verdict !== killed.outcome)) throw invalid();
-        if (
-          ["TLE", "MLE"].includes(killed.outcome) &&
-          !groups
-            .get(`confirmation:${final.input.sha256}`)
-            ?.some(c => c.role === role && !c.origin && c.outcome === killed.outcome)
-        )
+        if (strict && (kind === "slow" ? !["TLE", "MLE"].includes(killed?.outcome) : killed?.outcome !== "WA"))
           throw invalid();
+        if (strict && request.checkerCode && kind === "wrong" && killed?.score !== 0) throw invalid();
+        if (!killed || (witness.killedBy === index + 1 && witness.verdict !== killed.outcome)) throw invalid();
+        if (["TLE", "MLE"].includes(killed.outcome)) {
+          const repeats = groups.get(`confirmation:${final.input.sha256}`)?.filter(c => c.role === role) || [];
+          if (
+            killed.origin ||
+            (strict ? repeats.length !== 2 || repeats.some((r, i) => r.trial !== i + 1) : !repeats.length) ||
+            repeats.some(c => c.origin || c.outcome !== killed.outcome || c.size !== killed.size)
+          )
+            throw invalid();
+        }
       }
     }
   }
+  let rejection: RejectedTarget;
+  if (strict)
+    for (const { role, subtasks, kind } of challenges) {
+      if (subtasks.some(s => domains.has(s) && !enumeratedPasses.has(`${role}:${s}`))) throw invalid();
+      const issue = targetIssue(credibility.get(role) ?? [], kind === "slow");
+      if (issue === "invalid") throw invalid();
+      if (issue) rejection ??= new RejectedTarget(role, issue);
+    }
+  return rejection;
 }
 
 function validDraw(checks: AiCheck[], index: number, partial: boolean) {
@@ -536,6 +808,7 @@ export function checkEvidence(
   const groups = new Map<string, AiCheck[]>();
   const confirmedDraws = new Set(request.confirmedDraws);
   const freshDraws = new Set<string>();
+  const searches = new Map<string, SearchDraw>();
   let restored = 0;
   const drawId = (role: string, phase: string, args: string[], output: string) =>
     aiContractDigest([executable(builds.get(role)), request.dataset?.id || "", phase, ...args, output]);
@@ -621,8 +894,22 @@ export function checkEvidence(
     const { role, origin, phase, basis, input, outcome } = item;
     if (
       !phases.includes(phase) ||
+      (phase === "search" && role === "quality-small-make" && request.quality?.smallGeneratorSearch !== 1) ||
+      (item.expectedMeaning !== undefined && request.verification.targetMeanings !== 1) ||
+      (request.verification.official === 1 && phase === "confirmation") !== (item.trial !== undefined) ||
       !!item.draw !== (!!request.dataset && generator(role) && !replay) ||
-      (item.draw && (origin || basis || !validDraw(checks, ordinal, incomplete))) ||
+      (item.draw &&
+        (origin ||
+          basis ||
+          !validGeneratorDraw(
+            {
+              dataset: request.dataset,
+              purpose: item.draw.purpose,
+              ordinal: item.draw.ordinal
+            },
+            role
+          ) ||
+          !validDraw(checks, ordinal, incomplete))) ||
       (phase === "contention" &&
         (origin ||
           basis ||
@@ -659,10 +946,23 @@ export function checkEvidence(
           )))
     )
       throw invalid();
+    if (item.draw && phase === "search") {
+      const key = item.args.join(":");
+      const previous = searches.get(key);
+      if (item.draw.repeat) {
+        if (!previous || previous.repeated || previous.ordinal !== item.draw.ordinal || previous.role !== role)
+          throw invalid();
+        previous.repeated = true;
+      } else {
+        if (item.draw.ordinal !== (previous?.ordinal ?? -1) + 1 || (previous && previous.role !== role))
+          throw invalid();
+        searches.set(key, { role, output: item.output, ordinal: item.draw.ordinal, repeated: false });
+      }
+    }
     if (!replay && generator(role) && !item.draw?.repeat && outcome === "pass") {
       const small = phase === "independent" || phase === "differential";
       if (
-        (small ? role !== "quality-small-make" : role !== "make") ||
+        (!(item.draw && phase === "search") && (small ? role !== "quality-small-make" : role !== "make")) ||
         !["independent", "differential", "search", "holdout", "boundary"].includes(phase)
       )
         throw invalid();
@@ -681,10 +981,16 @@ export function checkEvidence(
       item.args[0] !== "0" &&
       ["independent", "differential", "search", "holdout", "boundary"].includes(phase)
     ) {
-      const source = phase === "independent" || phase === "differential" ? "quality-small-make" : "make";
+      const search = phase === "search" && request.dataset;
+      const source = search
+        ? searches.get(item.args.join(":"))?.role
+        : phase === "independent" || phase === "differential"
+          ? "quality-small-make"
+          : "make";
+      if (!source) throw invalid();
       const digest = drawId(source, phase, item.args, input);
       if (!freshDraws.has(digest)) {
-        if (!confirmedDraws.has(digest) || ++restored > execution.reuse.inputs) throw invalid();
+        if (search || !confirmedDraws.has(digest) || ++restored > execution.reuse.inputs) throw invalid();
       }
     }
     const key = `${phase}:${input}`;
@@ -727,7 +1033,7 @@ export function checkEvidence(
       !(phase === "repair" && incomplete) &&
       (outcome === "pass" ||
         (phase !== "repair" && role.startsWith("quality-challenge-") && ["WA", "RE", "TLE", "MLE"].includes(outcome)));
-    const obligation = aiContractDigest({ phase, subjectDigest });
+    const obligation = aiContractDigest({ phase, subjectDigest, ...(item.trial && { trial: item.trial }) });
     const credit = eligible && !credits.has(obligation) ? aiContractDigest({ observation, obligation }) : null;
     if (credit) credits.add(obligation);
     const profile = basis && builds.has("checker") ? "checker" : aiProfileRole(role);
@@ -735,13 +1041,8 @@ export function checkEvidence(
     rows.push({ subjectDigest, id, item, observation, credit, profileHash });
   }
   if (!incomplete && counters.generatedWitnesses !== execution.work.freshSeeds) throw invalid();
-  if (!incomplete && !replay)
-    validateCoverage(
-      request,
-      result,
-      groups,
-      new Set(checks.filter(item => item.phase === "search" && item.draw?.repeat).map(item => item.output))
-    );
+  const rejection = !incomplete && !replay ? validateCoverage(request, result, groups, searches) : undefined;
+  if (rejection) for (const row of rows) row.credit = null;
   if (!incomplete && replay && request.replay.check !== "compile" && checks.length < request.replay.repeat)
     throw invalid();
   if (!incomplete && replay && request.verification.repair) {
@@ -765,10 +1066,12 @@ export function checkEvidence(
     if (runs[0].outcome !== "passed") for (const row of rows) row.credit = null;
   }
   return {
+    rejection,
     rows,
     counters,
     ...(freshDraws.size && { draws: [...freshDraws].slice(0, 12000) }),
     ...(development && { development: { source: developmentSource(request), inputs: development } }),
+    ...(preflight && request.dataset && !incomplete && { smallFailures: smallFailures(request, checks) }),
     inputs:
       preflight || request.operation === "validate-reference" || request.verification.repair
         ? [...inputs].sort()
@@ -792,6 +1095,7 @@ export async function verifyOrigins(manager: EntityManager, rows: AiVerification
       const source = saved.get(use.observation);
       if (
         !source ||
+        (source.expiresAt && source.expiresAt.getTime() <= Date.now()) ||
         !source.fresh ||
         source.outcome !== "pass" ||
         source.runtimeHash !== rows[0].runtimeHash ||

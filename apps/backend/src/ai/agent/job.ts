@@ -7,6 +7,8 @@ import type { Author } from "./contract";
 import { Development } from "./loop";
 import { mandatoryWork, samplesOf, validateJob, type Settings } from "./policy";
 
+import { milestone } from "../observability/trace";
+
 import type { FileService } from "../../file/file.service";
 import type { AiArtifactPublisher, AiProblemSnapshot } from "../ai-artifact-publisher.service";
 import type { AiConfigurationService } from "../ai-configuration.service";
@@ -25,6 +27,7 @@ import { NodeRunner, type Use } from "../graph/runner";
 import { EMPTY_HEAD, identity, lockRun } from "../operation/job-lock";
 import { AiOperationEntity, AiSessionEntity } from "../operation/operation.entity";
 import { readProof } from "../operation/receipts";
+import { compoundAvailable } from "../tools/execution";
 import { ref, type Ref } from "../v2/contracts";
 import { check } from "../v2/schema";
 
@@ -268,12 +271,7 @@ export async function runSolution(job: AiJobEntity, deps: Dependencies) {
     },
     authorize: ready,
     beforeGeneration: async () => {
-      if (
-        execution.mode(job.id) !== task.policy.execution ||
-        !(await execution.availableCapabilities(job)).some(
-          c => c.compoundExecution === 1 && c.buildReceipts === 1 && (!job.state.wholeProgram || c.wholeProgram === 1)
-        )
-      )
+      if (execution.mode(job.id) !== task.policy.execution || !(await compoundAvailable({ job, execution })))
         throw new AiError("AI_CAPABILITY_UNSUPPORTED");
     },
     operations: runner.operations,
@@ -335,6 +333,10 @@ export async function runSolution(job: AiJobEntity, deps: Dependencies) {
       if (!saved) {
         await ready();
         const result = await loop.run();
+        if (result.outcome.verdict === "passed" && result.samples > 0 && result.assurance === "independent-small") {
+          milestone("sampleTested");
+          milestone("independentlyVerified");
+        }
         await progress("seal");
         saved = await seal(runner, result, signal);
       }

@@ -28,7 +28,7 @@ import { newJobSettings, checkElapsed, recheckControls, runWithJob } from "./con
 import { compactState, shortProgress } from "./graph/state";
 import { currentNode } from "./graph/context";
 import { retireArchive } from "./ai-import-material";
-import { AiJobLifecycle } from "./events/lifecycle";
+import { AiJobLifecycle, lockReservationOwner } from "./events/lifecycle";
 import { progressChange, progressDue, type Counter } from "./events/phase";
 import type { AiStopWorker } from "./events/stopping";
 import type { RetryRequest } from "./v2/views";
@@ -438,23 +438,32 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     } catch (error) {
       if (cleanup.length) await this.workflow.discardAdmission(cleanup);
       throw error;
+    } finally {
+      await pending?.roots.releaseRootHold();
     }
   }
 
   /** Cancels the user's job if it's queued or running, and stops its run at once. */
-  async cancel(user: UserEntity, id: string, expectedRevision?: number) {
+  async cancel(user: UserEntity, id: string, expectedRevision?: number, attempt?: number) {
     const job = await this.jobs.findOneBy({ id, ownerId: user.id });
     if (!job) throw new AiError("NO_SUCH_JOB");
     if (this.lifecycle) {
-      const changed = await this.lifecycle.cancel(job, expectedRevision, async manager => {
-        if (expectedRevision == null && job.input?.engine !== "graph") return;
-        const problem = job.problemId ? await lockProblemRow(manager, job.problemId, "pessimistic_read") : null;
-        await lockJob(manager, { jobId: id, ownerId: user.id }, false);
-        const owner = await manager.findOne(UserEntity, { where: { id: user.id }, lock: { mode: "pessimistic_read" } });
-        await this.requirePrivilege(owner, UserPrivilegeType.ViewSite, manager);
-        await this.assertJobAccess(owner, job, manager, problem);
-        if (expectedRevision != null) await this.assertEvidenceRead(owner, manager);
-      });
+      const changed = await this.lifecycle.cancel(
+        job,
+        expectedRevision,
+        async manager => {
+          if (expectedRevision == null && job.input?.engine !== "graph") return;
+          const problem = job.problemId ? await lockProblemRow(manager, job.problemId, "pessimistic_read") : null;
+          await lockJob(manager, { jobId: id, ownerId: user.id }, false);
+          const owner =
+            (await lockReservationOwner(manager, job)) ??
+            (await manager.findOne(UserEntity, { where: { id: user.id }, lock: { mode: "pessimistic_read" } }));
+          await this.requirePrivilege(owner, UserPrivilegeType.ViewSite, manager);
+          await this.assertJobAccess(owner, job, manager, problem);
+          if (expectedRevision != null) await this.assertEvidenceRead(owner, manager);
+        },
+        attempt
+      );
       if (changed) {
         this.cancelRun(id);
         this.wake();
@@ -665,7 +674,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
         // Recovery retries keep the same paid response; a deliberate semantic/expired retry must
         // permit a fresh generation rather than replaying an already rejected model result forever.
         const state = await retryState(current, problem, manager, owner);
-        const deadline = await renewAttempt(manager, current);
+        const deadline = await renewAttempt(manager, current, state);
         const repairGeneration = retainedFieldRepair(state);
         if (current.input?.engine === "graph") {
           state.graphDeadline = deadline;
@@ -943,6 +952,18 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     return withAiRuntime(
       {
         ...context,
+        ...(job?.input?.engine === "graph"
+          ? {
+              startProviderRequest: (start: () => void) =>
+                this.db.transaction("READ COMMITTED", async manager => {
+                  const node = currentNode();
+                  if (node) await lockLease(manager, node.lease);
+                  else await lockRun(manager, { jobId: job.id, ownerId, runToken: job.runToken });
+                  // The admission transaction has already committed. Never retry a transport handoff.
+                  start();
+                })
+            }
+          : {}),
         ...(!job && this.db
           ? {
               checkActive: async () => {
@@ -988,6 +1009,11 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
         // Every provider request of this owner, from a job or from the configuration page, is admitted here.
         ...(this.admission
           ? {
+              reserveAuthors: async (run, requests) => {
+                if (!job || run.jobId !== job.id || run.ownerId !== ownerId || run.runToken !== job.runToken)
+                  throw new AiError("JOB_LEASE_LOST");
+                return await this.admission.reserveAuthors(run, requests);
+              },
               admit: async metadata => {
                 if (job && metadata.operation === "generate") await this.workflow?.beforeGeneration?.(job);
                 if (job?.input?.confirmedSettings) await checkLiveBinding();
@@ -1117,7 +1143,13 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           throw new AiError("PERMISSION_DENIED");
       }
     }
-    if (current.action === "solve" || current.action === "verify") await this.assertEvidenceRead(user, manager);
+    if (
+      current.input?.verification ||
+      current.input?.protocol ||
+      current.action === "solve" ||
+      current.action === "verify"
+    )
+      await this.assertEvidenceRead(user, manager);
     if (current.problemId) {
       if (manager) {
         if (

@@ -15,12 +15,19 @@ import { AiJobEventEntity } from "../observability/ai-job-event.entity";
 import { stepObligation } from "../events/phase";
 import type { RetryReceipt } from "../events/lifecycle";
 import { AiError } from "../ai.types";
+import type { Publication } from "../ai-publication";
 import type { AiJobEntity } from "../ai.entity";
 import { UserPrivilegeType } from "../../user/user-privilege.service";
 import type { UserEntity } from "../../user/user.entity";
 import type { ProblemEntity } from "../../problem/problem.entity";
 
 type Plan = Awaited<ReturnType<AiWorkflowService["planRetry"]>>;
+export class JobFinished extends AiError {
+  constructor(readonly publication: Publication) {
+    super("JOB_FINISHED");
+  }
+}
+
 export function previewFor(
   job: AiJobEntity,
   choice: RetryChoice,
@@ -209,11 +216,14 @@ export class AiJobActions {
     return retryResult.parse({ version: 1, id, revision: expectedRevision + 1, queued: true, previewDigest });
   }
 
-  async cancel(user: UserEntity, id: string, expectedRevision: number) {
+  async cancel(user: UserEntity, id: string, expectedRevision: number, attempt?: number) {
     await this.reader.head(user, id);
-    await this.coordinator.cancel(user, id, expectedRevision);
-    const head = await this.reader.head(user, id);
-    const { revision, status, cancellation, publication } = await this.reader.snapshot(head);
-    return cancelResult.parse({ version: 1, id, revision, status, cancellation, publication });
+    try {
+      await this.coordinator.cancel(user, id, expectedRevision, attempt);
+    } catch (error) {
+      if (!(error instanceof AiError && error.code === "JOB_FINISHED")) throw error;
+      throw new JobFinished((await this.reader.stopReceipt(user, id)).publication);
+    }
+    return cancelResult.parse({ version: 1, id, ...(await this.reader.stopReceipt(user, id)) });
   }
 }

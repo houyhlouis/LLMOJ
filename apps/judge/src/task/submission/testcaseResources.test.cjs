@@ -91,7 +91,7 @@ function load(file, dependencies) {
 
 // Run the Communication handler, both interaction stages and the actual execution queue.
 // Hold the first manager in its sandbox so the test can observe which slots and MiB are still free.
-function communicationJudge(memoryBudget) {
+function communicationJudge(memoryBudget, seeded) {
   const managerGate = Promise.withResolvers();
   const starts = [];
   const config = { maxConcurrentTasks: 2, taskWorkingDirectories: ["/slot-a", "/slot-b"], memoryBudget };
@@ -119,13 +119,14 @@ function communicationJudge(memoryBudget) {
   };
   const interaction = load("./interaction/index.ts", {
     ...dependencies,
+    fs: { promises: { readFile: async () => "interactor" } },
     "./judgeInfo": {},
     "simple-sandbox": { SandboxStatus: { OK: "OK" } },
     "../../../languages": () => ({ run: () => ({}) }),
     "../../../config": { serverSideConfig: { limit: { dataDisplay: 256, stderrDisplay: 256 } } },
     "../../../fsNative": native,
     "../../../posixUtils": posix,
-    "../../../omittableString": { ...require("../../omittableString.ts"), readFileOmitted: async () => "ok" },
+    "../../../omittableString": { ...require("../../omittableString.ts"), readFileOmitted: async () => seeded?.messages[Math.floor(starts.length / 2) - 1] || "ok" },
     "../../../sandbox": {
       SANDBOX_INSIDE_PATH_BINARY: "/binary",
       SANDBOX_INSIDE_PATH_WORKING: "/working",
@@ -149,15 +150,17 @@ function communicationJudge(memoryBudget) {
     "../interaction": interaction
   });
   function submit(taskId, managerMemory) {
-    return communication.runTask({
+    const single = seeded?.type === "Interaction";
+    const run = single ? interaction : communication;
+    return run.runTask({
       taskId,
       extraInfo: {
-        problemType: "Communication",
+        problemType: seeded?.type || "Communication",
         judgeInfo: {
           memoryLimit: 192,
           timeLimit: 800,
-          manager: {
-            interface: "run-twice",
+          [single ? "interactor" : "manager"]: {
+            interface: single ? "stdio" : "run-twice",
             language: "cpp",
             filename: "manager.cpp",
             memoryLimit: managerMemory,
@@ -175,17 +178,36 @@ function communicationJudge(memoryBudget) {
         runTestcaseOnce(_i, _j, _programs, run) { return run(); },
         testcaseRunning() {},
         testcaseFinished(_subtask, _testcase, result) {
-          assert.equal(result.runs.length, 2);
+          if (seeded) seeded.outcomes.push([result.status, result.score, result.interactorMessage, result.systemMessage]);
+          else assert.equal(result.runs.length, 2);
         },
         subtaskScoreUpdated() {},
         finished(status, score) {
-          assert.deepEqual([status, score], ["Accepted", 100]);
+          if (!seeded) assert.deepEqual([status, score], ["Accepted", 100]);
         }
       }
     });
   }
   return { submit, scheduler: queue.executionScheduler, starts, finishManager: managerGate.resolve };
 }
+
+test("seeded Interaction and Communication preserve ordinary verdicts, scores and exact messages", async () => {
+  for (const type of ["Interaction", "Communication"]) {
+    for (const [seed, message, status, score] of [
+      [19,"ok seed=19","Accepted",100],
+      [107,"wrong answer seed=107","WrongAnswer",0],
+      [229,"points 32.5 seed=229","PartiallyCorrect",32.5],
+      [733,"FAIL seed=733","JudgementFailed",0]
+    ]) {
+      const messages = type === "Interaction" ? [message] : ["ok sender",message];
+      const seeded = {type,messages,outcomes:[]};
+      const {submit, starts} = communicationJudge(700,seeded);
+      await submit("fixture-" + seed, 384);
+      assert.equal(starts.length, messages.length*2);
+      assert.deepEqual(seeded.outcomes, [[status,score,message,undefined]]);
+    }
+  }
+});
 
 test("two individually fitting Communication tasks wait for each other's contestant and manager", async () => {
   const { submit, scheduler, starts, finishManager } = communicationJudge(700);

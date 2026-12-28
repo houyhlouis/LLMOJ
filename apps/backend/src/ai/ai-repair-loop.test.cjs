@@ -687,3 +687,18 @@ test("a narrow generator receives confirmed coverage feedback without any protec
   assert.ok(!prompts[0].includes(marker));
   assert.deepEqual(changedPrograms(...f.log.runs),["quality-small-make"]);
 });
+
+test("a private declaration quoted at a use in the program cannot reach its author's repair prompt", async () => {
+  const marker = "Hidden" + crypto.randomUUID().replaceAll("-", "");
+  const state = jobState();
+  state.protocolExtraSourceFiles = { "private.hpp": "#define ACCESS " + marker };
+  // Macro tracking may be disabled, leaving only the main-file reference.
+  const raw = "main.cpp:7:14: error: '" + marker + "' was not declared in this scope";
+  const f = fixture({ state, runs: [{ ...altCompile, summary: raw, artifacts: [{ ...diagnostics, preview: raw }] }] });
+  f.svc.services.workflow.evidence.readText = async () => raw;
+  const prompts = await withModel(program("repaired"), async () => assert.equal((await f.run()).ok, true));
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /main\.cpp:7:14: undeclared identifier involving a private header of the problem/);
+  assert(!prompts[0].includes(marker));
+  assert(!prompts[0].includes("private.hpp"));
+});

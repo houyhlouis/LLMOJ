@@ -1,13 +1,13 @@
 import { aiContractDigest } from "@libreoj/judge-protocol";
 
-import { authorizeEndpoint, workerRequirements, type AdmissionPolicy } from "./estimate";
+import { authorizeEndpoint, type AdmissionPolicy } from "./estimate";
 import { estimateView, type Selection } from "./admission-schema";
 
 import { aiSite } from "../configuration/site";
 
 import type { AiProblemSnapshot } from "../ai-artifact-publisher.service";
 import { resolveAiFileIo } from "../ai-file-io";
-import { aiJobFeatures } from "../ai-job-options";
+import { aiJobFeatures, dataRequirements } from "../ai-job-options";
 import { planAttempt } from "../ai-task-plan";
 import { AiError, type AiConfiguration } from "../ai.types";
 import { AiJobEntity } from "../ai.entity";
@@ -86,7 +86,7 @@ export function estimateData(
       ],
       retentionDays: task.policy.retentionDays,
       execution: task.policy.execution,
-      requires: workerRequirements(!!input.features.wholeProgram, false),
+      requires: dataRequirements(input.features, true, true),
       generations: { minimum: estimate.min, ordinary: estimate.ordinary.max, maximum: estimate.maximum },
       budget: task.budget,
       price: null

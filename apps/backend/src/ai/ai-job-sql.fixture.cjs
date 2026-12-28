@@ -55,6 +55,7 @@ async function sqlite(filename, entities, prefix) {
         .replace(/ (?:FOR UPDATE|LOCK IN SHARE MODE)\b/g, "")
         .replace(/^INSERT\s+IGNORE\s+/, "INSERT OR IGNORE ")
         .replace(/JSON_VALUE\(/gi, "json_extract(")
+        .replace(/\bLEFT\(([^,]+),\s*(\d+)\)/gi, "substr($1,1,$2)")
         .replace(/\bLEAST\(/gi, "min(")
         .replace(/\bGREATEST\(/gi, "max(")
         .replace(/\bTIMESTAMPADD\(MICROSECOND,\s*/gi, "add_micros(")

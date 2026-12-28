@@ -48,11 +48,11 @@ export async function appendChanges(
   manager: EntityManager,
   job: LockedJob,
   changes: JobChange[],
-  update: { workspace?: Ref; cancel?: boolean } = {}
+  update: { workspace?: Ref; cancel?: boolean; now?: Date } = {}
 ) {
   check(manager.queryRunner?.isTransactionActive && changes.length > 0 && changes.length <= 256);
   const revision = job.revision + 1;
-  const now = await clock(manager);
+  const now = update.now ?? (await clock(manager));
   const result = await manager
     .createQueryBuilder()
     .update(AiJobEntity)

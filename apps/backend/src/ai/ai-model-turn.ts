@@ -260,6 +260,7 @@ export async function modelTurn(config: LlmConfiguration, turn: Turn, options: T
           throw new AiError("AI_CAPABILITY_REQUIRED");
         if (digest(fresh.limits) !== digest(limits)) throw new AiError("AI_BUDGET_EXCEEDED");
       },
+      ...(turn.proposal && { author: true as const }),
       output: turn.outputLimit
     };
     active();
@@ -310,7 +311,8 @@ export async function modelTurn(config: LlmConfiguration, turn: Turn, options: T
       if (calls.length > limits.toolCalls) throw new AiError("AI_TOOL_LIMIT");
       await runtime.reserveTools(request, calls.length);
     }
-    const sealed = state && sealContinuation(encryptionKey, turn, op, { ...state, units, summaries });
+    const submitted = turn.proposal && calls.length === 1 && calls[0].name === "submit_artifacts";
+    const sealed = !submitted && state && sealContinuation(encryptionKey, turn, op, { ...state, units, summaries });
     if (firstTextMs == null && text) emit(text);
     await runtime.checkActive();
     active();

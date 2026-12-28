@@ -77,6 +77,7 @@ export function parseCalls(turn: Turn, operation: ModelOperation, calls: WireCal
       )
         invalid();
       const args = object(tool.parse(raw));
+      if (turn.proposal && Buffer.byteLength(JSON.stringify(args)) > cap) invalid();
       return {
         callId,
         operationId: randomUUID(),

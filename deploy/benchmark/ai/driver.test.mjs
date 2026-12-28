@@ -10,7 +10,16 @@ import { checkFixture, frozen, settingsFor } from "./arms.mjs";
 import { fixtureDigests } from "./fixtures/digests.mjs";
 import { problem, problems } from "./fixtures/index.mjs";
 import { heldOut } from "./fixtures/held-out.mjs";
-import { options, runJob, scriptedUsage, validateLive, terminalDetail, measuredWork, failureInfo } from "./run.mjs";
+import {
+  options,
+  reviewAllocation,
+  runJob,
+  scriptedUsage,
+  validateLive,
+  terminalDetail,
+  measuredWork,
+  failureInfo
+} from "./run.mjs";
 import { collect, remoteOperations, storageTotals } from "./collect.mjs";
 import { observeStorage, subscriber } from "./observe.mjs";
 import { rejectedBy } from "./evaluate.mjs";
@@ -122,6 +131,8 @@ test("all six tracks choose a real action, protect fixed counts and constrain th
       ...extra
     ]);
   assert.equal(plan().timingPreset, "realistic");
+  assert.equal(plan("--ai-benchmark", "count", "--arm", "B0").aiBenchmark, "count");
+  assert.throws(() => plan("--ai-benchmark", "failover"), /INVALID_OPTION/);
   assert.equal(plan().timeScale, 1);
   assert.equal(plan().timeoutMs, 600000);
   assert.equal(plan("--timing", "fast").timeoutMs, 120000);
@@ -365,7 +376,8 @@ function simulatedStack(dir, id) {
     minioPort: 28705,
     assertOwnership: port => assert.equal(port, 28705),
     runner: {},
-    async query(sql, [jobId]) {
+    async query(sql, [jobId] = []) {
+      if (sql.includes("information_schema.tables")) return [{ n: 0 }];
       assert.equal(jobId, id);
       if (sql.includes("FROM ai_job ")) return [{ attempt: 2, ids: [id] }];
       if (sql.includes("FROM ai_testdata_manifest ")) return [{ installs: 1 }];
@@ -527,6 +539,58 @@ test("the driver retries a failed compile through the API, then grades both dire
   assert.ok(!JSON.stringify(result).includes("#include"));
   assert.ok(!JSON.stringify(result).includes(encodeURIComponent(bank.inputs[0])));
   assert.equal((await collect(stack, id, "local", 0)).judgeOperations[0].attemptId, id);
+
+  await t.test("a measured B0 refusal and physical compilations survive a later grading timeout", async () => {
+    const sample = path.join(dir, "judge-output", "scheduler");
+    fs.mkdirSync(path.dirname(sample), { recursive: true });
+    const counts = Buffer.alloc(48);
+    const save = n => {
+      counts.writeDoubleLE(n, 8);
+      fs.writeFileSync(sample, counts);
+    };
+    save(2);
+    let graded = 0;
+    const refused = async (route, data) => {
+      if (route === "ai/start") {
+        save(18);
+        return { job: { id } };
+      }
+      if (route === "submission/getSubmissionDetail") {
+        if (graded++) throw new Error("GRADING_TIMEOUT");
+        return { meta: { status: "WrongAnswer", score: 0 } };
+      }
+      return api(route, data);
+    };
+    const run = { interventions: 0 };
+    await assert.rejects(
+      runJob(
+        stack,
+        refused,
+        fixture,
+        {
+          arm: "B0",
+          track: "T2",
+          aiBenchmark: "count",
+          count: 5,
+          adapter: "chat",
+          timeoutMs: 10000,
+          execution: "local"
+        },
+        provider,
+        run
+      ),
+      /GRADING_TIMEOUT/
+    );
+    assert.equal(graded, 2);
+    assert.equal(run.quality.referenceRun.verdict, "WrongAnswer");
+    assert.equal(run.physical.compilers, 16);
+    const { project } = await import("./final.mjs");
+    const failed = project({ arm: "B0", track: "T2" }, { ...run, solutionScope: { elapsedMs: 100 } });
+    assert.equal(failed.verified, false);
+    assert.equal(failed.workflowCompiles, 16);
+    assert.equal(failed.compiles, null);
+    assert.equal(failed.latency, null);
+  });
 });
 
 test("a reproducible paired schedule shuffles arm order, isolates directories and assigns ports by problem", async t => {
@@ -1093,4 +1157,91 @@ test("private draft and complete authoring use one upload, and the draft grade r
   assert.equal((await grade()).verified,true);
   current.samples[0].outputData+=" ";
   assert.equal((await grade()).verified,false);
+});
+
+test("all comparison arms approve only the shown allocation once through the owner API", async () => {
+  const digest = "c".repeat(64);
+  const job = {
+    id: randomUUID(),
+    status: "failed",
+    error: "AI_ALLOCATION_REVIEW_REQUIRED",
+    result: {
+      allocationReview: {
+        reason: "PARTIAL_CREDIT_ALLOCATION",
+        digest,
+        changes: [{ previousCount: 1, proposedCount: 10 }]
+      }
+    }
+  };
+  for (const arm of ["B0", "B1", "defaults", "legacy", "graph", "agent"]) {
+    const row = { interventions: 0 };
+    let calls = 0;
+    const api = async (method, args) => {
+      assert.equal(method, "ai/approveAllocation");
+      assert.deepEqual(args, { id: job.id, digest });
+      calls++;
+      return { id: job.id, queued: true };
+    };
+    const resume = j => reviewAllocation(api, j, { track: "T6", arm }, row, async () => ({ status: "completed" }));
+    assert.equal((await resume({ ...job, result: {} })).status, "failed");
+    assert.equal((await resume(job)).status, "completed");
+    assert.equal((await resume(job)).status, "failed");
+    assert.equal(calls, 1);
+    assert.deepEqual(row, { interventions: 1, allocationApproved: true });
+  }
+});
+
+test("solution compiler count is sampled at the exact proof for every engine", async t => {
+  const { solutionCompilers } = await import("./run.mjs");
+  const dir = scratch(t),
+    file = path.join(dir, "scheduler");
+  const counts = Buffer.alloc(48);
+  const update = n => {
+    counts.writeDoubleLE(n, 8);
+    fs.writeFileSync(file, counts);
+  };
+  const events = [];
+  const observer = subscriber(
+    e => events.push(e),
+    () => {},
+    file
+  );
+  const before = { compilers: 2 };
+  update(5);
+  observer.afterUpdate({
+    metadata: { tableName: "ai_job" },
+    entity: {
+      step: "testdata.candidate-qualified",
+      state: { workflow: { candidates: [{ role: "novel", status: "qualified" }] } }
+    }
+  });
+  update(6);
+  observer.afterUpdate({
+    metadata: { tableName: "ai_job" },
+    entity: { state: { solutionResult: { verdict: "passed", samples: 1, assurance: "independent-small" } } }
+  });
+  const queryRunner = { isTransactionActive: true };
+  const receipt = {
+    kind: "qualification",
+    operationId: "q",
+    attemptId: "a",
+    outcome: "pass",
+    counters: { cases: 5, passed: 5 }
+  };
+  observer.afterInsert({
+    metadata: { tableName: "ai_verification_receipt" },
+    entity: { ...receipt, kind: "proof.qualification", summary: { kind: "proof", receipt } },
+    queryRunner
+  });
+  update(7);
+  queryRunner.isTransactionActive = false;
+  observer.afterTransactionCommit({ queryRunner });
+  update(11);
+  const end = { compilers: 9 };
+  assert.deepEqual(
+    events.map(e => solutionCompilers(e.compilerCount, before, end)),
+    [3, 4, 5]
+  );
+  assert.equal(solutionCompilers(null, before, end), null);
+  assert.equal(solutionCompilers(12, before, end), null);
 });

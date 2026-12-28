@@ -5,7 +5,7 @@ import { In, type DataSource, type EntityManager } from "typeorm";
 import { claim, leaseDuration, until, type Pool, type Capacity } from "./claims";
 import { assertSession, dependencies, logicalKey, resolve } from "./dependencies";
 import { clock, EMPTY_HEAD, identity, lockRun, type JobRun, type LockedJob } from "./job-lock";
-import { leaseWhere, LIVE, lockLease, type Lease } from "./lease";
+import { leaseWhere, LIVE, lockLease, lockedOperation, type Lease } from "./lease";
 import { AiOperationDependencyEntity, AiOperationEntity } from "./operation.entity";
 import { saveProofs } from "./receipts";
 
@@ -133,14 +133,14 @@ export class AiOperationStore {
       const edges = dependencies(id, work);
       await manager.insert(AiOperationEntity, row);
       if (edges.length) await manager.insert(AiOperationDependencyEntity, edges);
-      const operation = await resolve(manager, row, false);
-      await appendChanges(manager, job, [change(row, "ready")]);
+      const operation = await resolve(manager, row, false, edges);
+      await appendChanges(manager, job, [change(row, "ready")], { now });
       return { operation, status: row.status, outputArtifactId: null };
     });
   }
 
-  claim(pool: Pool, worker: string, leaseMs: number, eligible?: string[]) {
-    return claim(this.db, pool, this.capacity[pool], worker, leaseMs, eligible);
+  claim(pool: Pool, worker: string, leaseMs: number, eligible?: string[], startTokens?: ReadonlyMap<string, string>) {
+    return claim(this.db, pool, this.capacity[pool], worker, leaseMs, eligible, startTokens);
   }
 
   async renew(lease: Lease, leaseMs: number) {
@@ -155,7 +155,7 @@ export class AiOperationStore {
         .setParameter("micros", leaseDuration.parse(leaseMs) * 1000)
         .execute();
       saved(result.affected);
-      return (await lockLease(manager, lease)).row.leaseUntil;
+      return (await lockedOperation(manager, lease)).leaseUntil;
     });
   }
 

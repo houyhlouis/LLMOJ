@@ -16,6 +16,7 @@ import rpc from "../../rpc";
 import { CanceledError } from "../../error";
 import { ensureFiles, getFile, hashFileAtPath } from "../../file";
 import { Request, runGeneration, validate } from "../../aiRunner";
+import { runnerDiagnostic } from "../../aiFailure";
 import { download, safelyJoinPath, uploadWithForm } from "../../utils";
 
 export interface AiExecutionExtraInfo {
@@ -311,7 +312,8 @@ async function executeTask(task: Task<AiExecutionExtraInfo, AiExecutionProgress>
     ].includes(error?.message)
       ? error.message
       : "AI execution failed";
-    winston.error(`AI execution task ${task.taskId} failed: ${message}`);
+    const reason = message === "AI execution failed" ? runnerDiagnostic(error) : message;
+    winston.error(`AI execution task ${task.taskId} failed: ${reason}`);
     const failure: AiRunFailure = error?.failure ? await uploadEvidence(task, error.failure, evidence) : null;
     // A transfer can also fail after the runner has finished its programs.
     const partialExecution = parseAiExecutionRecord(error?.partialExecution || complete?.execution);

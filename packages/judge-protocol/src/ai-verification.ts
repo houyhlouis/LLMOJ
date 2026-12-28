@@ -34,12 +34,18 @@ function validDevelopment(inputs?: AiDevelopmentInput[]) {
 export interface AiVerificationPolicy {
   version: 1;
   developmentCases?: number;
+  official?: 1;
+  /** Include the reference meaning on successful custom and floating target comparisons. */
+  targetMeanings?: 1;
+  officialBasis?: string;
   /** SHA-256 of the mathematical task, including its public interface. */
   task: string;
   /** Earlier development inputs forbidden in the independent cohort. */
   exclude?: string[];
   /** Private starting points only. These must be validated again on collision. */
   development?: AiDevelopmentInput[];
+  /** First subtask with a known small counterexample per target, or zero. Search order only. */
+  smallFailures?: number[];
   exhaustive?: AiFiniteDomain[];
   /** Only a single, automatic correctness predicate can consume a kept success. */
   repair?: true;
@@ -64,6 +70,7 @@ export type AiCheckBasis = "official_sample" | "reference_output" | "candidate_o
 
 export interface AiCheck {
   phase: AiCheckPhase;
+  trial?: number;
   draw?: { purpose: AiPurpose; ordinal: number; repeat: 0 | 1 };
   role: string;
   input: string;
@@ -71,8 +78,13 @@ export interface AiCheck {
   args: string[];
   /** For a comparison the role identifies the producer, and output is the actual digest. */
   output?: string;
+  /** Comparator-normalized output for challenge diversity. Never a cache or proof identity. */
+  answerDigest?: string;
+  /** Reference meaning for successful floating and custom small checks. */
+  expectedMeaning?: string;
   expected?: string;
   basis?: AiCheckBasis;
+  score?: number;
   outcome: "pass" | "WA" | "RE" | "TLE" | "MLE" | "failed" | "unknown";
   timeMs?: number;
   memoryBytes?: number;
@@ -132,9 +144,17 @@ const bases = new Set(["official_sample", "reference_output", "candidate_oracle"
 export function validVerificationPolicy(value: AiVerificationPolicy, confirmed: string[] = []) {
   return (
     value?.version === 1 &&
+    (value.targetMeanings === undefined || (value.targetMeanings === 1 && value.official === 1)) &&
+    (value.official === undefined
+      ? value.officialBasis === undefined
+      : value.official === 1 && hash(value.officialBasis)) &&
     (value.developmentCases === undefined || (count(value.developmentCases, 64) && value.developmentCases >= 16)) &&
     hash(value.task) &&
     validDevelopment(value.development) &&
+    (value.smallFailures === undefined ||
+      (Array.isArray(value.smallFailures) &&
+        value.smallFailures.length <= 4 &&
+        value.smallFailures.every(n => count(n, 1000)))) &&
     (value.repair === undefined || value.repair === true) &&
     (value.files === undefined ||
       (!!value.files &&
@@ -158,13 +178,17 @@ export function validVerificationPolicy(value: AiVerificationPolicy, confirmed: 
 const fields = new Set([
   "role",
   "draw",
+  "trial",
   "phase",
   "input",
   "args",
   "size",
   "output",
+  "answerDigest",
+  "expectedMeaning",
   "expected",
   "basis",
+  "score",
   "outcome",
   "timeMs",
   "memoryBytes",
@@ -185,6 +209,7 @@ export function validVerificationReport(value: AiVerificationReport) {
         item &&
         Object.keys(item).every(key => fields.has(key)) &&
         phases.has(item.phase) &&
+        (item.trial === undefined || (item.phase === "confirmation" && (item.trial === 1 || item.trial === 2))) &&
         (item.draw === undefined ||
           (item.draw &&
             Object.keys(item.draw).length === 3 &&
@@ -192,8 +217,18 @@ export function validVerificationReport(value: AiVerificationReport) {
             count(item.draw.ordinal, 7) &&
             count(item.draw.repeat, 1))) &&
         outcomes.has(item.outcome) &&
+        (item.score === undefined ||
+          (!!item.basis &&
+            Number.isFinite(item.score) &&
+            item.score >= 0 &&
+            item.score < 100 &&
+            item.outcome === (item.score === 0 ? "WA" : "failed"))) &&
         typeof item.role === "string" &&
         AI_PROGRAM_ROLE.test(item.role) &&
+        (item.expectedMeaning === undefined ||
+          (!!item.answerDigest && item.outcome === "pass" && hash(item.expectedMeaning))) &&
+        (item.answerDigest === undefined ||
+          (!!item.basis && item.role.startsWith("quality-challenge-") && hash(item.answerDigest))) &&
         hash(item.input) &&
         count(item.size, 256 * 1024 * 1024) &&
         Array.isArray(item.args) &&

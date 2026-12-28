@@ -9,23 +9,25 @@ import { withStack, stackFailure } from "../../dev/benchmark-stack.mjs";
 import { ownershipPort } from "../../dev/ownership.mjs";
 import { judgeOptions, validateStack } from "../../dev/judge.mjs";
 import { armEnvironment, checkFixture, digest, priceTable, selectArm } from "./arms.mjs";
+import { authoringFixture, submittedSource } from "./protocol.mjs";
 import { problem } from "./fixtures/index.mjs";
 import { draftPolicy } from "./fixtures/draft.mjs";
 import { verifyRuntime } from "./build.mjs";
 import { startProvider, scriptedModel, failureKinds, timingOptions } from "./provider.mjs";
 import { client, configure, prepareJob, scopeOf, startJob, waitJob } from "./site.mjs";
-import { evaluate,evaluateDraft } from "./evaluate.mjs";
+import { evaluate, evaluateDraft, externalProblem, grade, measurePrior, referenceOutcome } from "./evaluate.mjs";
+import { beginGoal, finishGoal } from "./goals.mjs";
 import { collect, observationStart, receiptTotals } from "./collect.mjs";
 import { reconcile, tracedCount, judgeWorkKnown } from "./reconcile.mjs";
 import { operatorCheck } from "./check-model.mjs";
 
 const root = path.resolve(import.meta.dirname, "../../..");
 const usage = `node deploy/benchmark/ai/run.mjs --tree DIR --build DIR --dir EMPTY --base-port N --rootfs DIR --account USER --output FILE
-  [--arm graph|legacy|execution|current|B0|B1|B1-shared|B1-receipts|B1-promotion] [--variant B0|B1|B1-shared|B1-receipts|B1-promotion]
-  [--problem ledger] [--track T1|T2|T4|T5|T7|T8|T9] [--count N] [--execution local|judges]
+  [--arm defaults|agent|graph|legacy|execution|current|B0|B1|B1-shared|B1-receipts|B1-promotion] [--variant B0|B1|B1-shared|B1-receipts|B1-promotion]
+  [--problem ledger] [--track T1|T2|T4|T5|T6|T7|T8|T9] [--count N] [--execution local|judges]
   [--adapter chat|responses|anthropic] [--failure 429|poll-429|timeout|truncated|broken]
   [--interrupt model|judge|transfer|sealed|publication] [--cache cold|warm] [--repetition N]
-  [--timing realistic|fast] [--time-scale 1] [--timeout-ms N] [--slots N] [--memory-mib N] [--ai-slots N] [--provider-config FILE]
+  [--ai-benchmark count] [--timing realistic|fast] [--time-scale 1] [--timeout-ms N] [--slots N] [--memory-mib N] [--ai-slots N] [--provider-config FILE]
 Realistic timing is the scripted default. The time scale divides simulated delays only.
 Use a fresh stack directory and an independent port range per process. Requires a Linux judge and a current sudo ticket.
 Provider config is opt-in outside CI only. Supply a private JSON file with allowPaid=true, budget.requests,
@@ -76,10 +78,11 @@ export function options(args) {
     "slots",
     "memory-mib",
     "ai-slots",
+    "ai-benchmark",
     "provider-config"
   ];
   const { values: v } = parseArgs({ args, options: Object.fromEntries(keys.map(k => [k, { type: "string" }])) });
-  const track = choose(v.track ?? "T4", ["T1","T2", "T4", "T5", "T7", "T8", "T9"]);
+  const track = choose(v.track ?? "T4", ["T1", "T2", "T4", "T5", "T6", "T7", "T8", "T9"]);
   const failure = choose(v.failure ?? (track === "T7" ? "broken" : null), [null, ...failureKinds]);
   const interrupt = choose(v.interrupt ?? (track === "T9" ? "model" : null), [
     null,
@@ -104,6 +107,8 @@ export function options(args) {
   const cache = choose(v.cache ?? "cold", ["cold", "warm"]);
   if (cache === "warm" && track === "T9") throw new Error("WARMUP_WOULD_CONSUME_INTERRUPT");
   const liveFile = v["provider-config"];
+  if (v.arm === "agent" && (liveFile || !["T2", "T4", "T5", "T6", "T7"].includes(track) || adapter !== "chat"))
+    throw new Error("SCRIPTED_AGENT_REQUIRED");
   if (
     liveFile &&
     (process.env.CI ||
@@ -131,6 +136,7 @@ export function options(args) {
       aiSlots: number(v["ai-slots"] ?? 1, 1, 511)
     }),
     basePort,
+    ...(v["ai-benchmark"] !== undefined && { aiBenchmark: choose(v["ai-benchmark"], ["count"]) }),
     build: path.resolve(v.build),
     output,
     track,
@@ -143,6 +149,7 @@ export function options(args) {
     liveFile,
     problem: v.problem ?? "ledger",
     arm: v.arm ?? "current",
+    ...(v.arm === "agent" && { engine: "hybrid" }),
     ...(["graph", "legacy"].includes(v.arm) && { engine: v.arm }),
     ...(v["delay-seed"] != null && { delaySeed: number(v["delay-seed"], 1, 2147483647) }),
     variant: v.variant ?? "B0",
@@ -224,6 +231,64 @@ export function scriptedUsage(log, adapter) {
   };
 }
 
+export function solutionCompilers(count, before, physical) {
+  if (![count, before?.compilers, physical?.compilers].every(n => Number.isSafeInteger(n) && n >= 0)) return null;
+  const delta = count - before.compilers;
+  return delta >= 0 && delta <= physical.compilers ? delta : null;
+}
+
+export function testedSolution(start, end, log, adapter) {
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return null;
+  const window = log?.filter(r => r.startMs >= start && r.startMs <= end);
+  const complete = window?.length && window.every(r => Number.isFinite(r.elapsedMs) && r.startMs + r.elapsedMs <= end);
+  const usage = complete ? scriptedUsage(window, adapter) : { generations: null, tokens: null, cost: null };
+  return { elapsedMs: end - start, ...usage };
+}
+
+// Retain the complete workflow for diagnostics. Consumers of the ordinary
+// result metrics must not charge publication to a solution-only comparison.
+export function solutionMetrics(run) {
+  const { elapsedMs, testedMs, generations, cost, tokens, completed, verified, failure, freshBuilds } = run;
+  const window = run.solutionScope;
+  const reference = referenceOutcome(run.quality?.referenceRun);
+  const refused = reference === "refused";
+  const unavailable = reference === "inconclusive" || run.quality?.referenceRun === null;
+  const time = refused || unavailable ? null : (window?.elapsedMs ?? null);
+  return {
+    ...run,
+    reference,
+    workflowTotals: run.workflowTotals ?? {
+      elapsedMs,
+      testedMs,
+      generations,
+      cost,
+      tokens,
+      completed,
+      verified,
+      failure,
+      compilers: run.physical?.compilers ?? null,
+      freshBuilds
+    },
+    elapsedMs: time,
+    testedMs: time,
+    generations: window?.generations ?? null,
+    tokens: window?.tokens ?? null,
+    cost: window?.cost ?? null,
+    freshBuilds: null,
+    completed: window || refused ? true : null,
+    verified: refused ? false : unavailable ? null : window ? true : null,
+    failure: refused
+      ? "VERIFICATION_FAILED"
+      : unavailable
+        ? reference === "inconclusive"
+          ? "GRADING_INCONCLUSIVE"
+          : (failure ?? "GRADING_MISSING")
+        : window
+          ? null
+          : (failure ?? null)
+  };
+}
+
 export function hostSample() {
   return { at: new Date().toISOString(), loadAverage: os.loadavg(), freeMemoryBytes: os.freemem() };
 }
@@ -268,13 +333,58 @@ export async function terminalDetail(api, id, includeSpans) {
   return detail;
 }
 
+// The comparison owns this disposable package. Approve only the exact
+// allocation shown by the normal review API, at most once for each job.
+export async function reviewAllocation(api, job, plan, result, wait) {
+  if (
+    plan.liveFile ||
+    job.status !== "failed" ||
+    !job.error?.startsWith("AI_ALLOCATION_REVIEW_REQUIRED") ||
+    result.allocationApproved
+  )
+    return job;
+  const review = job.allocationReview ?? job.result?.allocationReview;
+  if (!/^[0-9a-f]{64}$/.test(review?.digest)) return job;
+  const { id, queued } = await api("ai/approveAllocation", { id: job.id, digest: review.digest });
+  if (id !== job.id || !queued) throw new Error("ALLOCATION_NOT_APPROVED");
+  result.interventions++;
+  result.allocationApproved = true;
+  return wait();
+}
+
 export async function runJob(stack, api, fixture, plan, provider, result) {
   result.phase = "prepare";
-  const params = await prepareJob(api, fixture, plan);
+  const protocolAgent = plan.arm === "agent" && fixture.type !== "Traditional";
+  const params = protocolAgent
+    ? {
+        action: "testdata",
+        count: plan.count,
+        problemId: await externalProblem(
+          api,
+          stack.minioPort,
+          authoringFixture(fixture),
+          { inputs: fixture.samples.map(s => s.inputData), outputs: [] },
+          stack.assertOwnership
+        )
+      }
+    : plan.track === "T6" || fixture.programs?.checker
+      ? {
+          action: "testdata",
+          count: plan.count,
+          problemId: await externalProblem(
+            api,
+            stack.minioPort,
+            fixture,
+            { inputs: fixture.samples.map(s => s.inputData), outputs: fixture.samples.map(s => s.outputData) },
+            stack.assertOwnership
+          )
+        }
+      : await prepareJob(api, fixture, plan);
   const offset = observationStart(stack.dir);
   const sample = path.join(stack.dir, "judge-output", "scheduler");
   const before = plan.aiBenchmark && executionCounts(sample);
   result.host = { start: hostSample() };
+  const scopeStart = Date.now();
   const started = performance.now();
   const marker = path.join(stack.dir, "interrupted");
   const tick = async () => {
@@ -294,14 +404,15 @@ export async function runJob(stack, api, fixture, plan, provider, result) {
   let job;
   try {
     result.phase = "workflow";
-    result.jobId = await startJob(api, fixture, { params });
+    result.jobId =
+      plan.arm === "agent" ? await beginGoal(api, params, plan, fixture) : await startJob(api, fixture, { params });
     const wait = () =>
       waitJob(api, result.jobId, {
         engine: plan.engine,
         timeoutMs: Math.max(1, plan.timeoutMs - (performance.now() - started)),
         tick
       });
-    job = await wait();
+    job = await reviewAllocation(api, await wait(), plan, result, wait);
     if (
       job.status === "failed" &&
       plan.failure === "broken" &&
@@ -310,7 +421,11 @@ export async function runJob(stack, api, fixture, plan, provider, result) {
     ) {
       result.interventions++;
       await api("ai/retry", { id: job.id, retryFrom: "regenerate" });
-      job = await wait();
+      job = await reviewAllocation(api, await wait(), plan, result, wait);
+    }
+    if (job.status === "completed" && plan.arm === "agent") {
+      await finishGoal(api, fixture, job, plan, result);
+      if (plan.track !== "T2") job = (await api("ai/jobDetail", { id: job.id })).job;
     }
     result.completed = job.status === "completed";
   } finally {
@@ -326,6 +441,21 @@ export async function runJob(stack, api, fixture, plan, provider, result) {
       Object.assign(result, measuredWork(result.measurements, !!plan.liveFile));
       if (job && !result.completed) result.failure = detail.errorCode || "JOB_FAILED";
       Object.assign(result, await collect(stack, result.jobId, plan.execution, offset));
+      if (plan.track === "T2") {
+        const fallback =
+          plan.arm === "agent" && result.measurements?.complete
+            ? Date.parse(result.measurements?.milestones?.independentlyVerified)
+            : null;
+        result.solutionScope = testedSolution(
+          scopeStart,
+          result.solutionAt ?? fallback,
+          result.providerLog,
+          plan.adapter
+        );
+        if (result.solutionScope)
+          result.solutionScope.compilers = solutionCompilers(result.solutionCompilerCount, before, result.physical);
+        delete result.solutionCompilerCount;
+      }
       if (plan.aiBenchmark) result.receipts = await receiptTotals(stack, result.jobId);
       result.phase = "workflow";
     }
@@ -337,12 +467,24 @@ export async function runJob(stack, api, fixture, plan, provider, result) {
     (result.interrupted !== "worker" || !result.judgeOperations?.some(op => op.attempts.length > 1))
   )
     throw new Error("MISSED_FAILOVER");
-  if(plan.track==="T1"){
-    result.phase="evaluation";
-    result.quality=await evaluateDraft(api,fixture,job);
-    result.verified=result.activations===0&&result.quality.verified;
-    if(!result.verified)result.failure="DRAFT_MISMATCH";
-    else result.phase="verified";
+  if (plan.track === "T1") {
+    result.phase = "evaluation";
+    result.quality = await evaluateDraft(api, fixture, job);
+    result.verified = result.activations === 0 && result.quality.verified;
+    if (!result.verified) result.failure = "DRAFT_MISMATCH";
+    else result.phase = "verified";
+    return;
+  }
+  result.quality = { referenceRun: null };
+  if (plan.arm === "agent" && plan.track === "T2") {
+    const { heldOut } = await import("./fixtures/held-out.mjs");
+    const problemId = await externalProblem(api, stack.minioPort, fixture, heldOut(fixture.id), stack.assertOwnership);
+    const referenceRun = await grade(api, problemId, submittedSource(fixture), plan.timeoutMs);
+    result.quality = { referenceRun, verified: referenceOutcome(referenceRun) === "accepted" };
+    result.verified = result.quality.verified;
+    result.testedMs = result.solutionScope?.elapsedMs ?? null;
+    if (!result.verified) result.failure = "VERIFICATION_FAILED";
+    else result.phase = "verified";
     return;
   }
   if (result.activations !== 1) throw new Error("ACTIVATION_COUNT");
@@ -357,11 +499,19 @@ export async function runJob(stack, api, fixture, plan, provider, result) {
     job,
     heldOut(fixture.id),
     plan.timeoutMs,
-    stack.assertOwnership
+    stack.assertOwnership,
+    plan.track === "T6"
+      ? await measurePrior(api, stack.minioPort, fixture, heldOut(fixture.id), plan.timeoutMs, stack.assertOwnership)
+      : undefined,
+    referenceRun => {
+      result.quality = { referenceRun };
+    }
   );
-  if(plan.track==="T8"&&plan.engine){
-    const statuses=await Promise.all(["zh_CN","en_US"].map(locale=>api("ai/tutorialStatus",{discussionId:job.result.discussionIds?.[locale]})));
-    result.quality.metadata.bound=statuses.every(value=>value.tutorial?.assurance==="active");
+  if (plan.track === "T8" && plan.engine) {
+    const statuses = await Promise.all(
+      ["zh_CN", "en_US"].map(locale => api("ai/tutorialStatus", { discussionId: job.result.discussionIds?.[locale] }))
+    );
+    result.quality.metadata.bound = statuses.every(value => value.tutorial?.assurance === "active");
   }
   if (plan.aiBenchmark) {
     const quality = job.result.testdataQuality || {};
@@ -376,6 +526,10 @@ export async function runJob(stack, api, fixture, plan, provider, result) {
   if (!result.verified) result.failure = "VERIFICATION_FAILED";
   else result.phase = "verified";
   result.testedMs = null;
+  if (plan.track === "T2") {
+    result.testedMs = result.solutionScope?.elapsedMs ?? null;
+    return;
+  }
   const end = result.measurements?.milestones?.independentlyVerified;
   const testedMs = Date.parse(end) - Date.parse(job.createdAt);
   if (result.measurements?.complete && result.quality.differential >= 64 && Number.isFinite(testedMs) && testedMs >= 0)
@@ -383,8 +537,9 @@ export async function runJob(stack, api, fixture, plan, provider, result) {
 }
 
 export async function run(plan) {
+  if (plan.arm === "agent" && plan.liveFile) throw new Error("SCRIPTED_AGENT_REQUIRED");
   const fixture = problem(plan.problem);
-  const scope = scopeOf(fixture, plan.track);
+  const scope = plan.arm === "agent" && fixture.type !== "Traditional" ? "testdata" : scopeOf(fixture, plan.track);
   const { fixtureDigests } = await import("./fixtures/digests.mjs");
   const fixtureDigest = checkFixture(fixture.id, fixtureDigests);
   const { identity, settings, verifyBuild } = selectArm(plan);
@@ -469,8 +624,21 @@ export async function run(plan) {
       await configure(api, provider, { adapter: plan.adapter, background: plan.background, live });
       if (plan.cache === "warm") {
         result.phase = "warmup";
-        const warmup = await startJob(api, fixture, plan);
-        if ((await waitJob(api, warmup, plan)).status !== "completed") throw new Error("WARMUP_FAILED");
+        if (plan.arm === "agent") {
+          const warm = { ...result };
+          await runJob(
+            stack,
+            api,
+            fixture,
+            { ...plan, cache: "cold", failure: null, track: plan.track === "T7" ? "T4" : plan.track },
+            provider,
+            warm
+          );
+          if (!warm.verified) throw new Error("WARMUP_FAILED");
+        } else {
+          const warmup = await startJob(api, fixture, plan);
+          if ((await waitJob(api, warmup, plan)).status !== "completed") throw new Error("WARMUP_FAILED");
+        }
         await pause(200);
         provider.reset(failures);
       }
@@ -486,7 +654,7 @@ export async function run(plan) {
   if (result.failure) result.judgeLog = path.join(plan.dir, "judge.log");
   result.reconciliation = reconcile(result);
   if (!judgeWorkKnown(result)) result.freshBuilds = null;
-  return result;
+  return plan.track === "T2" ? solutionMetrics(result) : result;
 }
 
 if (import.meta.main) {

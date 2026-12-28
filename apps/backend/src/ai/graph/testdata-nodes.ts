@@ -19,7 +19,11 @@ import { compactState, stableSnapshot } from "./state";
 
 import { SYSTEM, generateRoleText } from "./text-port";
 
+import { CompilerRejection } from "./preflight-repair";
+
 import { VerificationNodes } from "./verification-nodes";
+
+import { assessSelection } from "../verification/assessment";
 
 import {
   qualityPlanSchema,
@@ -93,7 +97,6 @@ import {
 } from "../ai-judging-contract";
 import {
   normalizeAiQualityPlan,
-  assertAiQualityResult,
   AiPlanError,
   AiQualityRequest,
   aiPlanProposal,
@@ -110,11 +113,16 @@ import {
   sharedQualification,
   verificationPolicy
 } from "../ai-qualification";
+
+import { finishProtocolData } from "../protocol/job";
+import { currentVerification } from "../verification/goals-job";
+import { prepareOfficial, startControls, finish as finishVerification } from "../verification/official";
+import type { FinalRequest } from "../verification/engine";
 import { buildPolicy } from "../ai-execution-receipts";
 
 import { corpusDigest, currentExecution, executionProvenance, verifiedCorpus } from "../ai-operation";
 
-import { generationRevision, deterministicGenerator } from "../ai-repair";
+import { sha256Of, generationRevision, deterministicGenerator } from "../ai-repair";
 
 import { milestone } from "../observability/trace";
 import { recordActivation, recordObjectBytes } from "../ai-job-metrics";
@@ -576,7 +584,8 @@ export abstract class TestdataNodes extends VerificationNodes {
     const graph = currentGraph();
     if (
       graph &&
-      (problem.type !== ProblemType.Traditional || this.runnerService.mode(job.id) !== job.input.policy.execution)
+      ((problem.type !== ProblemType.Traditional && !job.input.protocol) ||
+        this.runnerService.mode(job.id) !== job.input.policy.execution)
     )
       throw new AiError("AI_TASK_NEEDS_CONFIGURATION");
     if (job.state.testdataManifestId) {
@@ -594,6 +603,8 @@ export abstract class TestdataNodes extends VerificationNodes {
     }
     cleanSavedPlan(job.state);
     const manifestBase = await this.manifests.baseline(problem, snapshot, job);
+    if (job.input.verification && job.input.verification.baseline !== manifestBase)
+      throw new AiError("PROBLEM_CHANGED_DURING_AI");
     const datasetJob = graph ? { ...job, state: compactState(job) } : job;
     await admitDataset(this.db, datasetJob, manager => this.coordinator.assertJob(job, manager));
     if (graph) {
@@ -614,7 +625,10 @@ export abstract class TestdataNodes extends VerificationNodes {
         existingJudgeInfo.grader?.filename
       ].filter(Boolean)
     ];
-    if (protectedSources.some(filename => ["make.cpp", "std.cpp", "validator.cpp", "data.yaml"].includes(filename)))
+    if (
+      !job.input.verification &&
+      protectedSources.some(filename => ["make.cpp", "std.cpp", "validator.cpp", "data.yaml"].includes(filename))
+    )
       throw new AiError("GENERATOR_FILENAME_CONFLICT");
     let { count } = job.input;
     if (!Number.isInteger(count) || count < 5 || count > 1000) throw new AiError("INVALID_TEST_COUNT");
@@ -798,7 +812,7 @@ export abstract class TestdataNodes extends VerificationNodes {
       fileIds: existingHelpers.fileIds,
       helperDigest: aiContractDigest(existingHelpers)
     };
-    if (!resumed) await this.coordinator.checkpoint(job, "testdata.plan", base + share * 0.1);
+    if (!graph && !resumed) await this.coordinator.checkpoint(job, "testdata.plan", base + share * 0.1);
     // Before any program is written: the problem's scoring is kept, or its owner reviews the change
     const scoring = decideScoring(establishedScoring, plan.subtasks, !protocolProblem, job.state.scoringApproval);
     if ("review" in scoring) {
@@ -841,6 +855,36 @@ export abstract class TestdataNodes extends VerificationNodes {
       : "";
     let programs = steps();
     let adversarialInstructions: string;
+    // Only a definitive compiler rejection can authorize a patch. Never make a
+    // model call while holding the legacy workflow's model-result writer.
+    let legacyRepairs = Promise.resolve();
+    const admit = async (role: string, source: string, prepare?: () => Promise<void>) => {
+      const compile = async () => {
+        await prepare?.();
+        if (job.state.rejectedPrograms?.[role]?.includes(sha256Of(source))) {
+          if (graph) await graph.program(role, source);
+          throw new AiError("AI_ARTIFACT_COMPILE_FAILED", role);
+        }
+        try {
+          await this.compileArtifact(job, problem, snapshot, role, source);
+          return null;
+        } catch (error) {
+          if (!(error instanceof CompilerRejection)) throw error;
+          return error;
+        }
+      };
+      const failure = prepare && !graph ? await coordinateModelResult(compile) : await compile();
+      if (!failure) return;
+      const fix = () => this.repairPreflight(job, config, problem, snapshot, failure.row, failure);
+      // Independent authors keep running. Only edits share the lifetime budget and revision sequence.
+      if (graph) await graph.serializeRepair(fix);
+      else {
+        legacyRepairs = legacyRepairs.then(fix);
+        await legacyRepairs;
+      }
+    };
+    // Graph proposal completions are durable and already emitted an event. Only
+    // the legacy engine needs another checkpoint to persist each answer.
     const nodes: Programs = {
       generator: async () => {
         if (programs.make.generate) {
@@ -856,9 +900,9 @@ export abstract class TestdataNodes extends VerificationNodes {
               )}\nRequired early family scenarios: ${JSON.stringify(this.boundaryCases(job))}. Implement each case index exactly as its family describes.\n${protocolInstructions}${adversarialInstructions}${repair}`
             )
           );
-          await this.coordinator.checkpoint(job, "testdata.make", base + share * 0.2);
+          if (!graph) await this.coordinator.checkpoint(job, "testdata.make", base + share * 0.2);
         }
-        await this.compileArtifact(job, problem, snapshot, "make", job.state.makeCode);
+        await admit("make", job.state.makeCode);
       },
       checker: async () => {
         if (programs.checker && programs.checker.generate) {
@@ -874,9 +918,9 @@ export abstract class TestdataNodes extends VerificationNodes {
           );
           if (/\bquitp\s*\(|\b_pc\b/.test(job.state.checkerCode))
             throw new AiError("PARTIAL_SCORE_CHECKER_NOT_ALLOWED");
-          await this.coordinator.checkpoint(job, "testdata.checker", base + share * 0.4);
+          if (!graph) await this.coordinator.checkpoint(job, "testdata.checker", base + share * 0.4);
         }
-        if (job.state.checkerCode) await this.compileArtifact(job, problem, snapshot, "checker", job.state.checkerCode);
+        if (job.state.checkerCode) await admit("checker", job.state.checkerCode);
       },
       validator: async () => {
         // Generate this independently from the generator/solution so their shared mistakes
@@ -894,9 +938,9 @@ export abstract class TestdataNodes extends VerificationNodes {
               )}${repair}`
             )
           );
-          await this.coordinator.checkpoint(job, "testdata.validator", base + share * 0.43);
+          if (!graph) await this.coordinator.checkpoint(job, "testdata.validator", base + share * 0.43);
         }
-        await this.compileArtifact(job, problem, snapshot, "validator", job.state.validatorCode);
+        await admit("validator", job.state.validatorCode);
       },
       protocol: async () => {
         if (protocolProblem) {
@@ -923,7 +967,7 @@ export abstract class TestdataNodes extends VerificationNodes {
             );
             await this.coordinator.checkpoint(job, `testdata.${role}`, base + share * 0.435);
           }
-          await this.compileArtifact(job, problem, snapshot, role, job.state[key]);
+          await admit(role, job.state[key]);
           if (programs.grader && programs.grader.generate) {
             await this.coordinator.checkpoint(job, "testdata.grader", base + share * 0.438);
             const wrapper = await this.roleModel(
@@ -1018,13 +1062,14 @@ export abstract class TestdataNodes extends VerificationNodes {
             sha256: createHash("sha256").update(job.state.stdCode).digest("hex"),
             validated: false
           };
-          await this.coordinator.checkpoint(job, "testdata.std", base + share * 0.44);
+          if (!graph) await this.coordinator.checkpoint(job, "testdata.std", base + share * 0.44);
         }
-        await this.compileArtifact(job, problem, snapshot, "std", job.state.stdCode);
+        await admit("std", job.state.stdCode);
       }
     };
-    if (graph && job.state.graphRepair) await this.ownerRepair(job, config, problem, snapshot);
-    const early = graph ? startAuthors(nodes) : undefined;
+    if ((graph || job.state.graphRepair?.admission) && !job.input.verification && job.state.graphRepair)
+      await this.ownerRepair(job, config, problem, snapshot);
+    const early = graph && !protocolProblem ? startAuthors(nodes) : undefined;
     let exhaustive: ReturnType<typeof finiteDomains>;
     let allocationChange: ReturnType<typeof allocationReview>;
     let applyDomains: () => Promise<void>;
@@ -1040,7 +1085,7 @@ export abstract class TestdataNodes extends VerificationNodes {
           delete job.state.makeCode;
           delete job.state.qualityArtifacts;
           delete job.state.qualityValidation;
-          await this.coordinator.checkpoint(job, "testdata.quality-plan", base + share * 0.15);
+          if (!graph) await this.coordinator.checkpoint(job, "testdata.quality-plan", base + share * 0.15);
         } else job.state.qualityPlan = normalizeAiQualityPlan(job.state.qualityPlan, plan.subtasks);
         // Before any program is written: every target gets a case built for it, and a case the search could replace
         // (review Part III, H06/W05)
@@ -1077,6 +1122,11 @@ export abstract class TestdataNodes extends VerificationNodes {
           job.state.warnings = [...new Set([...(job.state.warnings || []), "TEST_COUNT_ADJUSTED"])];
       };
       await applyDomains();
+      const verification = currentVerification();
+      if (verification?.settings.parallel && job.state.workflow?.contract?.status === "verified") {
+        await verification.step("controls");
+        startControls(verification);
+      }
       adversarialInstructions = protocolProblem
         ? ""
         : `\nMandatory quality targets: ${JSON.stringify(
@@ -1140,13 +1190,10 @@ export abstract class TestdataNodes extends VerificationNodes {
                 )
               )
             : artifacts[artifact.field];
-          const admit = async () => {
+          await admit(artifact.role, source, async () => {
             artifacts[artifact.field] = source;
             await this.coordinator.checkpoint(job, artifact.step.role, base + share * 0.443);
-            await this.compileArtifact(job, problem, snapshot, artifact.role, source);
-          };
-          if (graph) await admit();
-          else await coordinateModelResult(admit);
+          });
         }),
         alternative: async () => {
           if (programs.alternative.generate) {
@@ -1163,9 +1210,9 @@ export abstract class TestdataNodes extends VerificationNodes {
                 )
               )
             });
-            await this.coordinator.checkpoint(job, "testdata.alternative", base + share * 0.444);
+            if (!graph) await this.coordinator.checkpoint(job, "testdata.alternative", base + share * 0.444);
           }
-          await this.compileArtifact(job, problem, snapshot, "quality-alt-0", artifacts.alternatives[0].code);
+          await admit("quality-alt-0", artifacts.alternatives[0].code);
         },
         targets: qualityPlan.targets.map((target, index: number) => {
           const { index: existing, role } = challenges[index];
@@ -1174,13 +1221,7 @@ export abstract class TestdataNodes extends VerificationNodes {
             index: ordinal,
             author: async () => {
               if (existing >= 0) {
-                await this.compileArtifact(
-                  job,
-                  problem,
-                  snapshot,
-                  `quality-challenge-${existing}`,
-                  artifacts.challenges[existing].code
-                );
+                await admit(`quality-challenge-${existing}`, artifacts.challenges[existing].code);
                 return;
               }
               await this.coordinator.checkpoint(job, "testdata.challenge", base + share * 0.445);
@@ -1204,14 +1245,8 @@ export abstract class TestdataNodes extends VerificationNodes {
               };
               if (graph) artifacts.challenges[ordinal] = candidate;
               else artifacts.challenges.push(candidate);
-              await this.coordinator.checkpoint(job, "testdata.challenge", base + share * 0.445);
-              await this.compileArtifact(
-                job,
-                problem,
-                snapshot,
-                `quality-challenge-${graph ? ordinal : artifacts.challenges.length - 1}`,
-                challengeCode
-              );
+              if (!graph) await this.coordinator.checkpoint(job, "testdata.challenge", base + share * 0.445);
+              await admit(`quality-challenge-${graph ? ordinal : artifacts.challenges.length - 1}`, challengeCode);
             },
             qualify: async () => {
               const i = artifacts.challenges.findIndex(item => item?.id === target.id);
@@ -1233,7 +1268,7 @@ export abstract class TestdataNodes extends VerificationNodes {
           : undefined
       };
     }
-    if (graph) await graphPrograms(nodes, early);
+    if (graph && !protocolProblem) await graphPrograms(nodes, early);
     else await legacyPrograms(nodes);
     if (!protocolProblem) {
       const { qualityPlan, qualityArtifacts: artifacts } = job.state;
@@ -1241,6 +1276,7 @@ export abstract class TestdataNodes extends VerificationNodes {
       await applyDomains();
       qualityRequest = {
         version: 1,
+        ...(job.state.dataset && job.input.features?.smallGeneratorSearch === 1 && { smallGeneratorSearch: 1 }),
         oracleDomain: {
           maxBytes: 1024 * 1024,
           method: qualityPlan.oracleMethod,
@@ -1260,7 +1296,7 @@ export abstract class TestdataNodes extends VerificationNodes {
     // A repair the owner asked for, before the profiles: a repaired reference solution reads stdin (review Part III,
     // W04)
     const previousValidator = job.state.validatorCode;
-    await this.ownerRepair(job, config, problem, snapshot);
+    if (!job.input.verification) await this.ownerRepair(job, config, problem, snapshot);
     if (qualityRequest && previousValidator !== job.state.validatorCode) {
       await applyDomains();
       cases = allocation.cases;
@@ -1351,10 +1387,16 @@ export abstract class TestdataNodes extends VerificationNodes {
       for (;;) {
         const range = { base, share, quality: !!qualityRequest, count };
         try {
+          const ctx = currentVerification();
+          if (job.input.verification && !job.input.protocol && !ctx) throw new AiError("OPERATION_DEPENDENCY_CONFLICT");
+          // eslint-disable-next-line no-await-in-loop -- A changed domain requires a newly bound verifier.
+          const prepared = ctx && (await prepareOfficial(ctx, runnerRequest as unknown as FinalRequest));
           // eslint-disable-next-line no-await-in-loop -- One new closed subtask per retry.
           result = await this.runGenerationSandbox(job, config, problem, snapshot, runnerRequest, progress =>
             saveGenerationProgress(this.coordinator, job, range, progress)
           );
+          // eslint-disable-next-line no-await-in-loop -- Seal only the proven assignment.
+          if (prepared) await finishVerification(ctx, prepared, { request: prepared.request, result });
           break;
         } catch (error) {
           if (!qualityRequest) throw error;
@@ -1394,7 +1436,13 @@ export abstract class TestdataNodes extends VerificationNodes {
       )
         throw new AiError("INVALID_SANDBOX_RESPONSE");
       if (qualityRequest) {
-        assertAiQualityResult(result.validation?.quality, qualityRequest, cases);
+        const assessment = assessSelection(
+          result.validation?.quality,
+          qualityRequest,
+          cases,
+          job.state.stdCode,
+          !!runnerRequest.verification?.official
+        );
         if (
           result.finalCases != null &&
           (!Array.isArray(result.finalCases) ||
@@ -1410,6 +1458,8 @@ export abstract class TestdataNodes extends VerificationNodes {
         )
           throw new AiError("INVALID_SANDBOX_RESPONSE");
         job.state.qualityValidation = result.validation.quality;
+        if (assessment.similar)
+          job.state.warnings = [...new Set([...(job.state.warnings || []), "SIMILAR_VERIFICATION_SOURCES"])];
         if (exhaustive.length) {
           const coverage = exhaustive.map(({ subtask, inputs, proof }) => ({
             ...(proof && { proof }),
@@ -1422,6 +1472,11 @@ export abstract class TestdataNodes extends VerificationNodes {
           job.state.technical.exhaustive = coverage;
         }
       }
+      if (job.input.protocol)
+        await finishProtocolData(
+          runnerRequest as unknown as import("../protocol/assessment").OfficialRun["request"],
+          result
+        );
       if (job.state.referenceSource)
         job.state.referenceSource = {
           ...job.state.referenceSource,
@@ -1478,13 +1533,15 @@ export abstract class TestdataNodes extends VerificationNodes {
       };
       if (protocolProblem) {
         const role = problem.type === "Interaction" ? "interactor" : "manager";
-        addSource(`${prefix + role}.cpp`, job.state[`${role}Code`]);
+        if (!job.input.protocol?.helper) addSource(`${prefix + role}.cpp`, job.state[`${role}Code`]);
         const extraSources: Record<string, string> = {};
         for (const [filename, content] of Object.entries<string>(job.state.protocolExtraSourceFiles || {})) {
+          if (job.input.protocol && previous.extraSourceFiles?.[CodeLanguage.Cpp]?.[filename]) continue;
           addSource(prefix + filename, content);
           extraSources[filename] = prefix + filename;
         }
-        if (job.state.graderCode) addSource(`${prefix}grader.cpp`, job.state.graderCode);
+        if (job.state.graderCode && !(job.input.protocol && previous.grader))
+          addSource(`${prefix}grader.cpp`, job.state.graderCode);
         judgeInfo = {
           timeLimit: plan.timeLimitMs,
           memoryLimit: plan.memoryLimitMiB,
@@ -1495,12 +1552,16 @@ export abstract class TestdataNodes extends VerificationNodes {
             cases,
             index => ({ inputFile: `${prefix}${index + 1}.in` })
           ),
-          [role]: publishedProtocolHelper(run.profiles, role, previous[role], `${prefix}${role}.cpp`),
+          [role]: job.input.protocol?.helper
+            ? structuredClone(previous[role])
+            : publishedProtocolHelper(run.profiles, role, previous[role], `${prefix}${role}.cpp`),
           extraSourceFiles: {
             ...(previous.extraSourceFiles || {}),
             [CodeLanguage.Cpp]: { ...(previous.extraSourceFiles?.[CodeLanguage.Cpp] || {}), ...extraSources }
           },
-          ...(job.state.graderCode ? { grader: { filename: `${prefix}grader.cpp` } } : {})
+          ...(job.state.graderCode
+            ? { grader: job.input.protocol && previous.grader ? previous.grader : { filename: `${prefix}grader.cpp` } }
+            : {})
         };
       }
       for (const [filename, source] of [
@@ -1508,24 +1569,27 @@ export abstract class TestdataNodes extends VerificationNodes {
         ["std.cpp", job.state.stdCode],
         ["validator.cpp", job.state.validatorCode]
       ]) {
-        addSource(filename, source);
-        if (problem.type === ProblemType.Traditional) addSource(prefix + filename, source);
+        if (!job.input.verification) addSource(filename, source);
+        if (job.input.verification || problem.type === ProblemType.Traditional) addSource(prefix + filename, source);
       }
       if (problem.type === ProblemType.Traditional) {
         Object.assign(judgeInfo, {
-          selfEval: {
-            generatorFile: `${prefix}make.cpp`,
-            ...(job.state.dataset && { caseValueVersion: 1 }),
-            standardFile: `${prefix}std.cpp`,
-            validatorFile: `${prefix}validator.cpp`,
-            generatorSha256: createHash("sha256").update(job.state.makeCode).digest("hex"),
-            standardSha256: createHash("sha256").update(job.state.stdCode).digest("hex"),
-            validatorSha256: createHash("sha256").update(job.state.validatorCode).digest("hex"),
-            subtaskIds: plan.subtasks.map(item => item.id),
-            ...(job.state.stdFileIo ? { standardFileIo: job.state.stdFileIo } : {}),
-            // Self Eval runs them with the limits they were checked with
-            limits: selfEvalLimits(run.profiles)
-          }
+          selfEval:
+            job.input.verification && previous.selfEval
+              ? previous.selfEval
+              : {
+                  generatorFile: `${prefix}make.cpp`,
+                  ...(job.state.dataset && { caseValueVersion: 1 }),
+                  standardFile: `${prefix}std.cpp`,
+                  validatorFile: `${prefix}validator.cpp`,
+                  generatorSha256: createHash("sha256").update(job.state.makeCode).digest("hex"),
+                  standardSha256: createHash("sha256").update(job.state.stdCode).digest("hex"),
+                  validatorSha256: createHash("sha256").update(job.state.validatorCode).digest("hex"),
+                  subtaskIds: plan.subtasks.map(item => item.id),
+                  ...(job.state.stdFileIo ? { standardFileIo: job.state.stdFileIo } : {}),
+                  // Self Eval runs them with the limits they were checked with
+                  limits: selfEvalLimits(run.profiles)
+                }
         });
       }
       // Each published program is judged as it was checked: no larger budget, no other options (review Part III, H03)
@@ -1584,7 +1648,7 @@ export abstract class TestdataNodes extends VerificationNodes {
             : "Protocol simulation and boundary sampling; independent differential/adversarial quality gate unavailable."
         }
       });
-      addSource("data.yaml", yamlContent);
+      addSource(job.input.verification ? `${prefix}data.yaml` : "data.yaml", yamlContent);
       const verifiedQuality = qualityRequest ? result.validation.quality : null;
       const agreement = verifiedQuality?.alternativeCount ? count : 0;
       const replace = replacementReceipt(job, corpus, execution.operation, result.holdoutProof, runnerRequest);

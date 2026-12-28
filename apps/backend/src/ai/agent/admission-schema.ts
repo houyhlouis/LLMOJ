@@ -1,6 +1,7 @@
 import { developmentDataBytes } from "@libreoj/judge-protocol";
 import { isUUID } from "class-validator";
 
+import { uncheckedProtocol } from "../protocol/schema";
 import { limits, obligation, statementRevision } from "../v2/contracts";
 import {
   choice,
@@ -9,7 +10,7 @@ import {
   flag,
   integer,
   list,
-  literal,
+  confirmed,
   nullable,
   object,
   optional,
@@ -18,8 +19,7 @@ import {
   string,
   uuid,
   version,
-  type Parsed,
-  type Schema
+  type Parsed
 } from "../v2/schema";
 import { retentionModes } from "../model/retention";
 
@@ -34,12 +34,6 @@ const options = object({
   reasoningTokens: cap,
   costMicros: optional(integer(0, 1e15))
 });
-const goal = choice("solve", "verify", "data");
-// A boolean enum becomes the string "true" in the generated client.
-const confirmed: Schema<true> = {
-  ...literal(true),
-  spec: { type: "boolean", not: { enum: [false] }, description: "Must be true." }
-};
 const problem = {
   problemId: positive,
   expectedOwnerId: positive,
@@ -75,7 +69,18 @@ export const solutionStarts = {
 export type Selection = Parsed<(typeof solutionEstimates)[keyof typeof solutionEstimates]>;
 export type Confirmation = Parsed<(typeof solutionStarts)[keyof typeof solutionStarts]>;
 const model = object({
-  role: choice("solver", "verifier", "data"),
+  role: choice(
+    "source",
+    "contract",
+    "solver",
+    "verifier",
+    "data",
+    "solution",
+    "oracle",
+    "alternative",
+    "validator",
+    "checker"
+  ),
   model: string(512),
   mode: choice("action", "native", "graph"),
   reasoning: nullable(string(100)),
@@ -85,7 +90,11 @@ const model = object({
 export type EstimateModel = Parsed<typeof model>;
 export const estimateView = object({
   version,
-  goal,
+  goal: choice("solve", "verify", "data", "strengthen", "validator", "checker", "repair", "helper"),
+  baseline: optional(nullable(digest)),
+  existingHelper: optional(flag),
+  unchecked: optional(uncheckedProtocol),
+  reviewedSubtasks: optional(list(positive, 1000)),
   scopeDigest: digest,
   problemId: positive,
   expectedOwnerId: positive,
@@ -96,12 +105,32 @@ export const estimateView = object({
   obligations: list(obligation, 32),
   samples: integer(),
   cases: integer(),
-  assurance: choice("samples", "independent-small", "official-candidate"),
-  models: list(model, 2),
+  assurance: choice("samples", "independent-small", "official-candidate", "controls", "protocol"),
+  models: list(model, 5),
   context: nullable(integer()),
   retentionDays: positive,
   execution: choice("local", "judges"),
-  requires: list(choice("compoundExecution", "wholeProgram", "buildReceipts"), 3),
+  requires: list(
+    choice(
+      "compoundExecution",
+      "wholeProgram",
+      "buildReceipts",
+      "semanticControls",
+      "datasetSeeds",
+      "smallGeneratorSearch",
+      "verificationReceipts",
+      "protectedSamples",
+      "sharedQualification",
+      "filteredQualification",
+      "selfEvalProbe",
+      "holdoutExclusion",
+      "protocolExecution",
+      "protocolDefaults",
+      "verifiedTargets",
+      "targetMeanings"
+    ),
+    16
+  ),
   generations: object({ minimum: integer(), ordinary: integer(), maximum: integer() }),
   budget: limits,
   price: nullable(object({ currency: string(3, /^[A-Z]{3}$/), date: string(10), maximumMicros: integer() }))

@@ -151,6 +151,73 @@ test("a never verified contract reports an incompatible live fleet immediately",
   assert.ok(job.state.workflow.blocking.missing.includes("buildReceipts:1"));
 });
 
+for (const [path, missing] of [
+  ["legacy", "datasetSeeds"],
+  ["graph", "smallGeneratorSearch"],
+  ["from solution", "wholeProgram"],
+  ["data", "sharedQualification"],
+  ["strengthen", "targetMeanings"],
+  ["validator", "semanticControls"],
+  ["checker", "buildReceipts"],
+  ["repair", "protectedSamples"],
+  ["helper repair", "wholeProgram"],
+  ["retry", "filteredQualification"]
+]) {
+  test(path + " waits for the admitted requirements before extracting a workflow contract", async t => {
+    const { job, fleet, steps, verify, execution } = await restartedJob(false);
+    const { batchTaskContract } = require("./ai-task-contract.ts");
+    const { AI_RUNNER_CAPABILITIES: worker } = protocol;
+    job.action = "testdata";
+    delete job.state.buildReceiptVersion;
+    const input = job.input;
+    input.engine = path === "legacy" ? "legacy" : "graph";
+    Object.assign(input.features, { datasetSeeds: 1, smallGeneratorSearch: 1, wholeProgram: 1 });
+    if (input.engine === "graph") input.task = { contract: batchTaskContract(), goal: "data" };
+    if (path === "legacy" || path === "graph") input.authoring = 1;
+    else if (path === "from solution") job.state.pinnedReference = { id: job.id };
+    else {
+      input.candidatePreview = !["validator", "checker", "helper repair"].includes(path);
+      input.task.goal = path === "retry" ? "data" : path === "helper repair" ? "repair" : path;
+      input.verification = { goal: input.task.goal, ...(path === "strengthen" && { targetMeanings: 1 }) };
+      if (path === "retry") job.attempt = 2;
+    }
+    const probe = t.mock.method(execution, "availableCapabilities");
+    fleet.online = true;
+    fleet.capabilities = { ...worker, [missing]: undefined };
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const pending = verify();
+    pending.catch(() => {});
+    await nextTurn();
+    assert.deepEqual(steps, ["judge.queued"]);
+    assert.deepEqual(probe.mock.calls[0].arguments[1], batchTaskContract());
+    assert(probe.mock.calls[0].arguments[2].includes(missing));
+    assert.equal(job.state.workflow?.contract, undefined);
+    fleet.others = [worker];
+    t.mock.timers.tick(2000);
+    await pending;
+    assert.deepEqual(steps, ["judge.queued", "testdata", "contract.extract", "contract.verified"]);
+    assert.equal(job.state.workflow.contract.status, "verified");
+  });
+}
+
+test("a seeded job needs a newer judge before authoring, while an older job can still start", async () => {
+  const { attention, projectJob } = require("./ai-job-view.ts");
+  const { job, fleet, steps, verify } = await restartedJob(false);
+  fleet.online = true;
+  fleet.capabilities = { ...fleet.capabilities, smallGeneratorSearch: undefined };
+  job.input.authoring = 1;
+  job.input.features.datasetSeeds = 1;
+  const prior = structuredClone(job.input);
+  job.input.features.smallGeneratorSearch = 1;
+  await assert.rejects(verify(), /AI_TASK_NEEDS_CONFIGURATION/);
+  assert.deepEqual(steps, ["contract.extract", "needs_configuration"]);
+  assert.deepEqual(job.state.workflow.blocking.missing, ["smallGeneratorSearch:1"]);
+  assert.match(attention({ projection: projectJob(job) }).message, /newer judge/);
+  job.input = prior;
+  await verify();
+  assert.equal(job.state.workflow.contract.status, "verified");
+});
+
 test("a changed contract cannot borrow verification from an earlier snapshot", async t => {
   const { job, fleet, steps, verify } = await restartedJob();
   job.state.workflow.contract.snapshot = "0".repeat(64);
@@ -341,7 +408,7 @@ function burst(alternating = "quality-adversarial") {
   return events;
 }
 
-function local(t, report, checkJob = async () => {}, verified = false) {
+function local(t, report, checkJob = async () => {}, verified = false, incompatible) {
   const socket = Object.assign(new EventEmitter(), {
     setEncoding: encoding => assert.equal(encoding, "utf8"),
     write: line => {
@@ -358,7 +425,19 @@ function local(t, report, checkJob = async () => {}, verified = false) {
   const controller = new AbortController();
   const service = Object.create(AiExecutionService.prototype);
   const job = { id: "generation" };
-  const request = { operation: "generate", jobId: job.id, cases: [], ...(verified && { verification: { version: 1 } }) };
+  const request = {
+    operation: "generate",
+    jobId: job.id,
+    cases: [],
+    ...(verified && { verification: { version: 1 } })
+  };
+  if (incompatible)
+    Object.assign(request, {
+      dataset: {},
+      quality: { smallGeneratorSearch: 1, fuzzCases: [], extraAttempts: 16, alternatives: [], challenges: [] },
+      checkerCode: "private",
+      verification: { version: 1, official: 1, targetMeanings: 1 }
+    });
   const run = withAiRuntime({ jobId: job.id, signal: controller.signal }, () =>
     service.runLocal(job, request, report, checkJob)
   );
@@ -369,13 +448,19 @@ function local(t, report, checkJob = async () => {}, verified = false) {
   send({
     type: "capabilities",
     protocolVersion: protocol.AI_EXECUTION_PROTOCOL_VERSION,
-    aiCapabilities: protocol.AI_RUNNER_CAPABILITIES,
+    aiCapabilities: { ...protocol.AI_RUNNER_CAPABILITIES, ...(incompatible && { [incompatible]: undefined }) },
     aiQualityPolicyVersions: [protocol.AI_QUALITY_POLICY_VERSION],
     aiReceiptVersions: [protocol.AI_RECEIPT_VERSION]
   });
-  assert.deepEqual(socket.sent, request);
+  assert.deepEqual(socket.sent, incompatible ? undefined : request);
   return { socket, controller, send, run };
 }
+
+for (const missing of ["smallGeneratorSearch", "targetMeanings"])
+  test("the local handshake sends no source without " + missing, async t => {
+    const { run } = local(t, async () => {}, undefined, true, missing);
+    await assert.rejects(run, /AI_CAPABILITY_UNSUPPORTED/);
+  });
 
 for (const terminal of [
   { type: "complete", files: ["1.in", "1.out"] },

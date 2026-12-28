@@ -105,9 +105,12 @@ export function stageKind(step: string): AiStageKind {
   if (/^import/.test(step)) return "import";
   return "other";
 }
+const newerJudge = "This task needs a newer judge.";
 export function attention(job: Pick<AiJobEntity, "status" | "error" | "projection">): AiAttention | null {
   if (job.projection?.attention) {
     const { code, retryable } = job.projection.attention;
+    if (code === "needs_configuration" && job.projection.attention.message === newerJudge)
+      return { code, message: newerJudge, retryable: false };
     const known: AiAttentionCode[] = [
       "needs_configuration",
       "plan_repair",
@@ -172,7 +175,7 @@ export function attention(job: Pick<AiJobEntity, "status" | "error" | "projectio
     PERMISSION_DENIED: ["permission_changed", "Current permissions do not authorize this job.", false],
     AI_CAPABILITY_UNSUPPORTED: [
       "needs_configuration",
-      "The task requires a capability unavailable on this deployment.",
+      "No compatible judge is available. Connect a judge that supports the required checks or upgrade it.",
       false
     ],
     LLM_NOT_CONFIGURED: ["needs_configuration", "Configure the model provider before retrying.", false],
@@ -196,7 +199,11 @@ export function workflowAttention(reason?: AiBlockingReason): AiAttention | null
   const values: Record<AiBlockingReason["kind"], AiAttention> = {
     needs_configuration: {
       code: "needs_configuration",
-      message: "The task requires unavailable runner or scoring capabilities.",
+      message:
+        reason.kind === "needs_configuration" &&
+        reason.missing?.some(key => key === "smallGeneratorSearch:1" || key === "targetMeanings:1")
+          ? newerJudge
+          : "The task requires unavailable runner or scoring capabilities.",
       retryable: false
     },
     plan_schema: {

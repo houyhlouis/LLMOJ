@@ -103,6 +103,10 @@ export interface AiRuntimeContext {
   ) => Promise<import("./model/settings").ModelPolicy>;
   retention?: () => Promise<import("./model/settings").Retention>;
   invalidateProof?: (binding: string, proofId: string) => Promise<void>;
+  reserveAuthors?: (
+    run: import("./operation/job-lock").JobRun,
+    requests: import("./model/author-wave").AuthorReservation[]
+  ) => Promise<() => Promise<void>>;
   reserveTools?: (request: import("./model/budget").BudgetRequest, count: number) => Promise<void>;
   recoverStageUsage?: (stageId: string) => Promise<RetainedStageUsage | undefined>;
   ownerId: number;
@@ -123,6 +127,8 @@ export interface AiRuntimeContext {
   purpose?: () => string | undefined;
   stageId?: () => string | undefined;
   checkActive?: () => Promise<void>;
+  /** Order the synchronous handoff to HTTP against a job cancellation. Never await the response here. */
+  startProviderRequest?: (start: () => void) => Promise<void>;
   loadResponse?: (requestHash: string) => Promise<AiResponseCheckpoint | null>;
   claimResponse?: (
     requestHash: string,

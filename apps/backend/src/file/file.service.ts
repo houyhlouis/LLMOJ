@@ -247,26 +247,29 @@ export class FileService implements OnModuleInit, OnModuleDestroy {
 
   // Uploads have no file registration yet. Insert the hold before the final
   // read. Maintenance takes a locking read of these same pin keys, including
-  // the gap for a missing key. No database transaction spans the ZIP read.
-  async holdAiUpload(uuid: string) {
+  // the gap for a missing key. Hold either an attachment and its archive or
+  // all the sealed roots of a job before uploading the first one.
+  async holdAiUpload(uuid: string | string[]) {
     const { manager } = this.fileRepository;
     const holderHash = createHash("sha256").update(UUID()).digest("hex");
     const archive = UUID();
+    const names = Array.isArray(uuid) ? uuid : [uuid, archive];
     const where = { kind: "ai-upload", holderHash };
     const createdAt = new Date();
     const expiresAt = new Date(+createdAt + 86400000);
     await manager.insert(
       FilePinEntity,
-      [uuid, archive].map(id => ({ ...where, uuid: id, createdAt, expiresAt }))
+      names.map(id => ({ ...where, uuid: id, createdAt, expiresAt }))
     );
     return {
       archive,
       async transfer(tx: EntityManager) {
         const pins = await tx.find(FilePinEntity, { where, lock: { mode: "pessimistic_write" } });
-        if (pins.length !== 2 || pins.some(pin => +pin.expiresAt <= Date.now()))
+        if (pins.length !== names.length || pins.some(pin => +pin.expiresAt <= Date.now()))
           throw new Error("AI upload hold expired");
         await tx.delete(FilePinEntity, where);
-        await tx.delete(FilePinEntity, aiPreviewPin(uuid));
+        // Only an attachment has been previewed. The sealed roots of a job have not.
+        if (!Array.isArray(uuid)) await tx.delete(FilePinEntity, aiPreviewPin(uuid));
       },
       release: () => manager.delete(FilePinEntity, where)
     };

@@ -1,5 +1,6 @@
 import type { ModelOperation, Turn } from "./contracts";
 import type { Continuation } from "./continuation";
+import { signatures } from "./proposal";
 import { rejectCredential } from "./provider-evidence";
 import {
   identifier,
@@ -18,6 +19,10 @@ import { AiError, type LlmConfiguration } from "../ai.types";
 import { modelParameters, type ProviderResponse } from "../ai-provider";
 
 function actionInstructions(turn: Turn) {
+  if (turn.proposal)
+    return `${
+      turn.instructions
+    }\nReply with only {"type":"tool","callId":"unique_id","name":"tool_name","args":{...}} (optional text string) or {"type":"final","text":"..."}.`;
   return [
     turn.instructions,
     'Reply with one JSON object only. Use {"type":"final","text":"..."} or ' +
@@ -65,7 +70,9 @@ export function buildTurn(
     });
   }
   const instructions = action ? actionInstructions(turn) : turn.instructions;
-  const messages = turn.messages.map(({ role, content }) => {
+  const messages = turn.messages.map(({ role, content }, index) => {
+    if (turn.proposal && action && index === 1)
+      content = JSON.stringify({ ...JSON.parse(content), tools: signatures(turn.tools) });
     if (role !== "user" && role !== "assistant") invalid();
     return { role, content: string(content) };
   });

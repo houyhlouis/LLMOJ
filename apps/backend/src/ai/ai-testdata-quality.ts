@@ -3,6 +3,7 @@ import { createHash } from "crypto";
 import { PLAN_LIMITS, qualityPlanSchema } from "./ai-plan-definition";
 
 import { AiError } from "./ai.types";
+import { selectionRows } from "./verification/selection";
 
 export { PLAN_LIMITS } from "./ai-plan-definition";
 
@@ -23,6 +24,7 @@ export interface AiQualityPlan {
 }
 export interface AiQualityRequest {
   version: 1;
+  smallGeneratorSearch?: 1;
   oracleDomain?: { maxBytes: number; method: string; description: string };
   fuzzCases: { subtask: number; seed: number }[];
   smallMakeCode: string;
@@ -383,7 +385,12 @@ function assertAiCoverage(result: any, request: AiQualityRequest, cases: { subta
 }
 
 /** Reject old/partial runner receipts before uploading or activating any generated data. */
-export function assertAiQualityResult(value: unknown, request: AiQualityRequest, cases: { subtask: number }[]): void {
+export function assertAiQualityResult(
+  value: unknown,
+  request: AiQualityRequest,
+  cases: { subtask: number; seed?: number }[],
+  complete = false
+) {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Validate the runner's untrusted JSON receipt here.
   const result = value as any;
   if (
@@ -418,4 +425,5 @@ export function assertAiQualityResult(value: unknown, request: AiQualityRequest,
     ids.add(item.id);
   }
   assertAiCoverage(result, request, cases);
+  return complete || result.matrix ? selectionRows(result, request.challenges, cases, complete) : null;
 }

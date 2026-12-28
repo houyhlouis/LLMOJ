@@ -193,6 +193,7 @@ export function routingFailure(observation: AiFailureObservation): AiFailureObse
     phase: safePhase(observation),
     subtask,
     scenarioIndex,
+    ...(observation.generator && { generator: observation.generator }),
     expectedBasis,
     verdict,
     ...(execution && kind === "compile_error"

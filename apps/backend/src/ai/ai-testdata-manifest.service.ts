@@ -44,6 +44,7 @@ import {
   PublicationSource,
   validatePublicationFiles
 } from "./ai-testdata-plan";
+import { verifyPackage } from "./verification/package-proof";
 import { AiCandidateScoreService } from "./ai-candidate-score.service";
 import { decideComparisons, needsReview } from "./ai-candidate-comparisons";
 import type { AiComparisonWaiverDto } from "./ai.dto";
@@ -344,7 +345,15 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
       if (publicationBase(current.snapshot, current.rows, current.problem) !== base)
         throw new AiError("PROBLEM_CHANGED_DURING_AI");
       const user = await this.coordinator.assertJob(job, manager, current.problem);
-      const { keep, proposed, remove } = await manifestLayout(manager, current.problem, current.rows, entries, info);
+      await verifyPackage(manager, job, base);
+      const { keep, proposed, remove } = await manifestLayout(
+        manager,
+        current.problem,
+        current.rows,
+        entries,
+        info,
+        !!job.input.verification
+      );
       const unfinished = await manager.findBy(AiTestdataManifestEntity, {
         jobId: job.id,
         state: In(["staging", "sealed"])
@@ -653,6 +662,7 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
         const expected =
           row.evidence.baseVersion === 2 ? { ...snapshot, ...publicationMetadata(current.snapshot) } : snapshot;
         await this.publisher.authorizeTestdataCommit(job, expected, manager, current.problem);
+        await verifyPackage(manager, job, row.base);
         if (row.review || needsReview(job.input)) {
           const requests = await this.scores.enqueue(manager, job, user, current.problem, id);
           await manager.update(AiTestdataManifestEntity, id, {
@@ -768,6 +778,7 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
             locked.state.workflow?.provenance?.status !== "verified"
           )
             throw new AiError("AI_PROVENANCE_POLICY");
+          await verifyPackage(manager, locked, row.base);
           if (decision.receipt) {
             row.evidence.waiver = decision.receipt;
             review.comparisons.status = "waived";

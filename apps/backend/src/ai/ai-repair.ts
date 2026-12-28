@@ -8,6 +8,8 @@ import { createHash } from "crypto";
 import {
   AI_EVIDENCE_LIMITS,
   AI_PROGRAM_ROLE,
+  aiCompilerDiagnostic,
+  type CompilerInputs,
   aiContractDigest,
   type AiTaskContract,
   type AiCaseOrigin,
@@ -72,10 +74,20 @@ export type AiRepairDecision =
 /** A failure as routed: the typed observation's fields that say what failed. */
 export type AiRoutedFailure = Pick<
   AiFailureObservation,
-  "kind" | "phase" | "role" | "candidate" | "subject" | "subtask" | "scenarioIndex" | "expectedBasis" | "search"
+  | "kind"
+  | "phase"
+  | "role"
+  | "candidate"
+  | "subject"
+  | "subtask"
+  | "scenarioIndex"
+  | "generator"
+  | "expectedBasis"
+  | "search"
 > & { execution?: Pick<NonNullable<AiFailureObservation["execution"]>, "termination" | "status"> };
 
 export interface AiRepairContext {
+  automaticLimit?: number;
   // Whether the job wrote the program (and may replace it): not the problem's own helper, nor a tutorial's code
   aiWritten(role: string): boolean;
   // SHA-256 of the program as the job has it now
@@ -167,6 +179,7 @@ export function failureSignature(failure: AiRoutedFailure): string {
     phase: failure.phase || null,
     subtask: failure.subtask ?? null,
     scenarioIndex: failure.scenarioIndex ?? null,
+    ...(failure.generator && { generator: failure.generator }),
     sample: sampleNumber(failure.subject)
   });
 }
@@ -196,6 +209,7 @@ const SAMPLE_PHASES = ["validate-samples", "validate-sample-inputs", "validate-p
 /** Which generator made the input a failure is about. */
 function generatorOf(failure: AiRoutedFailure): string | null {
   if (SAMPLE_PHASES.includes(failure.phase) || (failure.subtask ?? 0) === 0) return null;
+  if (failure.phase === "quality-search" && failure.generator === "quality-small-make") return failure.generator;
   return failure.phase === "quality-differential" ? "quality-small-make" : "make";
 }
 
@@ -316,7 +330,8 @@ export function decideAiRepair(
   )
     return { action: "review", reason: "UNCHANGED", roles };
   if (state.revisions.length >= AI_REPAIR_LIMITS.total) return { action: "review", reason: "REPAIR_LIMIT", roles: [] };
-  if (state.automatic >= AI_REPAIR_LIMITS.automatic) return { action: "review", reason: "REPAIR_LIMIT", roles };
+  if (state.automatic >= Math.min(AI_REPAIR_LIMITS.automatic, context.automaticLimit ?? Infinity))
+    return { action: "review", reason: "REPAIR_LIMIT", roles };
   return decision;
 }
 
@@ -497,7 +512,8 @@ export function modelVisible(
 export function failureContext(
   observation: Omit<StoredAiObservation, "attemptId">,
   diagnostics: string | null,
-  policy: "private" | "summaries" | "model_visible" = "private"
+  policy: "private" | "summaries" | "model_visible" = "private",
+  compiler?: CompilerInputs
 ): Record<string, unknown> {
   const origin = evidenceOrigin(observation);
   const role = safeRole(observation.role);
@@ -523,21 +539,24 @@ export function failureContext(
           .map(artifact => ({ role: artifact.role, bytes: artifact.originalSize }))
       })
     };
+  // Also project diagnostics restored from earlier workers and interrupted repairs.
+  const safe = (value: string) =>
+    origin === "program_source" && value ? aiCompilerDiagnostic(value, compiler) : value;
   return {
     ...status,
     caseOrigin: origin,
-    summary: observation.summary,
+    summary: safe(observation.summary),
     ...(observation.verdict ? { verdict: observation.verdict } : {}),
     ...(observation.expectedBasis ? { comparedWith: observation.expectedBasis } : {}),
     ...(observation.difference && { difference: observation.difference }),
     ...(diagnostics && {
-      diagnostics: diagnostics.slice(0, origin === "program_source" ? 8000 : AI_EVIDENCE_LIMITS.previewBytes)
+      diagnostics: safe(diagnostics).slice(0, origin === "program_source" ? 8000 : AI_EVIDENCE_LIMITS.previewBytes)
     }),
     artifacts: observation.artifacts.map(artifact => ({
       role: artifact.role,
       size: artifact.originalSize,
       ...(artifact.preview
-        ? { preview: artifact.preview, truncated: artifact.originalSize > AI_EVIDENCE_LIMITS.previewBytes }
+        ? { preview: safe(artifact.preview), truncated: artifact.originalSize > AI_EVIDENCE_LIMITS.previewBytes }
         : {})
     }))
   };

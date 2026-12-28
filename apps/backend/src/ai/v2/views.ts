@@ -33,7 +33,7 @@ export const retryRequest = refine(
   object({ ...retryFields, expectedRevision: positive, previewDigest: digest }),
   c => (c.mode === "repair") === !!c.role
 );
-export const cancelRequest = object({ expectedRevision: positive });
+export const cancelRequest = object({ expectedRevision: positive, attempt: optional(integer()) });
 export type RetryRequest = Parsed<typeof retryRequest>;
 export type RetryChoice = Parsed<typeof retryChoice>;
 const identity = { version, id: uuid, revision: positive };
@@ -160,6 +160,8 @@ export const conflictCode = choice(
   "AI_OPERATION_CONFLICT",
   "SOLUTION_UNAVAILABLE",
   "STALE_REVISION",
+  "STALE_ATTEMPT",
+  "JOB_FINISHED",
   "RETRY_PREVIEW_CHANGED",
   "AI_JOB_BUSY",
   "PROBLEM_AI_BUSY",
@@ -168,7 +170,7 @@ export const conflictCode = choice(
   "ARTIFACT_UNAVAILABLE",
   "WORKSPACE_QUOTA"
 );
-export const conflictView = object({ error: conflictCode, message: conflictCode });
+export const conflictView = object({ error: conflictCode, message: conflictCode, publication: optional(publication) });
 export const AiConflictV2Dto = dto("AiConflictV2Dto", conflictView);
 export const AiJobStatusV2Dto = dto("AiJobStatusV2Dto", statusView);
 export const AiUnchangedV2Dto = dto("AiUnchangedV2Dto", unchangedView);

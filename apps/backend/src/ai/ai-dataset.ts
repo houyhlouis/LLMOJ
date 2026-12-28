@@ -17,6 +17,7 @@ import { LessThanOrEqual, IsNull, type DataSource, type EntityManager } from "ty
 import { AiDatasetSeedEntity } from "./ai-dataset-seed.entity";
 import { AiJobEntity } from "./ai.entity";
 import { AiError } from "./ai.types";
+import { lockRun } from "./operation/job-lock";
 
 import { afterPrimary } from "../database/primary-key";
 
@@ -130,6 +131,11 @@ export async function admitDataset(
       await manager.insert(AiDatasetSeedEntity, row);
       const dataset = { id: row.id, version: 1 };
       const state: AiJobEntity["state"] = { ...job.state, datasetRevision, dataset };
+      if (job.input.engine === "graph") {
+        const { head } = await lockRun(manager, { jobId: job.id, ownerId: job.ownerId, runToken: job.runToken });
+        if (head) state.workspace = head;
+        else delete state.workspace;
+      }
       const updated = await manager.update(
         AiJobEntity,
         { id: job.id, runToken: job.runToken, ...afterPrimary(manager, { status: "running" }) },

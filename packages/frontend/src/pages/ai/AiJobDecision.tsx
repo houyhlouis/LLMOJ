@@ -224,16 +224,16 @@ function RetryConfirmation({
   );
 }
 
-const CANCEL_TRIES = 3;
-
 function CancelConfirmation({
   job,
   onBack,
-  onRequested
+  onRequested,
+  onReadAgain
 }: {
   job: AiJobStatus;
   onBack: () => void;
   onRequested: () => void;
+  onReadAgain: () => void;
 }) {
   const [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
@@ -250,27 +250,16 @@ function CancelConfirmation({
     setBusy(true);
     setError("");
     setNotice("");
-    let { revision } = job;
     try {
-      for (let tries = 1; ; tries++) {
-        try {
-          // eslint-disable-next-line no-await-in-loop -- One try after the other
-          await cancelJob(job.id, revision);
-          break;
-        } catch (e) {
-          if (!isConflict(e) || tries === CANCEL_TRIES) throw e;
-          // A running job moves on all the time. It's still the one to stop, unless it has stopped by itself.
-          // eslint-disable-next-line no-await-in-loop -- See above
-          const current = await readJob(job.id, new AbortController().signal);
-          if (current.unchanged !== false || current.status !== job.status || current.attempt !== job.attempt) throw e;
-          revision = current.revision;
-        }
-      }
+      await cancelJob(job.id, job.revision, job.attempt);
       onRequested();
     } catch (e) {
-      setError(isConflict(e) ? changedText() : e.message);
+      const { code, unconfirmed } = e as Partial<AiJobError>;
+      setError(e.message);
       setBusy(false);
-      if (isConflict(e) || (e instanceof AiJobError && e.unconfirmed)) onRequested();
+      // Started again: the question stays, about the new attempt. Ended by itself, or nobody knows: the page tells.
+      if (code === "STALE_ATTEMPT" || code === "STALE_REVISION") onReadAgain();
+      else if (code === "JOB_FINISHED" || unconfirmed) onRequested();
     }
   }
 
@@ -290,7 +279,7 @@ function CancelConfirmation({
               "You cannot resume this job after cancellation. Active data stays in use. Sent requests may be billed."
             )}
       </p>
-      {notice && <Message warning visible size="small" role="status" content={notice} />}
+      {notice && !error && <Message warning visible size="small" role="status" content={notice} />}
       {busy && <p role="status">{aiText("正在请求取消…", "Requesting cancellation…")}</p>}
       {error && <Message negative size="small" role="alert" content={error} />}
       <div className={style.jobPageActions}>
@@ -352,7 +341,7 @@ export default function JobDecision({
       <RetryConfirmation {...{ job, scoringSeen, onReadAgain }} choice={choice.retry} onBack={back} onStarted={done} />
     );
   if (choice && "cancel" in choice && job.canCancel)
-    return <CancelConfirmation job={job} onBack={back} onRequested={done} />;
+    return <CancelConfirmation {...{ job, onReadAgain }} onBack={back} onRequested={done} />;
   const [first, ...others] = job.status === "failed" ? job.resume : [];
   if (!first && !job.canCancel) return null;
   return (

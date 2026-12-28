@@ -8,9 +8,17 @@ import { saveBlob } from "@/utils/downloadFile";
 import { aiText } from "./api";
 import { JobPart, Reading } from "./AiJobPanels";
 import { workName } from "./AiJobProgress";
+import AiProtocolReport from "./AiProtocolReport";
 import { DiffText } from "./AiRepairs";
 import AiWorkDialog from "./AiWorkDialog";
-import { AiJobStatus, AiJobVerification, AiSolutionCheck, AiSolutionReport, readSolution } from "./jobClient";
+import {
+  AiProtocol,
+  AiJobStatus,
+  AiJobVerification,
+  AiSolutionCheck,
+  AiSolutionReport,
+  readSolution
+} from "./jobClient";
 import { counted, formatCount, formatMoney } from "./modelSettings";
 import style from "./Ai.module.less";
 
@@ -28,7 +36,8 @@ const verdicts: Record<AiSolutionReport["verdict"], Text> = {
   rejected: ["编译未通过", "Compilation failed"],
   review: ["需要你核对", "Your review is needed"]
 };
-const assurances: Record<AiSolutionReport["assurance"], Text> = {
+const assurances: Record<string, Text> = {
+  protocol: ["通过两个独立模拟器的核对", "Passed with two independent simulators"],
   "independent-small": ["通过独立小数据对拍", "Passed independent small-case checks"],
   samples: ["仅通过公开样例", "Passed public samples only"],
   none: ["尚未验证通过", "Unverified"]
@@ -71,6 +80,8 @@ const outcomes: Record<AiSolutionCheck["outcome"], Text> = {
   fail: ["失败", "Failed"],
   inconclusive: ["无法确定", "Inconclusive"]
 };
+
+const protocolOf = (solution: AiSolutionReport) => (solution as { protocol?: AiProtocol }).protocol;
 
 /** What a failed check is about, literally. Whether the other solution or the statement is right may be open. */
 function Witness({ failure, disputed }: { failure: AiSolutionCheck["failure"]; disputed: boolean }) {
@@ -249,6 +260,7 @@ export function SolutionOutcome({
       {part && !solution && (
         <p>{aiText("工作文件已过期，仅保留结果摘要。", "Working files expired. Only the result summary remains.")}</p>
       )}
+      {solution && protocolOf(solution) && <AiProtocolReport protocol={protocolOf(solution)} />}
       {verdict !== "passed" && failure && <Witness failure={failure.failure} disputed={isDisputed(solution)} />}
       {verdict === "passed" && solution?.digest && !part.expired ? (
         <Actions job={job} digest={solution.digest}>

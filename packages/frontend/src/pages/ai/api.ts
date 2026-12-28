@@ -200,6 +200,8 @@ const errors: Record<string, [string, string]> = {
   NO_SUCH_PROBLEM: ["题目不存在。", "The problem does not exist."],
   NO_SUCH_JOB: ["任务不存在。", "The job does not exist."],
   STALE_REVISION: ["任务已更新，请重新确认。", "The job changed. Review again."],
+  STALE_ATTEMPT: ["任务已重新开始，请重新确认。", "The job was started again. Review again."],
+  JOB_FINISHED: ["任务已经结束，无需取消。", "The job has already ended. There is nothing to cancel."],
   RETRY_PREVIEW_CHANGED: ["任务已更新，请重新确认。", "The job changed. Review again."],
   ARTIFACT_UNAVAILABLE: [
     "需要的文件已不可用，请刷新后重新选择。",
@@ -263,6 +265,14 @@ const errors: Record<string, [string, string]> = {
   TEST_COUNT_ADJUSTED: [
     "已增加测试点数量，使每个测试点分值相同并符合子任务分值比例。",
     "The test count was increased to preserve equal points per test and the subtask score ratios."
+  ],
+  TUTORIAL_REFERENCE_UNAVAILABLE: [
+    "没有可供讲解的参考程序，已跳过题解。其他步骤不受影响。",
+    "The tutorial was left out: there's no reference solution to explain. The other steps aren't affected."
+  ],
+  AI_TARGET_REJECTED: [
+    "用于检验数据的错误解法不合适，未启用新数据。",
+    "A wrong solution meant to test the data wasn't suitable. The new data was not activated."
   ],
   CASE_CAPACITY_ADJUSTED: [
     "部分子任务的测试点数量已增加，以便为其中的错误或低效算法构造反例；这些子任务的分值不变，由其测试点平分。",
@@ -1058,7 +1068,7 @@ export type AiScoringReason =
 
 /** How far the code of an AI tutorial is tested, up to being the reference program of the data in use */
 export type AiTutorialAssurance =
-  "untested" | "sample-tested" | "independently-verified" | "active" | "superseded" | "rejected";
+  "untested" | "sample-tested" | "data-tested" | "independently-verified" | "active" | "superseded" | "rejected";
 
 /** An AI tutorial the job published, and what its code passed (review Part III, H08). */
 export interface AiTutorialView {
@@ -1698,7 +1708,10 @@ export const stageKindName = (kind: string) =>
 /** A short, translated reason a job needs its owner; unknown codes keep the server's message. */
 export const attentionText = (attention: AiAttention) =>
   ({
-    needs_configuration: aiText("评测机不支持此题的执行方式", "Judges don't support this task's execution model"),
+    needs_configuration:
+      attention.message === "This task needs a newer judge."
+        ? aiText("评测机需要更新", "The judges need an update")
+        : aiText("评测机不支持此题的执行方式", "Judges don't support this task's execution model"),
     plan_repair: aiText("测试方案的字段需要修复", "Testing plan fields need repair"),
     baseline_challenge: aiText("待拦截算法已被现有样例拦截", "A challenge is already caught by existing samples"),
     alternative_timeout: aiText("另一种正解超时", "The alternative solution timed out"),

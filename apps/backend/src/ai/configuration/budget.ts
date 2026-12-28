@@ -9,6 +9,7 @@ import { type BudgetOverrides, effectiveLimits, type TaskClass, type TaskLimits 
 import { budgetTotals, taskRequest, type BudgetRequest } from "../model/budget";
 import { AiUsageEntity } from "../ai-usage.entity";
 import { AiModelBudgetEntity } from "../ai-model-budget.entity";
+import { AiSessionEntity } from "../operation/operation.entity";
 import { AiError, type LlmConfiguration } from "../ai.types";
 import type { GenerationEstimate } from "../ai-generation-estimate";
 import type { AiTask } from "../ai-task-definition";
@@ -190,13 +191,43 @@ export async function retryAllowance(manager: EntityManager, job: AiJobEntity, m
   return seconds;
 }
 
-export async function renewAttempt(manager: EntityManager, job: AiJobEntity) {
+export async function renewAttempt(manager: EntityManager, job: AiJobEntity, resumed?: AiJobEntity["state"]) {
   const seconds = attemptSeconds(job, true);
   if (seconds !== null && seconds <= 0) throw new AiError("AI_BUDGET_EXCEEDED");
   const startedAt = Date.now();
   const saved = job.input?.settings;
   if (saved) {
     job.input.settings = { ...saved, attemptAt: startedAt, attemptSeconds: seconds };
+    // The terminal transition closed these contexts. An owner-approved allocation
+    // or scoring change resumes the same authors and ledger under the locked job.
+    // Keep the journal, role/ordinal, provider binding, policy and spent counters.
+    const review = job.state?.scoringReview;
+    if (
+      seconds &&
+      job.status === "failed" &&
+      job.input.engine === "graph" &&
+      job.input.verification &&
+      job.input.candidatePreview &&
+      ((job.error === "AI_ALLOCATION_REVIEW_REQUIRED" &&
+        resumed?.allocationApproval &&
+        resumed.allocationApproval === job.state.allocationReview?.digest) ||
+        (job.error === "AI_SCORING_REVIEW_REQUIRED" &&
+          review &&
+          resumed?.scoringApproval &&
+          resumed.scoringApproval.currentDigest === review.currentDigest &&
+          resumed.scoringApproval.proposedDigest === review.proposedDigest))
+    ) {
+      await manager.update(
+        AiSessionEntity,
+        { jobId: job.id, ownerId: job.ownerId, status: "closed" },
+        {
+          status: "active",
+          revision: () => "revision+1",
+          updatedAt: new Date(startedAt),
+          expiresAt: new Date(startedAt + seconds * 1000)
+        }
+      );
+    }
     if (manager.connection?.hasMetadata?.(AiModelBudgetEntity)) {
       const where = { jobId: job.id, ownerId: job.ownerId };
       const row = await manager.findOne(AiModelBudgetEntity, { where, lock: { mode: "pessimistic_write" } });

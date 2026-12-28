@@ -3,6 +3,8 @@ import type { DataSource } from "typeorm";
 
 import type { Development } from "./loop";
 
+import type { ProtocolView } from "../protocol/schema";
+
 import { AiError } from "../ai.types";
 import type { AiJobEntity } from "../ai.entity";
 import { AiArtifactStore, sameRef } from "../artifact/artifact-store";
@@ -11,7 +13,7 @@ import { ref, type Ref } from "../v2/contracts";
 import { check } from "../v2/schema";
 import type { FileService } from "../../file/file.service";
 
-export type SolutionReport = Awaited<ReturnType<Development["run"]>>;
+export type SolutionReport = Awaited<ReturnType<Development["run"]>> & { protocol?: ProtocolView };
 
 /** Access has been checked by the caller. A private result is reachable only from this job's committed seal. */
 export class SolutionResult {

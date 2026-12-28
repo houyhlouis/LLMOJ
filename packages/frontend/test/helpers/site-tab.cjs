@@ -46,7 +46,20 @@ const measure = () => {
         !element.matches("pre, textarea, table, mjx-container") && !element.querySelector("pre, table, mjx-container")
     )
     .map(name);
-  return { width, inner: innerWidth, document: document.documentElement.scrollWidth, unreachable, sideways };
+  // Rows of a table whose cells reach into the next one
+  const colliding = [...document.querySelectorAll("tr")]
+    .filter(visible)
+    .filter(row => {
+      const { bottom } = row.getBoundingClientRect();
+      return [...row.cells].some(
+        cell => cell.rowSpan === 1 && visible(cell) && cell.getBoundingClientRect().bottom > bottom + 3
+      );
+    })
+    .map(name);
+  return {
+    ...{ width, inner: innerWidth, document: document.documentElement.scrollWidth },
+    ...{ unreachable, sideways, colliding }
+  };
 };
 
 /** A tab of the site in one language, used with a finger or, without `touch`, with a mouse */
@@ -98,12 +111,13 @@ async function openTab(browser, site, locale, { touch = true } = {}) {
 }
 
 // What is wrong with a page's layout
-const misfits = ({ width, inner, document, unreachable, sideways }, where) => [
+const misfits = ({ width, inner, document, unreachable, sideways, colliding }, where) => [
   ...(document === width ? [] : [`${where}: ${document} wide`]),
   // A phone shows a page that's too wide smaller: what it lays out is then wider than the screen
   ...(inner - width <= 20 ? [] : [`${where}: laid out ${inner} wide`]),
   ...unreachable.map(element => `${where}: out of reach: ${element}`),
-  ...sideways.map(element => `${where}: scrolls sideways: ${element}`)
+  ...sideways.map(element => `${where}: scrolls sideways: ${element}`),
+  ...colliding.map(element => `${where}: runs into the next row: ${element}`)
 ];
 const fits = (measured, where) => assert.deepEqual(misfits(measured, where), []);
 

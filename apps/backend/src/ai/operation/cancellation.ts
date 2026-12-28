@@ -30,10 +30,29 @@ export async function facts(manager: EntityManager, job: Pick<LockedJob, "jobId"
 export async function cancelOperations(
   manager: EntityManager,
   scope: JobScope,
-  options?: { legacy: boolean; expectedRevision?: number }
+  options?: { legacy: boolean; expectedRevision?: number; attempt?: number }
 ) {
   const job = await lockJob(manager, scope, !options?.legacy);
-  if (
+  if (options?.attempt != null) {
+    // A claim counts worker takeovers too. Only a new admission supersedes the owner's decision.
+    const admission = await manager
+      .createQueryBuilder(AiJobEventEntity<EventPayload>, "e")
+      .where({ jobId: job.jobId, kind: "phase" })
+      .andWhere("JSON_VALUE(e.payload,'$.phase')='admitted' AND JSON_VALUE(e.payload,'$.resumable') IS NULL")
+      .orderBy("e.id", "DESC")
+      .limit(1)
+      .getOne();
+    if (
+      options.attempt > job.attempt ||
+      (options.attempt < job.attempt && options.expectedRevision >= job.revision) ||
+      (admission
+        ? options.expectedRevision < admission.payload.revision || options.attempt < admission.payload.attempt
+        : options.attempt !== job.attempt)
+    )
+      throw new AiError("STALE_ATTEMPT");
+    if (job.status === "completed" || job.status === "cancelled") throw new AiError("JOB_FINISHED");
+    if (options.expectedRevision > job.revision) throw new AiError("STALE_REVISION");
+  } else if (
     options?.expectedRevision != null &&
     options.expectedRevision !== job.revision &&
     job.status !== "cancelled" &&

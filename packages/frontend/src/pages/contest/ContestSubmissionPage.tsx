@@ -142,7 +142,7 @@ const ContestSubmissionPage = observer(function ContestSubmissionPage({
           <Header as="h3">
             {localizeSubmission(".subtask.title")} {i + 1}: {s.score ?? "—"}
           </Header>
-          <Table basic="very">
+          <Table basic="very" unstackable>
             <Table.Body>
               {s.testcases?.map((t: any, j: number) => (
                 <Table.Row key={j}>

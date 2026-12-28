@@ -347,7 +347,18 @@ test("download and data use require a fresh owner check and the accepted bytes, 
   s.noData = true;
   await assert.rejects(api.estimate(user, choice), refusal("PERMISSION_DENIED", 403));
   s.noData = false;
+  const workers = s.workers;
+  s.workers = [{ ...workers[0], smallGeneratorSearch: undefined }];
+  await assert.rejects(api.estimate(user, choice), refusal("AI_CAPABILITY_UNSUPPORTED"));
+  s.workers = workers;
+  const locks = [];
+  const find = s.db.manager.findOne;
+  s.db.manager.findOne = (entity, options) => {
+    if (options.lock && [AiJobEntity, UserEntity].includes(entity)) locks.push(entity);
+    return find(entity, options);
+  };
   const req = await s.confirm(choice);
+  assert.deepEqual(locks.slice(0, 2), [AiJobEntity, UserEntity]);
   assert.equal(initial.length, 1);
   s.problem.judgeInfo.timeLimit = 500;
   await assert.rejects(api.start(user, req), refusal("STALE_REVISION", 409));
@@ -374,6 +385,8 @@ test("download and data use require a fresh owner check and the accepted bytes, 
 test("a constrained site previews the actual first-generation allowance before accepting a solution job", async t => {
   const s = await fixture(t);
   env(t, "LLMOJ_AI_AGENT_MAX_CONTEXT", "30000");
+  assert.equal((await s.api.estimate(s.user, s.choice)).models[0].outputTokens, 8192);
+  process.env.LLMOJ_AI_AGENT_MAX_CONTEXT = "14000";
   const preview = await s.api.estimate(s.user, s.choice);
   assert.equal(preview.models[0].mode, "action");
   assert(preview.models[0].outputTokens >= 4096 && preview.models[0].outputTokens < 8192);
@@ -387,7 +400,7 @@ test("a private review proposal exposes just the owner question and alternatives
   s.initial.push(s.job);
   const question = "How should the two numbers be separated?";
   const alternatives = ["One number per line", "空格隔开"];
-  s.respond = () => ({ name: "request_review", args: { ambiguity: question, alternatives, evidence: [] } });
+  s.respond = () => ({ name: "request_review", args: { ambiguity: question, alternatives } });
   await assert.rejects(s.run(), /AI_REVIEW_REQUIRED/);
   s.job.status = "failed";
   const view = await evidence(s.db, s.files, s.job);

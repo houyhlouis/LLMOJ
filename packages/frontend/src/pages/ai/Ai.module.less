@@ -1222,3 +1222,62 @@
     font-size: 16px;
   }
 }
+
+// Examples of one subtask, as their author typed them
+.workExample {
+  margin: 0 0 14px;
+  padding: 8px 12px 12px;
+  border: 1px solid var(--theme-border);
+  border-radius: 4px;
+
+  > legend {
+    padding: 0 4px;
+    font-weight: 700;
+  }
+
+  textarea {
+    font-family: monospace;
+  }
+}
+
+.workExampleTexts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  gap: 0 12px;
+}
+
+.attention {
+  color: var(--theme-status-runtime-error);
+  font-weight: 700;
+}
+
+.helperSource {
+  max-height: 60vh;
+  overflow: auto;
+  font-size: 13px;
+}
+
+// What was checked and what came of it. Small enough for a phone, so it's never taken apart there.
+.checkTable:global(.ui.table) {
+  margin: 14px 0;
+  overflow-wrap: anywhere;
+
+  small {
+    display: block;
+    opacity: 0.75;
+  }
+
+  td + td {
+    white-space: nowrap;
+    vertical-align: top;
+  }
+
+  [data-outcome="fail"] {
+    color: var(--theme-status-runtime-error);
+    font-weight: 700;
+  }
+
+  [data-outcome="inconclusive"] {
+    font-weight: 700;
+  }
+}

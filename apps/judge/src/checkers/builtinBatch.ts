@@ -45,7 +45,7 @@ function binary(out: Buffer, ans: Buffer) {
 
 // Keep the grammar deliberately narrower than sscanf. The isolated parser
 // owns malformed input and implementation-defined overflow diagnostics.
-function numberToken(token: string, integer: boolean) {
+export function numberToken(token: string, integer: boolean) {
   if (integer) {
     if (token.length > 20 || !/^(?:0|-?[1-9][0-9]*)$/.test(token)) return null;
     const value = BigInt(token);
@@ -56,7 +56,7 @@ function numberToken(token: string, integer: boolean) {
   return Math.abs(value) <= 1e300 ? value : null;
 }
 
-function near(expected: number, actual: number, epsilon: number) {
+export function near(expected: number, actual: number, epsilon: number) {
   const a = expected * (1 - epsilon);
   const b = expected * (1 + epsilon);
   return Math.abs(expected - actual) <= epsilon || (actual >= Math.min(a, b) && actual <= Math.max(a, b));
@@ -79,6 +79,8 @@ function fixed(value: number) {
   const digits = String(scaled).padStart(11, "0");
   return `${value < 0 || Object.is(value, -0) ? "-" : ""}${digits.slice(0, -10)}.${digits.slice(-10)}`;
 }
+
+export const floatEpsilon = (precision: number) => Number(`1e-${precision}`) + 1e-15;
 
 function compare(out: Buffer, ans: Buffer, checker: Checker, deadline: number): Result | null {
   if (checker.type === "binary") return binary(out, ans);
@@ -114,7 +116,7 @@ function compare(out: Buffer, ans: Buffer, checker: Checker, deadline: number): 
     (!Number.isInteger(checker.precision) || checker.precision < 0 || checker.precision > 16)
   )
     return null;
-  const epsilon = checker.type === "floats" ? Number(`1e-${checker.precision}`) + 1e-15 : 0;
+  const epsilon = checker.type === "floats" ? floatEpsilon(checker.precision) : 0;
   for (let i = 0; i < Math.max(answer.length, actual.length); i++) {
     if (i % 64 === 0 && performance.now() > deadline) return null;
     if (checker.type === "tokens") {

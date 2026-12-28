@@ -136,7 +136,7 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 **“求解并验证”任务停止时：**
 - `AI_SOLUTION_DISABLED`：后端未开启 `LLMOJ_AI_AGENT_ENABLED=1`。
 - `AI_INDEPENDENT_REQUIRED`：`LLMOJ_AI_VERIFICATION_POLICY=independent` 拒绝了仅检查样例的求解请求。
-- `AI_CAPABILITY_UNSUPPORTED`：没有单台在线评测机同时声明 `compoundExecution` 和 `buildReceipts`（启用完整程序编译时还需 `wholeProgram`）；请更新评测机或确认未在排空。
+- `AI_CAPABILITY_UNSUPPORTED`：没有单台在线评测机同时声明 `compoundExecution` 和 `buildReceipts`（启用完整程序编译时还需 `wholeProgram`）；经核验的辅助程序任务另需 `semanticControls` 版本 1，经核验的数据包另需 `datasetSeeds`、`verificationReceipts`、`protectedSamples`、`sharedQualification`、`filteredQualification`、`selfEvalProbe` 和 `holdoutExclusion`。请更新评测机或确认未在排空。
 - `AI_REVIEW_REQUIRED`：正常的人工核对停止，原因包括题面歧义、两份解法分歧、输入多样性不足（少于 `max(8, ceil(用例数 / 2))` 组不同记号序列）、多次运行不稳定或达到自动修复上限（3 次）。
 - `SANDBOX_UNAVAILABLE`：未改动源码的被中断构建/检查在重试 2 次后仍未完成。
 - `AI_NO_PROGRESS`、`AI_UNCHANGED_PATCH`、`INVALID_TOOL_CALL`、`AI_PROPOSAL_REQUIRED`：已安全停止并避免继续计费；如需继续请重新预估并确认。
@@ -167,7 +167,7 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 - **“无法解密”**：在进行检查的机器上导入该备份加密所用的私钥。
 - **“存储中缺少文件”**或**“与记录的内容哈希不符”**：做备份时网站的存储已经损坏，或副本损坏。请用一个新备份检查网站自身的存储；从包含这些文件的较早备份中恢复缺少的文件。
 - **“data/ai/master.key 无法解密”**：该密钥文件不属于这个数据库。恢复后的网站将无法读取已保存的 AI 设置。请找到匹配的密钥；否则用户需要重新填写各自的密钥。
-- **“data/ai/dataset-v1.key”** 或 **“私有数据集记录不一致”**：`dataset-v1.key` 缺失或无法解密 `ai_dataset_seed.ciphertext`，或存在违反 `(ciphertext IS NULL) <> (retiredAt IS NOT NULL)` 的行。派发 AI 任务前请恢复匹配的 `dataset-v1.key`（权限 `0600`，归后端用户所有），并排查不一致的数据库行，不要盲目覆盖。
+- **“data/ai/dataset-v1.key”** 或 **“私有数据集记录不一致”**：`dataset-v1.key` 缺失或无法解密 `ai_dataset_seed.ciphertext`，或存在违反 `(ciphertext IS NULL) <> (retiredAt IS NOT NULL)` 的行。派发 AI 任务前请恢复匹配的 `dataset-v1.key`（权限 `0600`，归后端用户所有），并排查不一致的数据库行，不要盲目覆盖。严格检查还会重新计算已固定 `operation` 凭据的 SHA-256 摘要，并拒绝被修改或已过期的凭据。
 
 ## 升级
 

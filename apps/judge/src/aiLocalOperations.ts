@@ -44,7 +44,7 @@ export class LocalOperations {
 // still referenced. The judge can expire its own transient scratch without SQL.
 export async function pruneScratchOutputs(root: string, retention: number) {
   for (const entry of await fs.promises.readdir(root, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !/^\.(?:samples|reference|replay)-[A-Za-z0-9]+$/.test(entry.name)) continue;
+    if (!entry.isDirectory() || !/^\.(?:samples|reference|replay|protocol)-[A-Za-z0-9]+$/.test(entry.name)) continue;
     const directory = path.join(root, entry.name);
     const stat = await fs.promises.lstat(directory).catch(error => {
       if (error.code === "ENOENT") return null;

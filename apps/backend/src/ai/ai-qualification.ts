@@ -55,7 +55,7 @@ export function differentialCases(job: AiJobEntity, exhaustive: AiFiniteDomain[]
 }
 
 /** A closed input specification can skip neighbour exploration. */
-function finiteInputs(original: string): string[] | null {
+export function finiteInputs(original: string): string[] | null {
   const line = original
     .replace(/^(?:输入)?(?:为)?(?:一个|单个)整数\s*/, "One integer ")
     .replace(/。$/, ".")
@@ -116,7 +116,8 @@ export function finiteDomains(job: AiJobEntity, snapshot: AiProblemSnapshot): Ai
     if (result.some(d => d.subtask === id)) continue;
     const inputs = snapshot.statements.map(statement => {
       const sections = statement.contentSections?.filter(
-        section => section.type === "Text" && /^(input|input format|输入|输入格式)$/i.test(section.sectionTitle.trim())
+        section =>
+          section.type === "Text" && /^(input|input format|输入|输入格式)$/i.test(section.sectionTitle?.trim() ?? "")
       );
       if (sections?.length !== 1) return null;
       const text = sections[0].text?.trim() || "";

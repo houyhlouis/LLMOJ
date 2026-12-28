@@ -4,12 +4,18 @@ const features = [
   "buildReceipts",
   "verificationReceipts",
   "datasetSeeds",
+  "smallGeneratorSearch",
   "generatorReplay",
   "wholeProgram",
   "selfEvalProbe",
   "filteredQualification",
   "sharedQualification",
   "compoundExecution",
+  "semanticControls",
+  "verifiedTargets",
+  "targetMeanings",
+  "protocolExecution",
+  "protocolDefaults",
   "holdoutExclusion",
   "protectedSamples",
   "resultBundle"
@@ -17,11 +23,14 @@ const features = [
 export type AiRequiredFeature = (typeof features)[number];
 type Request = {
   selfEvalProbe?: 1;
+  quality?: { smallGeneratorSearch?: 1 };
   operation?: string;
+  protocol?: import("@libreoj/judge-protocol").ProtocolPlan;
+  controls?: { items?: unknown[] };
   buildReceipts?: unknown;
-  verification?: { developmentCases?: number };
+  verification?: { developmentCases?: number; official?: 1; targetMeanings?: 1 };
   dataset?: unknown;
-  replay?: { generatorDraw?: unknown };
+  replay?: { role?: string; generatorDraw?: { purpose?: string } };
   profiles?: { roles?: { generator?: { wholeProgram?: true }; validator?: { wholeProgram?: true } } };
   sharedQualification?: unknown;
   holdoutExclusion?: unknown;
@@ -30,6 +39,11 @@ type Request = {
 
 const name = (feature: AiRequiredFeature) => `ai:${feature}:1`;
 
+// A fully verified final with exclusions can exceed the 255-byte queue column.
+// Only the queue token is shared. Each worker must announce all three features.
+const checks: AiRequiredFeature[] = ["buildReceipts", "verificationReceipts", "protectedSamples"];
+const verifiedChecks = "ai:verifiedChecks:1";
+
 export const seededPreparation = name("datasetSeeds");
 
 export function selfEvalRequirements(extra: { judgeInfo?: { selfEval?: { caseValueVersion?: number } } }) {
@@ -37,12 +51,33 @@ export function selfEvalRequirements(extra: { judgeInfo?: { selfEval?: { caseVal
 }
 
 export function skippedAiRequirements(worker: AiRunnerCapabilities) {
-  return features.filter(key => worker[key] !== 1).map(name);
+  const skip = features.filter(key => worker[key] !== 1).map(name);
+  if (checks.some(key => worker[key] !== 1)) skip.push(verifiedChecks);
+  return skip;
 }
 
 /** Mandatory semantics are durable. Result packing is optional on each delivery. */
 export function requiredAiFeatures(request: Request = {}) {
   const required: AiRequiredFeature[] = [];
+  if (request.operation === "protocol") required.push("protocolExecution");
+  if (
+    request.protocol?.example?.stages?.some(
+      s => s.deferIncoming || s.multiple || (s.queries && (!s.integer || s.queries.max === undefined))
+    )
+  )
+    required.push("protocolDefaults");
+  if (request.operation === "controls" || request.verification?.official) required.push("semanticControls");
+  if (
+    request.verification?.official ||
+    request.controls?.items?.some(item => item && typeof item === "object" && "reference" in item)
+  )
+    required.push("verifiedTargets");
+  if (request.verification?.targetMeanings) required.push("targetMeanings");
+  if (
+    request.quality?.smallGeneratorSearch ||
+    (request.replay?.role === "quality-small-make" && request.replay.generatorDraw?.purpose === "search")
+  )
+    required.push("smallGeneratorSearch");
   if (request.operation === "development") required.push("compoundExecution");
   if (request.buildReceipts) required.push("buildReceipts");
   if (request.selfEvalProbe) required.push("selfEvalProbe");
@@ -59,7 +94,14 @@ export function requiredAiFeatures(request: Request = {}) {
 }
 
 export function aiRequirements(request: Request = {}) {
-  return requiredAiFeatures(request).map(name);
+  const required = requiredAiFeatures(request);
+  if (
+    request.verification?.official &&
+    (request.quality?.smallGeneratorSearch || request.verification.targetMeanings) &&
+    checks.every(key => required.includes(key))
+  )
+    return [verifiedChecks, ...required.filter(key => !checks.includes(key)).map(name)];
+  return required.map(name);
 }
 
 export function preparedAiRequirements(extra: { request?: Request; resultBundle?: 1 }, skip: string[]) {

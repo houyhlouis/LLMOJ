@@ -99,6 +99,10 @@ function tables() {
           params[k] = v;
           return q;
         },
+        setParameters: values => {
+          Object.assign(params, values);
+          return q;
+        },
         getOne: () => m.findOneBy(t, filter),
         getMany: () => m.findBy(t, filter),
         async getRawOne() {
@@ -110,7 +114,11 @@ function tables() {
           if (t === AiVerificationReceiptEntity) return { cpuMs: null };
           const a = await q.getMany(),
             bytes = a.reduce((sum, r) => sum + Number(r.size), 0);
-          return { used: bytes, count: a.length, artifacts: a.length, bytes };
+          const same = a.filter(r => r.role === params.role && r.nameHash === params.hash);
+          return {
+            ...{ used: bytes, count: a.length, artifacts: a.length, bytes },
+            ...{ previous: Math.max(0, ...same.map(r => r.revision)), seconds: Date.now() / 1000 }
+          };
         },
         async execute() {
           const old = await q.getOne();
@@ -347,6 +355,11 @@ async function setup(t, options = {}) {
     ...scope,
     checkActive: active,
     modelPolicy: async (task, role) => (await configuration.selectModel(7, task, role)).policy,
+    reserveAuthors: async (run, requests) => {
+      await active();
+      (state.reservations ??= []).push(requests);
+      return async () => {};
+    },
     reserveTools: async () => {},
     checkEndpoint: active,
     admit: async () => {},
@@ -374,7 +387,7 @@ async function setup(t, options = {}) {
     const wire = JSON.stringify(body);
     if (wire.includes("DO_NOT_SEND_PRIVATE_INPUT") || (by === "verifier" && wire.includes("PRIVATE_SOLUTION")))
       state.errors.push("private");
-    const ask = { by, context, notice, body };
+    const ask = { by, context, notice, body, signal: require("./ai-runtime.ts").currentAiRuntime().signal };
     state.requests.push(ask);
     const answer =
       (await state.respond?.(ask)) ??

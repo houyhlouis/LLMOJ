@@ -15,7 +15,7 @@ import { buildKey, JobBuilds } from "./aiCheckpoint";
 import { roleProfile } from "./aiProfile";
 import type { Request } from "./aiRunner";
 import { timed } from "./aiTelemetry";
-import { currentCancelScope, runInTurn } from "./cancelScope";
+import { currentCancelScope, runInTurn, withCancelScope } from "./cancelScope";
 
 const digest = (data: Buffer) => crypto.createHash("sha256").update(data).digest("hex");
 
@@ -54,19 +54,58 @@ export function validateBuildPolicy(request: Request) {
 
 // Different remote assignments can need the same job's binary concurrently.
 // A waiter checks the file itself. A failed or canceled owner cannot poison it.
-const pending = new Map<string, Promise<void>>();
-function serialized<T>(key: string, work: () => Promise<T>) {
+interface PendingBuild {
+  turn: Promise<void>;
+  callers: Set<() => boolean>;
+  listeners: Set<() => void>;
+}
+const pending = new Map<string, PendingBuild>();
+async function serialized<T>(key: string, work: () => Promise<T>) {
+  const scope = currentCancelScope();
+  if (scope?.isCanceled()) throw scope.error();
+  const build: PendingBuild = pending.get(key) || { turn: Promise.resolve(), callers: new Set(), listeners: new Set() };
+  pending.set(key, build);
+  // Each assignment can leave independently. Stop the compiler only when
+  // no one is waiting for this job's binary, including the original caller.
+  const live = () => !scope?.isCanceled();
+  build.callers.add(live);
+  const leave = () => {
+    if (!build.callers.delete(live) || build.callers.size) return;
+    pending.delete(key);
+    for (const stop of build.listeners) stop();
+  };
+  const off = scope?.onCancel(leave);
   const enqueue = (run: () => Promise<T | void>) => {
-    const result = (pending.get(key) || Promise.resolve()).then(run);
-    const clear = () => {
-      if (pending.get(key) === turn) pending.delete(key);
-    };
-    const turn = result.then(clear, clear);
-    pending.set(key, turn);
+    const result = build.turn.then(run);
+    build.turn = result.then(
+      () => undefined,
+      () => undefined
+    );
     return result;
   };
-  const scope = currentCancelScope();
-  return scope ? runInTurn(enqueue, scope, work) : (enqueue(work) as Promise<T>);
+  try {
+    if (!scope) return (await enqueue(work)) as T;
+    const isCanceled = () => ![...build.callers].some(wanted => wanted());
+    const result = await runInTurn(enqueue, scope, () =>
+      withCancelScope(
+        {
+          isCanceled,
+          error: scope.error,
+          onCancel(stop) {
+            if (isCanceled()) stop();
+            else build.listeners.add(stop);
+            return () => build.listeners.delete(stop);
+          }
+        },
+        work
+      )
+    );
+    if (scope.isCanceled()) throw scope.error();
+    return result;
+  } finally {
+    off?.();
+    leave();
+  }
 }
 
 export type AiCompiler = (
@@ -150,6 +189,7 @@ export class AiBuilds extends JobBuilds {
         );
     const diagnostic =
       request.operation === "replay" && request.replay.check === "compile" && !request.buildReceipts?.admission;
+    const caller = currentCancelScope();
     const work = async () => {
       const kept = diagnostic ? null : await this.take(key);
       let binary = kept;
@@ -167,8 +207,10 @@ export class AiBuilds extends JobBuilds {
               time += result.time;
               memoryBytes = Math.max(memoryBytes, result.memory);
             });
-            await install(binary);
-            if (!diagnostic) await this.keep(key, binary);
+            if (!caller?.isCanceled()) await install(binary);
+            const scope = currentCancelScope();
+            if (scope?.isCanceled()) throw scope.error();
+            if (!diagnostic) await this.keep(key, binary, scope?.isCanceled);
           });
         }
       } finally {

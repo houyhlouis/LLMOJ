@@ -24,8 +24,8 @@ export class AiCohorts {
 
   constructor(request: Request) {
     this.retired = new Set(request.holdoutExclusion?.retired);
-    this.excluded = new Set([...this.retired, ...(request.verification.exclude || [])]);
-    for (const { subtask, inputs } of request.verification.exhaustive || []) {
+    this.excluded = new Set([...this.retired, ...(request.verification?.exclude || [])]);
+    for (const { subtask, inputs } of request.verification?.exhaustive || []) {
       const cases = request.cases.filter(test => test.subtask === subtask);
       if (inputs.length !== cases.length || cases.some((test, index) => test.seed !== index + 1))
         throw new Error("Incomplete finite domain");
@@ -36,7 +36,7 @@ export class AiCohorts {
       }
       this.exhaustive.set(subtask, inputs);
     }
-    for (const { subtask, input } of request.verification.development || [])
+    for (const { subtask, input } of request.verification?.development || [])
       if (!this.exhaustive.has(subtask) && !this.retired.has(digest(Buffer.from(input))))
         this.draw(subtask, Buffer.from(input));
   }

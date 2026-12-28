@@ -77,7 +77,14 @@ async function readKept(filename: string, binding?: string): Promise<Buffer | nu
 }
 
 // Writes a kept file in one step: a reader sees all of it or none
-async function writeKept(directory: string, name: string, data: Buffer, mode: number, binding?: string) {
+async function writeKept(
+  directory: string,
+  name: string,
+  data: Buffer,
+  mode: number,
+  binding?: string,
+  isCanceled?: () => boolean
+) {
   if (binding && data.length > MAX_FILE) return;
   await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
   const temporary = path.join(directory, `.${name}.${crypto.randomUUID()}`);
@@ -86,7 +93,7 @@ async function writeKept(directory: string, name: string, data: Buffer, mode: nu
       mode,
       flag: "wx"
     });
-    await fs.promises.rename(temporary, path.join(directory, name));
+    if (!isCanceled?.()) await fs.promises.rename(temporary, path.join(directory, name));
   } finally {
     await fs.promises.rm(temporary, { force: true });
   }
@@ -143,12 +150,19 @@ export class JobBuilds {
     return binary;
   }
 
-  async keep(key: string, binary: Buffer) {
+  async keep(key: string, binary: Buffer, isCanceled?: () => boolean) {
     if (!KEY.test(key)) return;
     try {
       if (this.verified)
-        await writeKept(this.directory, `v2-${key}`, binary, 0o400, `build:v2:${this.jobId.toLowerCase()}:${key}`);
-      else await writeKept(this.directory, key, binary, 0o500);
+        await writeKept(
+          this.directory,
+          `v2-${key}`,
+          binary,
+          0o400,
+          `build:v2:${this.jobId.toLowerCase()}:${key}`,
+          isCanceled
+        );
+      else await writeKept(this.directory, key, binary, 0o500, undefined, isCanceled);
     } catch {
       winston.warn("Couldn't keep an AI build");
     }

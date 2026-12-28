@@ -45,6 +45,7 @@ export const goal = choice(
   "strengthen",
   "validator",
   "checker",
+  "helper",
   "tutorial",
   "complete",
   "repair"
@@ -116,7 +117,7 @@ export const policy = object({
   retentionDays: positive
 });
 const roleName = string(80);
-const contractShape = object({
+export const contractFields = {
   version,
   mode: choice("batch", "interactive_stdio", "sequential_communication", "persistent_duplex"),
   lifetime: choice("single_process", "single_session", "two_fresh_processes", "two_live_isolated_roles"),
@@ -134,7 +135,8 @@ const contractShape = object({
     reduction: choice("binary", "sum", "min", "max"),
     metric: string(4096)
   })
-});
+};
+const contractShape = object(contractFields);
 const contract: Schema<AiTaskContract> = {
   spec: contractShape.spec,
   parse(value) {
@@ -173,11 +175,21 @@ export const task = refine(
         (!!value.problemId ||
           (["import", "complete", "metadata"].includes(value.goal) && value.obligations.includes("import"))))) &&
     (value.policy.engine !== "hybrid" ||
-      (["solve", "verify"].includes(value.goal) &&
+      ((["solve", "verify"].includes(value.goal)
+        ? value.obligations.includes("solution")
+        : ["data", "strengthen", "validator", "checker", "repair", "helper"].includes(value.goal) &&
+          value.obligations.includes("controls") &&
+          (!value.obligations.includes("generator") ||
+            (value.policy.candidateReview && value.obligations.includes("review")))) &&
         !!value.problemId &&
         value.expectedRevision !== undefined &&
-        value.contract.mode === "batch" &&
-        value.obligations.includes("solution") &&
+        (value.contract.mode === "batch"
+          ? value.goal !== "helper"
+          : ["solve", "verify", "data", "helper"].includes(value.goal) &&
+            value.obligations.includes("controls") &&
+            value.obligations.includes("agreement") &&
+            value.obligations.includes("samples") &&
+            (value.goal !== "data" || (value.policy.candidateReview && value.obligations.includes("review")))) &&
         value.obligations.includes("compile") &&
         value.obligations.includes("seal") &&
         !value.obligations.includes("publication")))

@@ -11,6 +11,7 @@ import {
 } from "@nestjs/swagger";
 
 import { SolutionAdmission } from "./admission";
+
 import {
   AiEstimateViewV2Dto,
   AiAdmittedV2Dto,
@@ -23,6 +24,8 @@ import { authoringEstimates, authoringRequest, authoringStarts } from "../ai-imp
 import { AiImportPreflightResponseDto } from "../ai-job-view.dto";
 import { AiService } from "../ai.service";
 import { AiError } from "../ai.types";
+import { protocolChoice, protocolEstimate, protocolStart } from "../protocol/schema";
+import { goalEstimate, goalStart, isVerificationChoice } from "../verification/goals-schema";
 import { respond } from "../v2/jobs.controller";
 import { check, dto, integer, object, string, uuid, type Schema } from "../v2/schema";
 import { CurrentUser } from "../../common/user.decorator";
@@ -34,10 +37,41 @@ type Goal = keyof typeof estimates;
 
 // The generated client follows component references for both the body and the response.
 function requestModel(action: string, schemas: Record<Goal, Schema<object>>) {
-  const models = Object.entries(schemas).map(([goal, schema]) =>
-    dto(`Ai${goal[0].toUpperCase()}${goal.slice(1)}${action}V2Dto`, schema)
-  );
-  const mapping = Object.fromEntries(Object.keys(schemas).map((goal, i) => [goal, getSchemaPath(models[i])]));
+  const variants = new Map<string, ReturnType<typeof dto>[]>();
+  function add(goal: string, schema: Schema<object>, prefix = "") {
+    const name = `Ai${prefix}${goal[0].toUpperCase()}${goal.slice(1)}${action}V2Dto`;
+    const group = variants.get(goal) ?? [];
+    group.push(dto(name, schema));
+    variants.set(goal, group);
+  }
+  for (const [goal, schema] of Object.entries(schemas)) add(goal, schema);
+  for (const [prefix, contract] of [
+    ["Verification", action === "Start" ? goalStart : goalEstimate],
+    ["Protocol", action === "Start" ? protocolStart : protocolEstimate]
+  ] as const) {
+    const { spec } = contract;
+    const goals = spec.properties.goal as { enum: string[] };
+    for (const goal of goals.enum)
+      add(
+        goal,
+        {
+          ...contract,
+          spec: { ...spec, properties: { ...spec.properties, goal: { type: "string", enum: [goal] } } }
+        },
+        prefix
+      );
+  }
+  const models = [...variants].map(([goal, choices]) => {
+    if (choices.length === 1) return choices[0];
+    // With no explicit protocol fields the saved problem type selects the matching form.
+    const name = `Ai${goal[0].toUpperCase()}${goal.slice(1)}${action}ChoiceV2Dto`;
+    const variantsSchema = { name, anyOf: choices.map(model => ({ $ref: getSchemaPath(model) })) };
+    @ApiExtraModels(...choices)
+    @ApiSchema(variantsSchema)
+    class Choice {}
+    return Choice;
+  });
+  const mapping = Object.fromEntries([...variants.keys()].map((goal, i) => [goal, getSchemaPath(models[i])]));
   const schema = {
     name: `Ai${action}V2Dto`,
     discriminator: { propertyName: "goal", mapping },
@@ -104,6 +138,8 @@ export class AiStartController {
   @ApiCreatedResponse({ type: AiEstimateResultV2Dto })
   estimate(@CurrentUser() user: UserEntity, @Body() body: unknown) {
     return respond(null, async () => {
+      if (protocolChoice(body)) return await this.service.estimate(user, protocolEstimate.parse(body));
+      if (isVerificationChoice(body)) return await this.service.estimate(user, goalEstimate.parse(body));
       const goal = goalOf(body);
       if (pilot(goal)) return await this.service.estimate(user, estimates[goal].parse(body));
       const choice = estimates[goal].parse(body);
@@ -119,8 +155,10 @@ export class AiStartController {
   @ApiCreatedResponse({ type: AiAdmittedV2Dto })
   start(@CurrentUser() user: UserEntity, @Body() body: unknown) {
     return respond(null, async () => {
-      const goal = goalOf(body);
       try {
+        if (protocolChoice(body)) return await this.service.start(user, protocolStart.parse(body));
+        if (isVerificationChoice(body)) return await this.service.start(user, goalStart.parse(body));
+        const goal = goalOf(body);
         if (pilot(goal)) return await this.service.start(user, starts[goal].parse(body));
         const choice = starts[goal].parse(authoringConfirmation(body));
         if (!user || user.id !== choice.expectedOwnerId) throw new AiError("PERMISSION_DENIED");

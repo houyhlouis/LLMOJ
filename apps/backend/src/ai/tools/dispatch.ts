@@ -5,6 +5,8 @@ import { recoveryFits } from "./development";
 import { judgeTool, parseTool, type Action, type ExecutionAction } from "./registry";
 import { conflict, ToolWorkspace, type Outcome } from "./workspace";
 
+import { scopedTools, parseProtocolTool } from "../protocol/tools";
+
 import { AiError } from "../ai.types";
 import { AI_REPAIR_LIMITS } from "../ai-repair";
 import { aiCancellationError, currentAiRuntime } from "../ai-runtime";
@@ -86,6 +88,8 @@ function failure(call: ToolCall, error: unknown, signal: AbortSignal): Outcome {
 export async function perform(w: ToolWorkspace, action: Action, call: ToolCall, signal: AbortSignal) {
   signal.throwIfAborted();
   if (!(Date.parse(call.deadline) > Date.now())) throw new AiError("OPERATION_DEADLINE");
+  if (w.s?.job?.input?.protocol && action.name !== "submit_artifacts" && action.name !== "request_review")
+    return await scopedTools(w.s.job.id, w.s.id).execute(w, action, call, signal);
   switch (action.name) {
     case "list_files":
     case "read_file":
@@ -120,7 +124,7 @@ async function runTool(
   const { task } = s.job.input;
   const scope = scopeOf(s);
   const policy = aiContractDigest({ version: 1, call, source });
-  const judge = judgeTool(action.name);
+  const judge = !s.job.input.protocol && judgeTool(action.name);
   const plan = {
     version: 1 as const,
     jobId: s.job.id,
@@ -319,7 +323,13 @@ export async function executeSessionTools(
           calls.length <= call.limits.toolCalls &&
           Buffer.byteLength(JSON.stringify(call.args)) <= call.limits.argumentBytes
       );
-      return { call, action: parseTool(call, s.role, s.job.input.task.goal, compound, development) };
+      const { goal } = s.job.input.task;
+      return {
+        call,
+        action: s.job.input.protocol
+          ? parseProtocolTool(s.job.id, s.id, s.role, call)
+          : parseTool(call, s.role, goal === "helper" ? "data" : goal, compound, development)
+      };
     } catch {
       if (development) throw new AiError("INVALID_TOOL_CALL");
       return { call, action: null };

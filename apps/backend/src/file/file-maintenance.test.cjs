@@ -273,4 +273,12 @@ test("a review hold protects the staging path and sealed copy while registration
   await hold.transfer(transfer);
   await service.deletions.drain(undefined,new Date(Date.now()+60000));
   assert.deepEqual(calls.removed,["staging/"+uuid]);
+  const roots=Array.from({length:5},()=>require("crypto").randomUUID());
+  const batch=await service.holdAiUpload(roots);
+  assert.deepEqual([...pins],roots);
+  pins.delete(roots[0]);
+  await assert.rejects(batch.transfer(transfer),/hold expired/);
+  pins.add(roots[0]);
+  await batch.transfer(transfer);
+  assert.equal(pins.size,0);
 });

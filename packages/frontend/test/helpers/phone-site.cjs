@@ -451,17 +451,20 @@ const api = {
   "user/getUserList": () => ({ userMetas: [user, user], count: 2 }),
   "contest/list": () => ({ contests: [contest], total: 1, canCreate: true }),
   "contest/problem": () => contestProblem,
-  "problem/getProblem": (_, { localizedContentsOfAllLocales }) =>
-    localizedContentsOfAllLocales
+  "problem/getProblem": ({ problemType }, { localizedContentsOfAllLocales }) => {
+    // A test can have it be of another type
+    const shown = problemType ? { ...problem, meta: { ...problem.meta, type: problemType } } : problem;
+    return localizedContentsOfAllLocales
       ? {
-          ...problem,
+          ...shown,
           statementRevision: "1",
           localizedContentsOfAllLocales: ["en_US", "zh_CN"].map(locale => ({
             ...problem.localizedContentsOfLocale,
             locale
           }))
         }
-      : problem,
+      : shown;
+  },
   "problem/getAllProblemTags": () => ({ tags: [{ id: 1, name: "Dynamic programming on trees", color: "blue" }] }),
   "submission/querySubmission": () => ({
     submissions: [submission(12), submission(11, { status: "PartiallyCorrect", score: 40 }), submission(10)],

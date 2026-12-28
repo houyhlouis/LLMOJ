@@ -22,6 +22,8 @@ const assuranceName = (assurance: AiTutorialAssurance) =>
     "sample-tested": aiText("代码通过样例", "Code passed samples"),
     "independently-verified": aiText("代码通过独立验证，尚未启用", "Code independently verified, awaiting activation"),
     active: aiText("当前参考程序", "Active reference"),
+    // Problems whose data has no second solution to compare with
+    "data-tested": aiText("当前参考程序，未经独立核验", "Active reference, not independently verified"),
     superseded: aiText("已由其他版本替代", "Superseded"),
     rejected: aiText("代码未通过验证", "Code rejected")
   })[assurance as string] || aiText("未附代码", "No code");
@@ -159,7 +161,7 @@ export function AiTutorialStatus({ discussionId }: { discussionId: number }) {
     };
   }, [discussionId]);
   if (!tutorial) return null;
-  const good = ["active", "independently-verified", "sample-tested"].includes(assuranceOf(tutorial));
+  const good = ["active", "data-tested", "independently-verified", "sample-tested"].includes(assuranceOf(tutorial));
   return (
     <Message size="small" info={good} warning={!good} className={style.tutorialStatus}>
       {aiText("AI 题解", "AI-written tutorial")} {assuranceLabel(tutorial)} {notProof()}

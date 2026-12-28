@@ -109,6 +109,19 @@ test("traditional data graph overlaps independent authors and builds, verifies e
   assert.equal(kinds.filter(k => k === "proof.final").length, 1);
   assert.deepEqual(f.counts(), [1, 1]);
   assert.equal(f.job.state.workspace.digest.length, 64);
+  const stale = f.runner.plan({
+    name: "stale",
+    kind: "tool",
+    role: "report",
+    basis: 1,
+    parents: [],
+    head: "0".repeat(64)
+  });
+  await assert.rejects(f.runner.operations.enqueue(f.runner.run, stale), /WORKSPACE_CONFLICT/);
+  await assert.rejects(
+    f.runner.operations.enqueue({ ...f.runner.run, runToken: randomUUID() }, stale),
+    /JOB_LEASE_LOST/
+  );
   assert.equal([...f.ops.values()].filter(op => op.status !== "completed").length, 0);
   assert(!JSON.stringify(compactState(f.job)).includes("int main"));
   await f.run();
@@ -654,7 +667,8 @@ test("admission under the owner and problem locks never reselects an existing jo
       const task = captureTask(store, { ownerId, jobId }, input, source, config, settings);
       return { task, digest: task.snapshot, roots: {
         uploadRoots: async () => assert.equal(inTransaction, false),
-        registerRoots: async () => assert.equal(inTransaction, true)
+        registerRoots: async () => assert.equal(inTransaction, true),
+        releaseRootHold: async () => assert.equal(inTransaction, false)
       } };
     }
   });
@@ -980,4 +994,228 @@ test("the socket discloses no operation inputs to an old local worker and abort 
   assert(!sockets[2].destroyed);
   sockets[2].emit("data", Buffer.from('{"type":"complete"}\n'));
   assert.equal((await second).type, "complete");
+});
+
+test("the external observer records graph solution time at the first committed novel qualification", async t => {
+  const { subscriber } = await import("../../../../deploy/benchmark/ai/observe.mjs");
+  const fixture = await dataFixture(t);
+  await fixture.run();
+  const rows = [...fixture.proofs.values()].flat();
+  const accepted = rows.find(row => row.kind === "proof.qualification");
+  const events = [];
+  const observer = subscriber(
+    event => events.push(event),
+    () => assert.fail("unexpected interrupt")
+  );
+  const queryRunner = { isTransactionActive: true };
+  const insert = entity =>
+    observer.afterInsert({ metadata: { tableName: "ai_verification_receipt" }, entity, queryRunner });
+  const commit = () => {
+    queryRunner.isTransactionActive = false;
+    observer.afterTransactionCommit({ queryRunner });
+    queryRunner.isTransactionActive = true;
+  };
+  let now = 10;
+  t.mock.method(Date, "now", () => now);
+  for (const row of rows.filter(r => r.kind !== "proof.qualification")) insert(row);
+  insert({ ...accepted, outcome: "fail" });
+  insert({ ...accepted, attemptId: randomUUID() });
+  const empty = structuredClone(accepted);
+  empty.summary.receipt.counters = { cases: 0, passed: 0 };
+  insert(empty);
+  commit();
+  assert.deepEqual(events, []);
+  insert(accepted);
+  observer.afterTransactionRollback({ queryRunner });
+  commit();
+  assert.deepEqual(events, []);
+  insert(accepted);
+  observer.afterTransactionCommit({ queryRunner });
+  assert.deepEqual(events, []);
+  now = 21;
+  commit();
+  now = 38;
+  insert(rows.find(r => r.kind === "proof.final"));
+  commit();
+  assert.deepEqual(events, [{ solutionAt: 21, proof: "qualified" }]);
+});
+
+const brokenGenerator = "int main(){ return missing_symbol; }";
+const rejection = {
+  outcome: "failed",
+  kind: "compile_error",
+  execution: { status: "RuntimeError", termination: "exited", exitCode: 1 },
+  summary: "undeclared identifier " + "x".repeat(4000)
+};
+const rejectBroken = (_role, code) => (code === brokenGenerator ? rejection : undefined);
+
+for (const engine of ["legacy", "graph"]) {
+  test(
+    engine + " corrects a rejected generator once before qualification and keeps the other seven authors",
+    async t => {
+      const f = await dataFixture(t, {
+        engine,
+        shared: true,
+        program: (_, prompt) => prompt.startsWith("Generate ONLY make.cpp") && brokenGenerator,
+        compile: rejectBroken
+      });
+      await f.run();
+      assert.equal(f.calls.length, 11);
+      const fixes = f.calls.filter(c => c.prompt.startsWith("Repair ONLY"));
+      assert.equal(fixes.length, 1);
+      assert.match(fixes[0].prompt, /^Repair ONLY make\.cpp/);
+      assert(fixes[0].prompt.includes(brokenGenerator));
+      assert(fixes[0].prompt.includes("undeclared identifier"));
+      assert(!fixes[0].prompt.includes("x".repeat(2001)));
+      assert.equal(f.job.state.repair.automatic, 1);
+      assert.equal(f.job.state.repair.revisions[0].test, "passed");
+      assert.equal(f.job.state.compileFailure, undefined);
+      assert.equal(f.replayRequests.length, 9);
+      assert.deepEqual(
+        f.replayRequests.filter(r => r.replay.role === "make").map(r => r.replay.programs.make),
+        [brokenGenerator, f.job.state.makeCode]
+      );
+      assert.notEqual(f.job.state.makeCode, brokenGenerator);
+      assert.equal(f.checks.length, 2);
+      assert(f.checks.every(req => req.makeCode === f.job.state.makeCode && req.quality.challenges.length === 2));
+      assert.deepEqual(f.counts(), [1, 1]);
+    }
+  );
+}
+
+test("a repeated rejected source cannot be recompiled or patched again and regeneration changes only its author", async t => {
+  let turn = 0;
+  const f = await dataFixture(t, {
+    shared: true,
+    program: name => name === "turn.make" && ++turn <= 2 && brokenGenerator,
+    compile: rejectBroken
+  });
+  await assert.rejects(f.run(), /AI_ARTIFACT_COMPILE_FAILED/);
+  const job = { ...f.job, error: "AI_ARTIFACT_COMPILE_FAILED: make", status: "failed", revision: 17 };
+  assert.equal(job.state.repair.revisions[0].rejected, "IDENTICAL");
+  assert.equal(f.calls.length, 11);
+  const sibling = job.state.graphLinks["build.quality-challenge-1"];
+  const resume = f.service.retryState(job);
+  await assert.rejects(f.restart(resume), /AI_ARTIFACT_COMPILE_FAILED/);
+  assert.equal(f.calls.length, 11);
+  assert.equal(f.replayRequests.length, 8);
+  const next = f.service.retryState(job, "regenerate");
+  assert.equal(next.makeCode, undefined);
+  assert.deepEqual(next.graphLinks["build.quality-challenge-1"], sibling);
+  await f.restart(next);
+  assert.equal(f.calls.length, 12);
+  assert.equal(f.calls.at(-1).name, "turn.make");
+  assert.equal(f.replayRequests.length, 9);
+  assert.deepEqual(f.counts(), [1, 1]);
+});
+
+test("unknown or interrupted compiler outcomes and problem helpers cannot authorize a repair", () => {
+  const { compileError, CompilerRejection } = require("./graph/preflight-repair.ts");
+  const job = { state: { makeCode: brokenGenerator, checkerCode: brokenGenerator, problemHelpers: ["checker"] } };
+  for (const run of [
+    { ...rejection, kind: "infrastructure_error" },
+    { ...rejection, kind: "canceled" },
+    { ...rejection, execution: undefined },
+    { ...rejection, execution: { ...rejection.execution, termination: "signaled" } },
+    { ...rejection, execution: { ...rejection.execution, status: "Unknown" } },
+    { ...rejection, execution: { ...rejection.execution, exitCode: 0 } }
+  ])
+    assert(!(compileError(job, "make", brokenGenerator, run, randomUUID()) instanceof CompilerRejection));
+  assert(!(compileError(job, "checker", brokenGenerator, rejection, randomUUID()) instanceof CompilerRejection));
+  assert.equal(job.state.rejectedPrograms, undefined);
+});
+
+test("a zero automatic repair allowance stops before the patch and keeps sibling receipts", async t => {
+  const f = await dataFixture(t, {
+    shared: true,
+    program: name => name === "turn.make" && brokenGenerator,
+    compile: rejectBroken
+  });
+  f.job.input.task.budget.repairs = 0;
+  await assert.rejects(f.run(), /AI_ARTIFACT_COMPILE_FAILED/);
+  assert.equal(f.job.state.repair.review.reason, "REPAIR_LIMIT");
+  assert.equal(f.calls.length, 10);
+  assert.equal(f.job.state.repair.automatic, 0);
+  assert(f.job.state.graphLinks["build.quality-oracle"]);
+});
+
+for (const engine of ["legacy", "graph"]) {
+  test(engine + " repairs only the wrong candidate that exhausted its passing-case search", async t => {
+    let count = 0;
+    const f = await dataFixture(t, {
+      engine,
+      shared: true,
+      qualification: req =>
+        ++count === 1 ? { rejected: [req.quality.challenges[1].id], privateInput: "never-show-this-input" } : {}
+    });
+    Object.assign(f.job.state, { verificationVersion: 1, developmentCases: 16 });
+    await f.run();
+    assert.equal(f.calls.length, 11);
+    const repairs = f.calls.filter(c => c.prompt.startsWith("Repair ONLY"));
+    assert.equal(repairs.length, 1);
+    assert.match(repairs[0].prompt, /^Repair ONLY challenge\.cpp/);
+    assert.match(repairs[0].prompt, /passed no legal small input/);
+    assert(!repairs[0].prompt.includes("never-show-this-input"));
+    assert.equal(f.job.state.repair.revisions[0].role, "quality-challenge-1");
+    assert.equal(f.job.state.repair.revisions[0].test, "passed");
+    assert.equal(f.replayRequests.length, 9);
+    assert.equal(f.replayRequests.at(-1).replay.role, "quality-challenge-1");
+    assert.deepEqual(
+      f.checks.map(c => c.quality.challenges.length),
+      [2, 1, 2]
+    );
+    const [initial, retry, final] = f.checks.map(c => c.quality);
+    assert.equal(initial.fuzzCases.length, 256);
+    assert.deepEqual(retry.fuzzCases, initial.fuzzCases);
+    assert.equal(final.fuzzCases.length, 64);
+    assert.equal(retry.challenges[0].id, initial.challenges[1].id);
+    assert.notEqual(retry.challenges[0].code, initial.challenges[1].code);
+    assert.deepEqual(final.challenges, [initial.challenges[0], retry.challenges[0]]);
+    assert.deepEqual(f.counts(), [1, 1]);
+  });
+}
+
+test("a replacement challenge with no passing case stops after one correction", async t => {
+  const f = await dataFixture(t, {
+    shared: true,
+    qualification: req => ({ rejected: [req.quality.challenges[0].id] }),
+    program: (_, prompt) => prompt.startsWith("Repair ONLY") && "int main(){return 1;}"
+  });
+  Object.assign(f.job.state, { verificationVersion: 1, developmentCases: 16 });
+  await assert.rejects(f.run(), error => {
+    assert.equal(error.code, "TESTDATA_QUALITY_GATE_FAILED");
+    assert.equal(error.failure.kind, "invalid_challenge");
+    assert.equal(error.failure.role, "quality-challenge-0");
+    assert.deepEqual(error.failure.artifacts, []);
+    return true;
+  });
+  assert.equal(f.calls.length, 11);
+  assert.equal(f.checks.length, 2);
+  assert.equal(f.job.state.repair.revisions[0].test, "failed");
+  assert.deepEqual(f.counts(), [0, 0]);
+});
+
+test("a transient patch compiler failure retains the source and resumes the same paid correction", async t => {
+  const { AiError } = require("./ai.types.ts");
+  let interrupted = false;
+  const f = await dataFixture(t, {
+    shared: true,
+    program: (_, prompt) => prompt.startsWith("Generate ONLY make.cpp") && brokenGenerator,
+    compile: (role, source) => {
+      if (role === "make" && source !== brokenGenerator && !interrupted) {
+        interrupted = true;
+        throw new AiError("SANDBOX_UNAVAILABLE");
+      }
+      return rejectBroken(role, source);
+    }
+  });
+  await assert.rejects(f.run(), /SANDBOX_UNAVAILABLE/);
+  assert.equal(compactState(f.job).graphLinks["src.make"].ref.digest, hash(brokenGenerator));
+  assert.equal(f.job.state.repair.automatic, 1);
+  const next = f.service.retryState({ ...f.job, status: "failed", error: "SANDBOX_UNAVAILABLE" });
+  await f.restart(next);
+  assert.equal(f.calls.length, 11);
+  assert.equal(f.job.state.repair.automatic, 1);
+  assert.equal(f.replayRequests.filter(r => r.replay.programs.make === brokenGenerator).length, 1);
+  assert.deepEqual(f.counts(), [1, 1]);
 });

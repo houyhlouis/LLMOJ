@@ -1,6 +1,7 @@
 import { createHash } from "crypto";
 
 import {
+  aiCompilerDiagnostic,
   aiContractDigest,
   developmentDataBytes,
   type DevelopmentPlan,
@@ -159,6 +160,14 @@ type Saved = {
   tokenIdentity?: boolean;
 };
 
+// Development jobs accept standalone programs only. Project even previously
+// stored reports before handing diagnostics to a tool, author or progress view.
+export function visibleReport(report: DevelopmentReport): DevelopmentReport {
+  const { failure } = report;
+  if (failure?.verdict !== "compile" || !failure.diagnostic) return report;
+  return { ...report, failure: { ...failure, diagnostic: aiCompilerDiagnostic(failure.diagnostic) } };
+}
+
 export async function dispatchDevelopment(s: ModelServices, original: Request, signal: AbortSignal) {
   const { job } = s;
   const runtime = currentAiRuntime();
@@ -259,5 +268,5 @@ export async function dispatchDevelopment(s: ModelServices, original: Request, s
     });
   }
   await active();
-  return saved;
+  return { ...saved, report: visibleReport(saved.report) };
 }

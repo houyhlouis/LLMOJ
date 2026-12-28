@@ -426,6 +426,19 @@ export function prepareJudgeLog(dir) {
   }
 }
 
+/**
+ * A comparison also starts the judge of an earlier version, whose server doesn't record the live announcement yet, only
+ * the session and what the judge announced last.
+ */
+export async function readEarlierJudge(redis, id) {
+  const [session, live, announced] = await redis.mget(
+    `judge-client-session-id:${id}`,
+    `judge-client-live-capabilities:${id}`,
+    `judge-client-capabilities:${id}`
+  );
+  return session && live === null ? { id, capabilities: JSON.parse(announced) } : null;
+}
+
 async function start(state, options) {
   const { dir, id, base } = state;
   const uid = process.getuid(),
@@ -508,7 +521,9 @@ async function start(state, options) {
         if (!current) break;
         const { group } = verifyInvocation(launch, current);
         assertListener(backend, ports.backend);
-        const connected = await readConnectedJudge(db, redis, key).catch(() => null);
+        const connected =
+          (await readConnectedJudge(db, redis, key).catch(() => null)) ??
+          (await readEarlierJudge(redis, client.id).catch(() => null));
         const caps = connected?.capabilities;
         if (
           connected?.id === client.id &&

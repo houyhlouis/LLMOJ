@@ -89,11 +89,13 @@ test("durable graph fault matrix on " + database, async t => {
       ].map(([entity, errno]) => [db.getMetadata(entity).tableName, errno])
     );
     const create = db.createQueryRunner;
+    const statements = [];
     db.createQueryRunner = function (...args) {
       const runner = create.apply(this, args);
       const query = runner.query.bind(runner);
       const locks = [];
       runner.query = async (sql, ...parameters) => {
+        statements.push(sql);
         if (sql.includes("AS busy")) {
           assert.match(sql, /status IN \('claimed','running'\) AND leaseUntil > CURRENT_TIMESTAMP\(3\) AND kind IN/);
           assert.match(sql, /ORDER BY id DESC LIMIT 256/);
@@ -123,6 +125,20 @@ test("durable graph fault matrix on " + database, async t => {
       db.createQueryRunner = create;
     }
     const where = { jobId: id };
+    const events = await db.manager.find(Event, { where: { ...where, kind: "operation" }, order: { id: "ASC" } });
+    const claims = events.filter(e => e.payload.status === "claimed");
+    assert(claims.length > 0);
+    for (const { payload } of claims) {
+      const transitions = events.filter(e => e.payload.operationId === payload.operationId).map(e => e.payload);
+      assert.deepEqual(
+        transitions.map(e => e.status),
+        ["ready", "claimed", "running", "completed"]
+      );
+      assert.equal(transitions[2].revision, payload.revision, "one locked claim and start");
+    }
+    assert(!statements.some(sql => /MAX\(CASE WHEN .*nameHash/.test(sql) && !sql.includes("SUM(")));
+    assert(statements.some(sql => /MAX\(CASE WHEN .*nameHash/.test(sql) && sql.includes("SUM(")));
+    t.diagnostic(`${claims.length} graph operations, ${statements.length} SQL statements including injected rollbacks`);
     const raw = await db.manager
       .createQueryBuilder(Op, "op")
       .select("op.fence", "fence")
@@ -213,6 +229,9 @@ test("durable graph fault matrix on " + database, async t => {
     assert.equal(post.generationId, saved.generationId);
     assert(post.responseHash);
     assert.equal((await db.manager.findOneByOrFail(Reservation, where)).responseHash, post.responseHash);
+    // The old run token cannot release its model lease. Don't leave it in the shared pool until expiry.
+    await fixture.cancel(db, id);
+    assert.equal(await db.manager.countBy(Op, { ...where, status: "running" }), 0);
   });
 
   for (const status of ["cancelled", "completed"]) await t.test("both cancel routes retry provider cleanup for a " + status + " job without a second fence or status change", async () => {
@@ -237,10 +256,8 @@ test("durable graph fault matrix on " + database, async t => {
       usage: { cancelResponses: async (owner, job) => signals.push([owner, job]) }
     });
     const legacy = Object.assign(Object.create(AiService.prototype), { coordinator });
-    const reader = {
-      head: () => fixture.jobRow(db, id),
-      snapshot: head => ({ ...head, cancellation: null, publication: { state: "none", activated: 0 } })
-    };
+    const { AiJobReader } = require("../../dist/ai/v2/read");
+    const reader = new AiJobReader(db, coordinator);
     await legacy.cancel(user, id);
     const result = await new AiJobActions(db, reader, coordinator).cancel(user, id, before.revision);
     assert.equal(result.status, status);

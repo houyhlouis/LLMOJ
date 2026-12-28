@@ -38,6 +38,7 @@ export const NATIVE_SUITES = [
   { file: 'apps/judge/src/task/submission/testcaseResources.test.cjs', requiredCases: [
     ...['012', '021', '102', '120', '201', '210'].map(order =>
       'cached fractional checker scores finishing in order ' + order + ' give exactly 52.5 and round to 53'),
+    'seeded Interaction and Communication preserve ordinary verdicts, scores and exact messages',
     'random completion orders and cache hits agree with an independent fixed-point decimal calculation',
     'automatic shares and weighted products distinguish both sides of a half without epsilon',
     'a positive product below binary64 range still runs later cases and unlocks dependents'
@@ -71,6 +72,8 @@ export const SUITE_EXCLUSIONS = {
   'apps/backend/src/ai/ai-completion.fixture.cjs': 'Nest context for local and cross-process completion tests.',
   'apps/backend/src/ai/ai-runner-contract.fixture.cjs': 'Runner with isolated native adapters for contract and physical invocation tests.',
   'apps/backend/src/ai/ai-solution.fixture.cjs': 'Solution workflow, scripted turns and isolated stores shared by the solution and T2 tests.',
+  'apps/backend/src/ai/ai-goals.fixture.cjs': 'Shared admission, session and execution fixtures for verification and protocol goals.',
+  'apps/backend/src/ai/ai-protocol-native.fixture.cjs': 'Isolated compiler and process adapters used by the protocol suites.',
   'apps/backend/src/ai/ai-prompt-replay.fixture.cjs': 'Versioned offline workflow recorder shared by the prompt and retry suites.',
   'apps/backend/src/ai/ai-attachment.fixture.cjs': 'Signed upload and storage fixture for attachment review and registration tests.',
   'apps/backend/src/file/deletion-fixture.cjs': 'Shared SQL and object storage doubles for file and lease recovery checks.',

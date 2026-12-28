@@ -93,6 +93,7 @@ export function leaseWait(attempts) {
 
 export async function collect(stack, id, execution, offset) {
   const events = readObservations(stack.dir, offset);
+  const solution = events.find(e => Number.isFinite(e.solutionAt));
   const stateWrites = events.filter(e => e.checkpoint);
   const [job] = await stack.query(
     "SELECT attempt, JSON_EXTRACT(state, '$.measuredWork.attempts') AS ids FROM ai_job WHERE id=?",
@@ -138,6 +139,8 @@ export async function collect(stack, id, execution, offset) {
     judgeOperations = ids.length ? remoteOperations(events, leaseWait(attempts)) : null;
   }
   return {
+    solutionAt: solution?.solutionAt ?? null,
+    solutionCompilerCount: solution?.compilerCount ?? null,
     attempts: Number(job.attempt),
     activations: Number(active.installs),
     corpus: !Number(files.total)

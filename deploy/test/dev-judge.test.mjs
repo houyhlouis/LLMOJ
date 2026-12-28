@@ -25,6 +25,7 @@ import {
   launchUnit,
   prepareJudgeLog,
   prepareProgram,
+  readEarlierJudge,
   stopUnit,
   unitArguments,
   unitName,
@@ -91,6 +92,19 @@ test("judge startup requires fresh presence and an announcement from the registe
     { id: 4, capabilities: { executionSlots: 2 } });
   values.set("judge-client-session-revoked:4", "1");
   await assert.rejects(check(), /not connected/);
+});
+
+test("a comparison recognizes the judge of a version that records only the session and its capabilities", async () => {
+  const values = new Map();
+  const redis = { mget: (...keys) => keys.map(key => values.get(key) ?? null) };
+  assert.equal(await readEarlierJudge(redis, 4), null);
+  values.set("judge-client-session-id:4", "current");
+  assert.deepEqual(await readEarlierJudge(redis, 4), { id: 4, capabilities: null });
+  values.set("judge-client-capabilities:4", JSON.stringify({ executionSlots: 3 }));
+  assert.deepEqual(await readEarlierJudge(redis, 4), { id: 4, capabilities: { executionSlots: 3 } });
+  // The current version says itself what's connected now
+  values.set("judge-client-live-capabilities:4", JSON.stringify({ sessionId: "old", capabilities: {} }));
+  assert.equal(await readEarlierJudge(redis, 4), null);
 });
 
 test("transient unit isolates the checkout, slots, image, data and private local exchange", () => {

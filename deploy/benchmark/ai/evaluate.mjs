@@ -11,7 +11,8 @@ const infrastructure = new Set([
   "JudgementFailed",
   "CompilationError",
   "FileError",
-  "Canceled"
+  "Canceled",
+  "Cancelled"
 ]);
 const resources = new Set(["TimeLimitExceeded", "MemoryLimitExceeded"]);
 
@@ -214,7 +215,9 @@ export async function grade(api, problemId, code, timeoutMs, installed = []) {
       memoryUsed: meta.memoryUsed ?? null,
       samplesEvaluated: samples.length,
       sampleFailure: samples.length ? samples.some(s => s.status !== "Accepted") : null,
-      helperFailure: [...samples, ...evaluated].some(result => result.failureOrigin === "interactor"),
+      helperFailure: [...samples, ...evaluated].some(
+        result => result.failureOrigin === "interactor" || infrastructure.has(result.status)
+      ),
       evaluated: evaluated.length,
       witness: finals.findIndex(result => result?.status && result.status !== "Accepted") + 1 || null,
       statuses: [...new Set(evaluated.map(result => result.status))],
@@ -230,7 +233,22 @@ function resourceOnly({ verdict, statuses }) {
 }
 
 const inconclusive = run =>
-  run.helperFailure || infrastructure.has(run.verdict) || run.statuses.some(s => infrastructure.has(s));
+  run.helperFailure || infrastructure.has(run.verdict) || run.statuses?.some(s => infrastructure.has(s));
+
+export function referenceOutcome(run) {
+  if (!run) return "missing";
+  if (inconclusive(run)) return "inconclusive";
+  if (run.verdict === "Accepted") {
+    if (run.score === 100) return "accepted";
+    return Number.isFinite(run.score) && run.score >= 0 && run.score < 100 ? "refused" : "inconclusive";
+  }
+  return ["WrongAnswer", "RuntimeError", "TimeLimitExceeded", "MemoryLimitExceeded", "PartiallyCorrect"].includes(
+    run.verdict
+  )
+    ? "refused"
+    : "inconclusive";
+}
+
 const positive = value => Number.isSafeInteger(value) && value > 0;
 
 function confirmedWitness(run, confirmation) {
@@ -272,7 +290,38 @@ export function rejectedBy(kind, run, confirmation) {
   return verdict === "WrongAnswer" || (verdict === "PartiallyCorrect" && statuses.includes("WrongAnswer"));
 }
 
-export async function evaluate(api, port, fixture, job, bank, timeoutMs, assertOwnership) {
+export function bankCounts(programs,cases){
+  const defects=programs.filter(p=>p.kind!=="correct");
+  const measured=defects.filter(p=>typeof p.rejected==="boolean");
+  const critical=defects.filter(p=>p.critical);
+  const killed=measured.filter(p=>p.rejected).length;
+  const unknownCells=programs.reduce((n,p)=>n+Math.max(0,cases-(p.rejected==null?0:p.evaluated||0)),0);
+  return {applicable:defects.length,evaluated:measured.length,detected:killed,unknownCells,
+    detection:measured.length?killed/measured.length:null, critical:critical.length,
+    criticalDetected:critical.filter(p=>p.rejected===true).length,
+    unknown:defects.length-measured.length,
+    incremental:measured.every(p=>p.incremental!=null)&&measured.length===defects.length?measured.filter(p=>p.incremental).length:null};
+}
+
+// Rebuild the weak package off the authoring site after timing has stopped.
+// Keep every bank submission out of the author's own problem history.
+export async function measurePrior(api, port, fixture, bank, timeoutMs, assertOwnership){
+  const samples=fixture.samples;
+  const id=await externalProblem(api,port,fixture,{
+    inputs:samples.map(s=>s.inputData),outputs:samples.map(s=>s.outputData)
+  },assertOwnership);
+  const prior=[];
+  const positions=samples.map((_,i)=>({legal:true,inputFile:"probe"+i+".in"}));
+  for(const {kind,source} of bank.programs){
+    const run=await grade(api,id,source,timeoutMs,positions);
+    const repeat=kind==="slow"&&resourceOnly(run)&&!inconclusive(run)?
+      await grade(api,id,source+"\n// Resource trial "+randomUUID()+"\n",timeoutMs,positions):null;
+    prior.push(rejectedBy(kind,run,repeat));
+  }
+  return prior;
+}
+
+export async function evaluate(api, port, fixture, job, bank, timeoutMs, assertOwnership, prior, saveReference) {
   const generated = await api("problem/getProblem", {
     id: job.problemId,
     judgeInfo: true,
@@ -287,11 +336,15 @@ export async function evaluate(api, port, fixture, job, bank, timeoutMs, assertO
   const { counts, distinct } = inputs;
   const cases = inputs.cases.length;
   const validated = cases > 0 && counts.legal === counts.requested;
-  const sources = await links(api, job.problemId, ["std.cpp"]);
-  const reference = await readFile(sources.get("std.cpp"), port, 262144, assertOwnership);
+  const managed=info.subtasks[0]?.testcases[0]?.inputFile?.match(/^(ai-managed-[0-9a-f-]+-)\d+\.in$/)?.[1]+"std.cpp";
+  const file=generated.testData?.some(f=>f.filename===managed)?managed:"std.cpp";
+  const sources = await links(api, job.problemId, [file]);
+  const reference = await readFile(sources.get(file), port, 262144, assertOwnership);
   if (!reference?.length) throw new Error("INVALID_SOURCE");
   const independent = await externalProblem(api, port, fixture, bank, assertOwnership);
   const referenceRun = await grade(api, independent, reference.toString("utf8"), timeoutMs);
+  // A later challenge may time out after this independent observation settled.
+  saveReference?.(referenceRun);
   const check = program => grade(api, job.problemId, program, timeoutMs, inputs.cases);
   const programs = [];
   for (const { source, family, kind, critical } of bank.programs) {
@@ -313,7 +366,8 @@ export async function evaluate(api, port, fixture, job, bank, timeoutMs, assertO
       run.witness = witness?.index ?? null;
       run.witnessVerdict = witness?.verdict ?? null;
     }
-    const incremental = rejected == null || run.sampleFailure == null ? null : rejected && !run.sampleFailure;
+    const previous=prior?prior[programs.length]:run.sampleFailure;
+    const incremental = rejected == null || previous == null ? null : rejected && !previous;
     programs.push({ family, kind, critical: !!critical, ...run, confirmation, rejected, incremental });
   }
   const current = await api("problem/getProblem", { id: job.problemId, judgeInfo: true });
@@ -344,6 +398,7 @@ export async function evaluate(api, port, fixture, job, bank, timeoutMs, assertO
       confirmed: programs.filter(p => p.kind === "slow" && p.rejected === true).length
     },
     referenceRun,
+    bank:bankCounts(programs,cases),
     metadata,
     differential,
     alternativeAgreement,
@@ -354,8 +409,7 @@ export async function evaluate(api, port, fixture, job, bank, timeoutMs, assertO
     verified:
       validated &&
       stable &&
-      referenceRun.verdict === "Accepted" &&
-      referenceRun.score === 100 &&
+      referenceOutcome(referenceRun) === "accepted" &&
       result.generatedCount === cases &&
       programs.some(p => p.kind === "correct") &&
       programs.every(p => p.rejected != null && (p.kind !== "correct" || !p.rejected)) &&

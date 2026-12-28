@@ -370,7 +370,7 @@ let JudgeMachinePage: React.FC<JudgeMachinePageProps> = props => {
         </Segment>
       ) : (
         <div className={style.tableScroll} tabIndex={0} role="region" aria-label={_(".title")}>
-          <Table>
+          <Table unstackable>
             <Table.Header>
               <Table.Row>
                 <Table.HeaderCell className={style.nowrap}>{_(".status")}</Table.HeaderCell>

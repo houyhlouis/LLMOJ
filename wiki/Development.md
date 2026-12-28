@@ -77,6 +77,16 @@ Stop the foreground backend with Ctrl-C before `node deploy/dev/stack.mjs stop -
 
 Alternatively, register and connect a separate judge machine as described in [Distributed judging](Distributed-Judging.md) and [Remote judges](Remote-Judge.md). For automated AI comparisons (`--timing fast|realistic`, `--time-scale`, host load samples, matched capacity gates and private logs) on disposable stacks, see [Capacity](Capacity.md#ai-benchmark-kit-and-capacity-comparison).
 
+### AI comparison scripts
+
+Three scripts under `deploy/benchmark/ai/` run with a scripted provider and need no API key (each needs a disposable stack, a Linux judge, and `sudo`):
+
+- `deploy/benchmark/ai/run.mjs`: runs one AI job.
+- `deploy/benchmark/ai/final.mjs`: compares whole jobs against an earlier commit across tracks `T2` and `T4` to `T8` (`--plan` prints the parts).
+- `deploy/benchmark/ai/stops.mjs`: measures how fast a stop takes effect (`--help` lists options).
+
+In GitHub Actions, a manual run (`workflow_dispatch`) of `.github/workflows/ci.yml` accepts the `baseline` input (a commit to compare judging and AI execution with).
+
 ## Tests
 
 The test suites don't need the stack: see [Tests](../README-DEVELOPMENT.md#tests) in the development guide. Suites that use a database expect a disposable MariaDB of their own (see [Database tests](../README-DEVELOPMENT.md#database-tests)).

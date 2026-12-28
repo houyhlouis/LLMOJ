@@ -28,7 +28,6 @@ EXCLUDED_DIRECTORY_RULES = {
     "build-output": {"dist", "build", "lib", "__pycache__", ".cache", "coverage"},
     "instance-data": {"data", "runtime", "backups", "logs", "cache"},
     "local-release-output": {"release"},
-    "local-verification-output": {"verification"},
 }
 EXCLUDED_SUFFIX_RULES = {
     "diagnostic-output": {".log", ".tap", ".core"},
@@ -57,6 +56,9 @@ def exclusion_rule(relative):
         return "build-output"
     if parts[:2] in {("deploy", "noi"), ("deploy", "september20"), ("deploy", "rootfs")}:
         return "local-deployment-artifacts"
+    # Only the test reports: a source folder may well be called the same
+    if parts[:1] == ("verification",) or parts[:2] == ("deploy", "verification"):
+        return "local-verification-output"
     if parts and parts[0] == "config" and not relative.name.endswith(".example"):
         return "instance-configuration"
     for rule, suffixes in EXCLUDED_SUFFIX_RULES.items():

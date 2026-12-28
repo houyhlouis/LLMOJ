@@ -26,6 +26,7 @@ export interface AiRunnerCapabilities {
   buildReceipts?: 1;
   verificationReceipts?: 1;
   datasetSeeds?: 1;
+  smallGeneratorSearch?: 1;
   generatorReplay?: 1;
   wholeProgram?: 1;
   selfEvalProbe?: 1;
@@ -33,6 +34,11 @@ export interface AiRunnerCapabilities {
   filteredQualification?: 1;
   sharedQualification?: 1;
   compoundExecution?: 1;
+  semanticControls?: 1;
+  verifiedTargets?: 1;
+  targetMeanings?: 1;
+  protocolExecution?: 1;
+  protocolDefaults?: 1;
   holdoutExclusion?: 1;
   protectedSamples?: 1;
   receipts: boolean;
@@ -48,6 +54,7 @@ export const AI_RUNNER_CAPABILITIES: AiRunnerCapabilities = {
   buildReceipts: 1,
   verificationReceipts: 1,
   datasetSeeds: 1,
+  smallGeneratorSearch: 1,
   generatorReplay: 1,
   wholeProgram: 1,
   selfEvalProbe: 1,
@@ -55,6 +62,11 @@ export const AI_RUNNER_CAPABILITIES: AiRunnerCapabilities = {
   filteredQualification: 1,
   sharedQualification: 1,
   compoundExecution: 1,
+  semanticControls: 1,
+  verifiedTargets: 1,
+  targetMeanings: 1,
+  protocolExecution: 1,
+  protocolDefaults: 1,
   holdoutExclusion: 1,
   protectedSamples: 1,
   receipts: true

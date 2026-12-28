@@ -104,29 +104,36 @@ function memoryRunner(job, source) {
     read: async (_, ref) => bodies.get(ref.id)
   };
   runner.workspace = { prepare: async (_, base, entries) => ref(JSON.stringify({ base, entries })) };
+  const { EMPTY_HEAD } = require("./operation/job-lock.ts");
+  const { AiError } = require("./ai.types.ts");
+  let head = job.state.workspace?.digest ?? EMPTY_HEAD;
   runner.operations = {
-    enqueue: async (_, plan) => {
+    enqueue: async (run, plan) => {
+      if (run.runToken !== job.runToken || run.jobId !== job.id || run.ownerId !== job.ownerId)
+        throw new AiError("JOB_LEASE_LOST");
       const k = logicalKey(plan);
       if (ops.has(k)) return ops.get(k);
+      if (plan.workspaceHead !== head) throw new AiError("WORKSPACE_CONFLICT");
       const operation = { ...plan, id: randomUUID(), attempt: 1, fence: "1", logicalKey: k };
       const item = { operation, status: "ready" };
       ops.set(k, item);
       claims.set(operation.id, item);
       return item;
     },
-    claim: async (_pool, worker, _duration, eligible) => {
+    claim: async (_pool, worker, _duration, eligible, tokens) => {
       const item = claims.get(eligible[0]);
       assert.equal(item.status, "ready");
-      item.status = "claimed";
+      assert.equal(tokens.get(eligible[0]), job.runToken);
+      item.status = "running";
       return {
+        started: true,
         operation: item.operation,
         lease: { ...runner.run, operationId: eligible[0], leaseOwner: worker, fence: "1" }
       };
     },
-    start: async lease => {
-      claims.get(lease.operationId).status = "running";
-    },
-    complete: async (lease, { output, receipts = [] }) => {
+    start: async () => assert.fail("graph start must be part of claim"),
+    complete: async (lease, { output, receipts = [], workspace }) => {
+      if (lease.runToken !== job.runToken) throw new AiError("JOB_LEASE_LOST");
       const item = claims.get(lease.operationId);
       assert.equal(item.status, "running");
       for (const edge of item.operation.requires)
@@ -161,6 +168,10 @@ function memoryRunner(job, source) {
         };
         await saveProofs(manager, runner.run, item.operation, output, receipts);
       }
+      if (workspace) {
+        if (item.operation.workspaceHead !== head) throw new AiError("WORKSPACE_CONFLICT");
+        head = workspace.digest;
+      }
       Object.assign(item, { outputArtifactId: output.id, status: "completed" });
     },
     stop: async (lease, status) => {
@@ -187,6 +198,12 @@ async function dataFixture(t, options = {}) {
     sharedQualification: options.shared ? 1 : 0
   });
   const { job, svc, source, plan, quality } = f;
+  if (options.protocolType) {
+    Object.assign(plan, {
+      protocolInputFormat: "Two hidden integers",
+      protocolDescription: "Communicate their sum using the specified protocol."
+    });
+  }
   const { config, store } = admission();
   const scope = { ownerId: 1, jobId: randomUUID() };
   source.id = 8;
@@ -239,13 +256,15 @@ async function dataFixture(t, options = {}) {
         ? "turn.plan"
         : prompt.startsWith("Independently analyze")
           ? "turn.quality-plan"
-          : "turn." + prompt.match(/^Generate ONLY ([\w-]+)\.cpp/)?.[1]);
+          : "turn." + prompt.match(/^(?:Generate|Repair) ONLY ([\w-]+)\.cpp/)?.[1]);
     starts.push(name);
     calls.push({ name, system, prompt });
     await delay(timed ? timed(prompt) : name === "turn.quality-plan" || name.endsWith("challenge-1") ? 25 : 2);
     ends.push(name);
     if (name === "turn.plan") return options.initialPlan?.() ?? JSON.stringify(plan);
     if (name === "turn.quality-plan") return options.qualityPlan?.() ?? JSON.stringify(quality);
+    const answer = options.program?.(name, prompt);
+    if (answer) return answer;
     if (options.rejectRole?.(name)) return "no program";
     return "int main(){/* " + (options.engine ? prompt.split(".cpp")[0] : name) + " */return 0;}";
   };
@@ -264,7 +283,8 @@ async function dataFixture(t, options = {}) {
       starts.push("build." + role);
       await delay(2);
       ends.push("build." + role);
-      return { ...result(req), replay: { runs: [{ outcome: "passed", summary: "ok" }] } };
+      const run = options.compile?.(role, req.replay.programs[role]) ?? { outcome: "passed", summary: "ok" };
+      return { ...result(req), replay: { runs: [run] } };
     },
     run: async (_, req) => {
       checks.push(JSON.parse(JSON.stringify(req)));
@@ -277,7 +297,8 @@ async function dataFixture(t, options = {}) {
             fuzzPassed: req.quality.fuzzCases.length,
             candidates: req.quality.challenges.map(c => c.id),
             ...(req.sharedQualification && { sharedQualification: 1, cohort: digest(req.quality.fuzzCases) }),
-            baselines: []
+            baselines: [],
+            ...options.qualification?.(req)
           }
         };
       }
@@ -308,7 +329,14 @@ async function dataFixture(t, options = {}) {
         boundariesPassed: req.boundaryCases.length,
         boundaryDigest: digest(req.boundaryCases),
         inputsPassed: req.cases.length,
-        quality: qualityReceipt(req)
+        ...(req.quality
+          ? { quality: qualityReceipt(req) }
+          : {
+              protocolCasesPassed: req.cases.length,
+              protocolSamplesPassed: req.protocolSamples.length,
+              sampleInputsPassed: req.protocolSamples.length,
+              samplesPassed: 0
+            })
       });
       final = { ...r, directory: output, files, corpus };
       return final;

@@ -35,6 +35,8 @@ export function jobScope(head: Head): JobScope {
 }
 const identity = ({ id, revision }: Head) => ({ version: 1, id, revision });
 const count = (n: unknown) => (n != null && Number.isSafeInteger(Number(n)) && Number(n) >= 0 ? Number(n) : null);
+const generatedCount =
+  "COALESCE(JSON_VALUE(j.state,'$.generated.count'),JSON_VALUE(j.projection,'$.generated'),JSON_VALUE(j.state,'$.caseProgress.generated'))";
 
 export async function reservations(db: Pick<DataSource, "createQueryBuilder">, scope: JobScope) {
   const row = await db
@@ -112,11 +114,53 @@ export class AiJobReader {
   }
 
   async read(user: UserEntity, id: string, revision?: number) {
+    const readOnce = async () => {
+      const head = await this.head(user, id);
+      if (revision === head.revision) return unchangedView.parse({ ...identity(head), unchanged: true });
+      const snapshot = await this.snapshot(head);
+      await this.head(user, id);
+      return snapshot;
+    };
+    for (let retry = 0; ; retry++) {
+      try {
+        // eslint-disable-next-line no-await-in-loop -- A moving head needs a fresh authorized read.
+        return await readOnce();
+      } catch (error) {
+        if (retry >= 2 || !(error instanceof AiError && error.code === "STALE_REVISION")) throw error;
+      }
+    }
+  }
+
+  private async publication(head: Head, row: { manifest?: string; generated?: number }) {
+    const state = { testdataManifestId: row.manifest, generated: row.generated != null };
+    const proof =
+      (row.manifest ? (await this.workflow.publications([{ ...head, state }])).get(head.id) : null) ??
+      unverifiedPublication(state);
+    return proof.publication;
+  }
+
+  /** Cleanup and metering can advance the revision immediately after the fence commits.
+   * Read the revision and stop receipt together, without a second revision precondition. */
+  async stopReceipt(user: UserEntity, id: string) {
     const head = await this.head(user, id);
-    if (revision === head.revision) return unchangedView.parse({ ...identity(head), unchanged: true });
-    const snapshot = await this.snapshot(head);
-    await this.head(user, id);
-    return snapshot;
+    const row = await this.db
+      .createQueryBuilder(AiJobEntity, "j")
+      .leftJoin(StopRow, "s", "s.jobId=j.id AND s.kind='stop'")
+      .select("j.revision", "revision")
+      .addSelect("j.status", "status")
+      .addSelect("JSON_VALUE(j.state,'$.testdataManifestId')", "manifest")
+      .addSelect(generatedCount, "generated")
+      .addSelect("COALESCE(JSON_EXTRACT(s.payload,'$.result'),JSON_EXTRACT(j.state,'$.stop'))", "receipt")
+      .where({ id, ownerId: head.ownerId })
+      .getRawOne();
+    if (!row) throw new AiError("NO_SUCH_JOB");
+    const { revision, status, receipt } = row;
+    return {
+      revision,
+      status,
+      cancellation: summarizeStop(typeof receipt === "string" ? JSON.parse(receipt) : receipt, head),
+      publication: await this.publication(head, row)
+    };
   }
 
   private async material(head: Head) {
@@ -128,6 +172,7 @@ export class AiJobReader {
       .addSelect("j.updatedAt", "updatedAt")
       .addSelect("JSON_VALUE(j.input,'$.task.goal')", "goal")
       .addSelect("JSON_VALUE(j.input,'$.engine')", "engine")
+      .addSelect("JSON_VALUE(j.input,'$.verification.goal')", "verificationGoal")
       .addSelect(
         "COALESCE(JSON_VALUE(j.input,'$.task.budget.modelTurns'),JSON_VALUE(j.input,'$.settings.workflowBudget.limits.turns'))",
         "turns"
@@ -138,10 +183,7 @@ export class AiJobReader {
       )
       .addSelect("JSON_VALUE(j.state,'$.testdataManifestId')", "manifest")
       .addSelect("JSON_VALUE(j.state,'$.caseAllocation.count')", "planned")
-      .addSelect(
-        "COALESCE(JSON_VALUE(j.state,'$.generated.count'),JSON_VALUE(j.projection,'$.generated'),JSON_VALUE(j.state,'$.caseProgress.generated'))",
-        "generated"
-      )
+      .addSelect(generatedCount, "generated")
       .addSelect(
         "COALESCE(JSON_VALUE(j.state,'$.generated.count'),JSON_VALUE(j.projection,'$.qualified'),JSON_VALUE(j.state,'$.caseProgress.qualified'))",
         "qualified"
@@ -149,11 +191,7 @@ export class AiJobReader {
       .where({ id: head.id, ownerId: head.ownerId, revision: head.revision })
       .getRawOne();
     if (!row) throw new AiError("STALE_REVISION");
-    const state = { testdataManifestId: row.manifest, generated: row.generated != null };
-    const publication =
-      (row.manifest ? (await this.workflow.publications([{ ...head, state }])).get(head.id) : null) ??
-      unverifiedPublication(state);
-    return { ...row, publication: publication.publication };
+    return { ...row, publication: await this.publication(head, row) };
   }
 
   async job(head: Head) {
@@ -237,13 +275,13 @@ export class AiJobReader {
       goal:
         row.goal ??
         (head.action === "testdata"
-          ? "data"
+          ? (row.verificationGoal ?? "data")
           : head.action === "all"
             ? "complete"
             : ["import", "tutorial", "solve", "verify"].includes(head.action)
               ? head.action
               : "metadata"),
-      engine: ["solve", "verify"].includes(head.action) ? "hybrid" : (row.engine ?? "legacy"),
+      engine: row.verificationGoal || ["solve", "verify"].includes(head.action) ? "hybrid" : (row.engine ?? "legacy"),
       phase: current.phase,
       blocker: current.blocker ?? null,
       obligation: current.obligation ?? null,
@@ -382,6 +420,7 @@ export class AiJobReader {
         detected: count(quality?.challengesKilled)
       },
       agreement:
+        solution?.assurance === "protocol" ||
         solution?.assurance === "independent-small" ||
         (differential > 0 && job.state?.generated?.qualityValidation?.alternativeCount > 0)
           ? "passed"

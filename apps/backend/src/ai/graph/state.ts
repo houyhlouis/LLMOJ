@@ -18,6 +18,8 @@ export function sourceRole(role: string): Artifact["role"] {
   if (/^quality-challenge-\d+$/.test(role)) return "challenge";
   if (role === "quality-alt-0") return "alternative";
   const known: Record<string, Artifact["role"]> = {
+    interactor: "interactor",
+    manager: "manager",
     make: "generator",
     std: "solution",
     checker: "checker",
@@ -44,6 +46,7 @@ export function compactState(job: AiJobEntity, state = job.state): AiJobEntity["
     if (!source || hashBytes(source) !== next.graphLinks[name].ref.digest) delete next.graphLinks[name];
   }
   for (const field of [
+    ...(job.input.protocol ? ["interactorCode", "managerCode", "graderCode", "protocolSamples"] : []),
     "stdCode",
     "makeCode",
     "validatorCode",

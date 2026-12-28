@@ -8,10 +8,27 @@ import { AiJobSummary, aiText, actionName, startAiJob } from "./api";
 import AiJobs from "./AiJobs";
 import AiAuthoringPanel, { authoringGoals } from "./AiAuthoringPanel";
 import AiStartOptions, { defaultStartOptions, startOptionFields } from "./AiStartOptions";
-import AiWorkDialog, { workGoals } from "./AiWorkDialog";
+import AiWorkDialog, { AiWorkOrder, workGoals } from "./AiWorkDialog";
 import style from "./Ai.module.less";
 import { keyboardMenu } from "@/utils/keyboard";
 export { startAiAfterSave } from "./api";
+
+type Order = { name: keyof typeof workGoals; order: AiWorkOrder };
+const solutionOrders: Order[] = [
+  { name: "solve", order: { goal: "solve" } },
+  { name: "verify", order: { goal: "verify" } }
+];
+/** Verified by programs of independent sessions, and never in use before somebody approves it */
+const traditionalOrders: Order[] = [
+  { name: "official", order: { goal: "data" } },
+  { name: "strengthen", order: { goal: "strengthen" } },
+  { name: "validator", order: { goal: "validator" } },
+  { name: "checker", order: { goal: "checker" } }
+];
+const protocolOrders: Order[] = [
+  { name: "official", order: { goal: "data" } },
+  { name: "helper", order: { goal: "helper" } }
+];
 
 /** The single steps that have no review of their own */
 const steps = ["source", "tags", "difficulty", "testdata"];
@@ -36,7 +53,7 @@ export const AiProblemPanel = observer(function AiProblemPanel({
     [pending, setPending] = useState(false),
     [refreshKey, setRefreshKey] = useState(0),
     [startOptions, setStartOptions] = useState(defaultStartOptions),
-    [work, setWork] = useState<"solve" | "verify">(null),
+    [work, setWork] = useState<AiWorkOrder>(null),
     [authoring, setAuthoring] = useState<keyof typeof authoringGoals>(null);
   if (!appState.currentUserHasPrivilege("UseAi" as any)) return null;
   const generate = async (action: string) => {
@@ -59,8 +76,11 @@ export const AiProblemPanel = observer(function AiProblemPanel({
   const canGenerate =
     ["Traditional", "Interaction", "Communication"].includes(problemType) &&
     appState.currentUserHasPrivilege("GenerateTestdata" as any);
-  // Its answers can be compared, and the site lets a model work on a solution by itself
-  const canSolve = problemType === "Traditional" && !!appState.serverPreference.misc.aiSolutions;
+  // The site lets models work on programs by themselves, and the answers can be compared or a helper judges them
+  const canSolve =
+    ["Traditional", "Interaction", "Communication"].includes(problemType) &&
+    !!appState.serverPreference.misc.aiSolutions;
+  const dataOrders = problemType === "Traditional" ? traditionalOrders : protocolOrders;
   const invalidCount = !Number.isInteger(count) || count < 5 || count > 1000;
   return (
     <section className={style.problemPanel}>
@@ -109,9 +129,18 @@ export const AiProblemPanel = observer(function AiProblemPanel({
         >
           <Dropdown.Menu>
             {canSolve &&
-              (["solve", "verify"] as const).map(goal => (
-                <Dropdown.Item key={goal} text={aiText(...workGoals[goal].name)} onClick={() => setWork(goal)} />
+              solutionOrders.map(({ name, order }) => (
+                <Dropdown.Item key={name} text={aiText(...workGoals[name].name)} onClick={() => setWork(order)} />
               ))}
+            {canSolve && canGenerate && (
+              <>
+                <Dropdown.Divider />
+                {dataOrders.map(({ name, order }) => (
+                  <Dropdown.Item key={name} text={aiText(...workGoals[name].name)} onClick={() => setWork(order)} />
+                ))}
+              </>
+            )}
+            {canSolve && <Dropdown.Divider />}
             {steps
               .filter(action => action !== "testdata" || canGenerate)
               .map(action => (
@@ -161,9 +190,10 @@ export const AiProblemPanel = observer(function AiProblemPanel({
       />
       {work && (
         <AiWorkDialog
-          key={work}
+          key={work.goal}
           problemId={problemId}
-          order={{ goal: work }}
+          problemType={problemType}
+          order={work}
           unsaved={unsaved}
           onClose={() => setWork(null)}
         />

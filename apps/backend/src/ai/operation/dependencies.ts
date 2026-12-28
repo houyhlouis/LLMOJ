@@ -48,13 +48,20 @@ export async function assertSession(manager: EntityManager, scope: JobScope, ses
 }
 
 /** Upstream-only edges pin logical work. An edge also naming a file pins that exact output. */
-export async function resolve(manager: EntityManager, row: AiOperationEntity, ready = true) {
+export async function resolve(
+  manager: EntityManager,
+  row: AiOperationEntity,
+  ready = true,
+  inserted?: AiOperationDependencyEntity[]
+) {
   const scope = identity(row);
-  const edges = await manager.find(AiOperationDependencyEntity, {
-    where: { operationId: row.id },
-    order: { ordinal: "ASC" },
-    take: 513
-  });
+  const edges =
+    inserted ??
+    (await manager.find(AiOperationDependencyEntity, {
+      where: { operationId: row.id },
+      order: { ordinal: "ASC" },
+      take: 513
+    }));
   check(edges.length <= 512 && row.budget.version === 1);
   const upstreamIds = edges.map(e => e.upstreamId).filter(Boolean);
   const ids = edges.map(e => e.artifactId).filter(Boolean);

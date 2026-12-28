@@ -8,6 +8,11 @@ import { Transform } from "stream";
 
 import {
   AI_RUNNER_CAPABILITIES,
+  aiCompilerDiagnostic,
+  CONTROL_WALL_MS,
+  validControls,
+  type ControlPlan,
+  type ControlRequest,
   AiFrames,
   caseStdin,
   containsCaseValue,
@@ -25,6 +30,9 @@ import {
   type AiBuildPolicy,
   aiAbiProbe,
   taskCapabilityGaps,
+  validProtocolRequest,
+  type ProtocolPlan,
+  type ProtocolRequest,
   type AiTaskContract,
   type AiSampleSnapshot,
   AI_EXECUTION_PROTOCOL_VERSION,
@@ -56,6 +64,7 @@ import { SandboxResult, SandboxStatus } from "simple-sandbox";
 import { bindInvocation, invocationId, judgeTelemetry, startTiming, timed, traceInvocation } from "./aiTelemetry";
 import { AiChecks, inputIdentity, recordMeasure } from "./aiChecks";
 import { checkBatch, waitForPreparation } from "./aiBatch";
+import { runControls } from "./aiControls";
 import { runDevelopment, validateDevelopment } from "./aiDevelopment";
 import { verifySelfEval } from "./aiSelfEval";
 import { preparations } from "./aiPreparation";
@@ -68,6 +77,8 @@ import {
   pruneSampleSnapshots,
   sampleBytes
 } from "./aiSamples";
+import { runProtocol } from "./aiProtocolExecution";
+import { checkProtocolSymbols, protocolCompileFailure, protocolLinkSources, protocolLinkSteps } from "./aiProtocolLink";
 import { protocolDiagnostics, ProtocolTransition } from "./aiProtocolDiagnostics";
 
 import { compareBuiltin } from "./checkers/builtinBatch";
@@ -83,7 +94,7 @@ import { testcaseResources } from "./task/submission/testcaseResources";
 import { caseInputPipe, Disposer } from "./posixUtils";
 import { CompileResultSuccess } from "./compile";
 import { AiQuality, QualityRequest, QualityVerdict, qualitySources, validateQuality } from "./aiQuality";
-import { describe, detailsOf, reclassify, within } from "./aiFailure";
+import { describe, detailsOf, reclassify, runnerDiagnostic, within } from "./aiFailure";
 import { LocalOperations, operationDirectory, pruneScratchOutputs } from "./aiLocalOperations";
 import { CancelScope, runInTurn } from "./cancelScope";
 import { CanceledError } from "./error";
@@ -113,7 +124,18 @@ export interface Request {
   holdoutExclusion?: AiHoldoutExclusion;
   dataset?: AiDataset;
   caseValues?: AiCaseValues;
-  operation?: "generate" | "cleanup" | "validate-reference" | "replay" | "capabilities" | "qualify" | "development";
+  operation?:
+    | "generate"
+    | "cleanup"
+    | "validate-reference"
+    | "replay"
+    | "capabilities"
+    | "qualify"
+    | "development"
+    | "protocol"
+    | "controls";
+  controls?: ControlPlan;
+  protocol?: ProtocolPlan;
   development?: import("@libreoj/judge-protocol").DevelopmentPlan;
   taskContract?: AiTaskContract;
   qualification?: "candidate";
@@ -387,6 +409,11 @@ export function validate(request: Request) {
       throw new Error("Invalid dataset assignment");
   }
   validateBuildPolicy(request);
+  if (
+    request.quality?.smallGeneratorSearch !== undefined &&
+    (request.quality.smallGeneratorSearch !== 1 || !request.dataset || (request.operation || "generate") !== "generate")
+  )
+    throw new Error("Invalid generator search policy");
   if (request.selfEvalProbe !== (needsSelfEvalProbe(request) ? 1 : undefined))
     throw new Error("Invalid Self Eval publication check");
   if (
@@ -394,6 +421,8 @@ export function validate(request: Request) {
     (!request.buildReceipts ||
       request.problemType !== "Traditional" ||
       !validVerificationPolicy(request.verification, request.confirmedAttempts) ||
+      (request.verification.targetMeanings && !request.checkerCode && request.checker?.type !== "floats") ||
+      (request.verification.official && (!request.dataset || (request.operation || "generate") !== "generate")) ||
       (request.confirmedDraws !== undefined &&
         (!Array.isArray(request.confirmedDraws) ||
           request.confirmedDraws.length > 12000 ||
@@ -410,7 +439,9 @@ export function validate(request: Request) {
     throw new Error("Unsupported task contract");
   if (
     request.operation &&
-    !["generate", "validate-reference", "replay", "qualify", "development"].includes(request.operation)
+    !["generate", "validate-reference", "replay", "qualify", "development", "protocol", "controls"].includes(
+      request.operation
+    )
   )
     throw new Error("Invalid operation");
   if (
@@ -420,6 +451,13 @@ export function validate(request: Request) {
     throw new Error("Invalid operation key");
   if (request.problemType && !["Traditional", "Interaction", "Communication"].includes(request.problemType))
     throw new Error("Invalid problem type");
+  if (request.controls !== undefined && request.operation !== "controls")
+    throw new Error("Unexpected verification controls");
+  if (request.operation === "protocol") {
+    if (!validProtocolRequest(request as ProtocolRequest)) throw new Error("Invalid protocol operation");
+    return;
+  }
+  if (request.protocol !== undefined) throw new Error("Unexpected protocol operation");
   const protocol = request.problemType === "Interaction" || request.problemType === "Communication";
   const validating = request.operation === "validate-reference";
   const replaying = request.operation === "replay";
@@ -484,6 +522,11 @@ export function validate(request: Request) {
         (!Number.isSafeInteger(request.checker.precision) || request.checker.precision <= 0)))
   )
     throw new Error("Invalid reference checker");
+  if (request.operation === "controls") {
+    if (!validControls(request as unknown as ControlRequest)) throw new Error("Invalid verification controls");
+    request.profiles = parseAiExecutionProfiles(request.profiles);
+    return;
+  }
   if (request.operation === "development") {
     validateDevelopment(request);
     return;
@@ -677,15 +720,17 @@ async function buildSource(
       const buildDirectory = path.join(taskDirectory, "build");
       const temp = path.join(taskDirectory, "temp");
       await Promise.all([sourceDirectory, buildDirectory, temp].map(ensureDirectoryEmpty));
-      await fs.promises.writeFile(path.join(sourceDirectory, "main.cpp"), source);
+      const probe = request.operation === "protocol" && protocolLinkSources(request as ProtocolRequest, name, source);
+      await fs.promises.writeFile(path.join(sourceDirectory, "main.cpp"), probe ? probe["main.cpp"] : source);
+      if (probe) await fs.promises.writeFile(path.join(sourceDirectory, "__flush.cpp"), probe["__flush.cpp"]);
       if (profile.testlib) await fs.promises.writeFile(path.join(sourceDirectory, "testlib.h"), testlib);
       if (profile.extraSources)
         for (const [filename, content] of Object.entries(request.extraSourceFiles || {}))
           await fs.promises.writeFile(path.join(sourceDirectory, filename), content);
       const abi = name === "std" && request.graderCode && request.taskContract?.interface;
-      if (name === "std" && request.graderCode)
+      if (!probe && name === "std" && request.graderCode)
         await fs.promises.writeFile(path.join(sourceDirectory, "__grader.cpp"), request.graderCode);
-      if (abi) await fs.promises.writeFile(path.join(sourceDirectory, "__abi.cpp"), aiAbiProbe(abi));
+      if (!probe && abi) await fs.promises.writeFile(path.join(sourceDirectory, "__abi.cpp"), aiAbiProbe(abi));
       const cpp = getLanguage("cpp");
       const compilation = cpp.compile({
         sourceDirectoryInside: SOURCE,
@@ -707,7 +752,7 @@ async function buildSource(
         (parameter, i, all) =>
           parameter != null && parameter !== "-o" && all[i - 1] !== "-o" && parameter !== `${SOURCE}/main.cpp`
       );
-      const steps =
+      const legacySteps =
         name === "std" && request.graderCode
           ? [
               {
@@ -743,10 +788,18 @@ async function buildSource(
               }
             ]
           : [{ label: name, candidate: name === "std", parameters: compilation.parameters }];
+      const steps = probe ? protocolLinkSteps(SOURCE, BINARY, flags, name, !!abi) : legacySteps;
       for (const step of steps) {
         checkBatch();
+        // The solution compiler sees public headers only.
+        if (probe && step.label === "grader") {
+          await fs.promises.writeFile(path.join(sourceDirectory, "__grader.cpp"), probe["__grader.cpp"]);
+          await fs.promises.writeFile(path.join(sourceDirectory, "__abi.cpp"), probe["__abi.cpp"]);
+        }
+        const symbols = probe && step.label === "symbols";
         const result = await runSandbox(null, {
           ...compilation,
+          ...(symbols && { executable: "nm", stdout: `${BINARY}/symbols.txt` }),
           parameters: step.parameters,
           tempDirectoryOutside: temp,
           extraMounts: [
@@ -756,6 +809,15 @@ async function buildSource(
           cpuAffinity: CpuAffinityStrategy.Compiler
         });
         record(result);
+        if (symbols) {
+          if (result.status !== SandboxStatus.OK || result.code !== 0)
+            throw new Error("Protocol symbol inspection failed");
+          checkProtocolSymbols(
+            abi,
+            (await readRegular(path.join(buildDirectory, "symbols.txt"), MAX_DIAGNOSTICS)).toString()
+          );
+          continue;
+        }
         if (result.status !== SandboxStatus.OK || result.code !== 0) {
           const message = await readRegular(path.join(buildDirectory, "message.txt"), MAX_FILE).catch(() =>
             Buffer.from("Compiler output unavailable")
@@ -763,17 +825,20 @@ async function buildSource(
           const diagnostics = `status=${SandboxStatus[result.status]}, exit=${result.code}, termination=${
             result.termination || "unknown"
           }, timeMs=${(result.time / 1e6).toFixed(3)}, memoryBytes=${result.memory}`;
-          // Without the colours the compiler gives its messages for the submission page; the evidence keeps them
-          const output = message
-            .toString("utf8")
-            // eslint-disable-next-line no-control-regex
-            .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
-            .trim()
-            .slice(0, 12000);
           const rejected =
             result.termination === "exited" &&
             result.code > 0 &&
             (result.status === SandboxStatus.OK || result.status === SandboxStatus.RuntimeError);
+          if (probe) {
+            if (result.status === SandboxStatus.Unknown) throw new Error("Protocol compiler unavailable");
+            throw protocolCompileFailure(step.label, name, message.toString("utf8", 0, 12000), abi);
+          }
+          // The same diagnostic reaches admission, replays, kept evidence and development tools.
+          const output = aiCompilerDiagnostic(message.toString("utf8"), {
+            extraSourceFiles: profile.extraSources ? request.extraSourceFiles : undefined,
+            graderCode: name === "std" ? request.graderCode : undefined,
+            privateProgram: profile.origin === "problem" || step.label === "grader"
+          });
           throw describe(
             referenceError(
               `${step.label} compilation failed (${diagnostics}): ${output || "No compiler output"}`,
@@ -784,7 +849,7 @@ async function buildSource(
               kind: rejected ? "compile_error" : "infrastructure_error",
               role: step.label === "grader" ? "grader" : name,
               execution: measureOf(result),
-              data: { diagnostics: message.subarray(0, MAX_DIAGNOSTICS) }
+              data: { diagnostics: Buffer.from(output).subarray(0, MAX_DIAGNOSTICS) }
             }
           );
         }
@@ -808,7 +873,8 @@ async function execute(
   // eslint-disable-next-line default-param-last
   files: Record<string, Buffer | { path: string }> = {},
   outputFile?: { path: string },
-  generatorDraw?: AiGeneratorDraw
+  generatorDraw?: AiGeneratorDraw,
+  observed?: (score: number, measure?: AiExecutionMeasure) => void
 ): Promise<Buffer> {
   const profile = roleProfile(request.profiles, name);
   checkBatch();
@@ -884,17 +950,27 @@ async function execute(
           !isOmittableString(verdict) &&
           verdict.score != null &&
           !(result.code !== 0 && stderr.startsWith("ok"));
+        if (valid && observed) {
+          observed(verdict.score, measure);
+          return Buffer.alloc(0);
+        }
         if (!valid || !fullCaseCredit(verdict.score)) {
           const data = { input: files.input, actual: files.actual, expected: files.expected, diagnostics: stderrBytes };
           throw describe(
             referenceError(
               `checker: ${SandboxStatus[result.status]} (exit ${result.code}) ${stderr.slice(0, 2000)}`,
               !!valid && verdict.score < 100,
-              valid && verdict.score < 100 ? "WA" : undefined
+              valid && verdict.score === 0 ? "WA" : undefined
             ),
             // A rejection is the checked program's; the checker failed only if it gave no valid verdict
             valid
-              ? { kind: "solver_disagreement", verdict: "WA", execution: outputMeasures.get(files.actual), data }
+              ? {
+                  kind: "solver_disagreement",
+                  score: verdict.score,
+                  ...(verdict.score === 0 && { verdict: "WA" as const }),
+                  execution: outputMeasures.get(files.actual),
+                  data
+                }
               : { kind: "checker_failure", role: "checker", execution: measure, data }
           );
         }
@@ -1197,6 +1273,27 @@ export async function generate(
       );
     const hashes = lease?.hashes || (temporary ? await create(temporary) : []);
     materialized();
+    if (request.operation === "protocol") {
+      const { details, ...result } = await runProtocol(
+        request as ProtocolRequest,
+        layout.outputRoot,
+        checkCanceled,
+        compileSource
+      );
+      emit({ type: "complete", files: [], ...result, execution: executionRecord(details) });
+      return undefined;
+    }
+    if (request.operation === "controls") {
+      const { details, ...result } = await runControls(request, layout.outputRoot, checkCanceled, {
+        compile: compileSource,
+        execute,
+        measured: output => outputMeasures.get(output),
+        score: (dir, bin, run, input, actual, expected, observed) =>
+          compareOutputs(dir, bin, run, input, actual, expected, "control", undefined, observed)
+      });
+      emit({ type: "complete", files: [], ...result, execution: executionRecord(details) });
+      return undefined;
+    }
     if (request.operation === "development") {
       const { details, ...result } = await runDevelopment(request, layout.outputRoot, checkCanceled, {
         compile: compileSource,
@@ -1228,6 +1325,8 @@ export async function generate(
       typeof error === "object" &&
       request.operation !== "replay" &&
       request.operation !== "development" &&
+      request.operation !== "controls" &&
+      request.operation !== "protocol" &&
       !error.partialExecution?.verification?.discovery
     )
       error.failure = await keepRunFailure(request, error, phase, layout);
@@ -1314,7 +1413,8 @@ async function compareOutputs(
   actual: Buffer | { path: string },
   expected: Buffer | { path: string },
   label: number | string,
-  inProcess?: () => void
+  inProcess?: () => void,
+  observed?: (score: number, measure?: AiExecutionMeasure) => void
 ) {
   if (request.checkerCode) {
     try {
@@ -1325,7 +1425,10 @@ async function compareOutputs(
           request,
           Buffer.alloc(0),
           [`${WORKING}/input`, `${WORKING}/actual`, `${WORKING}/expected`],
-          { input, actual, expected }
+          { input, actual, expected },
+          undefined,
+          undefined,
+          observed
         )
       );
     } catch (error) {
@@ -1362,6 +1465,10 @@ async function compareOutputs(
         subject,
         data: { input, actual, expected }
       });
+    if (observed) {
+      observed(result.score);
+      return;
+    }
     if (!fullCaseCredit(result.score))
       throw describe(referenceError(`Output mismatch: ${label}`, true, "WA"), {
         kind: "solver_disagreement",
@@ -1455,7 +1562,7 @@ async function generateWithSamples(
   const buildKeys = new Map<string, string>();
   const receipts = new AiReceipts(config.dataStore, request.jobId);
   const checks = request.verification ? new AiChecks(request, builds.report, runtime, receipts, invocationId()) : null;
-  const cohorts = checks ? new AiCohorts(request) : null;
+  const cohorts = checks || request.quality?.smallGeneratorSearch === 1 ? new AiCohorts(request) : null;
   const retired = new Set(request.holdoutExclusion?.retired);
   // Only a successful full run can attest to the exclusion. A replay never returns this proof.
   const exclusion = request.holdoutExclusion
@@ -1564,6 +1671,7 @@ async function generateWithSamples(
       reuse: { builds: builds.reused, inputs: [...inputs.values()].reduce((sum, kept) => sum + kept.reused, 0) }
     });
   let confirmReplacement: () => Promise<void>;
+  let discoveryError: Error;
   const smallPurpose = request.operation === "qualify" ? "development" : "holdout";
   async function generated(
     name: string,
@@ -1576,8 +1684,8 @@ async function generateWithSamples(
     // A saved input can only supply bytes. Re-check its eligibility on every use.
     // Search inputs become official only if a placement succeeds. Keep a
     // deferred repetition for that candidate, never a checkpointed proposal.
-    if (purpose === "search") confirmReplacement = undefined;
     const cache = request.dataset && purpose === "search" ? undefined : inputs.get(name);
+    const phase = checks?.phase ?? (purpose === "qualification" ? "boundary" : "holdout");
     // Sealed bytes alone cannot prove that a draw was confirmed. Bind the
     // validator input to a prior observation of this exact executable.
     const confirmed = (bytes: Buffer) =>
@@ -1595,7 +1703,7 @@ async function generateWithSamples(
     const saved =
       !request.dataset && !retired.size && (await cache?.take(name, subtask, caseIndex, undefined, confirmed));
     if (saved) cohorts?.draw(subtask, saved);
-    if (saved && (!cohorts || cohorts.accept(saved, checks.phase))) return saved;
+    if (saved && (!cohorts || cohorts.accept(saved, phase))) return saved;
     for (let attempt = 0; attempt < (checks ? 8 : 3); attempt++) {
       checkCanceled();
       const drawKey = request.dataset ? `${purpose}-${attempt}` : undefined;
@@ -1603,7 +1711,7 @@ async function generateWithSamples(
       const kept = drawKey && !retired.size && (await cache?.take(name, subtask, caseIndex, drawKey, confirmed));
       if (kept) {
         cohorts?.draw(subtask, kept);
-        if (!cohorts || cohorts.accept(kept, checks.phase)) return kept;
+        if (!cohorts || cohorts.accept(kept, phase)) return kept;
         continue;
       }
       freshSeeds++;
@@ -1645,31 +1753,40 @@ async function generateWithSamples(
         });
       };
       if (request.dataset) {
+        // Never confirm an earlier, excluded draw when a redraw was already sampled.
+        if (purpose === "search") confirmReplacement = undefined;
         // eslint-disable-next-line no-await-in-loop -- Fresh process on the same coordinate.
         if (reproduce(name, subtask, purpose, value)) await verify();
         else if (purpose === "search") confirmReplacement = verify;
       }
       cohorts?.draw(subtask, input);
-      if (retired.has(fileHash(input).sha256) || (cohorts && !cohorts.accept(input, checks.phase))) continue;
+      if (retired.has(fileHash(input).sha256) || (cohorts && !cohorts.accept(input, phase))) continue;
       // eslint-disable-next-line no-await-in-loop -- Only an eligible draw can be retained.
       if (!retired.size) await cache?.keep(name, subtask, caseIndex, input, drawKey);
       return input;
     }
-    if (cohorts) {
+    // Exhausting an optional small family says nothing about the full domain.
+    if (purpose === "search" && name === "quality-small-make") return null;
+    if (checks) {
       checks.phase = "domain";
-      checks.report.discovery = await cohorts.discover(name, subtask, async input => {
-        checkCanceled();
-        try {
-          await executeKept("validator", input, [String(subtask), String(caseIndex)]);
-          return true;
-        } catch (error) {
-          const result = detailsOf(error)?.execution;
-          if (result?.termination === "exited" && result.exitCode && ["OK", "RuntimeError"].includes(result.status))
-            return false;
-          throw error;
-        }
-      });
-      throw new Error("Reallocate the closed validator domain");
+      checks.report.discovery = await cohorts
+        .discover(name, subtask, async input => {
+          checkCanceled();
+          try {
+            await executeKept("validator", input, [String(subtask), String(caseIndex)]);
+            return true;
+          } catch (error) {
+            const result = detailsOf(error)?.execution;
+            if (result?.termination === "exited" && result.exitCode && ["OK", "RuntimeError"].includes(result.status))
+              return false;
+            throw error;
+          }
+        })
+        .finally(() => {
+          checks.phase = phase;
+        });
+      discoveryError = new Error("Reallocate the closed validator domain");
+      throw discoveryError;
     }
     throw new Error("Independent replacement unavailable");
   }
@@ -1815,26 +1932,39 @@ async function generateWithSamples(
           },
           checkCanceled,
           progress: (phase, completed, total) => emit({ type: "progress", phase, completed, total }),
-          confirmResource: !!checks || request.sharedQualification === 1,
+          confirmResource: true,
+          resourceTrials: request.verification?.official ? 3 : 2,
           separateCandidates: !!checks && sharedPreflight,
           disjoint: !!checks || !!request.dataset,
+          seeded: !!request.dataset,
+          smallFailures: request.verification?.smallFailures,
           developmentCases: request.operation === "qualify" ? request.verification?.developmentCases : undefined,
           independent: request.operation !== "qualify" && !!request.verification?.developmentCases,
           developmentSlots: checks && !request.checkerCode ? Math.min(4, executionScheduler?.aiSlots ?? 1) : 1,
           exhaustive: new Set(cohorts?.exhaustive.keys()),
           singletons: new Set(request.verification?.exhaustive?.filter(d => d.inputs.length === 1).map(d => d.subtask)),
           confirmation: checks
-            ? async work => {
+            ? async (work, trial) => {
                 await waitForPreparation();
                 const previous = checks.phase;
                 checks.phase = "confirmation";
+                if (request.verification.official) checks.trial = trial;
                 try {
                   await work();
                 } finally {
                   checks.phase = previous;
+                  checks.trial = undefined;
                 }
               }
-            : undefined,
+            : async work => {
+                const previous = freshQualification;
+                freshQualification = true;
+                try {
+                  await work();
+                } finally {
+                  freshQualification = previous;
+                }
+              },
           customChecker: !!request.checkerCode
         })
       : null;
@@ -1888,10 +2018,8 @@ async function generateWithSamples(
       const sampleNumber = samplesPassed + 1;
       const input = { path: path.join(snapshot, sample.inputFile) };
       const expected = { path: path.join(snapshot, sample.outputFile) };
-      if (checks) {
-        checks.phase = independent.has(sample.inputFile) ? "independent" : "sample";
-        cohorts.sample(await hashData(input));
-      }
+      if (checks) checks.phase = independent.has(sample.inputFile) ? "independent" : "sample";
+      cohorts?.sample(await hashData(input));
       const actual = { path: path.join(operationFiles, `.actual-${sampleNumber}`) };
       // The sample files stay in the snapshot until the failure is kept
       await within(
@@ -1986,6 +2114,7 @@ async function generateWithSamples(
           baselines: quality.baselines,
           ...(checks && { rejected: [...quality.rejected] }),
           ...(sharedPreflight ? { sharedQualification: 1, cohort: aiContractDigest(request.quality.fuzzCases) } : {}),
+          ...(quality.reserveWidth && { reserveWidth: quality.reserveWidth }),
           fuzzPassed: quality.fuzzPassed,
           candidates: request.quality.challenges.map(candidate => candidate.id)
         }
@@ -2155,6 +2284,7 @@ async function generateWithSamples(
         const promoted = candidate.promoted != null;
         const details = {
           phase: "quality-search",
+          generator: candidate.generator,
           subject: promoted
             ? `small counterexample of ${request.quality.challenges[candidate.promoted].id} (subtask ${subtask}, differential case index ${seed})`
             : `adversarial search (subtask ${subtask}, case index ${seed})`,
@@ -2165,7 +2295,11 @@ async function generateWithSamples(
         };
         const input = promoted
           ? candidate.input
-          : await within(details, async () => await generated("make", subtask, seed, "search"));
+          : await within(details, () => generated(candidate.generator || "make", subtask, seed, "search"));
+        if (!input) {
+          next = quality.nextCandidate(finalCases);
+          continue;
+        }
         // eslint-disable-next-line no-loop-func -- Awaited before the loop goes on
         await within({ ...details, data: { input } }, async () => {
           await validateInput(input, subtask, seed, details.subject);
@@ -2184,6 +2318,7 @@ async function generateWithSamples(
             scenarioIndex: seed,
             caseOrigin: "protected_holdout",
             origin: "adversarial",
+            ...(candidate.generator && { generator: candidate.generator }),
             input: fileHash(input),
             output: fileHash(answer)
           };
@@ -2240,6 +2375,8 @@ async function generateWithSamples(
     emit(result);
   } catch (error) {
     const failed = detailsOf(error);
+    // Domain discovery on a later row cannot override an earlier disagreement.
+    if (discoveryError && error !== discoveryError) delete checks.report.discovery;
     if (
       sharedPreflight &&
       checks &&
@@ -2498,17 +2635,23 @@ async function runTraced(
     // A replay's runs: its program, the one it's compared with, and the checker
     const replayExecutions = request.replay ? request.replay.repeat * 3 : 0;
     const executionBudgetMs = Math.min(
+      request.operation === "protocol" ? request.protocol.wallMs : Infinity,
       request.operation === "development" ? request.development.limits.wallMs : Infinity,
       4 * 60 * 60 * 1000,
-      180000 +
-        (baseExecutions + qualityExecutions + replayExecutions + boundaryExecutions) *
-          Math.max(20000, request.stdTimeLimitMs * (request.problemType === "Communication" ? 2 : 1) + 15000)
+      request.operation === "controls"
+        ? CONTROL_WALL_MS
+        : 180000 +
+            (baseExecutions + qualityExecutions + replayExecutions + boundaryExecutions) *
+              Math.max(
+                20000,
+                (request.stdTimeLimitMs || 5000) * (request.problemType === "Communication" ? 2 : 1) + 15000
+              )
     );
     const deadline = Date.now() + executionBudgetMs;
     emit({ type: "progress", phase: "queued", completed: 0, total: request.cases.length });
     // A run canceled while it waits for its turn leaves the queue at once (review Part III, H09)
     const leaveQueue = startTiming("judgeQueue");
-    const bind = bindInvocation(() => {
+    const work = () => {
       leaveQueue();
       return holdingJob(request.jobId, () =>
         generate(
@@ -2524,8 +2667,10 @@ async function runTraced(
           layout
         )
       );
-    });
-    await runInTurn(run => generationQueue.add(run), scope, bind).catch(error => {
+    };
+    // Restore the submitting context before runInTurn enters the cancellation scope.
+    // Binding work itself would restore a context with no stop listener.
+    await runInTurn(run => generationQueue.add(bindInvocation(run)), scope, work).catch(error => {
       leaveQueue(true);
       throw error;
     });
@@ -2566,6 +2711,32 @@ export function localRunnerEmitter(socket: net.Socket): Emit {
       socket.write(`${frame}\n`);
     }
   };
+}
+
+type LocalRequest = Request & { localOperationId?: string; replayInputId?: string };
+export function validateLocal(incoming: LocalRequest): Request {
+  const { localOperationId, replayInputId, sampleSnapshot, ...request } = incoming;
+  if (localOperationId !== undefined) {
+    if (typeof localOperationId !== "string" || !UUID.test(localOperationId)) throw new Error("Invalid AI operation");
+    if (request.operation !== "capabilities" && !request.operationKey) throw new Error("Missing AI operation key");
+  }
+  if (
+    replayInputId !== undefined &&
+    (!localOperationId ||
+      request.operation !== "replay" ||
+      typeof replayInputId !== "string" ||
+      !UUID.test(replayInputId))
+  )
+    throw new Error("Invalid replay input");
+  validate(request);
+  if (sampleSnapshot !== undefined) {
+    if (!sampleSnapshot || !["generate", "qualify", "validate-reference"].includes(request.operation || "generate"))
+      throw new Error("Invalid sample snapshot");
+    const bound = { ...request, sampleSnapshot };
+    snapshotFiles(bound);
+    return bound;
+  }
+  return request;
 }
 
 export async function startAiRunner() {
@@ -2613,9 +2784,9 @@ export async function startAiRunner() {
       received = true;
       socket.setTimeout(0);
       (async () => {
-        let request: Request & { localOperationId?: string; replayInputId?: string };
+        let request: Request;
         try {
-          const incoming: typeof request | { operation: "cleanup-operation"; jobId: string; localOperationId: string } =
+          const incoming: LocalRequest | { operation: "cleanup-operation"; jobId: string; localOperationId: string } =
             JSON.parse(line);
           if (
             Buffer.byteLength(line) > MAX_REQUEST &&
@@ -2632,8 +2803,7 @@ export async function startAiRunner() {
             emit({ type: "complete", cleaned: true });
             return;
           }
-          request = incoming;
-          validate(request);
+          request = validateLocal(incoming);
           if (request.operation === "capabilities") {
             emit({
               type: "complete",
@@ -2642,9 +2812,7 @@ export async function startAiRunner() {
             });
             return;
           }
-          const { jobId, localOperationId, replayInputId } = request;
-          delete request.localOperationId;
-          delete request.replayInputId;
+          const { jobId, localOperationId, replayInputId } = incoming;
           if (request.operation === "cleanup") {
             await local.hold(jobId, undefined, async () => {
               await fs.promises.rm(path.join(config.aiGeneratedDirectory, jobId), {
@@ -2663,7 +2831,6 @@ export async function startAiRunner() {
             async () => {
               const layout = localLayout(jobId);
               if (localOperationId) {
-                if (!request.operationKey) throw new Error("Missing AI operation key");
                 layout.snapshotRoot = layout.outputRoot;
                 layout.outputRoot = await operationDirectory(
                   layout.outputRoot,
@@ -2672,11 +2839,7 @@ export async function startAiRunner() {
                   layout.outputGroup
                 );
                 layout.evidenceDirectory = path.join(layout.outputRoot, "failure");
-                if (replayInputId !== undefined) {
-                  if (request.operation !== "replay" || typeof replayInputId !== "string" || !UUID.test(replayInputId))
-                    throw new Error("Invalid replay input");
-                  layout.openSample = name => launcher().openSample(replayInputId, name);
-                }
+                if (replayInputId !== undefined) layout.openSample = name => launcher().openSample(replayInputId, name);
               }
               await runGeneration(
                 request,
@@ -2701,6 +2864,11 @@ export async function startAiRunner() {
             () => socket.destroyed
           );
         } catch (error) {
+          if (
+            !error?.failure ||
+            error.failure.observations?.some(o => o.kind === "infrastructure_error" || o.kind === "unclassified")
+          )
+            winston.error(`Local AI execution failed: ${runnerDiagnostic(error)}`);
           emit({
             type: "error",
             message: "AI execution failed",

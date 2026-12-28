@@ -169,6 +169,16 @@ export function parseProviderResponse(text: string, contentType: string): Provid
   return events.filter(event => event.value.jsonrpc === "2.0" && event.value.id != null).pop()?.value || null;
 }
 
+function dispatch<T>(send: (resolve: (value: T) => void, reject: (reason: unknown) => void) => void): Promise<T> {
+  const start = currentAiRuntime()?.startProviderRequest;
+  if (!start) return new Promise<T>(send);
+  // Only request construction and req.end() run under the fence. Once handed off,
+  // the response still owns settlement even if releasing the read lock fails.
+  return new Promise<T>((resolve, reject) => {
+    start(() => resolve(new Promise<T>(send))).catch(reject);
+  });
+}
+
 async function rawProviderRequest(
   urlText: string,
   headers: Record<string, string>,
@@ -207,7 +217,8 @@ async function rawProviderRequest(
   }
   if (signal?.aborted) throw aiCancellationError(signal);
   const data = body === undefined ? null : JSON.stringify(body);
-  return await new Promise((resolve, reject) => {
+  return await dispatch((resolve, reject) => {
+    if (signal?.aborted) throw aiCancellationError(signal);
     const req = (url.protocol === "https:" ? https : http).request(
       url,
       {

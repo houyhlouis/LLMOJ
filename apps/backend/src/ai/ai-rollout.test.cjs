@@ -509,6 +509,43 @@ test("reported ceilings bound every ordinary engine, provider reservation and to
   });
 });
 
+test("contract extraction and the protocol authors share turns without creating a third solve session", async () => {
+  const { workflowRequest } = require("../../dist/ai/configuration/budget");
+  const { budgetTotals, reserveTask } = require("../../dist/ai/model/budget");
+  const { manager } = fixture();
+  const saved = await newJobSettings(manager, admin, "solve", "Interaction", policy);
+  let row;
+  const ledger = {
+    getRepository: () => ({
+      findOneBy: async () => structuredClone(row),
+      insert: async value => {
+        row = value;
+      },
+      update: async (_, patch) => Object.assign(row, patch)
+    })
+  };
+  await withSettings(saved, async () => {
+    const turn = session => {
+      const meta = {
+        target: "llm",
+        operation: "generate",
+        generationId: session,
+        provider: "chat",
+        model: "test",
+        reserveTokens: 200
+      };
+      const request = workflowRequest(3, "job", meta, { max_tokens: 100 });
+      return reserveTask(ledger, 3, "job", meta, { ...request, sessionId: session }, policy.jobRequests);
+    };
+    await turn("job");
+    await turn("solver");
+    await turn("verifier");
+    assert.equal(budgetTotals(row.ledger).turns, 3);
+    assert.equal(budgetTotals(row.ledger).sessions, 2);
+    await assert.rejects(turn("extra"), /AI_BUDGET_EXCEEDED/);
+  });
+});
+
 test("confirmed retry renews only the attempt clock and rejects an exhausted lifetime budget", async () => {
   const { retryAllowance, renewAttempt } = require("../../dist/ai/configuration/budget");
   const { checkElapsed } = require("../../dist/ai/configuration/job");

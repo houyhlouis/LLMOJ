@@ -1066,13 +1066,14 @@ test("final inputs share slots across validators, oracles and slow candidates, w
   }
 });
 
-test("a skipped validator cannot hide the later input that really failed validation", async t => {
+test("a failed validator settles earlier rows and suppresses only later pending launches", async t => {
   const { calls, job, request, workflow } = admissionFixture(t, true);
   job.input.features.developmentCases = 16;
+  calls.slots = 3;
   const later = Promise.withResolvers();
   let failingTask;
   const launched = [];
-  calls.beforeInput = input => (input === "12\n" ? later.promise : undefined);
+  calls.beforeInput = input => (input === "12\n" || input === "14\n" ? later.promise : undefined);
   calls.onLaunch = (role, input, options) => {
     if (role !== "validator") return;
     launched.push(input);
@@ -1083,13 +1084,33 @@ test("a skipped validator cannot hide the later input that really failed validat
   };
   calls.legal = input => input !== "13\n";
   await assert.rejects(workflow.runSandbox(job, { ...request, ...verificationPolicy(job) }, noop), error => {
-    assert.ok(!launched.includes("12\n"));
+    assert.ok(launched.includes("12\n"));
+    assert.ok(!launched.includes("14\n"));
     assert.ok(launched.includes("13\n"));
     const observation = error.failure.observations[0];
     assert.equal(observation.kind, "validator_rejection");
     assert.equal(observation.scenarioIndex, 3);
     assert.equal(observation.artifacts.find(a => a.role === "input").sha256, sha("13\n"));
     assert.doesNotMatch(JSON.stringify(error.failure), /sibling run/);
+    return true;
+  });
+});
+
+test("an earlier reference disagreement precedes a later validator rejection in the same wave", async t => {
+  const { calls, job, request, workflow } = admissionFixture(t, true);
+  job.input.features.developmentCases = 16;
+  const previous = calls.transform;
+  calls.transform = (role, out, input) => (role === "std" && input === "12\n" ? "wrong\n" : previous(role, out, input));
+  calls.legal = input => input !== "13\n";
+  await assert.rejects(workflow.runSandbox(job, { ...request, ...verificationPolicy(job) }, noop), error => {
+    const checks = error.partialExecution.verification.checks;
+    assert(checks.some(c => c.input === sha("13\n") && c.role === "validator" && c.outcome !== "pass"));
+    assert(!checks.some(c => c.input === sha("13\n") && c.role === "std"));
+    const failure = error.failure.observations[0];
+    assert.equal(failure.kind, "solver_disagreement");
+    assert.equal(failure.role, "std");
+    assert.equal(failure.scenarioIndex, 2);
+    assert.equal(failure.artifacts.find(a => a.role === "input").sha256, sha("12\n"));
     return true;
   });
 });
@@ -1304,23 +1325,370 @@ test("final generation overlaps both unoptimized link checks without installing 
     tamper(bad);
     assert.throws(() => executionReceipts(wire, wire.operationKey, bad), /INVALID_SANDBOX_RESPONSE/);
   }
-  await workflow.runSandbox(job, { ...run, referenceRetryRevision: 2 }, noop);
+  const warm = await workflow.runSandbox(job, { ...run, referenceRetryRevision: 2 }, noop);
   assert.equal(compiled.length, 2);
+  assert.equal(warm.execution.work.freshBuilds, 0);
+  assert.equal(warm.execution.reuse.builds, report.items.length);
+  assert.deepEqual(
+    warm.execution.builds.items.map(item => [item.role, item.key, item.binary, item.reused]),
+    report.items.map(item => [item.role, item.key, item.binary, true])
+  );
 });
 
-test("a stored execution keeps its negotiated bundle setting across a different serving process",async t=>{
-  const f=admissionFixture(t,true);
-  const {queued}=deliveryStorage(f);
-  const service=f.workflow.execution;
-  const {withSettings,parseAiEnvironment}=require("./configuration/site.ts");
-  const run=(flag,fn)=>withSettings(parseAiEnvironment({LLMOJ_AI_RESULT_BUNDLE:flag}),fn);
-  for(const flag of ["0","1"]){
-    const operationKey="a".repeat(64);
-    const jobId=f.job.id;
-    const input={jobId,operationKey,operation:"generate",cases:[],buildReceipts:{version:1}};
-    const id=await run(flag,()=>service.dispatch(jobId,operationKey,"generate",Buffer.from(JSON.stringify(input)),[]));
-    const task=await run(flag==="1"?"0":"1",()=>service.prepareTask(id,1,queued.at(-1)));
-    assert.equal(task.extraInfo.resultBundle,flag==="1"?1:undefined);
-    assert.deepEqual(task.extraInfo.request,input);
+test("one worker must support the admitted protocol and the exact control or dialogue request", () => {
+  const { requiredAiFeatures, aiRequirements } = require("../judge/ai-requirements.ts");
+  const { executionCapabilityGaps } = require("./ai-execution-receipts.ts");
+  const job = {
+    input: { verification: { goal: "data" }, protocol: { version: 1 }, candidatePreview: true },
+    state: {}
+  };
+  for (const request of [
+    { operation: "controls", buildReceipts: {}, controls: { items: [{ reference: "std" }] } },
+    { operation: "protocol", buildReceipts: {}, protocol: { example: { stages: [{ multiple: true }] } } }
+  ]) {
+    const required = requiredAiFeatures(request);
+    assert.deepEqual(
+      aiRequirements(request),
+      required.map(k => "ai:" + k + ":1")
+    );
+    assert(required.includes(request.operation === "protocol" ? "protocolDefaults" : "verifiedTargets"));
+    const worker = protocol.AI_RUNNER_CAPABILITIES;
+    assert.deepEqual(executionCapabilityGaps(job, undefined, worker, required), []);
+    for (const key of new Set(["semanticControls", "protocolExecution", ...required]))
+      assert.deepEqual(executionCapabilityGaps(job, undefined, { ...worker, [key]: undefined }, required), [
+        key + ":1"
+      ]);
   }
+});
+
+test("a stored execution keeps its negotiated bundle setting across a different serving process", async t => {
+  const f = admissionFixture(t, true);
+  const { queued } = deliveryStorage(f);
+  const service = f.workflow.execution;
+  const { withSettings, parseAiEnvironment } = require("./configuration/site.ts");
+  const run = (flag, fn) => withSettings(parseAiEnvironment({ LLMOJ_AI_RESULT_BUNDLE: flag }), fn);
+  for (const flag of ["0", "1"]) {
+    const operationKey = "a".repeat(64);
+    const jobId = f.job.id;
+    const input = { jobId, operationKey, operation: "generate", cases: [], buildReceipts: { version: 1 } };
+    const id = await run(flag, () =>
+      service.dispatch(jobId, operationKey, "generate", Buffer.from(JSON.stringify(input)), [])
+    );
+    const task = await run(flag === "1" ? "0" : "1", () => service.prepareTask(id, 1, queued.at(-1)));
+    assert.equal(task.extraInfo.resultBundle, flag === "1" ? 1 : undefined);
+    assert.deepEqual(task.extraInfo.request, input);
+  }
+});
+
+test("reserve waves find a late small pass with only the missing target and checked oracle", async t => {
+  const f = admissionFixture(t, true);
+  const { calls, job, qualify, workflow, request } = f;
+  job.input.features.developmentCases = 16;
+  await provisionDataset(t, f);
+  calls.slots = 3;
+  const previous = calls.transform;
+  calls.transform = (role, out, input) =>
+    role === "quality-challenge-1" && Number(input) >= 4107 && Number(input) < 4174
+      ? "wrong\n"
+      : previous(role, out, input);
+  await qualify([0, 1]);
+  const wire = calls.requests.at(-1);
+  assert.equal(wire.quality.fuzzCases.length, 256);
+  assert.equal(wire.quality.fuzzCases[255].seed, 4096 + 256);
+  const preflight = calls.events.filter(e => e.type === "complete").at(-1);
+  assert.equal(preflight.qualification.reserveWidth, 3);
+  assert.equal(preflight.qualification.fuzzPassed, 70);
+  assert.deepEqual(preflight.qualification.rejected, []);
+  const checks = preflight.execution.verification.checks;
+  const rows = role => checks.filter(c => c.phase === "differential" && !c.basis && c.role === role);
+  for (const role of ["validator", "quality-oracle", "quality-challenge-1"]) assert.equal(rows(role).length, 70);
+  assert.equal(rows("quality-challenge-0").length, 16);
+  for (const role of ["std", "quality-alt-0"]) assert.equal(rows(role).length, 64);
+  const late = rows("validator")[67].input;
+  for (const role of ["validator", "quality-oracle", "quality-challenge-1"]) {
+    const bad = structuredClone(preflight);
+    const report = bad.execution.verification;
+    report.checks = report.checks.filter(c => c.input !== late || c.role !== role);
+    assert.throws(() => executionReceipts(wire, wire.operationKey, bad), /INVALID_SANDBOX_RESPONSE/);
+  }
+  const final = await workflow.runSandbox(job, { ...request, ...verificationPolicy(job) }, noop);
+  const development = new Set(rows("validator").map(c => c.input));
+  const holdout = final.execution.verification.checks.filter(
+    c => c.phase === "independent" && c.role === "validator" && !c.basis
+  );
+  assert.equal(holdout.length, 64);
+  assert(holdout.every(item => !development.has(item.input)));
+});
+
+async function searchFixture(t, prior = false) {
+  const f = admissionFixture(t, true);
+  await provisionDataset(t, f);
+  const { job, request, calls } = f;
+  job.input.features.developmentCases = 16;
+  job.state.holdoutExclusion = { version: 1, retired: [sha("201\n")] };
+  request.quality.extraAttempts = 2;
+  const original = calls.transform;
+  calls.transform = (role, out, input) => {
+    const [, seed, , redraw] = input.split(" ").map(Number);
+    if (role === "quality-small-make" && seed >= 1e9) return [201, 13, 4109, 301][redraw] + "\n";
+    if (role === "quality-challenge-0")
+      return [4109, 13, 301].includes(Number(input)) ? "wrong\n" : 2 * Number(input) + "\n";
+    return original(role, out, input);
+  };
+  await f.qualify([0, 1]);
+  Object.assign(request, verificationPolicy(job));
+  if (prior) delete job.input.features.smallGeneratorSearch;
+  else request.quality.smallGeneratorSearch = job.input.features.smallGeneratorSearch;
+  return f;
+}
+
+test("an older seeded request keeps full-generator search and its original wire shape", async t => {
+  const f = await searchFixture(t, true);
+  const { calls, request, job, workflow } = f;
+  const original = calls.transform;
+  calls.transform = (role, out, input) =>
+    role === "make" && Number(input.split(" ")[1]) >= 1e9 ? "301\n" : original(role, out, input);
+  const final = await workflow.runSandbox(job, request, noop);
+  const { caseValues, operationKey, ...saved } = calls.requests.at(-1);
+  assert.equal(saved.verification.smallFailures, undefined);
+  const { deliver, queued } = deliveryStorage(f);
+  const { wire } = await deliver(saved);
+  assert.equal(wire.operationKey, operationKey);
+  assert.deepEqual(wire.caseValues, caseValues);
+  assert(!queued.at(-1).requirements.includes("ai:smallGeneratorSearch:1"));
+  const draws = final.execution.verification.checks.filter(c => c.draw?.purpose === "search");
+  assert(draws.length >= 2 && draws.every(c => c.role === "make"));
+  assert.equal(final.corpus[2].origin, "adversarial");
+  assert(!("generator" in final.corpus[2]));
+  assert(!("generator" in final.validation.quality.replacements[0]));
+  executionReceipts(wire, operationKey, final);
+});
+
+test("admission checks once, but a resumed verification waits for one judge with both extensions", async t => {
+  const { aiRequirements, skippedAiRequirements, requiredAiFeatures } = require("../judge/ai-requirements.ts");
+  const worker = protocol.AI_RUNNER_CAPABILITIES;
+  const request = {
+    dataset: {},
+    quality: { smallGeneratorSearch: 1 },
+    verification: { official: 1, targetMeanings: 1 }
+  };
+  const required = requiredAiFeatures(request);
+  const old = ["smallGeneratorSearch", "targetMeanings"].map(key => {
+    assert.equal(worker[key], 1);
+    const prior = { ...worker, [key]: undefined };
+    assert.deepEqual(
+      aiRequirements(request).filter(name => skippedAiRequirements(prior).includes(name)),
+      ["ai:" + key + ":1"]
+    );
+    return prior;
+  });
+  const service = new AiExecutionService({}, {}, {}, { availableAiCapabilities: async () => [...old] });
+  service.mode = () => "judges";
+  const job = { id: randomUUID(), step: "testdata", progress: 42, runToken: randomUUID(), state: {} };
+  const contract = require("./ai-task-contract.ts").batchTaskContract();
+  const needs = require("./verification/goals-plan.ts").requirements(true, true, true, true);
+  const steps = [];
+  service.coordinator = { progress: async (_, step) => steps.push(step), assertJob: noop };
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  assert(!(await service.admissionCapabilities()).some(c => needs.every(k => c[k] === 1)));
+  assert.deepEqual(steps, []);
+  const resumed = service.availableCapabilities(job, contract, needs);
+  resumed.catch(noop);
+  await flush();
+  assert.deepEqual(steps, ["judge.queued"]);
+  old.push(worker);
+  t.mock.timers.tick(2000);
+  assert((await resumed).includes(worker));
+  assert.deepEqual(steps, ["judge.queued", "testdata"]);
+
+  old.pop();
+  const expired = assert.rejects(service.availableCapabilities(job, contract, required), error => {
+    assert.equal(error.code, "AI_CAPABILITY_UNSUPPORTED");
+    assert.match(error.message, /needs a newer judge/);
+    return true;
+  });
+  await flush();
+  t.mock.timers.tick(15 * 60 * 1000 - 1);
+  await flush();
+  assert.equal(steps.at(-1), "judge.queued");
+  t.mock.timers.tick(1);
+  await expired;
+  assert.equal(steps.at(-1), "testdata");
+});
+
+test("a small search replay waits for a capable judge before dispatch", async t => {
+  const { aiRequirements } = require("../judge/ai-requirements.ts");
+  const dataset = { id: randomUUID(), version: 1 };
+  const replay = {
+    check: "generate",
+    role: "quality-small-make",
+    generatorDraw: { dataset, purpose: "search", ordinal: 0 },
+    subtask: 1,
+    caseIndex: 1000000000,
+    files: {},
+    repeat: 3,
+    programs: { "quality-small-make": "int main() {}" }
+  };
+  assert(aiRequirements({ replay }).includes("ai:smallGeneratorSearch:1"));
+  assert(!aiRequirements({ replay: { ...replay, role: "make" } }).includes("ai:smallGeneratorSearch:1"));
+  const fleet = [{ ...protocol.AI_RUNNER_CAPABILITIES, smallGeneratorSearch: undefined }];
+  const service = new AiExecutionService({}, {}, {}, { availableAiCapabilities: async () => fleet });
+  const job = { id: randomUUID(), step: "testdata", runToken: randomUUID(), state: {} };
+  service.modes.set(job.id, "judges");
+  const steps = [];
+  service.coordinator = { progress: async (_, step) => steps.push(step), assertJob: noop };
+  service.dispatch = async (id, key, operation) => {
+    steps.push(operation);
+    return randomUUID();
+  };
+  service.waitFor = noop;
+  service.removeExecution = noop;
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const pending = service.replay(job, { jobId: job.id, operation: "replay", dataset, replay }, []);
+  pending.catch(noop);
+  await flush();
+  assert.deepEqual(steps, ["judge.queued"]);
+  fleet.push(protocol.AI_RUNNER_CAPABILITIES);
+  t.mock.timers.tick(2000);
+  await pending;
+  assert.deepEqual(steps, ["judge.queued", "testdata", "replay"]);
+});
+
+for (const engine of ["legacy", "graph"])
+  test(engine + " replaces a large case with a fresh legal small witness, bound locally and on the queue", async t => {
+    const f = await searchFixture(t);
+    const { calls, job, request, workflow } = f;
+    job.input.engine = engine;
+    const run = () => workflow.runSandbox(job, request, noop);
+    const graphRun = async () => {
+      const { graphContext, activeNode } = require("./graph/context.ts");
+      const { participants } = require("./graph/judges.ts");
+      const links = {};
+      for (const role of participants(request, job.state.qualityPlan.targets))
+        for (const kind of ["src", "build", "qualified"]) links[kind + "." + role] = { ref: { digest: sha(role) } };
+      const operation = { id: randomUUID() };
+      const lease = { jobId: job.id, runToken: job.runToken };
+      job.input.policy = { execution: "local", verifier: sha("policy") };
+      const runner = {
+        job,
+        execute: async (node, work) => {
+          assert.equal(node.name, "final");
+          const { bytes } = await activeNode.run({ operation, lease }, work);
+          return { bytes, operationId: operation.id, ref: { digest: sha(bytes) } };
+        }
+      };
+      const result = await graphContext.run({ runner, links, source: { ref: { digest: sha("task") } } }, run);
+      assert.equal(links.final.operationId, operation.id);
+      return result;
+    };
+    const final = engine === "graph" ? await graphRun() : await run();
+    const wire = calls.requests.at(-1);
+    assert.deepEqual(wire.verification.smallFailures, [1, 0]);
+    const checks = final.execution.verification.checks;
+    const draws = checks.filter(c => c.draw?.purpose === "search");
+    assert.deepEqual(
+      draws.filter(c => !c.draw.repeat).map(c => c.output),
+      [201, 13, 4109, 301].map(n => sha(n + "\n"))
+    );
+    assert.ok(draws.every(c => c.phase === "search" && c.role === "quality-small-make"));
+    assert.equal(draws.filter(c => c.draw.repeat && c.output === sha("301\n")).length, 1);
+    const row = checks.filter(c => c.phase === "search" && !c.draw);
+    assert.ok(row.every(c => c.input === sha("301\n")));
+    assert.deepEqual(
+      row.filter(c => !c.basis).map(c => c.role),
+      ["validator", "std", "quality-alt-0", "quality-challenge-0", "quality-challenge-1"]
+    );
+    const report = final.validation.quality;
+    assert.deepEqual(report.search, { attempts: 1, budget: 2, promoted: 0, found: 1, unplaced: 0 });
+    assert.deepEqual([report.fuzzPassed, report.fuzzDistinct, report.alternativesPassed], [64, 64, 5]);
+    assert.equal(report.challengeResults[0].killedBy, 3);
+    assert.equal(report.challengeResults[1].killedBy, 1);
+    assert.deepEqual(
+      final.corpus.map(c => c.origin),
+      ["generated", "generated", "adversarial", "generated", "generated"]
+    );
+    assert.equal(new Set(final.corpus.map(c => c.input.sha256)).size, 5);
+    const { verifiedCorpus, corpusDigest } = require("./ai-operation.ts");
+    const manifest = verifiedCorpus(
+      final.corpus,
+      5,
+      new Map(
+        final.files.map(name => {
+          const bytes = fs.readFileSync(path.join(final.directory, name));
+          return [name, { sha256: sha(bytes), size: bytes.length }];
+        })
+      )
+    );
+    assert.equal(manifest[2].generator, "quality-small-make");
+    assert.equal(manifest[2].input.sha256, sha("301\n"));
+    assert.notEqual(
+      corpusDigest(manifest),
+      corpusDigest(manifest.map(c => (c.index === 3 ? { ...c, generator: "make" } : c)))
+    );
+    const accepted = executionReceipts(wire, wire.operationKey, final);
+    const before = structuredClone(wire);
+    delete before.quality.smallGeneratorSearch;
+    assert.throws(() => executionReceipts(before, wire.operationKey, final), /INVALID_SANDBOX_RESPONSE/);
+    assert.equal(accepted.at(-1).summary.counters.generatedWitnesses, 64 + 5 + 4);
+    assert.deepEqual(
+      new Set(
+        accepted
+          .filter(r => r.summary.credit && ["holdout", "search"].includes(r.summary.item.phase))
+          .map(r => r.summary.item.input)
+      ),
+      new Set(final.corpus.map(c => c.input.sha256))
+    );
+    for (const tamper of [
+      r => (r.corpus[2].origin = "generated"),
+      r => (r.corpus[2].caseOrigin = "development"),
+      r => (r.corpus[2].generator = "make"),
+      r => (r.validation.quality.replacements[0].generator = "make"),
+      r => (r.validation.quality.replacements[0].source = "small_counterexample"),
+      r => r.validation.quality.fuzzDistinct++,
+      r => r.validation.quality.search.attempts++,
+      r => r.execution.verification.checks.filter(c => c.draw?.purpose === "search").forEach(c => (c.role = "make")),
+      r => (r.execution.verification.checks.find(c => c.draw?.purpose === "search").draw.purpose = "holdout"),
+      r =>
+        (r.execution.verification.checks = r.execution.verification.checks.filter(
+          c => !(c.phase === "search" && c.role === "quality-alt-0")
+        ))
+    ]) {
+      const copy = structuredClone(final);
+      tamper(copy);
+      assert.throws(() => executionReceipts(wire, wire.operationKey, copy), /INVALID_SANDBOX_RESPONSE/);
+    }
+    if (engine === "graph") {
+      const { caseValues, operationKey, ...queued } = wire;
+      const storage = deliveryStorage(f);
+      const { wire: task, id } = await storage.deliver(queued);
+      assert(storage.queued.at(-1).requirements.includes("ai:smallGeneratorSearch:1"));
+      const worker = runnerFixture(t);
+      worker.calls.transform = calls.transform;
+      const remote = await worker.remote(task, id);
+      assert.equal(remote.status, "Complete");
+      assert.deepEqual(remote.result.corpus, final.corpus);
+      await require("./ai-dataset.ts").verifyDrawInputs(f.manager, task, remote.result.execution.verification.checks);
+      executionReceipts(task, task.operationKey, remote.result);
+      assert.equal(task.operationKey, operationKey);
+      assert.deepEqual(task.caseValues, caseValues);
+    }
+  });
+
+test("a validator refusal prevents even a killing small search draw being judged or exported", async t => {
+  const { job, workflow, request, calls } = await searchFixture(t);
+  calls.legal = (input, subtask, seed) => input !== "301\n" || subtask !== "1" || Number(seed) < 1e9;
+  await assert.rejects(workflow.runSandbox(job, request, noop), error => {
+    assert.match(error.message, /validator rejected/);
+    const observed = protocol.parseAiRunFailure(error.failure).observations[0];
+    const failure = require("./ai-evidence-policy.ts").routingFailure(observed);
+    assert.equal(failure.role, "validator");
+    assert.equal(failure.phase, "quality-search");
+    assert.deepEqual(require("./ai-repair.ts").routeAiFailure(failure, { aiWritten: () => true }), {
+      action: "repair",
+      role: "quality-small-make"
+    });
+    return true;
+  });
+  assert.equal(calls.executed.at(-1), "validator");
+  assert.equal(calls.events.filter(e => e.type === "complete" && e.corpus?.length).length, 0);
 });

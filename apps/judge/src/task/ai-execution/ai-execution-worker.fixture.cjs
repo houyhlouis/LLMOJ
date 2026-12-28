@@ -10,8 +10,8 @@ module.exports = function loadWorker(stubs) {
   const loaded = { exports: {} };
   new Function("require", "module", "exports", source)(
     name => {
-      if (Object.hasOwn(stubs,name)) return stubs[name];
-      if (["../../aiTelemetry","../../aiBundle","../../aiStorage"].includes(name)) {
+      if (Object.hasOwn(stubs, name)) return stubs[name];
+      if (["../../aiTelemetry", "../../aiBundle", "../../aiStorage", "../../aiFailure"].includes(name)) {
         const telemetry = { exports: {} };
         new Function("require", "module", "exports", ts.transpileModule(
           fs.readFileSync(path.join(__dirname, name+".ts"), "utf8"),

@@ -1260,6 +1260,10 @@ class RecoverableWorkDowngradeTests(unittest.TestCase):
             for table, flag, message in [
                 ('settings', "`key`='ai-rollout'",'AI rollout'),
                 ('ai_job', "$.settings",'admitted AI job settings'),
+                ('ai_job', "$.verification", 'AI verification'),
+                ('ai_job', "$.protocol", 'AI protocol'),
+                ('ai_testdata_manifest', "$.verification", 'AI verification'),
+                ('ai_testdata_manifest', "$.protocol", 'AI protocol'),
                 ('ai_execution', "$.bundle",'ai_execution'),
                 ('ai_response_checkpoint', "'dispatching'",'pending AI provider requests')
             ]:

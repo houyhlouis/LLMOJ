@@ -667,3 +667,169 @@ test("a final differential resource retry waits for the publication link checks"
   await operation;
   assert.deepEqual(starts, ["initial", "sibling", "retry"]);
 });
+
+test("fixed qualification rows share slots, adaptive rows stop at the first pass, and custom checkers stay serial", async () => {
+  for (const customChecker of [false, true]) {
+    const log = [],
+      peaks = new Map(),
+      active = new Map();
+    const observe = async role => {
+      const n = (active.get(role) || 0) + 1;
+      active.set(role, n);
+      peaks.set(role, Math.max(peaks.get(role) || 0, n));
+      await new Promise(resolve => setImmediate(resolve));
+      active.set(role, active.get(role) - 1);
+    };
+    const q = new AiQuality(
+      request(),
+      fake({
+        developmentSlots: 3,
+        disjoint: true,
+        developmentCases: 16,
+        customChecker,
+        validate: () => observe("validator"),
+        execute: async (role, input, args) => {
+          if (role === "quality-small-make") {
+            log.push(+args[1]);
+            return Buffer.from(String(args[1]));
+          }
+          await observe(role);
+          return role === "quality-challenge-0" && Number(input) < 17 ? Buffer.from("wrong") : input;
+        }
+      })
+    );
+    await q.runDifferential();
+    assert.deepEqual(
+      log,
+      Array.from({ length: 18 }, (_, i) => i)
+    );
+    for (const role of ["validator", "quality-oracle"]) assert.equal(peaks.get(role), customChecker ? 1 : 3);
+    assert.equal(peaks.get("quality-challenge-0"), 1);
+  }
+});
+
+test("the reserve only draws for a subtask still lacking a pass and never runs a slow challenge", async () => {
+  const challenges = request().challenges;
+  challenges[0].subtasks = [1, 2];
+  challenges.push({ ...challenges[0], id: "slow", kind: "slow" });
+  const fuzzCases = Array.from({ length: 256 }, (_, index) => ({ subtask: 1 + (index % 2), seed: 1 + index }));
+  const extra = [];
+  const quality = new AiQuality(
+    request({ challenges, fuzzCases }),
+    fake({
+      developmentSlots: 4,
+      developmentCases: 16,
+      disjoint: true,
+      separateCandidates: true,
+      execute: async (role, input, args) => {
+        if (role === "quality-small-make") {
+          if (+args[1] > 64) extra.push(args.map(Number));
+          return Buffer.from(args[1]);
+        }
+        if (Number(input) > 64) assert(["quality-oracle", "quality-challenge-0"].includes(role));
+        if (role === "quality-challenge-0" && Number(input) % 2 === 0 && Number(input) < 68)
+          return Buffer.from("wrong");
+        return input;
+      }
+    })
+  );
+  await quality.runDifferential();
+  assert.deepEqual(extra, [
+    [2, 66],
+    [2, 68]
+  ]);
+  assert.equal(quality.rejected.size, 0);
+  assert.equal(quality.fuzzPassed, 42);
+});
+
+test("seeded search mixes families per open subtask and only searches full size for surviving slow targets", () => {
+  const wrong = { ...request().challenges[0], subtasks: [1, 2] };
+  const slow = { ...wrong, id: "slow", kind: "slow" };
+  const both = [...cases, ...cases.map(c => ({ ...c, subtask: 2 }))];
+  const old = new AiQuality(
+    request({ challenges: [wrong], extraAttempts: 4 }),
+    fake({ seeded: true, disjoint: true, smallFailures: [2] })
+  );
+  for (let i = 0; i < 4; i++) {
+    const draw = old.nextCandidate(both);
+    assert.deepEqual(draw, { subtask: (i % 2) + 1, seed: 1000000000 + i });
+  }
+  const q = new AiQuality(
+    request({ challenges: [wrong, slow], extraAttempts: 6, smallGeneratorSearch: 1 }),
+    fake({ seeded: true, disjoint: true })
+  );
+  assert.deepEqual(
+    Array.from({ length: 4 }, () => {
+      const c = q.nextCandidate(both);
+      return [c.subtask, c.generator];
+    }),
+    [
+      [1, "make"],
+      [2, "make"],
+      [1, "quality-small-make"],
+      [2, "quality-small-make"]
+    ]
+  );
+  q.recordCase(0, { killed: [{ index: 0, verdict: "WA" }], passed: [1] });
+  assert.equal(q.nextCandidate(both).generator, "make");
+  assert.equal(q.nextCandidate(both).generator, "make");
+  assert.equal(q.nextCandidate(both), null);
+  assert.throws(
+    () => q.result(),
+    e => e.aiFailureDetails.search.attempts === 6
+  );
+  const known = new AiQuality(
+    request({ challenges: [wrong], smallGeneratorSearch: 1 }),
+    fake({ seeded: true, disjoint: true, smallFailures: [2] })
+  );
+  const next = known.nextCandidate(both);
+  assert.equal(next.subtask, 2);
+  assert.equal(next.generator, "quality-small-make");
+  assert.equal(next.input, undefined);
+});
+
+test("parallel differential failures resolve by input, then by check, exactly as with one slot", async () => {
+  for (const later of [
+    "quality-small-make",
+    "validator",
+    "quality-oracle",
+    "oracle comparison",
+    "std",
+    "alternative"
+  ]) {
+    const run = async slots => {
+      const seen = [];
+      const q = new AiQuality(
+        request(),
+        fake({
+          disjoint: true,
+          developmentCases: 16,
+          developmentSlots: slots,
+          execute: async (role, input, args) => {
+            if (role === "quality-small-make") {
+              if (args[1] === "1" && later === role) throw Error("later draw");
+              return Buffer.from(args[1]);
+            }
+            if (role === later && input.toString() === "1") throw Error("later run");
+            if (role === "quality-alt-0" && later === "alternative") throw Error("later alternative");
+            return input;
+          },
+          validate: async input => {
+            seen.push(Number(input));
+            if (Number(input) === 1 && later === "validator") throw Error("later validation");
+          },
+          compare: async (input, _actual, _expected, _label, role) => {
+            if (Number(input) === 1 && later === "oracle comparison") throw Error("later comparison");
+            if (Number(input) === 0 && role === "std") throw Error("first comparison");
+          }
+        })
+      );
+      const error = await q.runDifferential().catch(e => e);
+      if (slots > 1 && later !== "quality-small-make") assert.deepEqual(seen, [0, 1]);
+      return [error.message, detailsOf(error).role, detailsOf(error).scenarioIndex];
+    };
+    const sequential = await run(1);
+    assert.deepEqual(sequential, ["first comparison", "std", 0]);
+    assert.deepEqual(await run(2), sequential);
+  }
+});

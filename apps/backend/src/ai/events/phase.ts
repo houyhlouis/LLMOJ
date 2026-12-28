@@ -6,6 +6,8 @@ import type { JobView } from "../v2/views";
 type Obligation = JobView["obligation"];
 
 export function stepObligation(step: string): Obligation {
+  if (step === "verification.controls") return "controls";
+  if (step === "verification.coverage") return "coverage";
   if (/repair|replay|compiler-fix/.test(step)) return "repair";
   if (/plan|allocation|contract/.test(step)) return "plan";
   if (/compile/.test(step)) return "compile";
@@ -64,7 +66,7 @@ export function phaseOf(
   if (obligation === "publication") return result("activate");
   if (obligation === "seal") return result(step.includes("sealed") ? "sealed" : "qualify");
   if (["final", "qualification", "legality"].includes(obligation)) return result("qualify");
-  if (["samples", "differential", "agreement"].includes(obligation)) return result("verify");
+  if (["samples", "differential", "agreement", "controls", "coverage"].includes(obligation)) return result("verify");
   if (!obligation || obligation === "plan") return result("prepare");
   return result("develop");
 }

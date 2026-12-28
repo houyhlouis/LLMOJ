@@ -196,6 +196,7 @@ declare namespace ApiTypes {
   }
   export interface AiCancelV2Dto {
     expectedRevision: number;
+    attempt?: number;
   }
   export interface AiCancelledV2Dto {
     version: 1;
@@ -294,6 +295,8 @@ declare namespace ApiTypes {
       | "AI_OPERATION_CONFLICT"
       | "SOLUTION_UNAVAILABLE"
       | "STALE_REVISION"
+      | "STALE_ATTEMPT"
+      | "JOB_FINISHED"
       | "RETRY_PREVIEW_CHANGED"
       | "AI_JOB_BUSY"
       | "PROBLEM_AI_BUSY"
@@ -306,6 +309,8 @@ declare namespace ApiTypes {
       | "AI_OPERATION_CONFLICT"
       | "SOLUTION_UNAVAILABLE"
       | "STALE_REVISION"
+      | "STALE_ATTEMPT"
+      | "JOB_FINISHED"
       | "RETRY_PREVIEW_CHANGED"
       | "AI_JOB_BUSY"
       | "PROBLEM_AI_BUSY"
@@ -313,7 +318,13 @@ declare namespace ApiTypes {
       | "AI_PAUSED"
       | "ARTIFACT_UNAVAILABLE"
       | "WORKSPACE_QUOTA";
+    publication?: {
+      state: "none" | "pending" | "active" | "stale" | "superseded" | "discarded" | "expired" | "unknown";
+      activated: null | number;
+    };
   }
+  export type AiDataEstimateChoiceV2Dto =
+    ApiTypes.AiDataEstimateV2Dto | ApiTypes.AiVerificationDataEstimateV2Dto | ApiTypes.AiProtocolDataEstimateV2Dto;
   export interface AiDataEstimateV2Dto {
     problemId: number;
     expectedOwnerId: number;
@@ -326,6 +337,8 @@ declare namespace ApiTypes {
     };
     count: number;
   }
+  export type AiDataStartChoiceV2Dto =
+    ApiTypes.AiDataStartV2Dto | ApiTypes.AiVerificationDataStartV2Dto | ApiTypes.AiProtocolDataStartV2Dto;
   export interface AiDataStartV2Dto {
     problemId: number;
     expectedOwnerId: number;
@@ -410,17 +423,26 @@ declare namespace ApiTypes {
   }
   export type AiEstimateResultV2Dto = ApiTypes.AiEstimateViewV2Dto | ApiTypes.AiAuthoringEstimateV2Dto;
   export type AiEstimateV2Dto =
-    | ApiTypes.AiSolveEstimateV2Dto
-    | ApiTypes.AiVerifyEstimateV2Dto
-    | ApiTypes.AiDataEstimateV2Dto
+    | ApiTypes.AiSolveEstimateChoiceV2Dto
+    | ApiTypes.AiVerifyEstimateChoiceV2Dto
+    | ApiTypes.AiDataEstimateChoiceV2Dto
     | ApiTypes.AiImportEstimateV2Dto
     | ApiTypes.AiMetadataEstimateV2Dto
     | ApiTypes.AiTranslateEstimateV2Dto
     | ApiTypes.AiTutorialEstimateV2Dto
-    | ApiTypes.AiCompleteEstimateV2Dto;
+    | ApiTypes.AiCompleteEstimateV2Dto
+    | ApiTypes.AiVerificationStrengthenEstimateV2Dto
+    | ApiTypes.AiVerificationValidatorEstimateV2Dto
+    | ApiTypes.AiVerificationCheckerEstimateV2Dto
+    | ApiTypes.AiVerificationRepairEstimateV2Dto
+    | ApiTypes.AiProtocolHelperEstimateV2Dto;
   export interface AiEstimateViewV2Dto {
     version: 1;
-    goal: "solve" | "verify" | "data";
+    goal: "solve" | "verify" | "data" | "strengthen" | "validator" | "checker" | "repair" | "helper";
+    baseline?: string | null; // ^[a-f0-9]{64}$
+    existingHelper?: boolean;
+    unchecked?: string /* ^(?:information_flow|illegal_query|excess_queries|non_numeric|out_of_range|simulation|independence|framing|malformed\.(?:[1-9]\d?|100)\.[12])$ */[];
+    reviewedSubtasks?: number[];
     scopeDigest: string; // ^[a-f0-9]{64}$
     problemId: number;
     expectedOwnerId: number;
@@ -461,9 +483,19 @@ declare namespace ApiTypes {
     )[];
     samples: number;
     cases: number;
-    assurance: "samples" | "independent-small" | "official-candidate";
+    assurance: "samples" | "independent-small" | "official-candidate" | "controls" | "protocol";
     models: {
-      role: "solver" | "verifier" | "data";
+      role:
+        | "source"
+        | "contract"
+        | "solver"
+        | "verifier"
+        | "data"
+        | "solution"
+        | "oracle"
+        | "alternative"
+        | "validator"
+        | "checker";
       model: string;
       mode: "action" | "native" | "graph";
       reasoning: string | null;
@@ -473,7 +505,24 @@ declare namespace ApiTypes {
     context: null | number;
     retentionDays: number;
     execution: "local" | "judges";
-    requires: ("compoundExecution" | "wholeProgram" | "buildReceipts")[];
+    requires: (
+      | "compoundExecution"
+      | "wholeProgram"
+      | "buildReceipts"
+      | "semanticControls"
+      | "datasetSeeds"
+      | "smallGeneratorSearch"
+      | "verificationReceipts"
+      | "protectedSamples"
+      | "sharedQualification"
+      | "filteredQualification"
+      | "selfEvalProbe"
+      | "holdoutExclusion"
+      | "protocolExecution"
+      | "protocolDefaults"
+      | "verifiedTargets"
+      | "targetMeanings"
+    )[];
     generations: {
       minimum: number;
       ordinary: number;
@@ -856,7 +905,7 @@ declare namespace ApiTypes {
       error: string | null;
       result: {
         verdict: "passed" | "counterexample" | "rejected" | "review";
-        assurance: "samples" | "independent-small" | "none";
+        assurance: "samples" | "independent-small" | "none" | "protocol";
       } | null;
     };
     unchanged: "false";
@@ -881,6 +930,7 @@ declare namespace ApiTypes {
       | "strengthen"
       | "validator"
       | "checker"
+      | "helper"
       | "tutorial"
       | "complete"
       | "repair";
@@ -1299,6 +1349,726 @@ declare namespace ApiTypes {
     filename: string;
     size: number;
   }
+  export interface AiProtocolDataEstimateV2Dto {
+    goal: "data";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    source?: string;
+    count?: number;
+    protocol?: {
+      contract?: {
+        version?: 1;
+        mode?: "batch" | "interactive_stdio" | "sequential_communication" | "persistent_duplex";
+        lifetime?: "single_process" | "single_session" | "two_fresh_processes" | "two_live_isolated_roles";
+        roles?: {
+          name: string;
+          permittedInformation: string[];
+        }[];
+        framing?: string;
+        scoring?: {
+          scope: "case" | "subtask";
+          reduction: "binary" | "sum" | "min" | "max";
+          metric: string;
+        };
+        interface?: {
+          headers: {
+            name: string;
+            identity: string;
+          }[];
+          functions: {
+            name: string;
+            signature: string;
+            owner: "contestant" | "grader";
+            role: string;
+          }[];
+        };
+      };
+      stages?: {
+        incoming?: {
+          oneOf?: string[];
+          /**
+           * Must be true.
+           */
+          forward?: boolean;
+          prefix?: string;
+          suffix?: string;
+        }[];
+        framing?: "line" | "length";
+        payloadBytes?: number;
+        integer?: {
+          min?: number;
+          max?: number;
+        };
+        queries?: {
+          max?: number;
+          command?: string;
+          answer?: string;
+          opening?: number;
+        };
+      }[];
+      examples?: {
+        sample?: number;
+        input?: string;
+        stages?: {
+          incoming?: {
+            oneOf?: string[];
+            /**
+             * Must be true.
+             */
+            forward?: boolean;
+            prefix?: string;
+            suffix?: string;
+          }[];
+          framing?: "line" | "length";
+          payloadBytes?: number;
+          integer?: {
+            min?: number;
+            max?: number;
+          };
+          queries?: {
+            max?: number;
+            command?: string;
+            answer?: string;
+            opening?: number;
+          };
+        }[];
+      }[];
+    };
+  }
+  export interface AiProtocolDataStartV2Dto {
+    goal: "data";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    source?: string;
+    count?: number;
+    protocol?: {
+      contract?: {
+        version?: 1;
+        mode?: "batch" | "interactive_stdio" | "sequential_communication" | "persistent_duplex";
+        lifetime?: "single_process" | "single_session" | "two_fresh_processes" | "two_live_isolated_roles";
+        roles?: {
+          name: string;
+          permittedInformation: string[];
+        }[];
+        framing?: string;
+        scoring?: {
+          scope: "case" | "subtask";
+          reduction: "binary" | "sum" | "min" | "max";
+          metric: string;
+        };
+        interface?: {
+          headers: {
+            name: string;
+            identity: string;
+          }[];
+          functions: {
+            name: string;
+            signature: string;
+            owner: "contestant" | "grader";
+            role: string;
+          }[];
+        };
+      };
+      stages?: {
+        incoming?: {
+          oneOf?: string[];
+          /**
+           * Must be true.
+           */
+          forward?: boolean;
+          prefix?: string;
+          suffix?: string;
+        }[];
+        framing?: "line" | "length";
+        payloadBytes?: number;
+        integer?: {
+          min?: number;
+          max?: number;
+        };
+        queries?: {
+          max?: number;
+          command?: string;
+          answer?: string;
+          opening?: number;
+        };
+      }[];
+      examples?: {
+        sample?: number;
+        input?: string;
+        stages?: {
+          incoming?: {
+            oneOf?: string[];
+            /**
+             * Must be true.
+             */
+            forward?: boolean;
+            prefix?: string;
+            suffix?: string;
+          }[];
+          framing?: "line" | "length";
+          payloadBytes?: number;
+          integer?: {
+            min?: number;
+            max?: number;
+          };
+          queries?: {
+            max?: number;
+            command?: string;
+            answer?: string;
+            opening?: number;
+          };
+        }[];
+      }[];
+    };
+    scopeDigest: string; // ^[a-f0-9]{64}$
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+  }
+  export interface AiProtocolHelperEstimateV2Dto {
+    goal: "helper";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    source?: string;
+    count?: number;
+    protocol?: {
+      contract?: {
+        version?: 1;
+        mode?: "batch" | "interactive_stdio" | "sequential_communication" | "persistent_duplex";
+        lifetime?: "single_process" | "single_session" | "two_fresh_processes" | "two_live_isolated_roles";
+        roles?: {
+          name: string;
+          permittedInformation: string[];
+        }[];
+        framing?: string;
+        scoring?: {
+          scope: "case" | "subtask";
+          reduction: "binary" | "sum" | "min" | "max";
+          metric: string;
+        };
+        interface?: {
+          headers: {
+            name: string;
+            identity: string;
+          }[];
+          functions: {
+            name: string;
+            signature: string;
+            owner: "contestant" | "grader";
+            role: string;
+          }[];
+        };
+      };
+      stages?: {
+        incoming?: {
+          oneOf?: string[];
+          /**
+           * Must be true.
+           */
+          forward?: boolean;
+          prefix?: string;
+          suffix?: string;
+        }[];
+        framing?: "line" | "length";
+        payloadBytes?: number;
+        integer?: {
+          min?: number;
+          max?: number;
+        };
+        queries?: {
+          max?: number;
+          command?: string;
+          answer?: string;
+          opening?: number;
+        };
+      }[];
+      examples?: {
+        sample?: number;
+        input?: string;
+        stages?: {
+          incoming?: {
+            oneOf?: string[];
+            /**
+             * Must be true.
+             */
+            forward?: boolean;
+            prefix?: string;
+            suffix?: string;
+          }[];
+          framing?: "line" | "length";
+          payloadBytes?: number;
+          integer?: {
+            min?: number;
+            max?: number;
+          };
+          queries?: {
+            max?: number;
+            command?: string;
+            answer?: string;
+            opening?: number;
+          };
+        }[];
+      }[];
+    };
+  }
+  export interface AiProtocolHelperStartV2Dto {
+    goal: "helper";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    source?: string;
+    count?: number;
+    protocol?: {
+      contract?: {
+        version?: 1;
+        mode?: "batch" | "interactive_stdio" | "sequential_communication" | "persistent_duplex";
+        lifetime?: "single_process" | "single_session" | "two_fresh_processes" | "two_live_isolated_roles";
+        roles?: {
+          name: string;
+          permittedInformation: string[];
+        }[];
+        framing?: string;
+        scoring?: {
+          scope: "case" | "subtask";
+          reduction: "binary" | "sum" | "min" | "max";
+          metric: string;
+        };
+        interface?: {
+          headers: {
+            name: string;
+            identity: string;
+          }[];
+          functions: {
+            name: string;
+            signature: string;
+            owner: "contestant" | "grader";
+            role: string;
+          }[];
+        };
+      };
+      stages?: {
+        incoming?: {
+          oneOf?: string[];
+          /**
+           * Must be true.
+           */
+          forward?: boolean;
+          prefix?: string;
+          suffix?: string;
+        }[];
+        framing?: "line" | "length";
+        payloadBytes?: number;
+        integer?: {
+          min?: number;
+          max?: number;
+        };
+        queries?: {
+          max?: number;
+          command?: string;
+          answer?: string;
+          opening?: number;
+        };
+      }[];
+      examples?: {
+        sample?: number;
+        input?: string;
+        stages?: {
+          incoming?: {
+            oneOf?: string[];
+            /**
+             * Must be true.
+             */
+            forward?: boolean;
+            prefix?: string;
+            suffix?: string;
+          }[];
+          framing?: "line" | "length";
+          payloadBytes?: number;
+          integer?: {
+            min?: number;
+            max?: number;
+          };
+          queries?: {
+            max?: number;
+            command?: string;
+            answer?: string;
+            opening?: number;
+          };
+        }[];
+      }[];
+    };
+    scopeDigest: string; // ^[a-f0-9]{64}$
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+  }
+  export interface AiProtocolSolveEstimateV2Dto {
+    goal: "solve";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    source?: string;
+    count?: number;
+    protocol?: {
+      contract?: {
+        version?: 1;
+        mode?: "batch" | "interactive_stdio" | "sequential_communication" | "persistent_duplex";
+        lifetime?: "single_process" | "single_session" | "two_fresh_processes" | "two_live_isolated_roles";
+        roles?: {
+          name: string;
+          permittedInformation: string[];
+        }[];
+        framing?: string;
+        scoring?: {
+          scope: "case" | "subtask";
+          reduction: "binary" | "sum" | "min" | "max";
+          metric: string;
+        };
+        interface?: {
+          headers: {
+            name: string;
+            identity: string;
+          }[];
+          functions: {
+            name: string;
+            signature: string;
+            owner: "contestant" | "grader";
+            role: string;
+          }[];
+        };
+      };
+      stages?: {
+        incoming?: {
+          oneOf?: string[];
+          /**
+           * Must be true.
+           */
+          forward?: boolean;
+          prefix?: string;
+          suffix?: string;
+        }[];
+        framing?: "line" | "length";
+        payloadBytes?: number;
+        integer?: {
+          min?: number;
+          max?: number;
+        };
+        queries?: {
+          max?: number;
+          command?: string;
+          answer?: string;
+          opening?: number;
+        };
+      }[];
+      examples?: {
+        sample?: number;
+        input?: string;
+        stages?: {
+          incoming?: {
+            oneOf?: string[];
+            /**
+             * Must be true.
+             */
+            forward?: boolean;
+            prefix?: string;
+            suffix?: string;
+          }[];
+          framing?: "line" | "length";
+          payloadBytes?: number;
+          integer?: {
+            min?: number;
+            max?: number;
+          };
+          queries?: {
+            max?: number;
+            command?: string;
+            answer?: string;
+            opening?: number;
+          };
+        }[];
+      }[];
+    };
+  }
+  export interface AiProtocolSolveStartV2Dto {
+    goal: "solve";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    source?: string;
+    count?: number;
+    protocol?: {
+      contract?: {
+        version?: 1;
+        mode?: "batch" | "interactive_stdio" | "sequential_communication" | "persistent_duplex";
+        lifetime?: "single_process" | "single_session" | "two_fresh_processes" | "two_live_isolated_roles";
+        roles?: {
+          name: string;
+          permittedInformation: string[];
+        }[];
+        framing?: string;
+        scoring?: {
+          scope: "case" | "subtask";
+          reduction: "binary" | "sum" | "min" | "max";
+          metric: string;
+        };
+        interface?: {
+          headers: {
+            name: string;
+            identity: string;
+          }[];
+          functions: {
+            name: string;
+            signature: string;
+            owner: "contestant" | "grader";
+            role: string;
+          }[];
+        };
+      };
+      stages?: {
+        incoming?: {
+          oneOf?: string[];
+          /**
+           * Must be true.
+           */
+          forward?: boolean;
+          prefix?: string;
+          suffix?: string;
+        }[];
+        framing?: "line" | "length";
+        payloadBytes?: number;
+        integer?: {
+          min?: number;
+          max?: number;
+        };
+        queries?: {
+          max?: number;
+          command?: string;
+          answer?: string;
+          opening?: number;
+        };
+      }[];
+      examples?: {
+        sample?: number;
+        input?: string;
+        stages?: {
+          incoming?: {
+            oneOf?: string[];
+            /**
+             * Must be true.
+             */
+            forward?: boolean;
+            prefix?: string;
+            suffix?: string;
+          }[];
+          framing?: "line" | "length";
+          payloadBytes?: number;
+          integer?: {
+            min?: number;
+            max?: number;
+          };
+          queries?: {
+            max?: number;
+            command?: string;
+            answer?: string;
+            opening?: number;
+          };
+        }[];
+      }[];
+    };
+    scopeDigest: string; // ^[a-f0-9]{64}$
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+  }
+  export interface AiProtocolVerifyEstimateV2Dto {
+    goal: "verify";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    source?: string;
+    count?: number;
+    protocol?: {
+      contract?: {
+        version?: 1;
+        mode?: "batch" | "interactive_stdio" | "sequential_communication" | "persistent_duplex";
+        lifetime?: "single_process" | "single_session" | "two_fresh_processes" | "two_live_isolated_roles";
+        roles?: {
+          name: string;
+          permittedInformation: string[];
+        }[];
+        framing?: string;
+        scoring?: {
+          scope: "case" | "subtask";
+          reduction: "binary" | "sum" | "min" | "max";
+          metric: string;
+        };
+        interface?: {
+          headers: {
+            name: string;
+            identity: string;
+          }[];
+          functions: {
+            name: string;
+            signature: string;
+            owner: "contestant" | "grader";
+            role: string;
+          }[];
+        };
+      };
+      stages?: {
+        incoming?: {
+          oneOf?: string[];
+          /**
+           * Must be true.
+           */
+          forward?: boolean;
+          prefix?: string;
+          suffix?: string;
+        }[];
+        framing?: "line" | "length";
+        payloadBytes?: number;
+        integer?: {
+          min?: number;
+          max?: number;
+        };
+        queries?: {
+          max?: number;
+          command?: string;
+          answer?: string;
+          opening?: number;
+        };
+      }[];
+      examples?: {
+        sample?: number;
+        input?: string;
+        stages?: {
+          incoming?: {
+            oneOf?: string[];
+            /**
+             * Must be true.
+             */
+            forward?: boolean;
+            prefix?: string;
+            suffix?: string;
+          }[];
+          framing?: "line" | "length";
+          payloadBytes?: number;
+          integer?: {
+            min?: number;
+            max?: number;
+          };
+          queries?: {
+            max?: number;
+            command?: string;
+            answer?: string;
+            opening?: number;
+          };
+        }[];
+      }[];
+    };
+  }
+  export interface AiProtocolVerifyStartV2Dto {
+    goal: "verify";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    source?: string;
+    count?: number;
+    protocol?: {
+      contract?: {
+        version?: 1;
+        mode?: "batch" | "interactive_stdio" | "sequential_communication" | "persistent_duplex";
+        lifetime?: "single_process" | "single_session" | "two_fresh_processes" | "two_live_isolated_roles";
+        roles?: {
+          name: string;
+          permittedInformation: string[];
+        }[];
+        framing?: string;
+        scoring?: {
+          scope: "case" | "subtask";
+          reduction: "binary" | "sum" | "min" | "max";
+          metric: string;
+        };
+        interface?: {
+          headers: {
+            name: string;
+            identity: string;
+          }[];
+          functions: {
+            name: string;
+            signature: string;
+            owner: "contestant" | "grader";
+            role: string;
+          }[];
+        };
+      };
+      stages?: {
+        incoming?: {
+          oneOf?: string[];
+          /**
+           * Must be true.
+           */
+          forward?: boolean;
+          prefix?: string;
+          suffix?: string;
+        }[];
+        framing?: "line" | "length";
+        payloadBytes?: number;
+        integer?: {
+          min?: number;
+          max?: number;
+        };
+        queries?: {
+          max?: number;
+          command?: string;
+          answer?: string;
+          opening?: number;
+        };
+      }[];
+      examples?: {
+        sample?: number;
+        input?: string;
+        stages?: {
+          incoming?: {
+            oneOf?: string[];
+            /**
+             * Must be true.
+             */
+            forward?: boolean;
+            prefix?: string;
+            suffix?: string;
+          }[];
+          framing?: "line" | "length";
+          payloadBytes?: number;
+          integer?: {
+            min?: number;
+            max?: number;
+          };
+          queries?: {
+            max?: number;
+            command?: string;
+            answer?: string;
+            opening?: number;
+          };
+        }[];
+      }[];
+    };
+    scopeDigest: string; // ^[a-f0-9]{64}$
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+  }
   export interface AiProviderCancellationDto {
     localCancelled: boolean;
     truncated: boolean;
@@ -1546,6 +2316,7 @@ declare namespace ApiTypes {
     reason: "manual" | "incorrectActivation" | "publicationCheck" | "errors" | "cost" | "time" | "submissions";
     at: string;
   }
+  export type AiSolveEstimateChoiceV2Dto = ApiTypes.AiSolveEstimateV2Dto | ApiTypes.AiProtocolSolveEstimateV2Dto;
   export interface AiSolveEstimateV2Dto {
     problemId: number;
     expectedOwnerId: number;
@@ -1564,6 +2335,7 @@ declare namespace ApiTypes {
       costMicros?: number;
     };
   }
+  export type AiSolveStartChoiceV2Dto = ApiTypes.AiSolveStartV2Dto | ApiTypes.AiProtocolSolveStartV2Dto;
   export interface AiSolveStartV2Dto {
     problemId: number;
     expectedOwnerId: number;
@@ -1720,14 +2492,19 @@ declare namespace ApiTypes {
     requestId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
   }
   export type AiStartV2Dto =
-    | ApiTypes.AiSolveStartV2Dto
-    | ApiTypes.AiVerifyStartV2Dto
-    | ApiTypes.AiDataStartV2Dto
+    | ApiTypes.AiSolveStartChoiceV2Dto
+    | ApiTypes.AiVerifyStartChoiceV2Dto
+    | ApiTypes.AiDataStartChoiceV2Dto
     | ApiTypes.AiImportStartV2Dto
     | ApiTypes.AiMetadataStartV2Dto
     | ApiTypes.AiTranslateStartV2Dto
     | ApiTypes.AiTutorialStartV2Dto
-    | ApiTypes.AiCompleteStartV2Dto;
+    | ApiTypes.AiCompleteStartV2Dto
+    | ApiTypes.AiVerificationStrengthenStartV2Dto
+    | ApiTypes.AiVerificationValidatorStartV2Dto
+    | ApiTypes.AiVerificationCheckerStartV2Dto
+    | ApiTypes.AiVerificationRepairStartV2Dto
+    | ApiTypes.AiProtocolHelperStartV2Dto;
   export interface AiTaskLimitDto {
     cost: number | null;
     task: string;
@@ -1801,13 +2578,553 @@ declare namespace ApiTypes {
   export interface AiUsageQueryDto {
     days?: number;
   }
+  export interface AiVerificationApprovalDto {
+    digest: string; // ^[a-f0-9]{64}$
+    waiver?: {
+      digest: string; // ^[a-f0-9]{64}$
+      reason: string;
+    };
+  }
+  export interface AiVerificationCheckerEstimateV2Dto {
+    goal: "checker";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    count?: number;
+    candidateSubmissionIds?: number[];
+    repair?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      artifact: "validator" | "checker" | "generator" | "solution";
+    };
+    controls?: {
+      subtask: number;
+      input: string;
+      boundary?: string;
+      whitespace?: "tokens" | "strict";
+      invalidInput?: string;
+      answer?: string;
+      alternative?: string;
+      invalidOutput?: string;
+      bounds?: {
+        index: number;
+        min: string;
+        max: string;
+      }[];
+      edges?: {
+        label: "absolute" | "relative";
+        inside: string;
+        outside: string;
+      }[];
+      partial?: {
+        actual: string;
+        score: number;
+      };
+    }[];
+  }
+  export interface AiVerificationCheckerStartV2Dto {
+    goal: "checker";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    count?: number;
+    candidateSubmissionIds?: number[];
+    repair?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      artifact: "validator" | "checker" | "generator" | "solution";
+    };
+    controls?: {
+      subtask: number;
+      input: string;
+      boundary?: string;
+      whitespace?: "tokens" | "strict";
+      invalidInput?: string;
+      answer?: string;
+      alternative?: string;
+      invalidOutput?: string;
+      bounds?: {
+        index: number;
+        min: string;
+        max: string;
+      }[];
+      edges?: {
+        label: "absolute" | "relative";
+        inside: string;
+        outside: string;
+      }[];
+      partial?: {
+        actual: string;
+        score: number;
+      };
+    }[];
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+  }
+  export interface AiVerificationDataEstimateV2Dto {
+    goal: "data";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    count?: number;
+    candidateSubmissionIds?: number[];
+    repair?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      artifact: "validator" | "checker" | "generator" | "solution";
+    };
+    controls?: {
+      subtask: number;
+      input: string;
+      boundary?: string;
+      whitespace?: "tokens" | "strict";
+      invalidInput?: string;
+      answer?: string;
+      alternative?: string;
+      invalidOutput?: string;
+      bounds?: {
+        index: number;
+        min: string;
+        max: string;
+      }[];
+      edges?: {
+        label: "absolute" | "relative";
+        inside: string;
+        outside: string;
+      }[];
+      partial?: {
+        actual: string;
+        score: number;
+      };
+    }[];
+  }
+  export interface AiVerificationDataStartV2Dto {
+    goal: "data";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    count?: number;
+    candidateSubmissionIds?: number[];
+    repair?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      artifact: "validator" | "checker" | "generator" | "solution";
+    };
+    controls?: {
+      subtask: number;
+      input: string;
+      boundary?: string;
+      whitespace?: "tokens" | "strict";
+      invalidInput?: string;
+      answer?: string;
+      alternative?: string;
+      invalidOutput?: string;
+      bounds?: {
+        index: number;
+        min: string;
+        max: string;
+      }[];
+      edges?: {
+        label: "absolute" | "relative";
+        inside: string;
+        outside: string;
+      }[];
+      partial?: {
+        actual: string;
+        score: number;
+      };
+    }[];
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+  }
+  export interface AiVerificationRepairEstimateV2Dto {
+    goal: "repair";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    count?: number;
+    candidateSubmissionIds?: number[];
+    repair?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      artifact: "validator" | "checker" | "generator" | "solution";
+    };
+    controls?: {
+      subtask: number;
+      input: string;
+      boundary?: string;
+      whitespace?: "tokens" | "strict";
+      invalidInput?: string;
+      answer?: string;
+      alternative?: string;
+      invalidOutput?: string;
+      bounds?: {
+        index: number;
+        min: string;
+        max: string;
+      }[];
+      edges?: {
+        label: "absolute" | "relative";
+        inside: string;
+        outside: string;
+      }[];
+      partial?: {
+        actual: string;
+        score: number;
+      };
+    }[];
+  }
+  export interface AiVerificationRepairStartV2Dto {
+    goal: "repair";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    count?: number;
+    candidateSubmissionIds?: number[];
+    repair?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      artifact: "validator" | "checker" | "generator" | "solution";
+    };
+    controls?: {
+      subtask: number;
+      input: string;
+      boundary?: string;
+      whitespace?: "tokens" | "strict";
+      invalidInput?: string;
+      answer?: string;
+      alternative?: string;
+      invalidOutput?: string;
+      bounds?: {
+        index: number;
+        min: string;
+        max: string;
+      }[];
+      edges?: {
+        label: "absolute" | "relative";
+        inside: string;
+        outside: string;
+      }[];
+      partial?: {
+        actual: string;
+        score: number;
+      };
+    }[];
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+  }
+  export interface AiVerificationReportDto {
+    version: 1;
+    id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    revision: number;
+    goal: "data" | "strengthen" | "validator" | "checker" | "repair" | "helper";
+    repairs: ("validator" | "checker" | "generator" | "solution")[];
+    report: {
+      protocol?: {
+        version: 1;
+        pin: string; // ^[a-f0-9]{64}$
+        unchecked: string /* ^(?:information_flow|illegal_query|excess_queries|non_numeric|out_of_range|simulation|independence|framing|malformed\.(?:[1-9]\d?|100)\.[12])$ */[];
+        declared: ("contract" | "examples" | "framing" | "payloadBytes" | "integer" | "queries" | "incoming")[];
+        roles: string[];
+        assurance: "independent" | "author-only" | "none";
+        agreement: "agree" | "disagree" | "unknown";
+        checks: {
+          kind: "inspect" | "link" | "simulate" | "malformed";
+          simulator: "author" | "draft" | "independent" | "none";
+          example: null | number;
+          fault: "truncated" | "oversized" | "empty" | "non_numeric" | "out_of_range" | "silence" | "broken_pipe";
+          stage: null | number;
+          status: "passed" | "failed";
+          diagnosis: {
+            role: "std" | "interface" | "grader" | "interactor" | "manager" | "both";
+            cause:
+              | "compile_error"
+              | "missing_symbol"
+              | "extra_symbol"
+              | "wrong_signature"
+              | "own_main"
+              | "missing_callback"
+              | "wrong_owner"
+              | "bad_framing"
+              | "wrong_length"
+              | "no_flush"
+              | "deadlock"
+              | "livelock"
+              | "excess_queries"
+              | "illegal_query"
+              | "information_flow"
+              | "early_exit"
+              | "helper_failure"
+              | "accepted_malformed"
+              | "rejected"
+              | "resource_limit";
+            declaration?: number;
+          } | null;
+          truncated: boolean;
+          transcript: {
+            stage: number;
+            direction: "to_solution" | "to_helper";
+            atMs: number;
+            bytes: number;
+            frame: "message" | "query" | "answer" | "invalid";
+          }[];
+        }[];
+        omitted: number;
+      };
+      state: "pass" | "fail" | "inconclusive";
+      similar: boolean;
+      obligations: {
+        id:
+          | "snapshot"
+          | "plan"
+          | "solution"
+          | "oracle"
+          | "alternative"
+          | "generator"
+          | "validator"
+          | "checker"
+          | "challenge"
+          | "compile"
+          | "samples"
+          | "legality"
+          | "differential"
+          | "agreement"
+          | "validatorControls"
+          | "checkerControls"
+          | "coverage"
+          | "witnesses"
+          | "performance"
+          | "existing"
+          | "regression"
+          | "abi"
+          | "simulation"
+          | "framing"
+          | "isolation"
+          | "final"
+          | "seal"
+          | "review"
+          | "publication";
+        outcome: "pass" | "fail" | "inconclusive";
+        evidence: ("samples" | "derived" | "independent" | "reviewed")[];
+        missing?: string; // ^[a-zA-Z0-9-]+$
+      }[];
+      coverage: {
+        id: number;
+        cases: number;
+        distinct: number;
+      }[];
+      uncoveredFamilies?: (
+        | "endpoint"
+        | "range"
+        | "duplicates"
+        | "greedy"
+        | "state"
+        | "graph"
+        | "complexity"
+        | "stability"
+        | "certificate"
+        | "protocol"
+      )[];
+      mutations?: {
+        family:
+          | "endpoint"
+          | "range"
+          | "duplicates"
+          | "greedy"
+          | "state"
+          | "graph"
+          | "complexity"
+          | "stability"
+          | "certificate"
+          | "protocol";
+        tested: number;
+        rejected: number;
+        unknown: number;
+      }[];
+      targets: {
+        family:
+          | "endpoint"
+          | "range"
+          | "duplicates"
+          | "greedy"
+          | "state"
+          | "graph"
+          | "complexity"
+          | "stability"
+          | "certificate"
+          | "protocol";
+        familyVerified?: boolean;
+        kind: "wrong" | "slow";
+        applicable: number;
+        tested: number;
+        unknown: number;
+        kills: number;
+      }[];
+      changes: {
+        added: number[];
+        removed: number[];
+        replaced: number[];
+        newlyDetected: number[];
+        surviving: number[];
+        lost: number[];
+        unknown: number;
+      } | null;
+      helper: {
+        role: "validator" | "checker" | "interactor" | "manager";
+        source: string;
+      } | null;
+    } | null;
+  }
+  export interface AiVerificationStrengthenEstimateV2Dto {
+    goal: "strengthen";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    count?: number;
+    candidateSubmissionIds?: number[];
+    repair?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      artifact: "validator" | "checker" | "generator" | "solution";
+    };
+    controls?: {
+      subtask: number;
+      input: string;
+      boundary?: string;
+      whitespace?: "tokens" | "strict";
+      invalidInput?: string;
+      answer?: string;
+      alternative?: string;
+      invalidOutput?: string;
+      bounds?: {
+        index: number;
+        min: string;
+        max: string;
+      }[];
+      edges?: {
+        label: "absolute" | "relative";
+        inside: string;
+        outside: string;
+      }[];
+      partial?: {
+        actual: string;
+        score: number;
+      };
+    }[];
+  }
+  export interface AiVerificationStrengthenStartV2Dto {
+    goal: "strengthen";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    count?: number;
+    candidateSubmissionIds?: number[];
+    repair?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      artifact: "validator" | "checker" | "generator" | "solution";
+    };
+    controls?: {
+      subtask: number;
+      input: string;
+      boundary?: string;
+      whitespace?: "tokens" | "strict";
+      invalidInput?: string;
+      answer?: string;
+      alternative?: string;
+      invalidOutput?: string;
+      bounds?: {
+        index: number;
+        min: string;
+        max: string;
+      }[];
+      edges?: {
+        label: "absolute" | "relative";
+        inside: string;
+        outside: string;
+      }[];
+      partial?: {
+        actual: string;
+        score: number;
+      };
+    }[];
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+  }
   export interface AiVerificationV2Dto {
     version: 1;
     id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
     revision: number;
     solution?: {
+      protocol?: {
+        version: 1;
+        pin: string; // ^[a-f0-9]{64}$
+        unchecked: string /* ^(?:information_flow|illegal_query|excess_queries|non_numeric|out_of_range|simulation|independence|framing|malformed\.(?:[1-9]\d?|100)\.[12])$ */[];
+        declared: ("contract" | "examples" | "framing" | "payloadBytes" | "integer" | "queries" | "incoming")[];
+        roles: string[];
+        assurance: "independent" | "author-only" | "none";
+        agreement: "agree" | "disagree" | "unknown";
+        checks: {
+          kind: "inspect" | "link" | "simulate" | "malformed";
+          simulator: "author" | "draft" | "independent" | "none";
+          example: null | number;
+          fault: "truncated" | "oversized" | "empty" | "non_numeric" | "out_of_range" | "silence" | "broken_pipe";
+          stage: null | number;
+          status: "passed" | "failed";
+          diagnosis: {
+            role: "std" | "interface" | "grader" | "interactor" | "manager" | "both";
+            cause:
+              | "compile_error"
+              | "missing_symbol"
+              | "extra_symbol"
+              | "wrong_signature"
+              | "own_main"
+              | "missing_callback"
+              | "wrong_owner"
+              | "bad_framing"
+              | "wrong_length"
+              | "no_flush"
+              | "deadlock"
+              | "livelock"
+              | "excess_queries"
+              | "illegal_query"
+              | "information_flow"
+              | "early_exit"
+              | "helper_failure"
+              | "accepted_malformed"
+              | "rejected"
+              | "resource_limit";
+            declaration?: number;
+          } | null;
+          truncated: boolean;
+          transcript: {
+            stage: number;
+            direction: "to_solution" | "to_helper";
+            atMs: number;
+            bytes: number;
+            frame: "message" | "query" | "answer" | "invalid";
+          }[];
+        }[];
+        omitted: number;
+      };
       verdict: "passed" | "counterexample" | "rejected" | "review";
-      assurance: "samples" | "independent-small" | "none";
+      assurance: "samples" | "independent-small" | "none" | "protocol";
       decision: {
         question: string;
         alternatives: string[];
@@ -1926,6 +3243,87 @@ declare namespace ApiTypes {
     };
     expired: boolean;
   }
+  export interface AiVerificationValidatorEstimateV2Dto {
+    goal: "validator";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    count?: number;
+    candidateSubmissionIds?: number[];
+    repair?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      artifact: "validator" | "checker" | "generator" | "solution";
+    };
+    controls?: {
+      subtask: number;
+      input: string;
+      boundary?: string;
+      whitespace?: "tokens" | "strict";
+      invalidInput?: string;
+      answer?: string;
+      alternative?: string;
+      invalidOutput?: string;
+      bounds?: {
+        index: number;
+        min: string;
+        max: string;
+      }[];
+      edges?: {
+        label: "absolute" | "relative";
+        inside: string;
+        outside: string;
+      }[];
+      partial?: {
+        actual: string;
+        score: number;
+      };
+    }[];
+  }
+  export interface AiVerificationValidatorStartV2Dto {
+    goal: "validator";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    count?: number;
+    candidateSubmissionIds?: number[];
+    repair?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      artifact: "validator" | "checker" | "generator" | "solution";
+    };
+    controls?: {
+      subtask: number;
+      input: string;
+      boundary?: string;
+      whitespace?: "tokens" | "strict";
+      invalidInput?: string;
+      answer?: string;
+      alternative?: string;
+      invalidOutput?: string;
+      bounds?: {
+        index: number;
+        min: string;
+        max: string;
+      }[];
+      edges?: {
+        label: "absolute" | "relative";
+        inside: string;
+        outside: string;
+      }[];
+      partial?: {
+        actual: string;
+        score: number;
+      };
+    }[];
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+  }
+  export type AiVerifyEstimateChoiceV2Dto = ApiTypes.AiVerifyEstimateV2Dto | ApiTypes.AiProtocolVerifyEstimateV2Dto;
   export interface AiVerifyEstimateV2Dto {
     problemId: number;
     expectedOwnerId: number;
@@ -1947,6 +3345,7 @@ declare namespace ApiTypes {
       costMicros?: number;
     };
   }
+  export type AiVerifyStartChoiceV2Dto = ApiTypes.AiVerifyStartV2Dto | ApiTypes.AiProtocolVerifyStartV2Dto;
   export interface AiVerifyStartV2Dto {
     problemId: number;
     expectedOwnerId: number;
@@ -3687,7 +5086,7 @@ declare namespace ApiTypes {
     transports?: string[];
   }
   export interface PathParameters {
-    id: ApiTypes.Parameters.Id; // uuid
+    id: ApiTypes.Parameters.Id;
   }
   export interface PreferenceConfig {
     siteName: string;

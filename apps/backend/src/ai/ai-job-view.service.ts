@@ -342,6 +342,8 @@ export class AiJobViewService {
       throw new AiError("ALLOCATION_REVIEW_CHANGED");
     await this.coordinator.requeue(user, job, async (current, _problem, manager, owner) => {
       await this.coordinator.assertEvidenceRead(owner, manager);
+      if (current.error !== "AI_ALLOCATION_REVIEW_REQUIRED" || current.state.allocationReview?.digest !== reviewDigest)
+        throw new AiError("ALLOCATION_REVIEW_CHANGED");
       return { ...current.state, allocationApproval: reviewDigest };
     });
     await this.coordinator.recordAiAudit(user, "allocation.approve", job, { digest: reviewDigest });

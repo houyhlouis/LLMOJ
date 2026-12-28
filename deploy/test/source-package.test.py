@@ -131,6 +131,8 @@ class SourcePackage(unittest.TestCase):
                 self.assertEqual(package.source_paths(), [])
         self.assertTrue(package.included(Path("config/backend.yaml.example")))
         self.assertTrue(package.included(Path("infra/sandbox-rootfs/Dockerfile")))
+        # Named like the test reports' folder, but source
+        self.assertTrue(package.included(Path("apps/backend/src/ai/verification/policy.ts")))
 
     def test_missing_tracked_source_is_an_error(self):
         with tempfile.TemporaryDirectory() as temporary:

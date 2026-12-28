@@ -264,3 +264,10 @@ done
 - `failover` kills the worker after its 12th successful program start and requires a second lease of the same operation and exactly one activation.
 - Results check installed data, distinct counts, legality, target kills, repeated resource witnesses and operation/storage/compiler counts with no paid calls.
 - One pair cannot establish statistical latency, cross-platform equivalence, real model quality or contest capacity; an abrupt crash can hide unreported bytes or a start before acknowledgement. Use separate output paths for repeats.
+
+## Final AI benchmark suite (`deploy/benchmark/ai/final.mjs`)
+
+`deploy/benchmark/ai/final.mjs` defines a credential-free comparison across `B0` and `B1` (frozen commit), `defaults` (current settings), `legacy`, `graph` and `agent` on 12 pilot problems (10 traditional plus protocol fixtures) across tracks `T2`, `T4`, `T5`, `T6` and `T7` (including `--count 1000` on `T5` and a one-file generator repair on `T7`). No measured results are published yet.
+
+- **Planning and parts:** run `--plan` to print the schedule and current minimum part count; run each part with `--part K/N` (as printed by `--plan`) in a fresh disposable directory (up to four isolated child runs, 9 min each plus 1 min cleanup), passing `--baseline`, `--baseline-build`, `--baseline-account`, `--tree`, `--build`, `--account`, `--rootfs`, `--dir` and `--out part-001.jsonl`. Failed or lost parts can be rerun alone.
+- **Joined table:** combine completed parts with `--join --out result.json part-*.jsonl` (duplicate IDs, foreign plans and mixed commits are refused). The table reports attempt and failure counts, missing observations, median/p90/p95, ratio of the requested aggregate, and median matched ratio with 2,000 deterministic problem-clustered bootstrap resamples (single clusters have no interval; missing or inapplicable comparisons stay unmeasured). The private defect bank loads only in the evaluator; scripted timings and prices do not establish live-provider quality or cost.

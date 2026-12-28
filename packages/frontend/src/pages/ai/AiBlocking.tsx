@@ -16,6 +16,34 @@ export const modeName = (mode: AiTaskMode | string) =>
     persistent_duplex: aiText("持续双向会话（两个隔离角色同时运行）", "Persistent two-role session (both roles live)")
   })[mode] || mode;
 
+/** What a job may need from a judge beyond running its programs: each came with a version of the judge */
+const requirements: Record<string, [zh: string, en: string]> = {
+  compoundExecution: ["组合执行", "Compound execution"],
+  buildReceipts: ["编译记录", "Build receipts"],
+  wholeProgram: ["完整程序", "Whole program"],
+  semanticControls: ["正反例检查", "Positive and negative examples"],
+  verificationReceipts: ["核验记录", "Verification receipts"],
+  protectedSamples: ["受保护的样例", "Protected samples"],
+  datasetSeeds: ["可重现的数据", "Reproducible data"],
+  smallGeneratorSearch: ["用新的小数据查找错误", "Search with new small inputs"],
+  holdoutExclusion: ["排除已用数据", "Exclusion of used cases"],
+  filteredQualification: ["分批检查数据", "Case checks in batches"],
+  sharedQualification: ["共享检查", "Shared checks"],
+  verifiedTargets: ["核实过的错误解法", "Confirmed wrong solutions"],
+  targetMeanings: ["按含义比较答案", "Answers compared by meaning"],
+  selfEvalProbe: ["自测环境检查", "Self Eval check"],
+  protocolExecution: ["交互协议检查", "Protocol checks"],
+  protocolDefaults: ["按题目设置确定协议", "Protocols from the problem's settings"]
+};
+
+/** Judges name what they lack with its version, e.g. "buildReceipts:1" */
+const requirement = (key: string) => requirements[key.replace(/:\d+$/, "")];
+
+export const requirementName = (key: string) => (requirement(key) ? aiText(...requirement(key)) : key);
+
+/** The judges can run such programs, but are too old for the job's checks */
+const needsNewerJudge = (missing?: string[]) => missing?.length > 0 && missing.every(key => !!requirement(key));
+
 const lifetimeName = (lifetime: string) =>
   ({
     single_process: aiText("单个进程", "one process"),
@@ -80,6 +108,8 @@ function headline(reason: AiBlockingReason): string {
   const r = reason as any;
   switch (reason.kind) {
     case "needs_configuration":
+      if (needsNewerJudge(r.missing))
+        return aiText("评测机版本过旧，做不了所需的检查", "The judges are too old for this job's checks");
       return r.required?.mode === "persistent_duplex"
         ? aiText("不支持的持续双向两角色会话", "Unsupported persistent two-role session")
         : aiText(
@@ -126,10 +156,12 @@ export default function AiBlocking({ reason }: { reason: AiBlockingReason }) {
       {reason.kind === "needs_configuration" && (
         <>
           <p>
-            {aiText(
-              "已在写题解和生成程序之前停止，没有为此花费更多模型调用。题面保留为草稿。安装支持此方式的评测机后可重试。",
-              "Stopped before the tutorial and programs, so no more model calls were spent. The statement stays a draft. Retry once a capable judge is installed."
-            )}
+            {needsNewerJudge(r.missing)
+              ? aiText("请先更新评测机，再重试。", "Update the judges, then retry.")
+              : aiText(
+                  "已在写题解和生成程序之前停止，没有为此花费更多模型调用。题面保留为草稿。安装支持此方式的评测机后可重试。",
+                  "Stopped before the tutorial and programs, so no more model calls were spent. The statement stays a draft. Retry once a capable judge is installed."
+                )}
           </p>
           <dl className={style.facts}>
             <dt>{aiText("需要", "Required")}</dt>
@@ -147,7 +179,7 @@ export default function AiBlocking({ reason }: { reason: AiBlockingReason }) {
             {r.missing?.length > 0 && (
               <>
                 <dt>{aiText("缺少", "Missing")}</dt>
-                <dd>{r.missing.join(", ")}</dd>
+                <dd>{r.missing.map(requirementName).join(aiText("、", ", "))}</dd>
               </>
             )}
           </dl>

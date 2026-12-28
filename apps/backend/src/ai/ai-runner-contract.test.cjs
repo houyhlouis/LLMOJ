@@ -773,8 +773,23 @@ test("partial qualification reuses only individually confirmed successes and nev
     );
     assert.match(error.message, /unconfirmed process/);
     const partial = error.partialExecution;
-    const unfinished = partial.verification.checks.at(-1);
-    assert.equal(unfinished.outcome, "unknown");
+    const interrupted = partial.verification.checks.filter(c => c.outcome === "unknown");
+    assert.equal(interrupted.length, 1);
+    const [unfinished] = interrupted;
+    assert.equal(unfinished.role, "quality-challenge-1");
+    assert.equal(unfinished.input, crypto.createHash("sha256").update("4110\n").digest("hex"));
+    // The preceding candidate's comparison still settles after the failed launch.
+    assert(
+      partial.verification.checks
+        .slice(partial.verification.checks.indexOf(unfinished) + 1)
+        .some(
+          c =>
+            c.input === unfinished.input &&
+            c.role === "quality-challenge-0" &&
+            c.basis === "candidate_oracle" &&
+            c.outcome === "pass"
+        )
+    );
     if (confirmed) await workflow.execution.confirmPartial(job, calls.requests.at(-1), partial);
     const good = [...rows.values()].filter(row => row.summary.credit);
     const bad = [...rows.values()].filter(row => row.summary.item?.outcome === "unknown");
@@ -1416,4 +1431,96 @@ test("full substitutions on short numeric words cannot certify a partially explo
   while (!(end = probes.next()).done) count++;
   assert.equal(count, protocol.AI_DOMAIN_LIMIT.validations);
   assert.equal(end.value, false);
+});
+
+test("a wrong candidate without a small pass exhausts exactly 256 rows and reports its original role", async t => {
+  const { calls, job, qualify, request } = admissionFixture(t, true);
+  job.input.features.developmentCases = 16;
+  const normal = calls.transform;
+  calls.transform = (role, output, input) =>
+    role === "quality-challenge-0" && Number(input) >= 4107 ? "wrong\n" : normal(role, output, input);
+  await assert.rejects(qualify([1]), error => {
+    assert.equal(error.code, "TESTDATA_QUALITY_GATE_FAILED");
+    assert.equal(error.failure.kind, "invalid_challenge");
+    assert.equal(error.failure.role, "quality-challenge-1");
+    assert.equal(error.failure.candidate, request.quality.challenges[1].id);
+    assert.deepEqual(error.failure.artifacts, []);
+    return true;
+  });
+  const result = calls.events.filter(event => event.type === "complete").at(-1);
+  assert.equal(result.qualification.fuzzPassed, 256);
+  assert.deepEqual(result.qualification.rejected, [request.quality.challenges[1].id]);
+  const checks = result.execution.verification.checks.filter(item => item.phase === "differential" && !item.basis);
+  for (const role of ["validator", "quality-oracle", "quality-challenge-1"])
+    assert.equal(checks.filter(item => item.role === role).length, 256);
+  for (const role of ["std", "quality-alt-0"]) assert.equal(checks.filter(item => item.role === role).length, 64);
+});
+
+test("GCC diagnostics never quote a problem header in admission, generation, replay, tools or repair evidence", async t => {
+  const execFile = require("node:util").promisify(require("node:child_process").execFile);
+  const { failureContext } = require("./ai-repair.ts");
+  const { visibleReport } = require("./tools/development.ts");
+  const { root, calls, request, admit, job, workflow } = admissionFixture(t);
+  const marker = "PrivateDetail" + crypto.randomUUID().replaceAll("-", "");
+  const header = "internal_" + marker + ".hpp";
+  const own = protocol.aiCompilerDiagnostic("main.cpp:4:2: error: expected ';' before return\n    4 | return 0;");
+  assert.equal(own, "main.cpp:4:2: error: expected ';' before return");
+  for (const [kind, body, code] of [
+    ["header", "#error " + marker, "return 0;"],
+    ["macro", "#define ACCESS(x) x." + marker, "int n = 0; return ACCESS(n);"],
+    ["template", "template<class T> void f(T x) { x." + marker + "(); }", "f(1);"],
+    ["chain", "#error " + marker, "return 1;"]
+  ]) {
+    const files =
+      kind === "chain"
+        ? { "entry.h": '#include "second.h"', "second.h": '#include "' + header + '"', [header]: body }
+        : { "entry.h": body };
+    const codeText = '#include "entry.h"\nint main(){ ' + code + " }\n";
+    for (const [filename, text] of Object.entries({ ...files, "main.cpp": codeText }))
+      fs.writeFileSync(path.join(root, filename), text);
+    const message = await execFile("g++", ["-std=c++17", "-fsyntax-only", "main.cpp"], {
+      cwd: root,
+      timeout: 10000,
+      env: { ...process.env, LC_ALL: "C" }
+    }).then(
+      () => assert.fail("the broken header compiled"),
+      e => e.stderr
+    );
+    assert(message.includes(marker), kind);
+    const safe = (...values) => {
+      const projected = JSON.stringify(values);
+      assert.doesNotMatch(projected, /entry\.h|second\.h|ACCESS|#include|#error/);
+      assert(!projected.includes(marker), kind);
+      assert.match(projected, /main\.cpp:[12]/);
+      assert.match(projected, /private header of the problem/);
+    };
+    job.state.stdCode = codeText;
+    job.state.protocolExtraSourceFiles = files;
+    calls.linkError = source => source === codeText && message;
+    const failure = await admit("std", codeText).then(
+      () => null,
+      e => e
+    );
+    assert.equal(failure.code, "AI_ARTIFACT_COMPILE_FAILED");
+    safe(failure.row.observation.summary, job.state.compileFailure.diagnostics);
+    const replay = { ...calls.requests.at(-1), operationKey: undefined };
+    const replayed = await workflow.execution.replay(job, replay, []);
+    safe(replayed.replay.runs);
+    const old = [{ outcome: "failed", kind: "compile_error", summary: message }];
+    safe(protocol.parseAiReplayRuns(old, 1, replay));
+    const reported = await workflow
+      .runSandbox(job, { ...request, stdCode: codeText, extraSourceFiles: files }, async () => {})
+      .then(
+        () => null,
+        e => e.failure
+      );
+    safe(reported.observations[0].summary, reported.observations[0].artifacts[0].preview);
+    const observation = {
+      ...failure.row.observation,
+      summary: message,
+      artifacts: [{ role: "diagnostics", classification: "author-private", preview: message }]
+    };
+    safe(failureContext(observation, message, "private", replay));
+    safe(visibleReport({ failure: { verdict: "compile", diagnostic: message } }));
+  }
 });

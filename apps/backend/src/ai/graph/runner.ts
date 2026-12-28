@@ -58,7 +58,7 @@ export class NodeRunner {
   readonly workspace: AiWorkspaceStore;
   readonly operations: AiOperationStore;
   readonly run: JobRun;
-  private readonly signal: AbortSignal;
+  readonly signal: AbortSignal;
 
   constructor(
     readonly db: DataSource,
@@ -78,6 +78,16 @@ export class NodeRunner {
     const signal = currentAiRuntime()?.signal;
     const timeout = AbortSignal.timeout(Math.max(1, Date.parse(job.state.graphDeadline) - Date.now()));
     this.signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  }
+
+  /** A model session can commit a workspace independently of this worker's checkpoint. */
+  async syncWorkspace() {
+    const { head } = await transactionWithRetry(this.db, "READ COMMITTED", m => lockRun(m, this.run));
+    const snapshot = await this.workspace.snapshot(this.run, "verifier");
+    if (snapshot.digest !== (head?.digest ?? EMPTY_HEAD)) throw new AiError("WORKSPACE_CONFLICT");
+    if (head) this.job.state.workspace = head;
+    else delete this.job.state.workspace;
+    this.job.state.graphBase = snapshot.digest;
   }
 
   plan(node: Node) {
@@ -154,19 +164,21 @@ export class NodeRunner {
       pool === "judge" && this.job.input.policy.execution === "local" && !this.job.state.graphLocal
         ? this.job.id
         : undefined;
-    const claim = await queue.take(operation.id, operation.deadline, this.signal, localJob);
+    // Speculative builds can be cancelled by a sibling while the job is still active.
+    const context = currentAiRuntime();
+    const parent = context?.signal ? AbortSignal.any([this.signal, context.signal]) : this.signal;
+    const claim = await queue.take(operation.id, operation.deadline, parent, localJob, this.run.runToken);
     const { lease } = claim;
     const lost = new AbortController();
-    const signal = AbortSignal.any([lost.signal, this.signal]);
+    const signal = AbortSignal.any([lost.signal, parent]);
     const timer = setInterval(() => {
       this.operations.renew(lease, LEASE_MS).catch(error => lost.abort(renewalError(error)));
     }, LEASE_MS / 3);
     timer.unref();
     try {
       check(lease.runToken === this.run.runToken && claim.operation.logicalKey === operation.logicalKey);
-      await this.operations.start(lease);
+      if (!claim.started) await this.operations.start(lease);
       await this.authorize();
-      const context = currentAiRuntime();
       const run = async () => {
         signal.throwIfAborted();
         const product = await work(lease, claim.operation);

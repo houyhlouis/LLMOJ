@@ -29,6 +29,8 @@ const checkoutArms = {
 };
 
 export function settingsFor(arm, identity, variant = "B0") {
+  if(arm==="defaults")return {};
+  if(arm==="agent")return {...settingsFor("execution",identity,variant),LLMOJ_AI_AGENT_ENABLED:"1"};
   if (arm === "legacy" || arm === "graph")
     return { ...settingsFor("execution", identity, variant), LLMOJ_AI_ENGINE: arm };
   if (Object.hasOwn(frozen.arms, arm)) {

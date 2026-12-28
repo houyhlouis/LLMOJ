@@ -28,7 +28,7 @@ const {
 } = require("./ai-runtime.ts");
 const { AiAdmissionService, aiResponseHash } = require("./ai-admission.service.ts");
 const { AiReservationEntity } = require("./ai-reservation.entity.ts");
-const { aiServices, bareAiServices } = require("./ai-test-services.cjs");
+const { bareAiServices } = require("./ai-test-services.cjs");
 const { parseAiPolicy, DEFAULT_AI_POLICY } = require("../settings/ai-policy.service.ts");
 
 const generate = { target: "llm", provider: "chat", host: "api.example.com", model: "m", operation: "generate" };
@@ -60,6 +60,10 @@ function harness(policy = {}, { usageRows = [], jobRequests = 0 } = {}) {
     getRepository: () => repository,
     query: async sql => {
       queries.push(sql);
+      if (sql.includes("FROM ai_usage") && sql.includes("FROM ai_reservation")) {
+        const held = reservations.filter(row => row.settledAt === null).length;
+        return [{ requests: jobRequests + usageRows.length + held }];
+      }
       if (sql.includes("FROM ai_usage"))
         return [{ requests: usageRows.length, tokens: sum(usageRows, "tokens") }];
       return [
@@ -73,7 +77,7 @@ function harness(policy = {}, { usageRows = [], jobRequests = 0 } = {}) {
   const db = {
     manager,
     transaction: async work => await work(manager),
-    query: async () => [{ count: jobRequests }],
+    query: async () => [{ count: jobRequests + usageRows.length }],
     getRepository: () => ({ delete: async () => undefined })
   };
   const service = new AiAdmissionService(db, { get: async () => ({ ...current }) });
@@ -216,6 +220,7 @@ test("pausing stops every request; a full site refuses interactive requests but 
 test("a job may make only so many billable requests", async () => {
   const { service } = harness({ jobRequests: 3 }, { jobRequests: 2 });
   const third = await service.admit(1, "job", generate);
+  assert(third.reservationId);
   // The one still running counts too.
   await assert.rejects(service.admit(1, "job", generate), /AI_JOB_REQUEST_LIMIT/);
   // Polls aren't billable and don't count.
@@ -225,9 +230,51 @@ test("a job may make only so many billable requests", async () => {
   (await unlimited.service.admit(1, "job", generate)).release();
 });
 
+test("committing usage before releasing a provider slot counts the generation only once", async () => {
+  const { taskRequest, settleTask } = require("./model/budget.ts");
+  const { effectiveLimits } = require("./model/limits.ts");
+  const { AiModelBudgetEntity } = require("./ai-model-budget.entity.ts");
+  const usageRows = [];
+  const { manager, service, reservations } = harness({ jobRequests: 3 }, { usageRows });
+  const repository = manager.getRepository;
+  let budget;
+  manager.getRepository = entity =>
+    entity === AiModelBudgetEntity
+      ? {
+          findOneBy: async () => budget,
+          insert: async row => {
+            budget = row;
+          },
+          update: async (_, row) => Object.assign(budget, row)
+        }
+      : repository(entity);
+  const policy = { task: "complete", currency: null, limits: effectiveLimits("complete"), startedAt: Date.now() };
+  const dispatch = generationId =>
+    taskRequest.run(
+      { generationId, policy, jobId: "job", ownerId: 1, sessionId: generationId, author: true, output: 1, sent: true },
+      () => service.admit(1, "job", { ...generate, generationId, reserveTokens: 10 })
+    );
+  const a = await dispatch("first");
+  const b = await dispatch("second");
+  const record = { ...generate, generationId: "first", inputTokens: 2, outputTokens: 1 };
+  await taskRequest.run(record, () => settleTask(manager, 1, "job", record, true, false));
+  usageRows.push(record);
+  await service.settle(manager, 1, "job", record, a.reservationId, true, null);
+  assert.equal(service.load().running, 2);
+  const c = await dispatch("third");
+  assert.deepEqual(
+    budget.ledger.entries.map(e => e.generationId),
+    ["first", "second", "third"]
+  );
+  assert.equal(reservations.length, 2);
+  for (const slot of [a, b, c]) slot.release();
+  await assert.rejects(dispatch("fourth"), /AI_JOB_REQUEST_LIMIT/);
+  assert.equal(service.load().running, 0);
+});
+
 test("budgets hold a reservation for each billable request and refuse what would exceed them", async () => {
   // No budget: nothing is reserved.
-  const free = harness();
+  const free = harness({ jobRequests: 0 });
   assert.equal((await free.service.admit(1, "job", { ...generate, reserveTokens: 50 })).reservationId, undefined);
   assert.equal(free.reservations.length, 0);
 

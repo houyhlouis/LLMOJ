@@ -29,6 +29,8 @@ import { AiJobStreams } from "./events/streams";
 import { AiJobReader } from "./v2/read";
 import { AiJobActions } from "./v2/actions";
 import { AiJobsController } from "./v2/jobs.controller";
+import { VerificationGoals } from "./verification/goals.service";
+import { VerificationReview } from "./verification/review.controller";
 import { AiStartController } from "./agent/start.controller";
 import { SolutionAdmission } from "./agent/admission";
 import { AiController } from "./ai.controller";
@@ -81,6 +83,7 @@ import { RedisModule } from "../redis/redis.module";
     AiJobStreams,
     AiJobReader,
     SolutionAdmission,
+    VerificationGoals,
     AiJobActions,
     AiConfigurationService,
     AiJobCoordinator,
@@ -96,7 +99,7 @@ import { RedisModule } from "../redis/redis.module";
     AiTestdataManifestService,
     AiCandidateScoreService
   ],
-  controllers: [AiController, AiJobsController, AiModelSettingsController, AiStartController],
+  controllers: [AiController, AiJobsController, AiModelSettingsController, AiStartController, VerificationReview],
   exports: [AiService]
 })
 export class AiModule {

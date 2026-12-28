@@ -53,10 +53,13 @@ export async function runTaskQueued<T>(
   const disposer = new Disposer();
   try {
     await ensureDirectoryEmpty(taskWorkingDirectory);
+    if (scope?.isCanceled()) throw scope.error();
     return await task(taskWorkingDirectory, disposer);
   } finally {
     try {
       disposer.dispose();
+      // The launcher has reaped the sandbox and returned its mounts by now.
+      if (scope?.isCanceled()) await ensureDirectoryEmpty(taskWorkingDirectory);
     } finally {
       availableWorkingDirectories.push(taskWorkingDirectory);
       release();

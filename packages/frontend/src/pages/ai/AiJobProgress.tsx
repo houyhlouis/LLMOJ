@@ -141,6 +141,29 @@ const DATA: Step[] = [
   }
 ];
 
+/** A validator or a checker, held against examples whose verdict is known */
+const HELPER: Step[] = [
+  {
+    key: "plan",
+    name: () => aiText("读取题目", "Read problem"),
+    phases: ["created", "admitted", "snapshot", "prepare"],
+    work: ["snapshot", "plan"]
+  },
+  {
+    key: "write",
+    name: () => aiText("编写程序", "Write programs"),
+    phases: ["develop"],
+    work: ["validator", "checker", "helper", "solution", "oracle", "compile"]
+  },
+  {
+    key: "check",
+    name: () => aiText("检查正反例", "Check examples"),
+    phases: ["verify"],
+    work: ["controls", "samples", "legality"]
+  },
+  { key: "save", name: () => aiText("保存结果", "Save result"), phases: ["sealed"], work: ["final", "seal"] }
+];
+
 /** The steps of work on a solution. Its programs are written and checked in turns, so it goes back and forth. */
 function solutionSteps({ action, solution }: AiJobStatus): Step[] {
   const steps: Step[] = [
@@ -174,23 +197,24 @@ function solutionSteps({ action, solution }: AiJobStatus): Step[] {
 export const awaitsReview = ({ phase, publication, status, blocker }: AiJobStatus) =>
   phase === "review" || publication.state === "pending" || (status === "failed" && blocker === "review");
 
-const madeCases = ({ goal, counters, publication }: AiJobStatus) =>
-  goal === "data" || goal === "complete" || counters.planned != null || publication.state !== "none";
+const makesCases = ({ goal, counters, publication }: AiJobStatus) =>
+  ["data", "strengthen", "complete"].includes(goal) || counters.planned != null || publication.state !== "none";
 
 /** The parts of this job in the order they usually come. Later checks can go back to an earlier one. */
 function stepsOf(job: AiJobStatus): Step[] {
   if (job.solution) return solutionSteps(job);
+  if (job.engine === "hybrid" && !makesCases(job)) return HELPER;
   // The draft that an import creates is there before the rest of the work
   const draft = job.action === "import" ? [DRAFT] : [];
-  if (!madeCases(job) && draft.length && ["import", "metadata"].includes(job.goal))
+  if (!makesCases(job) && draft.length && ["import", "metadata"].includes(job.goal))
     return job.goal === "metadata" ? [...draft, PROBLEM] : draft;
-  if (!madeCases(job))
+  if (!makesCases(job))
     return [
       { key: "only", name: () => actionName(job.action), phases: [], work: job.obligation ? [job.obligation] : [] }
     ];
   const reviewed = awaitsReview(job) || job.milestones.some(({ phase }) => phase === "review");
   const data = reviewed ? [...DATA.slice(0, -1), REVIEW, ...DATA.slice(-1)] : DATA;
-  if (job.goal === "data") return data;
+  if (["data", "strengthen", "repair"].includes(job.goal)) return data;
   return [...draft, PROBLEM, ...(job.obligation === "tutorial" ? [TUTORIAL] : []), ...data];
 }
 
@@ -276,7 +300,7 @@ export function jobHeadline(job: AiJobStatus): { tone: Tone; text: string } {
 }
 
 /** Why the job doesn't go on, unless its headline has said so */
-export function blockerText({ status, blocker, phase }: AiJobStatus): string {
+export function blockerText({ status, blocker, phase, engine, publication }: AiJobStatus): string {
   if (!blocker || (status === "running" && ["wait-model", "wait-tool"].includes(phase)) || status === "queued")
     return "";
   return {
@@ -287,7 +311,10 @@ export function blockerText({ status, blocker, phase }: AiJobStatus): string {
     "stale-input": aiText("题目已变更，请重新核对。", "The problem changed. Review it again."),
     provider: aiText("模型服务暂不可用。", "The model service is unavailable."),
     judge: aiText("评测资源暂不可用。", "Judge capacity is unavailable."),
-    review: aiText("请确认下面的变更。", "Review the changes below."),
+    review:
+      engine === "hybrid" && publication.state !== "pending"
+        ? aiText("请查看下面的结果。", "See the result below.")
+        : aiText("请确认下面的变更。", "Review the changes below."),
     uncertain: aiText("上次请求可能已计费。", "The last request may have been billed.")
   }[blocker];
 }

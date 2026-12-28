@@ -10,6 +10,7 @@ import { aiSite } from "../configuration/site";
 import type { AiProblemSnapshot } from "../ai-artifact-publisher.service";
 import type { AiConfigurationService } from "../ai-configuration.service";
 import { initialTurn } from "../ai-model-session";
+import { workerRequirements } from "../ai-job-options";
 import { batchTaskContract } from "../ai-task-contract";
 import { AiError, type LlmConfiguration } from "../ai.types";
 import { fitContext, taskSpecification } from "../model/context";
@@ -37,13 +38,6 @@ export function authorizeEndpoint(model: LlmConfiguration, { administrator, endp
     privateDestination: false
   });
   if (refusal) throw new AiError(refusal);
-}
-
-export function workerRequirements(whole: boolean, development = true) {
-  const requires: ("buildReceipts" | "compoundExecution" | "wholeProgram")[] = ["buildReceipts"];
-  if (development) requires.push("compoundExecution");
-  if (whole) requires.push("wholeProgram");
-  return requires;
 }
 
 export async function estimateSolution(
@@ -108,6 +102,7 @@ export async function estimateSolution(
       policy: admitted,
       outputLimit,
       contextLimit: settings.context,
+      proposal: { firstDraft: true },
       instructions: authorInstructions(role),
       generationId: "",
       signal: new AbortController().signal

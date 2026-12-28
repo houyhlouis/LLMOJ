@@ -87,6 +87,8 @@ test("the registered v2 routes describe their request, conditional response and 
   const { SolutionAdmission } = require("../../dist/ai/agent/admission");
   const { AiService } = require("../../dist/ai/ai.service");
   const admission = require("../../dist/ai/agent/admission-schema");
+  const { goalStart, goalEstimate } = require("../../dist/ai/verification/goals-schema");
+  const { protocolStart, protocolEstimate } = require("../../dist/ai/protocol/schema");
   const authoring = require("../../dist/ai/ai-import-goals");
   Module({
     controllers: [AiJobsController, AiStartController],
@@ -100,7 +102,21 @@ test("the registered v2 routes describe their request, conditional response and 
     app.setGlobalPrefix("api");
     const { paths, components } = SwaggerModule.createDocument(app, new DocumentBuilder().setTitle("Jobs").build());
     const root = "/api/ai/v2/jobs/{id}";
-    const goals = ["complete", "data", "import", "metadata", "solve", "translate", "tutorial", "verify"];
+    const goals = [
+      "checker",
+      "complete",
+      "data",
+      "helper",
+      "import",
+      "metadata",
+      "repair",
+      "solve",
+      "strengthen",
+      "translate",
+      "tutorial",
+      "validator",
+      "verify"
+    ];
     const component = ref => components.schemas[ref.split("/").pop()];
     for (const route of ["jobs", "estimate"]) {
       const post = paths["/api/ai/v2/" + route].post;
@@ -114,18 +130,25 @@ test("the registered v2 routes describe their request, conditional response and 
           ? { ...admission.solutionStarts, ...authoring.authoringStarts }
           : { ...admission.solutionEstimates, ...authoring.authoringEstimates };
       for (const goal of goals) {
-        const schema = component(mapping[goal]);
-        assert.deepEqual(schema, contracts[goal].spec);
-        assert.deepEqual(schema.properties.goal.enum, [goal]);
-        assert(schema.required.includes("goal"));
-        assert.equal(schema.required.includes("optIn"), route === "jobs" && ["solve", "data", "verify"].includes(goal));
-        if (schema.properties.optIn) {
-          assert.equal(schema.properties.optIn.type, "boolean");
-          assert.equal(schema.properties.optIn.enum, undefined, "the client emits boolean enums as strings");
+        const model = component(mapping[goal]);
+        const alternatives = model.anyOf?.map(item => component(item.$ref)) ?? [model];
+        const expected = contracts[goal] ? [contracts[goal].spec] : [];
+        for (const { spec } of route === "jobs" ? [goalStart, protocolStart] : [goalEstimate, protocolEstimate])
+          if (spec.properties.goal.enum.includes(goal))
+            expected.push({ ...spec, properties: { ...spec.properties, goal: { type: "string", enum: [goal] } } });
+        assert.deepEqual(alternatives, expected);
+        for (const schema of alternatives) {
+          assert.deepEqual(schema.properties.goal.enum, [goal]);
+          assert(schema.required.includes("goal"));
+          assert.equal(schema.required.includes("optIn"), route === "jobs" && !(goal in authoring.authoringStarts));
+          if (schema.properties.optIn) {
+            assert.equal(schema.properties.optIn.type, "boolean");
+            assert.equal(schema.properties.optIn.enum, undefined, "the client emits boolean enums as strings");
+          }
+          for (const field of ["scopeDigest", "clientOperationId"])
+            assert.equal(schema.required.includes(field), route === "jobs");
+          if (route === "jobs") assert(schema.required.includes("expectedOwnerId"));
         }
-        for (const field of ["scopeDigest", "clientOperationId"])
-          assert.equal(schema.required.includes(field), route === "jobs");
-        if (route === "jobs") assert(schema.required.includes("expectedOwnerId"));
       }
       for (const status of [400, 403, 404, 409, 429])
         assert.equal(
@@ -147,6 +170,9 @@ test("the registered v2 routes describe their request, conditional response and 
     assert.ok(paths[root + "/events"].get.responses[200].content["text/event-stream"]);
     for (const [name, schema] of [
       ["AiJobStatusV2Dto", views.statusView],
+      ["AiCancelV2Dto", views.cancelRequest],
+      ["AiCancelledV2Dto", views.cancelResult],
+      ["AiConflictV2Dto", views.conflictView],
       ["AiRetryV2Dto", views.retryRequest],
       ["AiArtifactsV2Dto", views.artifactView],
       ["AiVerificationV2Dto", views.verificationView]
@@ -247,6 +273,345 @@ test("unchanged owner detail, with both HTTP contracts, only selects scope and r
   for (const call of [current, prior]) await assert.rejects(call(), /PERMISSION_DENIED/);
   assert.equal(checks, 4);
   assert.equal(selects, 5);
+});
+
+async function stopFixture(t, extra) {
+  const { AiJobCoordinator } = require("../../dist/ai/ai-job-coordinator.service");
+  const { AiJobLifecycle } = require("../../dist/ai/events/lifecycle");
+  const fixture = require("./ai-job-faults.fixture.cjs");
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "stop-"));
+  const prefix = "ft_" + randomUUID().replaceAll("-", "").slice(0, 12) + "_";
+  const db = await fixture.open({ filename: path.join(dir, "db"), prefix }, true, extra);
+  t.after(async () => {
+    await fixture.retire(db, prefix);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const audit = [];
+  const lifecycle = new AiJobLifecycle(db);
+  const coordinator = Object.assign(Object.create(AiJobCoordinator.prototype), {
+    db,
+    lifecycle,
+    jobs: db.getRepository(fixture.Job),
+    policy: async () => ({ paused: false }),
+    requirePrivilege: async () => {},
+    assertJobAccess: async () => {},
+    assertEvidenceRead: async () => {},
+    recordAiAudit: async (_actor, action, job) => audit.push([action, job.id]),
+    wake() {}
+  });
+  const reader = new AiJobReader(db, coordinator, {}, { jobTotals: async () => new Map() });
+  const controller = new AiJobsController(reader, new AiJobActions(db, reader, coordinator));
+  const seed = async () => fixture.jobRow(db, await fixture.seed(db, dir, ownerId, null));
+  return { ...fixture, dir, seed, audit, db, lifecycle, coordinator, reader, controller };
+}
+
+test("attempt cancellation fences once under progress and survives further accounting before the receipt", async t => {
+  const { seed, controller, reader, db, coordinator, lifecycle, Job, Event, audit } = await stopFixture(t);
+  const headOf = reader.head.bind(reader);
+  reader.head = async (...args) => {
+    const current = await headOf(...args);
+    if (current.status === "cancelled") await db.manager.increment(Job, { id: current.id }, "revision", 1);
+    return current;
+  };
+  for (const status of ["queued", "running", "failed"]) {
+    const job = await seed();
+    const attempt = status === "queued" ? 0 : job.attempt;
+    const expectedRevision = job.revision;
+    if (status === "running") await lifecycle.write(job, { step: "testdata.generate", progress: 42 });
+    else await db.manager.update(Job, job.id, { status, attempt, runToken: null });
+    const cancel = body => controller.cancel(user, job.id, body);
+    const conflict = code => e => e.getStatus() === 409 && e.getResponse().error === code;
+    await assert.rejects(cancel({ expectedRevision }), conflict("STALE_REVISION"));
+    await assert.rejects(cancel({ expectedRevision: expectedRevision + 10, attempt }), conflict("STALE_REVISION"));
+    await assert.rejects(cancel({ expectedRevision, attempt: attempt + 1 }), conflict("STALE_ATTEMPT"));
+    await assert.rejects(
+      controller.cancel({ id: 99 }, job.id, { expectedRevision, attempt }),
+      e => e.getStatus() === 404
+    );
+    coordinator.assertEvidenceRead = async (_, manager) => {
+      if (manager) throw new AiError("PERMISSION_DENIED");
+    };
+    await assert.rejects(cancel({ expectedRevision, attempt }), e => e.getStatus() === 403);
+    assert.equal(await db.manager.countBy(Event, { jobId: job.id, kind: "cancellation" }), 0);
+    coordinator.assertEvidenceRead = async () => {};
+    const stopped = await cancel({ expectedRevision, attempt });
+    assert.equal(stopped.status, "cancelled");
+    assert.deepEqual(stopped.cancellation.facts, ["requested"]);
+    assert.equal(stopped.revision, stopped.cancellation.fence + 1);
+    assert.equal(stopped.cancellation.fence, expectedRevision + 2);
+    assert.equal((await db.manager.findOneByOrFail(Job, { id: job.id })).runToken, null);
+    await assert.rejects(cancel({ expectedRevision, attempt }), conflict("JOB_FINISHED"));
+    assert.equal(await db.manager.countBy(Event, { jobId: job.id, kind: "cancellation" }), 1);
+    assert.deepEqual(
+      audit.filter(([, key]) => key === job.id),
+      [["job.cancel", job.id]]
+    );
+  }
+});
+
+test("a late stop cannot cancel a newly approved retry or correction waiting for its first claim", async t => {
+  const { seed, coordinator, lifecycle, db, Job, Event, jobRow, controller } = await stopFixture(t);
+  for (const status of ["failed", "completed"]) {
+    const job = await seed();
+    await lifecycle.write(job, { status });
+    const finished = await jobRow(db, job.id);
+    const receipt =
+      status === "failed"
+        ? { expectedRevision: finished.revision, mode: "continue", previewDigest: "a".repeat(64) }
+        : undefined;
+    await coordinator.requeue(user, finished, current => current.state, [status], receipt);
+    const queued = await jobRow(db, job.id);
+    const cancel = body => controller.cancel(user, job.id, body);
+    for (const expectedRevision of [job.revision, finished.revision])
+      await assert.rejects(
+        cancel({ expectedRevision, attempt: job.attempt }),
+        e => e.getStatus() === 409 && e.getResponse().error === "STALE_ATTEMPT"
+      );
+    await assert.rejects(
+      cancel({ expectedRevision: finished.revision }),
+      e => e.getResponse().error === "STALE_REVISION"
+    );
+    assert.equal((await jobRow(db, job.id)).status, "queued");
+    assert.equal(await db.manager.countBy(Event, { jobId: job.id, kind: "cancellation" }), 0);
+    if (receipt)
+      assert.equal(
+        (await db.manager.findOneByOrFail(Event, { jobId: job.id, kind: "retry" })).payload.revision,
+        queued.revision
+      );
+    if (receipt) {
+      await db.manager.update(Job, job.id, { status: "running", runToken: randomUUID(), attempt: () => "attempt + 1" });
+      await assert.rejects(
+        cancel({ expectedRevision: finished.revision, attempt: job.attempt }),
+        e => e.getResponse().error === "STALE_ATTEMPT"
+      );
+    } else await db.manager.increment(Job, { id: job.id }, "revision", 1);
+    assert.equal((await cancel({ expectedRevision: queued.revision, attempt: queued.attempt })).status, "cancelled");
+  }
+});
+
+test("a stop survives a worker takeover and automatic pause within the same admission", async t => {
+  const { seed, lifecycle, db, Job, Event, jobRow, controller } = await stopFixture(t);
+  const job = await seed();
+  await db.manager.update(Job, job.id, { status: "queued", attempt: 0, runToken: null });
+  await db.transaction(manager => lifecycle.admit(manager, job));
+  const claim = async () => {
+    await db.manager.update(Job, job.id, { status: "running", runToken: randomUUID(), attempt: () => "attempt + 1" });
+    return jobRow(db, job.id);
+  };
+  const first = await claim();
+  await db.manager.update(Job, job.id, { status: "queued", runToken: null });
+  const recovered = await claim();
+  await lifecycle.write(recovered, { status: "queued", runToken: null });
+  const current = await claim();
+  await assert.rejects(
+    controller.cancel(user, job.id, { expectedRevision: current.revision, attempt: first.attempt }),
+    e => e.getResponse().error === "STALE_ATTEMPT"
+  );
+  const result = await controller.cancel(user, job.id, { expectedRevision: first.revision, attempt: first.attempt });
+  assert.equal(result.status, "cancelled");
+  const event = await db.manager.findOneByOrFail(Event, { jobId: job.id, kind: "cancellation" });
+  assert.equal(event.payload.attempt, current.attempt);
+});
+
+test("settlement locks the job before taking the owner's exclusive lock without a lock upgrade", async t => {
+  const { AiModelBudgetEntity: Budget } = require("../../dist/ai/ai-model-budget.entity");
+  const { seed, db, Job, Reservation, controller, lifecycle } = await stopFixture(t, [Budget]);
+  const { UserEntity } = require("../../dist/user/user.entity");
+  const locks = [];
+  const create = db.createQueryRunner.bind(db);
+  db.createQueryRunner = (...args) => {
+    const runner = create(...args);
+    const query = runner.query.bind(runner);
+    runner.query = (sql, ...rest) => {
+      if (runner.isTransactionActive && /^(SELECT|UPDATE) /.test(sql)) locks.push(sql);
+      return query(sql, ...rest);
+    };
+    return runner;
+  };
+  for (const [field, stop] of [
+    ["verification", true],
+    ["protocol", true],
+    ["verification", false]
+  ]) {
+    const job = await seed();
+    const scope = { ownerId, jobId: job.id };
+    const hold = randomUUID();
+    await db.manager.insert(Budget, { ...scope, ledger: { entries: [{ proposalHold: hold }] } });
+    await db.manager.insert(Reservation, { ...scope, id: hold, tokens: 5 });
+    job.input[field] = { version: 1 };
+    await db.manager.update(Job, job.id, { input: job.input });
+    locks.length = 0;
+    if (stop) await controller.cancel(user, job.id, { expectedRevision: job.revision, attempt: job.attempt });
+    else await lifecycle.write(job, { status: "failed" });
+    const table = db.getMetadata(Job).tableName;
+    if (stop) assert.match(locks[0], new RegExp("FROM `" + table + "` .* FOR UPDATE$"));
+    else assert.ok(locks[0].startsWith("UPDATE `" + table + "` SET "));
+    assert.match(locks[1], new RegExp("FROM `" + db.getMetadata(UserEntity).tableName + "` .* FOR UPDATE$"));
+    assert.equal(await db.manager.countBy(Reservation, scope), 0);
+  }
+});
+
+const concurrent = !!process.env.LLMOJ_AI_WORKSPACE_TEST_DB_CONFIG;
+test(
+  "a stop settles an author reservation without retries " + (concurrent ? "concurrently on MariaDB" : "on SQLite"),
+  { timeout: 20000 },
+  async t => {
+    const { AiModelBudgetEntity: Budget } = require("../../dist/ai/ai-model-budget.entity");
+    const { AiAdmissionService } = require("../../dist/ai/ai-admission.service");
+    const { openSession, scopeOf } = require("../../dist/ai/model/session");
+    const { taskDefaults } = require("../../dist/ai/model/limits");
+    const { seed, db, Job, Reservation, controller, open } = await stopFixture(t, [Budget]);
+    const job = await seed();
+    await db.manager.update(Job, job.id, { input: { ...job.input, verification: { version: 1 } } });
+    const policy = {
+      task: "data",
+      role: "generator",
+      limits: taskDefaults.data,
+      currency: null,
+      startedAt: Date.now()
+    };
+    const session = await openSession({ db, job, authorize: async () => {} }, policy, "a".repeat(64), "model", 1);
+    const other = concurrent ? await open({ prefix: db.options.entityPrefix }, false, [Budget]) : db;
+    if (concurrent) t.after(() => other.destroy());
+    const held = Promise.withResolvers();
+    const waiting = Promise.withResolvers();
+    let transactions = 0;
+    for (const pool of new Set([db, other])) {
+      const create = pool.createQueryRunner.bind(pool);
+      pool.createQueryRunner = (...args) => {
+        const runner = create(...args);
+        const query = runner.query.bind(runner);
+        runner.query = async (sql, ...rest) => {
+          if (sql.startsWith("START TRANSACTION")) transactions++;
+          const result = query(sql, ...rest);
+          if (
+            concurrent &&
+            sql.includes("FROM `" + db.getMetadata(Job).tableName + "`") &&
+            sql.endsWith(" FOR UPDATE")
+          ) {
+            if (pool === other) {
+              // Keep the job locked until the stop asks for it, then let the reservation take the owner.
+              await result;
+              held.resolve(true);
+              await waiting.promise;
+            } else waiting.resolve();
+          }
+          return result;
+        };
+        return runner;
+      };
+    }
+    const admission = new AiAdmissionService(other, { get: async () => ({}) });
+    const generationId = randomUUID();
+    const reserve = admission.reserveAuthors(scopeOf(session), [
+      {
+        request: { ownerId, jobId: job.id, sessionId: session.id, generationId, policy, output: 10 },
+        metadata: { target: "llm", generationId, reserveTokens: 50 }
+      }
+    ]);
+    if (concurrent) assert.equal(await Promise.race([held.promise, reserve]), true);
+    else await reserve;
+    const stop = controller
+      .cancel(user, job.id, { expectedRevision: job.revision, attempt: job.attempt })
+      .finally(waiting.resolve);
+    const results = await Promise.allSettled([reserve, stop]);
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+    assert.equal(results[1].value.status, "cancelled");
+    assert.equal(transactions, 2);
+    assert.equal(await db.manager.countBy(Reservation, { jobId: job.id }), 0);
+  }
+);
+
+test("a stop cannot cross a new claim and reports an installation committed before the fence", async t => {
+  const { seed, db, reader, controller, Job, audit } = await stopFixture(t);
+  const job = await seed();
+  const body = { expectedRevision: job.revision, attempt: job.attempt };
+  const cancel = () => controller.cancel(user, job.id, body);
+  const headOf = reader.head.bind(reader);
+  reader.head = async (...args) => {
+    const initial = await headOf(...args);
+    reader.head = headOf;
+    await db.manager.update(Job, job.id, { attempt: job.attempt + 1, runToken: randomUUID() });
+    return initial;
+  };
+  await assert.rejects(cancel(), e => e.getStatus() === 409 && e.getResponse().error === "STALE_ATTEMPT");
+  assert.equal((await db.manager.findOneByOrFail(Job, { id: job.id })).status, "running");
+  body.attempt++;
+  const manifest = randomUUID();
+  const publication = { state: "active", activated: 10 };
+  reader.workflow.publications = async ([current]) => {
+    assert.equal(current.state.testdataManifestId, manifest);
+    return new Map([[current.id, { publication }]]);
+  };
+  await db.manager.update(Job, job.id, { state: { testdataManifestId: manifest } });
+  assert.deepEqual((await cancel()).publication, publication);
+  const completed = await seed();
+  await db.manager.update(Job, completed.id, { status: "completed", state: { testdataManifestId: manifest } });
+  await assert.rejects(controller.cancel(user, completed.id, { expectedRevision: 1, attempt: 1 }), e => {
+    assert.equal(e.getStatus(), 409);
+    assert.deepEqual(e.getResponse(), { error: "JOB_FINISHED", message: "JOB_FINISHED", publication });
+    return true;
+  });
+  assert.equal((await db.manager.findOneByOrFail(Job, { id: completed.id })).status, "completed");
+  assert.deepEqual(audit, [["job.cancel", job.id]]);
+});
+
+test("GET refreshes a moving SQL head twice, then returns a conflict if it still cannot read one revision", async t => {
+  const { seed, reader, lifecycle, controller } = await stopFixture(t);
+  const job = await seed();
+  let writes = 0;
+  const latest = reader.log.latest.bind(reader.log);
+  reader.log.latest = async scope => {
+    const cursor = await latest(scope);
+    if (writes++ !== 2) await lifecycle.write(job, { step: "testdata.generate", progress: writes });
+    return cursor;
+  };
+  const view = await controller.status(user, job.id);
+  assert.equal(view.revision, job.revision + 2);
+  assert.equal(writes, 3);
+  await assert.rejects(
+    controller.status(user, job.id),
+    e => e.getStatus() === 409 && e.getResponse().error === "STALE_REVISION"
+  );
+  assert.equal(writes, 6);
+});
+
+test("a committed cancellation between provider checks and HTTP handoff blocks a graph POST before the abort arrives", async t => {
+  const { seed, db, coordinator, lifecycle, dir, makeRunner, artifactFiles, Op } = await stopFixture(t);
+  const { activeNode } = require("../../dist/ai/graph/context");
+  const { providerRequest } = require("../../dist/ai/ai-provider");
+  const job = await seed();
+  const runner = makeRunner(db, artifactFiles(dir), job);
+  const plan = runner.plan({ name: "generation", kind: "model", parents: [], basis: 1 });
+  const { operation } = await runner.operations.enqueue(runner.run, plan);
+  const { lease } = await runner.operations.claim("model", randomUUID(), 30000, [operation.id]);
+  await runner.operations.start(lease);
+  const signal = new AbortController().signal;
+  coordinator.isSiteAdministrator = async () => true;
+  const http = t.mock.method(require("node:http"), "request", () => assert.fail("POST after cancellation"));
+  const transport = {
+    beforeSend: () => lifecycle.cancel(job, job.revision, async () => {}, job.attempt),
+    postStarted: false
+  };
+  const send = () =>
+    providerRequest(
+      "http://127.0.0.1/v1/",
+      {},
+      {},
+      100,
+      { target: "llm", provider: "chat", operation: "generate", host: "127.0.0.1" },
+      transport
+    );
+  await assert.rejects(
+    coordinator.withRuntime(ownerId, job, () => activeNode.run({ lease, operation }, send), signal),
+    /JOB_LEASE_LOST/
+  );
+  assert.equal(signal.aborted, false);
+  assert.equal(http.mock.callCount(), 0);
+  assert.equal(transport.postStarted, false);
+  assert.equal((await db.manager.findOneByOrFail(Op, { id: operation.id })).status, "cancelled");
 });
 
 class Output extends EventEmitter {
@@ -464,6 +829,9 @@ test("the parser refuses private fields, and no unexpected handler messages or s
     controller.cancel(user, id, { expectedRevision: 1, prompt: "private" }),
     e => e.getResponse().error === "INVALID_AI_CONTRACT"
   );
+  assert.deepEqual(views.cancelRequest.spec.required, ["expectedRevision"]);
+  for (const attempt of [-1, 0.5, null, "1", Number.MAX_SAFE_INTEGER + 1])
+    assert.throws(() => views.cancelRequest.parse({ expectedRevision: 1, attempt }), /INVALID_AI_CONTRACT/);
   assert.throws(() => views.retryChoice.parse({ mode: "repair", role: "../solution" }));
 });
 
@@ -546,12 +914,12 @@ test("retry confirmations cover scope, revision, retained work, held spend, ambi
       ["one"],
       held
     );
-  plan.preview.attemptSeconds=65;
+  plan.preview.attemptSeconds = 65;
   const first = preview("one");
-  assert.equal(first.attemptSeconds,65);
-  plan.preview.attemptSeconds=60;
-  assert.notEqual(preview("one").previewDigest,first.previewDigest);
-  plan.preview.attemptSeconds=65;
+  assert.equal(first.attemptSeconds, 65);
+  plan.preview.attemptSeconds = 60;
+  assert.notEqual(preview("one").previewDigest, first.previewDigest);
+  plan.preview.attemptSeconds = 65;
   assert.deepEqual(first.keep, ["generator"]);
   assert.deepEqual(first.repeat, ["solution"]);
   assert.deepEqual(first.paid, { minimum: 0, ordinary: 2, maximum: 3, resumable: 1, uncertain: 1, heldTokens: 9 });
@@ -567,19 +935,31 @@ test("replacement scoring binds the proposed policy even if the job revision is 
   const review = proposed => ({ current: {}, currentDigest: digest({}), proposed, proposedDigest: digest(proposed) });
   const job = { ...head, status: "failed", state: { scoringReview: review({ points: [50, 50] }) } };
   const choice = { mode: "replace-scoring" };
-  const plan = { basis: "same", preview: { reuses: [], repeats: [], newGenerations: { ordinary: { min: 1, max: 2 }, maximum: 3 } } };
+  const plan = {
+    basis: "same",
+    preview: { reuses: [], repeats: [], newGenerations: { ordinary: { min: 1, max: 2 }, maximum: 3 } }
+  };
   const preview = () => previewFor(job, choice, plan, [], [], 0);
   const first = preview();
   assert.equal(first.proposedDigest, job.state.scoringReview.proposedDigest);
   job.state.scoringReview = review({ points: [30, 70] });
-  const actions = new AiJobActions({}, { head: async () => job, job: async () => job }, {
-    requeue: async (u, j, confirm) => { await confirm(j, null, null, u); assert.fail("queued stale proposal"); },
-    recordAiAudit: async () => assert.fail("approved stale proposal")
-  });
+  const actions = new AiJobActions(
+    {},
+    { head: async () => job, job: async () => job },
+    {
+      requeue: async (u, j, confirm) => {
+        await confirm(j, null, null, u);
+        assert.fail("queued stale proposal");
+      },
+      recordAiAudit: async () => assert.fail("approved stale proposal")
+    }
+  );
   actions.plan = async () => ({ preview: preview() });
   actions.replay = async () => null;
-  await assert.rejects(actions.retry(user, id, { ...choice, previewDigest: first.previewDigest,
-    expectedRevision: job.revision }), /RETRY_PREVIEW_CHANGED/);
+  await assert.rejects(
+    actions.retry(user, id, { ...choice, previewDigest: first.previewDigest, expectedRevision: job.revision }),
+    /RETRY_PREVIEW_CHANGED/
+  );
   job.state.scoringReview.proposed.points.reverse();
   assert.throws(preview, /RETRY_PREVIEW_CHANGED/);
 });

@@ -8,6 +8,7 @@ import { DataSource, EntityManager, In, LessThan, Not } from "typeorm";
 
 import {
   AI_EVIDENCE_FILE,
+  aiCompilerDiagnostic,
   AiArtifactRef,
   AiArtifactRole,
   AiFailureKind,
@@ -339,6 +340,23 @@ export class AiEvidenceService {
     delete observation.attemptId;
     delete observation.sourceHashes;
     delete observation.generatorDraw;
+    if (observation.replays)
+      observation.replays = observation.replays.map(replay => {
+        if (replay.check !== "compile" || !replay.runs) return replay;
+        return {
+          ...replay,
+          runs: replay.runs.map(run => ({
+            ...run,
+            summary:
+              run.summary &&
+              aiCompilerDiagnostic(run.summary, {
+                extraSourceFiles: job.state?.protocolExtraSourceFiles,
+                graderCode: job.state?.graderCode,
+                privateProgram: job.state?.problemHelpers?.includes(observation.role)
+              })
+          }))
+        };
+      });
     return {
       ...observation,
       id: row.id,

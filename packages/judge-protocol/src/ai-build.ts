@@ -1,5 +1,6 @@
 import { createHash } from "crypto";
 
+import { protocolProbe } from "./ai-protocol";
 import { aiAbiProbe } from "./ai-abi";
 import type { AiRuntimeIdentity } from "./ai-operation";
 import { aiContractDigest, type AiExecutionProfiles, type AiProfileRole } from "./ai-profile";
@@ -26,6 +27,7 @@ export interface AiBuildPolicy {
 }
 
 export interface AiBuildInputs {
+  protocol?: { pin: string };
   selfEvalProbe?: 1;
   buildReceipts?: AiBuildPolicy;
   profiles?: AiExecutionProfiles;
@@ -58,12 +60,13 @@ export function aiBuildSubject(
     role,
     source: sha256(source),
     dependencies: {
+      ...(request.protocol && { protocolPin: request.protocol.pin }),
       headers: profile.extraSources
         ? Object.fromEntries(Object.entries(request.extraSourceFiles || {}).map(([file, code]) => [file, sha256(code)]))
         : null,
       grader: grader ? sha256(grader) : null,
       abi: abi ? aiContractDigest(abi) : null,
-      probe: grader && abi ? sha256(aiAbiProbe(abi)) : null,
+      probe: grader && abi ? sha256(request.protocol ? protocolProbe(request.taskContract!) : aiAbiProbe(abi)) : null,
       testlib: profile.testlib ? testlib : null
     },
     profile,

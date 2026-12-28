@@ -86,7 +86,7 @@ export function publishedReference(evidence?: PublicationEvidence): string | nul
 }
 
 export type TutorialAssurance =
-  "untested" | "sample-tested" | "independently-verified" | "active" | "superseded" | "rejected";
+  "untested" | "sample-tested" | "data-tested" | "independently-verified" | "active" | "superseded" | "rejected";
 export function tutorialAssurance(
   binding: AiTutorialBinding,
   status: AiTutorialCodeStatus,
@@ -94,10 +94,13 @@ export function tutorialAssurance(
 ): TutorialAssurance {
   if (status === "rejected" || status === "superseded") return status;
   if (binding.reference && binding.sha256 === binding.normalized) {
-    if (evidence?.publication.state === "active")
-      return evidence.reference === binding.reference.source ? "active" : "superseded";
+    if (evidence?.publication.state === "active") {
+      if (evidence.reference !== binding.reference.source) return "superseded";
+      return binding.reference.dataTested ? "data-tested" : "active";
+    }
     if (["discarded", "stale", "expired", "superseded"].includes(evidence?.publication.state)) return "superseded";
-    if (evidence?.publication.state === "pending") return "independently-verified";
+    if (evidence?.publication.state === "pending")
+      return binding.reference.dataTested ? "untested" : "independently-verified";
   }
   if (status === "qualified") return "active";
   return status === "passed-samples" ? "sample-tested" : "untested";

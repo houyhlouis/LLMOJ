@@ -1,4 +1,4 @@
-import type { AiTaskContract } from "@libreoj/judge-protocol";
+import { aiContractDigest, type AiTaskContract } from "@libreoj/judge-protocol";
 
 import { buildTurn } from "./adapters";
 import type { ModelOperation, Turn, ToolResult, TurnResult } from "./contracts";
@@ -8,6 +8,7 @@ import { siteMaximum } from "./limits";
 
 import { authoredSource, publicPromptHeaders, promptSource } from "../ai-prompt-projection";
 import type { AiProblemSnapshot } from "../ai-artifact-publisher.service";
+import { batchTaskContract } from "../ai-task-contract";
 import { AiError, type LlmConfiguration } from "../ai.types";
 
 export const sessionInstructions =
@@ -56,7 +57,8 @@ export function taskSpecification(
     samples,
     limits,
     ...(Object.keys(headers).length ? { headers } : {}),
-    contract: options.contract,
+    ...(options.contract &&
+      aiContractDigest(options.contract) !== aiContractDigest(batchTaskContract()) && { contract: options.contract }),
     subtasks: options.subtasks?.map(({ id, points, constraints }) => ({ id, points, constraints }))
   });
 }

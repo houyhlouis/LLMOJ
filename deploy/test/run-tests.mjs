@@ -144,6 +144,8 @@ const DEPLOYMENT_SUITES = {
   'deploy/test/connected-peer.test.mjs': portable('Checks process ownership against the connected peer before authenticated writes.'),
   'deploy/test/connected-peer.integration.mjs': portable('Swaps local listeners during connection setup and checks rejected sockets receive no credentials.'),
   'deploy/test/benchmark-judge-load.test.mjs': portable('Checks concurrent AI load, queue and judge resource metrics.'),
+  'deploy/benchmark/ai/final.test.mjs': portable('Checks the scripted package matrix, blind examples, bank denominators and paired intervals.'),
+  'deploy/benchmark/ai/stops.test.mjs': portable('Checks stop phases, cancellation effects and latency ranks with a simulated stack.'),
   'deploy/benchmark/ai/provider.test.mjs': portable('Checks scripted responses, billing inputs and failures.'),
   'deploy/benchmark/ai/provider-http.test.mjs': portable('Exercises the scripted provider on disposable loopback endpoints.'),
   'deploy/benchmark/ai/evaluate.test.mjs': portable('Verifies installed input legality and repeated resource witnesses.'),

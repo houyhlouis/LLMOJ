@@ -36,6 +36,9 @@ import {
   AI_RUNNER_CAPABILITIES,
   currentRunnerCapabilities,
   validDevelopment,
+  validControls,
+  CONTROL_WALL_MS,
+  validProtocolRequest,
   taskCapabilityGaps,
   type AiRunnerCapabilities,
   type AiTaskContract
@@ -57,6 +60,8 @@ import { AiExecutionMode, defaultAiExecutionMode, localRunnerSocket } from "./ai
 import { generatorFeedback, verificationContext } from "./ai-check-receipts";
 import { loadResult, splitResult } from "./ai-result-storage";
 import { executionCapabilityGaps, executionReceipts, storeExecutionReceipts } from "./ai-execution-receipts";
+import { controlAuthorized } from "./verification/controls";
+import { authorizeProtocol } from "./ai-protocol-execution";
 import { appendTransfers, difference, withTransfers } from "./ai-storage";
 import { takeReads } from "./ai-storage-meter";
 import { unpackResults } from "./ai-bundle";
@@ -157,7 +162,7 @@ const requestObject = (taskId: string) => `${OBJECT_PREFIX}${taskId}/request.jso
 // A replay's kept files, as objects and their content (the judge gets links to them when it takes the task)
 const transfersObject = (taskId: string) => `${OBJECT_PREFIX}${taskId}/transfers.json`;
 // Runs of a job's own steps; a replay runs beside them
-const WORKFLOW_OPERATIONS = ["generate", "validate-reference", "qualify", "development"];
+const WORKFLOW_OPERATIONS = ["generate", "validate-reference", "qualify", "development", "protocol", "controls"];
 const REPLAY_DIRECTORY = () => process.env.HYHOJ_AI_SAMPLE_INPUTS_DIR || "/opt/LLMOJ/data/ai-sample-inputs";
 const fileObject = (taskId: string, name: string) => `${OBJECT_PREFIX}${taskId}/files/${name}`;
 // A failed run's evidence, uploaded by the judge before it reports the failure
@@ -176,6 +181,8 @@ const MAX_FAILURE_FILE = 1024 * 1024;
 
 /** How long a run may take: from its number of program runs, as the AI runner computes its own budget. */
 export function aiExecutionBudget(request: RunnerRequest): number {
+  if (request.operation === "controls") return CONTROL_WALL_MS;
+  if (request.operation === "protocol") return request.protocol.wallMs;
   if (request.operation === "development") return request.development.limits.wallMs;
   if (request.operation === "capabilities") return 10000;
   return Math.min(
@@ -302,7 +309,7 @@ export class AiExecutionService
   }
 
   async beforeFreshDispatch(job: AiJobEntity) {
-    await this.deferredChecks.get(job)?.();
+    await this.deferredChecks?.get(job)?.();
   }
 
   private async judgeCapabilities(
@@ -334,7 +341,12 @@ export class AiExecutionService
     if (!available.length)
       throw new AiError("SANDBOX_UNAVAILABLE", "No AI judge machine became available within 15 minutes");
     await this.coordinator.progress(job, step, job.progress);
-    if (requestFeatures && !ready) throw new AiError("AI_CAPABILITY_UNSUPPORTED");
+    if (requestFeatures && !ready) {
+      const needsUpgrade =
+        requestFeatures.some(f => f === "smallGeneratorSearch" || f === "targetMeanings") &&
+        !available.some(worker => requestFeatures.every(f => worker[f] === 1));
+      throw new AiError("AI_CAPABILITY_UNSUPPORTED", needsUpgrade ? "This task needs a newer judge" : "");
+    }
     return available;
   }
 
@@ -349,8 +361,12 @@ export class AiExecutionService
     }
   }
 
-  async availableCapabilities(job: AiJobEntity, verified?: AiTaskContract): Promise<AiRunnerCapabilities[]> {
-    if (this.mode(job.id) === "judges") return await this.judgeCapabilities(job, verified);
+  async availableCapabilities(
+    job: AiJobEntity,
+    verified?: AiTaskContract,
+    required?: readonly AiRequiredFeature[]
+  ): Promise<AiRunnerCapabilities[]> {
+    if (this.mode(job.id) === "judges") return await this.judgeCapabilities(job, verified, required);
     try {
       const result = await this.runLocal(
         job,
@@ -397,6 +413,23 @@ export class AiExecutionService
     progress: (value: RunnerMessage) => Promise<void>,
     checkJob: () => Promise<unknown>
   ): Promise<RunnerMessage> {
+    if (
+      request.verification?.official &&
+      (request.verification.official !== 1 ||
+        (request.operation || "generate") !== "generate" ||
+        !job.state?.dataset ||
+        request.jobId !== job.id)
+    )
+      throw new AiError("AI_CAPABILITY_UNSUPPORTED");
+    if (request.operation === "controls") {
+      await checkJob();
+      if (!validControls(request) || !controlAuthorized(request) || request.jobId !== job.id)
+        throw new AiError("AI_CAPABILITY_UNSUPPORTED");
+    } else if (request.controls !== undefined) throw new AiError("AI_CAPABILITY_UNSUPPORTED");
+    if (request.operation === "protocol") {
+      await checkJob();
+      await authorizeProtocol(this.connection.manager, job, request);
+    } else if (request.protocol !== undefined) throw new AiError("AI_CAPABILITY_UNSUPPORTED");
     if (
       request.operation === "development" &&
       (!validDevelopment(request.development) || request.dataset || request.verification || !request.buildReceipts)
@@ -454,9 +487,12 @@ export class AiExecutionService
       message.validation?.selfEvalProfiles !== aiContractDigest(selfEvalProfiles(request.profiles))
     )
       throw new AiError("INVALID_SANDBOX_RESPONSE");
+    let rejection: AiError;
     if (request.buildReceipts) {
       if (request.jobId !== job.id) throw new AiError("INVALID_SANDBOX_RESPONSE");
-      const rows = executionReceipts(request, key, message, incomplete);
+      const rows = executionReceipts(request, key, message, incomplete, error => {
+        rejection = error;
+      });
       if (request.dataset && request.verification)
         await verifyDrawInputs(
           this.connection.manager,
@@ -465,9 +501,11 @@ export class AiExecutionService
           incomplete
         );
       await storeExecutionReceipts(this.connection.manager, rows);
+      if (request.operation === "protocol" && !incomplete) message.protocolReceiptId = rows[rows.length - 1].id;
       if (request.buildReceipts.admission && !incomplete) message.buildReceiptId = rows[0].id;
     }
     recordExecutionWork(job, currentExecution(message));
+    if (rejection) throw rejection;
   }
 
   private async confirmPartial(job: AiJobEntity, request: RunnerRequest, partialExecution: unknown) {
@@ -494,6 +532,15 @@ export class AiExecutionService
     try {
       if (this.mode(job.id) === "local") {
         await this.harvestLocal(job);
+        if (request.verification?.official || request.operation === "controls" || request.operation === "protocol") {
+          const required = requiredAiFeatures(request);
+          if (
+            !(await this.availableCapabilities(job)).some(
+              worker => !executionCapabilityGaps(job, request.taskContract, worker, required).length
+            )
+          )
+            throw new AiError("AI_CAPABILITY_UNSUPPORTED");
+        }
         if (request.operation === "development") {
           await this.requireDevelopmentWorker(job);
           await checkJob();
@@ -922,10 +969,9 @@ export class AiExecutionService
     await this.beforeFreshDispatch(job);
     const protect = protectedInputs(request.sampleSnapshot).length > 0;
     const required = requiredAiFeatures(request);
+    const contract = request.taskContract ?? job.state?.workflow?.contract?.value ?? job.input?.task?.contract;
     const available =
-      request.taskContract || required.length || protect
-        ? await this.judgeCapabilities(job, request.taskContract ?? job.state?.workflow?.contract?.value, required)
-        : [];
+      contract || required.length || protect ? await this.judgeCapabilities(job, contract, required) : [];
     const sampleFiles: AiExecutionEntity["sampleFiles"] = [];
     for (const sample of request.sampleFiles || []) {
       if (!sample.inputUuid || !sample.outputUuid) throw new AiError("HIDDEN_SAMPLE_FILE_MISSING");
@@ -1006,10 +1052,7 @@ export class AiExecutionService
       for (const execution of same.filter(row => row.state === AiExecutionState.Failed))
         // eslint-disable-next-line no-await-in-loop -- Few
         await this.harvestFailed({ taskId: execution.taskId });
-      if (request.operation === "development") {
-        await this.requireDevelopmentWorker(job);
-        await checkJob();
-      }
+      if (request.operation === "development") await checkJob();
       taskId = await this.dispatchWorkflow(job, request);
       result = "new";
     }
@@ -1455,6 +1498,8 @@ export class AiExecutionService
     const signal = currentAiRuntime()?.signal;
     if (signal?.aborted) throw aiCancellationError(signal);
     await this.beforeFreshDispatch(job);
+    const required = requiredAiFeatures(keyed);
+    if (required.includes("smallGeneratorSearch")) await this.judgeCapabilities(job, keyed.taskContract, required);
     const taskId = await this.dispatch(job.id, key, "replay", serialized, [], transfers);
     try {
       return await this.waitFor(
@@ -1561,6 +1606,14 @@ export class AiExecutionService
     // Check it again before handing source or artifact URLs to a worker selected under this backend's policy.
     if (
       request.caseValues !== undefined ||
+      ((request.operation === "controls" || execution.operation === "controls" || request.controls !== undefined) &&
+        (execution.operation !== "controls" ||
+          !validControls(request) ||
+          aiOperationKey(execution.jobId, request) !== execution.operationKey)) ||
+      ((request.operation === "protocol" || execution.operation === "protocol") &&
+        (execution.operation !== "protocol" ||
+          !validProtocolRequest(request) ||
+          aiOperationKey(execution.jobId, request) !== execution.operationKey)) ||
       (request.dataset &&
         (request.jobId !== execution.jobId ||
           request.operationKey !== execution.operationKey ||

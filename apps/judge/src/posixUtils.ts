@@ -38,6 +38,11 @@ export class FileDescriptor {
     posixUtils.fcntl_set_cloexec(this.fd, closeOnExec);
   }
 
+  /** A stream that adopted this descriptor is now responsible for closing it. */
+  detach() {
+    this.closed = true;
+  }
+
   close() {
     if (this.closed) return;
     posixUtils.close(this.fd);

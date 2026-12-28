@@ -21,7 +21,7 @@ import type { AiJobEntity, AiAction } from "../ai.entity";
 import { AiError, type AiConfiguration } from "../ai.types";
 import type { AiArtifactStore } from "../artifact/artifact-store";
 import { task, type Task, type JobScope } from "../v2/contracts";
-
+import { verificationPolicy } from "../verification/policy";
 import type { AiPolicy } from "../../settings/ai-policy.service";
 
 export function engineAtAdmission(action: AiAction, value: string = aiSite().engine): "legacy" | "graph" {
@@ -57,7 +57,11 @@ export function workflowSettingsDigest(config: AiConfiguration) {
   });
 }
 
-function obligations(input: AiJobEntity["input"], definition: ReturnType<typeof compileAiTask>): Task["obligations"] {
+function obligations(
+  input: AiJobEntity["input"],
+  definition: ReturnType<typeof compileAiTask>,
+  verification = verificationPolicy("data", "Traditional", { review: !!input.candidatePreview })
+): Task["obligations"] {
   const names: Task["obligations"] = ["snapshot"];
   for (const { name } of definition.actions) {
     if (name === "solve" || name === "verify") throw new AiError("UNSUPPORTED_AI_TASK_CONTRACT");
@@ -65,30 +69,14 @@ function obligations(input: AiJobEntity["input"], definition: ReturnType<typeof 
       names.push(name);
       continue;
     }
-    names.push(
-      "plan",
-      "solution",
-      "oracle",
-      "generator",
-      "validator",
-      "checker",
-      "challenge",
-      "compile",
-      "samples",
-      "legality",
-      "differential",
-      "agreement",
-      "controls",
-      "coverage",
-      "performance",
-      "qualification",
-      "final",
-      "seal",
-      input.candidatePreview ? "review" : "publication"
-    );
+    names.push(...verification.steps.slice(1));
   }
   return names;
 }
+export function verificationSteps(base: Task["obligations"], steps: Task["obligations"]): Task["obligations"] {
+  return base.includes("source") ? ["snapshot", "source", ...steps.slice(1)] : steps;
+}
+
 export function authoringGoal(action: AiAction, data: boolean): Task["goal"] {
   if (action === "testdata") return "data";
   if (action === "tutorial") return action;
@@ -101,11 +89,14 @@ export function dataPlan(
   snapshot: AiProblemSnapshot,
   config: AiConfiguration,
   policy: AiPolicy,
-  action: AiAction = "testdata"
+  action: AiAction = "testdata",
+  protocolSolution?: "solve" | "verify"
 ) {
   const definition = compileAiTask(action, input, config);
   if (
-    (definition.testdata && (snapshot?.type || input.problemType || "Traditional") !== "Traditional") ||
+    (definition.testdata &&
+      !input.protocol &&
+      (snapshot?.type || input.problemType || "Traditional") !== "Traditional") ||
     input.features?.dispatch !== 1 ||
     (!snapshot?.id && action !== "import")
   )
@@ -119,13 +110,14 @@ export function dataPlan(
   if (policy.paused) throw new AiError("AI_PAUSED");
   const settings = modelSettings(config);
   const contract = batchTaskContract();
+  const verification = verificationPolicy("data", "Traditional", { review: !!input.candidatePreview });
   const material = snapshot || {
     version: 1,
     markdown: input.markdown,
     image: input.image,
     nativeStatement: input.nativeStatement
   };
-  const kind = workflowTask(action, definition.testdata);
+  const kind = protocolSolution ?? workflowTask(action, definition.testdata);
   const limits = input.settings?.workflowBudget?.limits ?? siteLimits(kind, policy, config.workflowLimits?.[kind]);
   if (!limits.wallSeconds) throw new AiError("AI_BUDGET_EXCEEDED");
   const { turns } = limits;
@@ -155,7 +147,7 @@ export function dataPlan(
       goal: authoringGoal(action, definition.testdata),
       contract,
       snapshot: aiContractDigest(material),
-      obligations: obligations(input, definition),
+      obligations: obligations(input, definition, verification),
       budget,
       policy: {
         version: 1,
@@ -170,6 +162,7 @@ export function dataPlan(
           AI_EXECUTION_PROTOCOL_VERSION,
           AI_QUALITY_POLICY_VERSION,
           AI_RECEIPT_VERSION,
+          ...(definition.testdata ? [verification.digest] : []),
           aiSite().verification
         ]),
         candidateReview: !!input.candidatePreview,
@@ -210,11 +203,15 @@ export async function admittedConfiguration(artifacts: AiArtifactStore, job: AiJ
   const scope = { jobId: job.id, ownerId: job.ownerId };
   const { policy } = saved;
   if (
-    saved.goal !== authoringGoal(job.action, compileAiTask(job.action, input, config).testdata) ||
+    (input.verification || input.protocol
+      ? job.action === "testdata"
+        ? saved.goal !== input.verification?.goal
+        : !input.protocol || job.action !== saved.goal || !["solve", "verify"].includes(job.action)
+      : saved.goal !== authoringGoal(job.action, compileAiTask(job.action, input, config).testdata)) ||
     saved.id !== job.id ||
     saved.ownerId !== job.ownerId ||
     (job.action === "import" ? !!saved.problemId : saved.problemId !== job.problemId) ||
-    policy.engine !== "graph" ||
+    policy.engine !== (input.verification || input.protocol ? "hybrid" : "graph") ||
     aiContractDigest(policy) !== aiContractDigest(input.policy) ||
     policy.features !== aiContractDigest(input.features) ||
     policy.candidateReview !== !!input.candidatePreview ||

@@ -243,7 +243,8 @@ export async function manifestLayout(
   problem: ProblemEntity,
   existing: ProblemFileEntity[],
   staged: ManifestFile[],
-  info: AiTestdataManifestEntity["judgeInfo"]
+  info: AiTestdataManifestEntity["judgeInfo"],
+  preserveAuthorFiles = false
 ) {
   const installed = await manager.findBy(AiTestdataManifestEntity, { problemId: problem.id, installed: true });
   const owned = new Map<string, string>(
@@ -267,11 +268,12 @@ export async function manifestLayout(
     const replacement = byName.get(`${file.type}/${file.filename.toLowerCase()}`);
     if (replacement) {
       if (
+        preserveAuthorFiles ||
         file.filename !== replacement.filename ||
         replacement.type === ProblemFileType.AdditionalFile ||
         replacement.filename.startsWith("ai-managed-")
       )
-        throw new AiError("FILE_ALREADY_EXISTS");
+        throw new AiError("FILE_ALREADY_EXISTS", file.filename);
       return true;
     }
     return (

@@ -1,10 +1,12 @@
 """Trusted inventory for a restored, offline database. Never execute code from the archive."""
 import base64
+from decimal import Decimal
 import hashlib
 import json
 from pathlib import Path
 import re
 import subprocess
+import time
 
 INVENTORY = json.loads(Path(__file__).with_name('backup-inventory.json').read_text())
 ROOTS = {entry['name']: entry for entry in INVENTORY['roots']}
@@ -14,6 +16,23 @@ HASH = re.compile('[0-9a-f]{64}')
 
 def decoded(value):
     return None if value == 'NULL' else json.loads(bytes.fromhex(value))
+
+
+def canonical_json(value):
+    """Match aiContractDigest, including UTF-16 key order and JSON.stringify numbers."""
+    if isinstance(value, dict):
+        keys = sorted(value, key=lambda k: k.encode('utf-16be'))
+        return '{' + ','.join(canonical_json(k) + ':' + canonical_json(value[k]) for k in keys) + '}'
+    if isinstance(value, list):
+        return '[' + ','.join(map(canonical_json, value)) + ']'
+    if isinstance(value, float) or (isinstance(value, int) and abs(value) > 2**53):
+        n = float(value)
+        if not n:
+            return '0'
+        if 1e-6 <= abs(n) < 1e21:
+            return format(Decimal(repr(n)), 'f').removesuffix('.0')
+        return json.dumps(n, allow_nan=False).replace('e-0', 'e-')
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
 
 
 class Inventory:
@@ -201,6 +220,45 @@ class Inventory:
                            for field in ('requests','bytes')))):
                 self.problem('database','invalid execution receipt','执行凭据无效')
 
+    def pinned_receipts(self, job, pins, clock):
+        if clock != 'datetime':
+            return False
+        if ('ai_verification_receipt' not in self.tables or not isinstance(pins, list)
+                or not 0 < len(pins) <= 4096):
+            return False
+        columns = ('id,jobId,operationId,kind,subjectDigest,basisDigest,policyHash,runtimeHash,'
+                   'profileHash,attemptId,fresh,outcome,evidenceArtifactId')
+        pending = {p['id']: p['digest'] for p in pins if isinstance(p, dict) and isinstance(p.get('id'), str)
+                   and isinstance(p.get('digest'), str) and HASH.fullmatch(p['digest'])}
+        if len(pending) != len(pins):
+            return False
+        # Read only the candidate's operation rows. Expiry is checked separately
+        # because retention may be extended without changing the pinned content.
+        # TypeORM stores local DATETIME components without an offset.
+        created_ms = "TIMESTAMPDIFF(MICROSECOND,'1970-01-01 00:00:00',createdAt) DIV 1000"
+        query = (f"SELECT {columns},HEX(summary),{created_ms},"
+                 "IF(expiresAt IS NULL,'',CAST(UNIX_TIMESTAMP(expiresAt)*1000 AS SIGNED)) "
+                 f"FROM ai_verification_receipt WHERE jobId=UNHEX('{job.encode().hex()}') "
+                 "AND kind='operation' AND outcome='pass'")
+        for *fields, summary, created, expires in self.rows(query):
+            row = dict(zip(columns.split(','), fields))
+            if row['id'] not in pending:
+                continue
+            if row['jobId'] != job or row['kind'] != 'operation' or row['outcome'] != 'pass':
+                return False
+            try:
+                if expires != '' and int(expires) <= time.time_ns() // 1000000:
+                    return False
+                row.update(summary=decoded(summary), createdAt=int(created), expiresAt=None, fresh=int(row['fresh']))
+                if row['evidenceArtifactId'] == 'NULL':
+                    row['evidenceArtifactId'] = None
+                actual = hashlib.sha256(canonical_json(row).encode()).hexdigest()
+            except (ValueError, OverflowError, RecursionError):
+                return False
+            if pending.pop(row['id']) != actual:
+                return False
+        return not pending
+
     def graph(self):
         self.check('workspace', 'FROM ai_operation_dependency d LEFT JOIN ai_operation o ON o.id=d.operationId '
                    'LEFT JOIN ai_operation u ON u.id=d.upstreamId WHERE o.id IS NULL OR (d.upstreamId IS NOT NULL '
@@ -223,7 +281,8 @@ class Inventory:
                 if state.get('graphRetired') is True and (status in ('completed','cancelled') or
                         (status=='failed' and action in ('solve','verify'))):
                     continue
-                task = decoded(request).get('task') or {}
+                request = decoded(request)
+                task = request.get('task') or {}
                 if (state.get('graphRetired') or task.get('id') != job or task.get('ownerId') != int(owner) or
                         any(not isinstance(task.get(root),dict) or not {'id','revision','digest'} <= task[root].keys()
                             for root in ('source','settings'))):
@@ -231,8 +290,19 @@ class Inventory:
                 for link in [*(state.get('graphLinks') or {}).values(),state.get('graphSealed')]:
                     if link and link.get('operationId') and operations.get(link['operationId']) != (job,owner):
                         self.problem('workspace','missing graph operation','缺少任务图操作')
-                links.append((job, owner, [decoded(request).get('task'),state.get('workspace'),
-                                               state.get('graphLinks'),state.get('graphSealed')]))
+                proof = state.get('verificationProof')
+                if proof or (request.get('verification') and state.get('testdataManifestId') and not state.get('retiredManifest')):
+                    graph = state.get('graphLinks') or {}
+                    if (not proof or not proof.get('pins') or not proof.get('output') or
+                            proof['output'] != graph.get('verified') or
+                            proof.get('final') != graph.get('final',{}).get('ref',{}).get('digest') or
+                            proof.get('settings') != task.get('settings',{}).get('digest') or
+                            proof.get('policy') != task.get('policy',{}).get('verifier') or
+                            not self.pinned_receipts(job, proof['pins'], proof.get('clock'))):
+                        self.problem('workspace','missing verification evidence','缺少验证凭据')
+                links.append((job, owner, [task,state.get('workspace'),state.get('graphLinks'),state.get('graphSealed'),
+                                           state.get('verificationInputs'),state.get('verificationReport'),
+                                           state.get('solutionResult'),proof]))
         for job, owner, values in links:
             stack = list(values)
             while stack:

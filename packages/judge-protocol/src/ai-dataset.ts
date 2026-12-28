@@ -20,7 +20,7 @@ export function validGeneratorDraw(value: unknown, role: unknown): value is AiGe
     draw.ordinal < 8 &&
     (role === "make"
       ? ["qualification", "final", "search"].includes(draw.purpose)
-      : role === "quality-small-make" && ["development", "holdout"].includes(draw.purpose))
+      : role === "quality-small-make" && ["development", "holdout", "search"].includes(draw.purpose))
   );
 }
 

@@ -29,7 +29,7 @@ const esm = value => ({ __esModule: true, default: value });
 
 // Load the entire runner and its real quality/checkpoint/receipt modules. Only native execution,
 // compiler metadata, scheduling, configuration, and runtime discovery use test doubles.
-function runnerFixture(t) {
+function runnerFixture(t, configure) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llmoj-runner-contract-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const outputRoot = path.join(root, "output");
@@ -158,8 +158,12 @@ function runnerFixture(t) {
       }
     },
     "./checkers/builtin": {
-      runBuiltinChecker: async (actual, expected) => {
+      runBuiltinChecker: async (actual, expected, checker) => {
         calls.checker++;
+        if (calls.tokenChecker && checker.type === "tokens" && checker.caseSensitive) {
+          const tokens = file => fs.readFileSync(file, "utf8").trim().split(/\s+/).join(" ");
+          return { score: tokens(actual) === tokens(expected) ? 100 : 0 };
+        }
         return { score: fs.readFileSync(actual).equals(fs.readFileSync(expected)) ? 100 : 0 };
       }
     },
@@ -184,15 +188,23 @@ function runnerFixture(t) {
       if (name === "perf_hooks" && filename.endsWith("/checkers/builtinBatch.ts")) return { performance: { now: () => 0 } };
       if (filename.endsWith("/task/ai-execution/index.ts")) {
         if (name === "../../config") return stubs["./config"];
-        if (name === "../../rpc") return esm({
-          isCanceled: () => false, ensureNotCanceled() {}, onCancel: () => () => {},
-          requestUploads: async ({ files }) => files
-        });
-        if (name === "../../file") return { ensureFiles: async () => {} };
-        if (name === "../../utils") return {
-          safelyJoinPath: path.join,
-          uploadWithForm: async (target, bytes) => calls.uploads.push([target.name, Buffer.from(bytes)])
-        };
+        if (name === "../../rpc")
+          return esm({
+            isCanceled: () => false,
+            ensureNotCanceled() {},
+            onCancel: () => () => {},
+            requestUploads: async ({ files }) => files
+          });
+        if (name === "../../file")
+          return {
+            ensureFiles: async () => {},
+            hashFileAtPath: async file => crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex")
+          };
+        if (name === "../../utils")
+          return {
+            safelyJoinPath: path.join,
+            uploadWithForm: async (target, bytes) => calls.uploads.push([target.name, Buffer.from(bytes)])
+          };
       }
       if (Object.hasOwn(stubs, name)) return stubs[name];
       if (!name.startsWith(".")) {
@@ -227,41 +239,49 @@ function runnerFixture(t) {
     }
     return module.exports;
   };
+  configure?.(stubs, root, calls, file => load(path.join(judgeDirectory, file)));
   const runner = load(path.join(judgeDirectory, "aiRunner.ts"));
   const execution = Object.create(AiExecutionService.prototype);
   execution.mode = () => "local";
   execution.harvestLocal = async () => {};
-  execution.runLocal = async (_job, request, progress) => {
+  execution.runLocal = async (_job, request, progress, _check, localLayout = layout, localOperationId) => {
     calls.requests.push(structuredClone(request));
-    runner.validate(request);
+    if (!localOperationId) runner.validate(request);
     let complete;
-    await runner.runGeneration(
-      request,
-      event => {
-        calls.events.push(event);
-        if (event.type === "complete") complete = event;
-        else progress(event);
-      },
-      () => !!calls.canceled,
-      layout
-    ).catch(async error => {
-      if (!error.partialExecution?.verification?.discovery) throw error;
-      calls.discovered = structuredClone(error.partialExecution);
-      const { AiError } = require("./ai.types.ts");
-      const response = new AiError("SANDBOX_GENERATION_FAILED");
-      response.discoveredDomain = await execution.confirmPartial(_job, request, error.partialExecution);
-      throw response;
-    });
+    await runner
+      .runGeneration(
+        request,
+        event => {
+          calls.events.push(event);
+          if (event.type === "complete") complete = event;
+          else progress(event);
+        },
+        () => !!calls.canceled,
+        localLayout,
+        localOperationId ? request.jobId + "/" + localOperationId : request.jobId
+      )
+      .catch(async error => {
+        if (!error.partialExecution?.verification?.discovery) throw error;
+        calls.discovered = structuredClone(error.partialExecution);
+        const { AiError } = require("./ai.types.ts");
+        const response = new AiError("SANDBOX_GENERATION_FAILED");
+        response.discoveredDomain = await execution.confirmPartial(_job, request, error.partialExecution);
+        throw response;
+      });
     assert(complete, "the real runner emitted a completion");
     return complete;
   };
   const workflow = Object.create(AiWorkflowService.prototype);
   workflow.execution = execution;
   workflow.coordinator = { checkpoint: async () => {}, assertJob: async () => {} };
-  const remote = async (request, taskId = crypto.randomUUID()) => {
+  const remote = async (request, taskId = crypto.randomUUID(), extraInfo = {}) => {
     calls.uploads = [];
     const handler = load(path.join(judgeDirectory, "task/ai-execution/index.ts")).default;
-    await handler({ taskId, extraInfo: { request }, reportProgressRaw: event => calls.events.push(event) });
+    await handler({
+      taskId,
+      extraInfo: { ...extraInfo, request },
+      reportProgressRaw: event => calls.events.push(event)
+    });
     return calls.events.at(-1);
   };
   return { runner, layout, workflow, calls, root, remote };

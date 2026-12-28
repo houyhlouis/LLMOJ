@@ -105,6 +105,12 @@ export function literal<T extends boolean>(value: T): Schema<T> {
   };
 }
 
+// The generated client treats boolean enums as strings.
+export const confirmed: Schema<true> = {
+  ...literal(true),
+  spec: { type: "boolean", not: { enum: [false] }, description: "Must be true." }
+};
+
 export const flag: Schema<boolean> = {
   spec: { type: "boolean" },
   parse(value) {
@@ -113,12 +119,15 @@ export const flag: Schema<boolean> = {
   }
 };
 
-export function string(maxLength: number, pattern?: RegExp, format?: string): Schema<string> {
+export function string(maxLength: number, pattern?: RegExp, format?: string, minLength = 1): Schema<string> {
   return {
-    spec: { type: "string", minLength: 1, maxLength, pattern: pattern?.source, format },
+    spec: { type: "string", minLength, maxLength, pattern: pattern?.source, format },
     parse(value) {
       check(
-        typeof value === "string" && value.length > 0 && value.length <= maxLength && (!pattern || pattern.test(value))
+        typeof value === "string" &&
+          value.length >= minLength &&
+          value.length <= maxLength &&
+          (!pattern || pattern.test(value))
       );
       return value;
     }

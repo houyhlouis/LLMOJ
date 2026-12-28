@@ -3,7 +3,7 @@ import type { DataSource, EntityManager } from "typeorm";
 
 import { assertSession, resolve } from "./dependencies";
 import { identity, lockJob } from "./job-lock";
-import { lockLease, type Lease } from "./lease";
+import type { Lease } from "./lease";
 import { AiOperationDependencyEntity, AiOperationEntity } from "./operation.entity";
 
 import { transactionWithRetry } from "../../database/transaction-retry";
@@ -28,6 +28,7 @@ export interface Capacity {
 export interface Claim {
   lease: Lease;
   operation: Operation;
+  started: boolean;
   recovery: boolean;
   previousStatus: AiOperationEntity["status"];
   outcome: AiOperationEntity["outcome"];
@@ -49,7 +50,8 @@ export async function claim(
   capacity: Capacity,
   worker: string,
   duration: number,
-  eligible?: string[]
+  eligible?: string[],
+  startTokens?: ReadonlyMap<string, string>
 ): Promise<Claim | null> {
   const kinds = pools[pool];
   if (eligible && !eligible.length) return null;
@@ -139,13 +141,17 @@ export async function claim(
           ]);
           return null;
         }
+        // The graph has no separate session or generation binding to install at start.
+        // Use the same locked job, resolved edges and lease for both transitions.
+        const started = !row.sessionId && startTokens?.get(row.id) === job.runToken;
         const changed = await manager
           .createQueryBuilder()
           .update(AiOperationEntity)
           .set({
-            status: "claimed",
+            status: started ? "running" : "claimed",
             leaseOwner,
             leaseUntil: until,
+            ...(started && { outcome: null }),
             fence: () => "fence + 1",
             attempt: () => "attempt + 1",
             updatedAt: () => "CURRENT_TIMESTAMP(3)"
@@ -162,14 +168,16 @@ export async function claim(
           leaseOwner,
           fence: String(BigInt(row.fence) + BigInt(1))
         };
-        const { row: saved } = await lockLease(manager, lease);
-        const operation = { ...work, attempt: saved.attempt, fence: String(saved.fence) };
+        const operation = { ...work, attempt: row.attempt + 1, fence: lease.fence };
+        const event = { kind: "operation" as const, operationId: row.id, operationKind: row.kind };
         await appendChanges(manager, job, [
-          { kind: "operation", operationId: row.id, operationKind: row.kind, status: "claimed" }
+          { ...event, status: "claimed" },
+          ...(started ? [{ ...event, status: "running" as const }] : [])
         ]);
         return {
           lease,
           operation,
+          started,
           recovery: row.attempt > 0,
           previousStatus: row.status,
           outcome: row.outcome,

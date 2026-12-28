@@ -27,10 +27,11 @@ import AiRepairs from "./AiRepairs";
 import { AiRetryPreview } from "./AiRetryPreview";
 import AiScoringReview, { AiJudgingSummary, AiRunSummary } from "./AiScoringReview";
 import { SolutionChanges, SolutionChecks, SolutionOutcome, SolutionResources } from "./AiSolution";
+import AiVerification from "./AiVerification";
 import AiTranslationSuggestions from "./AiTranslationSuggestions";
 import AiTutorialBinding from "./AiTutorialBinding";
 import AiWorkflow from "./AiWorkflow";
-import { AiJobStatus, readJobVerification } from "./jobClient";
+import { AiJobStatus, readJobVerification, readVerificationReport } from "./jobClient";
 import { useJobFeed } from "./jobFeed";
 import { useAiPoll } from "./useAiPoll";
 import style from "./Ai.module.less";
@@ -136,6 +137,9 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
     readJobVerification,
     !!solution && (!isActive(job.status) || !!open.checks || !!open.files || !!open.usage)
   );
+  // Data and helper programs that sessions of their own have made and checked: also told in one report
+  const verified = !!job && !solution && job.engine === "hybrid";
+  const verification = useJobPart(verified ? job : null, readVerificationReport);
   // The job's progress comes from the feed. The rest of its record is read again when it matters: see below.
   const poll = useAiPoll(
     async signal => {
@@ -406,6 +410,7 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
               </div>
             )}
             {!solution && <JobOutcome job={job} />}
+            {verified && <AiVerification job={job} part={verification} />}
             {job.cancellation && <StopFacts stop={job.cancellation} />}
             {!solution && (
               <AiCandidatePanel

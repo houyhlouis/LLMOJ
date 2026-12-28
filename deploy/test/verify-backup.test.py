@@ -481,6 +481,74 @@ class InventoryTests(VerificationFixture):
         self.sql.execute('UPDATE ai_verification_receipt SET attemptId=?',(self.mid,))
         self.assertEqual(self.restore().status,'failed')
 
+    def test_protocol_snapshot_and_verification_proof_keep_their_own_artifacts_and_receipts(self):
+        inventory = object.__new__(v.Inventory)
+        inventory.tables = {'ai_verification_receipt'}
+        inventory.check = lambda *args: None
+        errors = []
+        inventory.problem = lambda scope, reason, text: errors.append(reason)
+        def ref(name):
+            return dict(id=name, revision=1, digest=hashlib.sha256(name.encode()).hexdigest())
+        def encoded(value):
+            return json.dumps(value).encode().hex()
+        task = dict(id='job',ownerId=1,source=ref('statement'),settings=ref('settings'),policy={'verifier':'policy'})
+        request = dict(engine='graph',task=task,protocol={'version':1},verification={'goal':'data'})
+        graph = dict(final={'ref':ref('final')},verified={'ref':ref('gate'),'operationId':'op'})
+        proof = dict(output=graph['verified'],final=ref('final')['digest'],settings=ref('settings')['digest'],
+                     policy='policy',pins=[dict(id='receipt',digest='a'*64)])
+        state = dict(graphLinks=graph,verificationInputs=ref('draft'),verificationProof=proof,
+                     verificationReport={'helper':dict(ref=ref('helper'))})
+        roots = {'statement','settings','header','draft','helper','final','gate'}
+        row = dict(id='receipt',jobId='job',operationId='op',kind='operation',subjectDigest='a'*64,basisDigest='b'*64,
+                   policyHash='c'*64,runtimeHash='d'*64,profileHash='e'*64,attemptId='attempt',fresh=1,outcome='pass',
+                   evidenceArtifactId=None,summary={'kind':'operation','runs':[{'ms':0.000001,'role':'角色'}]},
+                   createdAt=1700000000123,expiresAt=None)
+        canonical = json.dumps(row,ensure_ascii=False,sort_keys=True,separators=(',',':')).replace('1e-06','0.000001')
+        proof['pins'][0]['digest'] = hashlib.sha256(canonical.encode()).hexdigest()
+        record = [*list(row.values())[:10],'1','pass','NULL',encoded(row['summary']),str(row['createdAt']),'']
+        receipts = [record]
+        def rows(query):
+            if 'HEX(parentIds)' in query:
+                return [(name,'job','1','1',ref(name)['digest'],encoded(dict(refs=[ref('header')] if name=='settings' else [])))
+                        for name in roots]
+            if query.startswith('SHOW COLUMNS'): return [['input']]
+            if 'FROM ai_operation' in query: return [('op','job','1')]
+            if 'HEX(input)' in query: return [('job','1',encoded(request),encoded(state),'running','testdata')]
+            if 'FROM ai_verification_receipt' in query: return receipts
+            return []
+        inventory.rows = rows
+        inventory.graph()
+        self.assertEqual(errors.pop(),'missing verification evidence')
+        proof['clock'] = 'epoch'
+        inventory.graph()
+        self.assertEqual(errors.pop(),'missing verification evidence')
+        original = inventory.rows
+        def restored_in_another_zone(query):
+            if 'FROM ai_verification_receipt' in query:
+                self.assertIn("TIMESTAMPDIFF(MICROSECOND,'1970-01-01 00:00:00',createdAt) DIV 1000",query)
+                self.assertNotIn("UNIX_TIMESTAMP(createdAt)",query)
+            return original(query)
+        proof['clock'] = 'datetime'
+        inventory.rows = restored_in_another_zone
+        inventory.graph()
+        self.assertEqual(errors,[])
+        for name in ('header','helper','draft'):
+            roots.remove(name)
+            inventory.graph()
+            self.assertEqual(errors.pop(),'invalid artifact revision')
+            roots.add(name)
+        for position, value in [(1,'another job'),(9,'changed'),(-3,encoded({'kind':'operation'})),(-2,'1'),(-1,'1')]:
+            receipts[0] = record.copy()
+            receipts[0][position] = value
+            inventory.graph()
+            self.assertEqual(errors.pop(),'missing verification evidence')
+        receipts[0] = [*record[:-1],'4102444800000']
+        inventory.graph()
+        self.assertEqual(errors,[])
+        receipts.clear()
+        inventory.graph()
+        self.assertEqual(errors,['missing verification evidence'])
+
     def test_private_artifact_requires_matching_job_content_and_file(self):
         key = 'aa000001-0000-8000-8000-000000000000'
         self.stored[key] = b'head'

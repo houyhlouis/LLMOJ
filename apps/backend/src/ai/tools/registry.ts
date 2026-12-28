@@ -1,5 +1,6 @@
 import type { DevelopmentKind } from "@libreoj/judge-protocol";
 
+import { batchProposal, isBatchGoal } from "../verification/batch";
 import { AiError } from "../ai.types";
 import type { ToolName, ToolDefinition, ToolCall, Goal } from "../model/contracts";
 import { ref } from "../v2/contracts";
@@ -183,7 +184,8 @@ export function allowedTools(role: string, goal: Goal, compound: boolean, develo
   }
   return names.sort();
 }
-function authorizedAction(name: ToolName, args: unknown, role: string, development = false): Action {
+function authorizedAction(name: ToolName, args: unknown, role: string, development = false, goal?: Goal): Action {
+  if (development && name === "submit_artifacts" && isBatchGoal(goal)) return { name, args: batchProposal.parse(args) };
   if (development && name === "submit_artifacts") return { name, args: submission(role).parse(args) };
   const action = { name, args: argumentsByName[name].parse(args) } as Action;
   if (
@@ -196,7 +198,12 @@ function authorizedAction(name: ToolName, args: unknown, role: string, developme
 }
 export function definitions(role: string, goal: Goal, compound: boolean, development = false): ToolDefinition[] {
   return allowedTools(role, goal, compound, development).map(name => {
-    const parser = development && name === "submit_artifacts" ? submission(role) : argumentsByName[name];
+    const parser =
+      development && name === "submit_artifacts"
+        ? isBatchGoal(goal)
+          ? batchProposal
+          : submission(role)
+        : argumentsByName[name];
     const schema = parser.spec as ToolDefinition["schema"];
     return {
       name,
@@ -205,12 +212,12 @@ export function definitions(role: string, goal: Goal, compound: boolean, develop
         name === "write_file" || name === "apply_patch"
           ? { ...schema, properties: { ...schema.properties, role: choice(...writable(role, development)).spec } }
           : schema,
-      parse: value => authorizedAction(name, value, role, development).args
+      parse: value => authorizedAction(name, value, role, development, goal).args
     };
   });
 }
 export function parseTool(call: ToolCall, role: string, goal: Goal, compound: boolean, development = false): Action {
   if (call.role !== role || !allowedTools(role, goal, compound, development).includes(call.name))
     throw new AiError("PERMISSION_DENIED");
-  return authorizedAction(call.name, call.args, role, development);
+  return authorizedAction(call.name, call.args, role, development, goal);
 }

@@ -8,6 +8,7 @@
  * they are now. Whether it failed the same way each time says whether the failure reproduces.
  */
 import { validGeneratorDraw, type AiGeneratorDraw } from "./ai-dataset";
+import { aiCompilerDiagnostic, type CompilerInputs } from "./ai-compiler";
 import { validVerificationReport, type AiVerificationReport } from "./ai-verification";
 import { AI_PROGRAM_ROLE, parseAiBuildReport, type AiBuildReport } from "./ai-build";
 import {
@@ -173,6 +174,8 @@ export interface AiCorpusCase {
   // The case index the generator was run with; not a seed (see AiFailureObservation)
   scenarioIndex: number;
   origin: "generated" | "adversarial";
+  // Seeded search. Earlier judges only searched with make and omitted this field.
+  generator?: "make" | "quality-small-make";
   input: { sha256: string; size: number };
   output: { sha256: string; size: number };
 }
@@ -191,6 +194,8 @@ export function parseAiCorpus(value: unknown, count: number): AiCorpusCase[] | n
       !isCount(item.subtask, 1000) ||
       !isCount(item.scenarioIndex, 2147483647) ||
       !["generated", "adversarial"].includes(item.origin as string) ||
+      (item.generator !== undefined &&
+        (item.origin !== "adversarial" || (item.generator !== "make" && item.generator !== "quality-small-make"))) ||
       !isFileHash(item.input) ||
       !isFileHash(item.output)
     )
@@ -202,6 +207,7 @@ export function parseAiCorpus(value: unknown, count: number): AiCorpusCase[] | n
       // Only generated and adversarial final cases are accepted here, including from older workers.
       caseOrigin: "protected_holdout",
       origin: item.origin as AiCorpusCase["origin"],
+      ...(item.generator !== undefined && { generator: item.generator as AiCorpusCase["generator"] }),
       input: { sha256: item.input.sha256, size: item.input.size },
       output: { sha256: item.output.sha256, size: item.output.size }
     });
@@ -355,7 +361,7 @@ function parseMeasure(value: unknown): AiExecutionMeasure | undefined {
 }
 
 /** A replay's runs as a runner reports them, checked field by field; null if they aren't `repeat` valid runs. */
-export function parseAiReplayRuns(value: unknown, repeat: number): AiReplayRun[] | null {
+export function parseAiReplayRuns(value: unknown, repeat: number, compiler?: CompilerInputs): AiReplayRun[] | null {
   if (!Array.isArray(value) || value.length !== repeat) return null;
   const runs: AiReplayRun[] = [];
   for (const item of value) {
@@ -363,11 +369,12 @@ export function parseAiReplayRuns(value: unknown, repeat: number): AiReplayRun[]
     if (item.kind !== undefined && !(AI_FAILURE_KINDS as readonly unknown[]).includes(item.kind)) return null;
     if (item.verdict !== undefined && !(AI_FAILURE_VERDICTS as readonly unknown[]).includes(item.verdict)) return null;
     const execution = parseMeasure(item.execution);
+    const summary = text(item.summary, 2000);
     runs.push({
       outcome: item.outcome as AiReplayRun["outcome"],
       ...(item.outcome === "failed" ? { kind: (item.kind as AiFailureKind) || "unclassified" } : {}),
       ...(item.verdict ? { verdict: item.verdict as AiFailureVerdict } : {}),
-      summary: text(item.summary, 2000),
+      summary: compiler && summary ? aiCompilerDiagnostic(summary, compiler).slice(0, 2000) : summary,
       ...(execution ? { execution } : {})
     });
   }

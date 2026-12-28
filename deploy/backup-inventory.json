@@ -26,7 +26,7 @@
     {"name":"registered","path":"data/minio/<bucket>/<uuid>","owner":"file","policy":"restore"},
     {"name":"candidate","path":"data/minio/<bucket>/<uuid>","owner":"ai_manifest_file","states":["staging","sealed","pending"],"policy":"restore"},
     {"name":"installed","path":"data/minio/<bucket>/<uuid>","owner":"ai_manifest_file","states":["approved"],"policy":"restore"},
-    {"name":"workspace","path":"data/minio/<bucket>/<objectUuid>","owner":"ai_artifact","includes":["workspace","artifact","sealedContinuation"],"policy":"restore"},
+    {"name":"workspace","path":"data/minio/<bucket>/<objectUuid>","owner":"ai_artifact","includes":["workspace","artifact","sealedContinuation","verificationInputs","verificationProof","protocolSnapshot"],"policy":"restore"},
     {"name":"evidence","path":"temporary/ai-evidence/<id>/<role>","owner":"ai_observation","states":["stored","partial"],"policy":"restore"},
     {"name":"execution","path":"temporary/ai-execution/<taskId>/","owner":"ai_execution","states":["Queued","Running","Complete"],"includes":["request","transfers","files","bundle","proof"],"policy":"restore"},
     {"name":"discarded","path":"data/minio/<bucket>/<uuid>","owner":"ai_manifest_file","states":["discarded","stale","expired"],"policy":"disposable"},

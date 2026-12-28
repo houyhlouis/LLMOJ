@@ -43,6 +43,7 @@ import { translationPrompt, translateFragments, TranslationReview } from "./ai-t
 import { cleanSavedPlan } from "./ai-test-plan";
 
 import { AiExecutionService } from "./ai-execution.service";
+import { dataRequirements } from "./ai-job-options";
 import { releaseSamples } from "./ai-sample-snapshot";
 
 import { AiEvidenceService } from "./ai-evidence.service";
@@ -92,6 +93,10 @@ import { AI_REPAIR_LIMITS, AiRepairState, aiWrittenProgram, repairState, sha256O
 import { currentAiRuntime } from "./ai-runtime";
 
 import { AiArtifactStore } from "./artifact/artifact-store";
+
+import { runProtocol } from "./protocol/job";
+import { runVerified } from "./verification/goals-job";
+import { admittedRequirements } from "./verification/goals-plan";
 import { runSolution } from "./agent/job";
 import { jobAccount } from "./graph/accounting";
 import {
@@ -106,6 +111,7 @@ import { acceptAuthoring, checkStatement, graphSearch, draftSnapshot, publishAut
 import { use } from "./graph/dependencies";
 import { currentGraph } from "./graph/context";
 import { protectWorkflow } from "./ai-source-safety";
+import { regenerateRejected, rejectedRoles } from "./graph/preflight-repair";
 import { GraphRun } from "./graph/engine";
 import { NodeRunner } from "./graph/runner";
 import { hydrateGraph, prepareGraphSources } from "./graph/state";
@@ -115,6 +121,7 @@ import { SYSTEM, generateRoleText } from "./graph/text-port";
 import { ImportNodes } from "./graph/import-nodes";
 import { HELPER_STATE, deletePrograms } from "./graph/testdata-nodes";
 
+import type { AiRequiredFeature } from "../judge/ai-requirements";
 import { UserEntity } from "../user/user.entity";
 import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
 import { ProblemService } from "../problem/problem.service";
@@ -209,7 +216,7 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
   }
 
   async execute(job: AiJobEntity) {
-    if (job.action === "solve" || job.action === "verify")
+    if (!job.input?.protocol && (job.action === "solve" || job.action === "verify"))
       return await runSolution(job, {
         db: this.db,
         files: this.files,
@@ -244,7 +251,8 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
         async () => {
           const user = await this.coordinator.assertJob(job);
           if ((await this.coordinator.policy()).paused) throw new AiError("AI_PAUSED");
-          if (job.input.corpusPolicy !== "private") await this.coordinator.assertEvidenceRead(user);
+          if (job.input.verification || job.input.protocol || job.input.corpusPolicy !== "private")
+            await this.coordinator.assertEvidenceRead(user);
         }
       );
       await this.coordinator.assertJob(job);
@@ -270,14 +278,48 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
     const { runner } = graph;
     return await graph.run(async () => {
       try {
-        await withWorkflowModels(
-          job,
-          captured,
-          async () => {
-            await this.coordinator.assertJob(job);
-          },
-          () => this.executeActions(job, captured)
-        );
+        if (job.input.protocol) {
+          const user = await this.coordinator.assertJob(job);
+          const problem = await this.coordinator.editable(user, job.problemId);
+          const snapshot = await this.publisher.snapshot(problem);
+          if ((await this.manifests.baseline(problem, snapshot)) !== job.input.protocol.baseline)
+            throw new AiError("PROBLEM_CHANGED_DURING_AI");
+          try {
+            const authorizeModel = async () => {
+              await runner.authorize();
+            };
+            if (job.input.task.obligations.includes("source")) {
+              await withWorkflowModels(job, captured, authorizeModel, () => this.executeActions(job, captured));
+              if (workflowState(job.state).provenance.status !== "verified") throw new AiError("AI_PROVENANCE_POLICY");
+            }
+            await runProtocol(
+              graph,
+              this.files,
+              this.configuration,
+              this.coordinator,
+              snapshot,
+              () => this.runDataPath(job, user, problem, captured, snapshot, 0, 100),
+              (headers, declared, requires) =>
+                withWorkflowModels(job, captured, authorizeModel, () =>
+                  this.ensureTaskContract(job, captured, problem, snapshot, { headers, declared }, requires)
+                )
+            );
+            await this.acknowledgeRuns(job);
+          } catch (error) {
+            await this.stopRuns(job, error);
+            throw error;
+          } finally {
+            await releaseSamples(job).catch(() => logger.error(`Could not clean AI samples for job ${job.id}`));
+          }
+        } else
+          await withWorkflowModels(
+            job,
+            captured,
+            async () => {
+              await this.coordinator.assertJob(job);
+            },
+            () => this.executeActions(job, captured)
+          );
         job.state.account = await jobAccount(this.db.manager, runner.run).catch(() => null);
         await this.coordinator.saveGraph(job);
       } catch (error) {
@@ -302,7 +344,8 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
     delete state.blocking;
     const task = compileAiTask(job.action, job.input, config, job.state);
     task.checkConfiguration(false);
-    const { actions } = task;
+    // Protocol execution owns all steps after the shared provenance gate.
+    const actions = job.input?.protocol ? task.actions.filter(a => a.name === "source") : task.actions;
     job.state.provenanceRequired = task.required;
     if (job.input?.authoring === 1 && job.action === "tutorial" && !job.state.tutorialCorrection) {
       const actor = await this.coordinator.assertJob(job);
@@ -357,7 +400,11 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
         }
         if (currentGraph() && action === "testdata" && problem.type !== ProblemType.Traditional)
           throw new AiError("UNSUPPORTED_AI_TASK_CONTRACT");
-        if (contract && !(currentGraph() && job.state.testdataManifestId))
+        if (
+          contract &&
+          !(action === "source" && (job.input.verification || job.input.protocol)) &&
+          !(currentGraph() && job.state.testdataManifestId)
+        )
           await this.ensureTaskContract(job, config, problem, snapshot);
         if (action === "testdata")
           try {
@@ -385,24 +432,34 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
             await this.edit(job, user, problem, config, snapshot, action);
           } catch (error) {
             if (
-              action !== "source" ||
-              !(error instanceof AiError) ||
-              ["PROVIDER_DATA_BLOCKED", "PROVIDER_ACKNOWLEDGEMENT_UNKNOWN", "PROVIDER_RESULT_UNRECOVERABLE"].includes(
-                error.code
-              ) ||
-              !/^(?:PROVIDER_|SEARCH_|MCP_|MODEL_|INVALID_MODEL_|EMPTY_MODEL_|AI_SOURCE_|INVALID_SEARCH_)/.test(
-                error.code
+              action === "tutorial" &&
+              job.action !== "tutorial" &&
+              !job.state.tutorialCorrection &&
+              error instanceof AiError &&
+              error.code === "TUTORIAL_CORRECTION_UNAVAILABLE"
+            ) {
+              job.state.warnings = [...new Set([...(job.state.warnings || []), "TUTORIAL_REFERENCE_UNAVAILABLE"])];
+            } else {
+              if (
+                action !== "source" ||
+                !(error instanceof AiError) ||
+                ["PROVIDER_DATA_BLOCKED", "PROVIDER_ACKNOWLEDGEMENT_UNKNOWN", "PROVIDER_RESULT_UNRECOVERABLE"].includes(
+                  error.code
+                ) ||
+                !/^(?:PROVIDER_|SEARCH_|MCP_|MODEL_|INVALID_MODEL_|EMPTY_MODEL_|AI_SOURCE_|INVALID_SEARCH_)/.test(
+                  error.code
+                )
               )
-            )
-              throw error;
-            state.provenance = { status: "unverified", reason: error.code };
-            job.state.sourceSearch = { ...job.state.sourceSearch, status: "unverified" };
-            job.state.warnings = [...new Set([...(job.state.warnings || []), "source_unverified"])];
-            await this.coordinator.checkpoint(job, "source.unverified", job.progress);
-            if (task.required) {
-              state.blocking = { kind: "provenance_policy", status: "unverified" };
+                throw error;
+              state.provenance = { status: "unverified", reason: error.code };
+              job.state.sourceSearch = { ...job.state.sourceSearch, status: "unverified" };
+              job.state.warnings = [...new Set([...(job.state.warnings || []), "source_unverified"])];
               await this.coordinator.checkpoint(job, "source.unverified", job.progress);
-              throw new AiError("AI_PROVENANCE_POLICY");
+              if (task.required) {
+                state.blocking = { kind: "provenance_policy", status: "unverified" };
+                await this.coordinator.checkpoint(job, "source.unverified", job.progress);
+                throw new AiError("AI_PROVENANCE_POLICY");
+              }
             }
           }
         }
@@ -431,11 +488,14 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
     config: AiConfiguration,
     problem: ProblemEntity,
     snapshot: AiProblemSnapshot,
-    allowCollection = job.step === "testdata"
+    protocol?: { headers: Record<string, string>; declared: import("./protocol/schema").Declaration },
+    protocolRequirements?: readonly AiRequiredFeature[],
+    allowCollection = true
   ): Promise<void> {
     const state = workflowState(job.state, job.input?.workflow);
     const projected = job.input?.features?.prompts === 1;
-    const { source, references, fingerprint, saved, step } = contractInputs(job, snapshot, problem.type);
+    const { source, references, fingerprint: initial, saved, step } = contractInputs(job, snapshot, problem.type);
+    const fingerprint = protocol ? aiContractDigest([initial, protocol]) : initial;
     // Only this claimed worker attempt can reuse an availability check. The runner still checks ABI and capability
     // at actual dispatch. A new worker gets a fresh job object and therefore rechecks before it spends anything.
     const verified =
@@ -449,11 +509,26 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
       allowCollection &&
       verified &&
       (await this.runnerService?.deferForCompletedRun?.(job, () =>
-        this.ensureTaskContract(job, config, problem, snapshot, false)
+        this.ensureTaskContract(job, config, problem, snapshot, protocol, protocolRequirements, false)
       ))
     )
       return;
-    const available = (await this.runnerService?.availableCapabilities(job, verified)) || [];
+    // Admission precedes the first workflow checkpoint. A returning worker must
+    // support the admitted checks even when there is no verified snapshot yet.
+    const { input } = job;
+    const traditional = problem.type === ProblemType.Traditional;
+    const contract =
+      verified ??
+      input?.task?.contract ??
+      (traditional && input?.engine === "legacy" ? batchTaskContract() : undefined);
+    const needs =
+      protocolRequirements ??
+      (input?.verification
+        ? admittedRequirements(input)
+        : input?.engine && (input.authoring || job.action === "testdata") && job.state.dataset !== null
+          ? dataRequirements(input.features, !!job.state.pinnedReference, traditional)
+          : undefined);
+    const available = (await this.runnerService?.availableCapabilities(job, contract, needs)) || [];
     if (!state.contract?.value || state.contract.snapshot !== fingerprint) {
       state.contract = { status: "unverified", snapshot: fingerprint, available, checkedAt: new Date().toISOString() };
       await this.coordinator.checkpoint(job, "contract.extract", job.progress);
@@ -465,7 +540,7 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
                 (await this.roleModel(
                   step.role,
                   config,
-                  `${TASK_CONTRACT_PROMPT}\nStatement: ${JSON.stringify(source || mathematicalContext(snapshot))}${projected ? "" : `\nExisting unverified public plan: ${JSON.stringify(job.state.plan || null)}`}\nPublic source references: ${JSON.stringify(references)}`
+                  `${TASK_CONTRACT_PROMPT}\nStatement: ${JSON.stringify(source || mathematicalContext(snapshot))}${projected ? "" : `\nExisting unverified public plan: ${JSON.stringify(job.state.plan || null)}`}\nPublic source references: ${JSON.stringify(references)}${protocol ? `\nPinned public settings: ${JSON.stringify({ type: problem.type, grader: !!snapshot.judgeInfo.grader, ...protocol })}. Use the exact declared API. Report the actual statement semantics even when they conflict with settings. Never invent a callback. Return persistent_duplex or subtask scoring when required.` : ""}`
                 ))
             );
       if (
@@ -478,7 +553,16 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
     }
     delete job.state.pendingTaskContract;
     const required = state.contract.value;
-    const supported = available.find(capabilities => !executionCapabilityGaps(job, required, capabilities).length);
+    const supported = available.find(
+      capabilities => !executionCapabilityGaps(job, required, capabilities, needs).length
+    );
+    if (
+      protocol &&
+      (!supported ||
+        required.mode !== job.input.task.contract.mode ||
+        required.lifetime !== job.input.task.contract.lifetime)
+    )
+      throw new AiError("AI_REVIEW_REQUIRED");
     if (currentGraph() && job.input.policy.execution === "local" && supported) {
       const isolated = "operationWorkspace" in supported && supported.operationWorkspace === 1;
       if (job.state.graphLocal === 1 && !isolated) throw new AiError("AI_CAPABILITY_UNSUPPORTED");
@@ -492,7 +576,7 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
         kind: "needs_configuration",
         required,
         available,
-        missing: executionCapabilityGaps(job, required, available[0])
+        missing: executionCapabilityGaps(job, required, available[0], needs)
       };
     await this.coordinator.checkpoint(job, supported ? "contract.verified" : "needs_configuration", job.progress);
     if (!supported) throw new AiError("AI_TASK_NEEDS_CONFIGURATION", state.blocking.kind);
@@ -560,12 +644,14 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
     bindPreview: boolean
   ) {
     if (job.action === "solve" || job.action === "verify") throw new AiError("INVALID_RETRY_MODE");
-    if (job.state.pinnedReference && (retryFrom === "std" || retryFrom === "regenerate" || role === "std"))
+    const focused = retryFrom === "regenerate" && rejectedRoles(job).length > 0;
+    if (
+      job.state.pinnedReference &&
+      (retryFrom === "std" || (retryFrom === "regenerate" && !focused) || role === "std")
+    )
       throw new AiError("INVALID_RETRY_MODE");
     const state = this.retryState({ ...job, state: structuredClone(job.state) }, retryFrom, role);
-    if (job.input?.engine === "graph") {
-      if (retryFrom === "regenerate") state.graphRevision = job.revision;
-    }
+    if (job.input?.engine === "graph" && retryFrom === "regenerate" && !focused) state.graphRevision = job.revision;
     cleanSavedPlan(state);
     const snapshot = problem ? await this.publisher.snapshot(problem, manager) : undefined;
     const factsDigest =
@@ -754,6 +840,7 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
       }
       return state;
     }
+    if (retryFrom === "regenerate" && regenerateRejected(job, state)) return state;
     if (retryFrom === "regenerate" && state.dataset) {
       state.datasetRevision = (state.datasetRevision || 1) + 1;
       delete state.dataset;
@@ -853,10 +940,12 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
     const options: AiRetryFrom[] = [];
     if (this.repairRoles(job).length) options.push("repair");
     if (this.canRetrySamples(job)) options.push("validate-samples", "std");
-    // Writing every program again is for a job that wrote programs and failed running them
+    const focused = rejectedRoles(job).length > 0;
+    // A focused retry never replaces a pinned solution.
     if (
       job.state.plan &&
-      (((job.state.makeCode || job.state.graphLinks?.["src.make"]) && job.state.repair?.review) ||
+      (focused ||
+        ((job.state.makeCode || job.state.graphLinks?.["src.make"]) && job.state.repair?.review) ||
         [
           "plan_schema",
           "plan_feasibility",
@@ -866,7 +955,7 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
         ].includes(job.state.workflow?.blocking?.kind))
     )
       options.push("regenerate");
-    return job.state.pinnedReference ? options.filter(o => o !== "std" && o !== "regenerate") : options;
+    return job.state.pinnedReference ? options.filter(o => o !== "std" && (o !== "regenerate" || focused)) : options;
   }
 
   /** The programs the owner may have repaired: those the job stopped at that it wrote (or a tutorial's solution). */
@@ -1081,6 +1170,8 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
           }
           return;
         }
+        // Private checks and candidates must keep the author's pinned revision unchanged.
+        if (job.input?.protocol || job.input?.verification) return;
         await publishAuthoring("apply.source", ["provenance"], finish =>
           this.publisher.commitProblem(job, snapshot, async (manager, current) => {
             const revision = await this.publisher.applyStatement(
@@ -1410,7 +1501,7 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
         const binding = (id: number): AiTutorialBinding => ({
           discussionId: id,
           locale,
-          sha256: tutorialCodeSha(content, !!job.state.graderCode),
+          sha256: tutorialCodeSha(content, !!job.state.graderCode || !!job.state.tutorialReference?.grader),
           ...(job.state.tutorialReference
             ? { reference: job.state.tutorialReference, normalized: job.state.algorithmFacts?.digest }
             : {}),
@@ -1449,7 +1540,8 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
                   manager,
                   job,
                   async target => (await this.publications([target], manager)).get(target.id),
-                  effectiveFileIo
+                  effectiveFileIo,
+                  snapshot.type
                 );
               }
               if (!(await this.discussions.userHasCreateDiscussionPermission(currentUser, undefined, manager)))
@@ -1473,7 +1565,8 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
         this.db.manager,
         target,
         async source => (await this.publications([source])).get(source.id),
-        resolveAiFileIo(snapshot.judgeInfo)
+        resolveAiFileIo(snapshot.judgeInfo),
+        snapshot.type
       );
       return true;
     } catch (error) {
@@ -1500,7 +1593,8 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
       this.db.manager,
       job,
       async target => (await this.publications([target])).get(target.id),
-      fileIo
+      fileIo,
+      snapshot.type
     );
     if (pending && problem.isPublic) throw new AiError("TUTORIAL_CORRECTION_UNAVAILABLE", "NO_REFERENCE");
     if (
@@ -1524,12 +1618,13 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
       );
     const { contents, facts: algorithmFacts } = await explainReference(
       reference,
-      !!job.state.graderCode,
+      !!job.state.graderCode || !!binding.grader,
       snapshot.statements[0].locale,
       data,
       facts,
       installedIo,
-      (role, prompt) => this.roleModel(role, config, prompt)
+      (role, prompt) => this.roleModel(role, config, prompt),
+      binding.dataTested
     );
     job.state.tutorialReference = binding;
     job.state.algorithmFacts = algorithmFacts;
@@ -1759,7 +1854,10 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
           }
         : { id: owner.id, problemId: discussion.problemId, state };
       const evidence = (await this.publications([target])).get(target.id);
-      const actual = tutorialCodeSha(await this.discussions.getDiscussionContent(discussion), !!state.graderCode);
+      const actual = tutorialCodeSha(
+        await this.discussions.getDiscussionContent(discussion),
+        !!state.graderCode || !!binding.reference?.grader
+      );
       if (actual !== binding.sha256) return { status: actual ? "unchecked" : "no-code" };
       const status = tutorialCodeStatus(
         binding,
@@ -1821,10 +1919,10 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
     return new Map(
       bindings.map(({ job, bindings: items }) => {
         const codes = new Map<number, string | null>();
-        for (const { discussionId } of items) {
+        for (const { discussionId, reference } of items) {
           const row = byId.get(discussionId);
           if (row && row.problemId === job.problemId)
-            codes.set(discussionId, tutorialCodeSha(row.content, !!job.state.graderCode));
+            codes.set(discussionId, tutorialCodeSha(row.content, !!job.state.graderCode || !!reference?.grader));
         }
         return [job.id, codes];
       })
@@ -1856,7 +1954,20 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
     base: number,
     share: number
   ) {
-    return await this.runDataPath(job, user, problem, config, snapshot, base, share);
+    const work = () => this.runDataPath(job, user, problem, config, snapshot, base, share);
+    if (
+      job.input.verification &&
+      (await this.manifests.baseline(problem, snapshot)) !== job.input.verification.baseline
+    )
+      throw new AiError("PROBLEM_CHANGED_DURING_AI");
+    if (job.input.verification)
+      return await runVerified(
+        { graph: currentGraph(), files: this.files, snapshot },
+        this.configuration,
+        this.coordinator,
+        work
+      );
+    return await work();
   }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- The versioned runner wire payload is checked by the operation-specific consumers below.
   protected async runSandbox(job: AiJobEntity, request: any, progress: (value: any) => Promise<void>): Promise<any> {

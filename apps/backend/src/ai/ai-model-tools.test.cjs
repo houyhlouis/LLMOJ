@@ -185,7 +185,11 @@ test("one bounded assignment per development call, typed reports, isolated recei
     authorize: async () => {}
   };
   const old = { ...AI_RUNNER_CAPABILITIES, compoundExecution: undefined };
-  s.execution.availableCapabilities = async () => [old];
+  s.execution.availableCapabilities = async (job, contract, required) => {
+    assert.deepEqual(contract, job.input.task.contract);
+    assert.deepEqual(required, ["buildReceipts", "compoundExecution"]);
+    return [old];
+  };
   assert.equal(await compoundAvailable(s), false);
   const objects = new Map();
   const w = {

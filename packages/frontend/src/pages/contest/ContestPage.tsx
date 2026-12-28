@@ -26,6 +26,9 @@ import { VirtualParticipationPanel, virtualRunActive } from "./VirtualRun";
 // Most contests fit on one page, where the browser's own search finds everybody
 const RANKS_PER_PAGE = 200;
 
+const problemIo = (problem: { inputFilename?: string; outputFilename?: string }) =>
+  problem.inputFilename ? `${problem.inputFilename} / ${problem.outputFilename}` : tr("标准输入输出", "Standard I/O");
+
 export const ContestPage = observer(function ContestPage({
   id,
   initial,
@@ -201,13 +204,13 @@ export const ContestPage = observer(function ContestPage({
               {tr("比赛尚未开始，题目将在开始后公开。", "Problems will become available when the contest starts.")}
             </Message>
           ) : (
-            <Table basic="very">
+            <Table basic="very" unstackable>
               <Table.Header>
                 <Table.Row>
                   <Table.HeaderCell>#</Table.HeaderCell>
                   <Table.HeaderCell>{tr("题目", "Problem")}</Table.HeaderCell>
-                  <Table.HeaderCell>{tr("权重", "Weight")}</Table.HeaderCell>
-                  <Table.HeaderCell>{tr("文件输入输出", "File I/O")}</Table.HeaderCell>
+                  <Table.HeaderCell className={style.wide}>{tr("权重", "Weight")}</Table.HeaderCell>
+                  <Table.HeaderCell className={style.wide}>{tr("文件输入输出", "File I/O")}</Table.HeaderCell>
                   <Table.HeaderCell>{tr("我的成绩", "My result")}</Table.HeaderCell>
                   <Table.HeaderCell>{tr("通过 / 参与", "Solved / attempted")}</Table.HeaderCell>
                 </Table.Row>
@@ -218,13 +221,12 @@ export const ContestPage = observer(function ContestPage({
                     <Table.Cell>{problemLetter(i)}</Table.Cell>
                     <Table.Cell>
                       <Link href={`/contest/${id}/problem/${p.id}`}>{p.title}</Link>
+                      <div className={style.narrow}>
+                        {tr("权重", "Weight")} {p.weight} · {problemIo(p)}
+                      </div>
                     </Table.Cell>
-                    <Table.Cell>{p.weight}</Table.Cell>
-                    <Table.Cell>
-                      {p.inputFilename
-                        ? `${p.inputFilename} / ${p.outputFilename}`
-                        : tr("标准输入输出", "Standard I/O")}
-                    </Table.Cell>
+                    <Table.Cell className={style.wide}>{p.weight}</Table.Cell>
+                    <Table.Cell className={style.wide}>{problemIo(p)}</Table.Cell>
                     <Table.Cell>
                       {detail.ownResults?.[p.id] ? (
                         <Link href={`/contest/${id}/submission/${detail.ownResults[p.id].submissionId}`}>
@@ -415,7 +417,7 @@ export const ContestPage = observer(function ContestPage({
           {loading && <Loader active inline="centered" size="small" className={style.loading} />}
           {data && (
             <div className={stale ? `${style.tableScroll} ${style.stale}` : style.tableScroll} aria-busy={stale}>
-              <Table basic="very">
+              <Table basic="very" unstackable>
                 <Table.Header>
                   <Table.Row>
                     {[
@@ -449,14 +451,16 @@ export const ContestPage = observer(function ContestPage({
                           {detail.problems.find((p: any) => p.id === s.contestProblemId)?.title}
                         </Link>
                       </Table.Cell>
-                      <Table.Cell>
+                      <Table.Cell className={style.nowrap}>
                         <Label color={s.status === "Accepted" ? "green" : undefined}>
                           {contestStatusText(s.status)}
                         </Label>
                       </Table.Cell>
                       <Table.Cell>{s.score ?? "—"}</Table.Cell>
-                      <Table.Cell>{contestLanguageName(s.codeLanguage, localizeLanguage)}</Table.Cell>
-                      <Table.Cell>{formatDate(s.submitTime)}</Table.Cell>
+                      <Table.Cell className={style.nowrap}>
+                        {contestLanguageName(s.codeLanguage, localizeLanguage)}
+                      </Table.Cell>
+                      <Table.Cell className={style.nowrap}>{formatDate(s.submitTime)}</Table.Cell>
                     </Table.Row>
                   ))}
                 </Table.Body>

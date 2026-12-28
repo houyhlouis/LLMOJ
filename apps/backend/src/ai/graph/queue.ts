@@ -15,6 +15,7 @@ type Ticket = {
   reject: (reason: unknown) => void;
   signal?: AbortSignal;
   localJob?: string;
+  startToken?: string;
   deadline: number;
 };
 
@@ -39,10 +40,10 @@ export class ReadyQueue {
     return queues.get(pool);
   }
 
-  take(id: string, deadline: string, signal?: AbortSignal, localJob?: string) {
+  take(id: string, deadline: string, signal?: AbortSignal, localJob?: string, startToken?: string) {
     return new Promise<Claim>((resolve, reject) => {
       if (this.waiting.has(id)) throw new AiError("OPERATION_CONFLICT");
-      this.waiting.set(id, { resolve, reject, signal, localJob, deadline: Date.parse(deadline) });
+      this.waiting.set(id, { resolve, reject, signal, localJob, startToken, deadline: Date.parse(deadline) });
       this.wake();
     });
   }
@@ -85,8 +86,9 @@ export class ReadyQueue {
       }
       const eligible = [...this.waiting].filter(([, ticket]) => !this.local.has(ticket.localJob)).map(([id]) => id);
       if (!eligible.length) return;
+      const starts = new Map(eligible.map(id => [id, this.waiting.get(id).startToken] as const));
       // eslint-disable-next-line no-await-in-loop -- Recompute eligibility after each grant.
-      const claim = await this.operations.claim(this.pool, this.worker, LEASE_MS, eligible);
+      const claim = await this.operations.claim(this.pool, this.worker, LEASE_MS, eligible, starts);
       if (!claim) {
         // eslint-disable-next-line no-await-in-loop -- Detect blocked tickets after an unsuccessful bid.
         const rows = await this.db.manager

@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { channel } from "node:diagnostics_channel";
+import { executionCounts } from "../../dev/judge-sampler.mjs";
 import { queueClock } from "../queue-clock.mjs";
 import { draftPolicy, draftSetup } from "./fixtures/draft.mjs";
 
@@ -64,9 +65,22 @@ export function statusMeter(record) {
   };
 }
 
-export function subscriber(record, stop) {
+export function subscriber(record, stop, sampleFile) {
+  const solution = proof => {
+    const event = { solutionAt: Date.now(), proof };
+    if (sampleFile) {
+      try {
+        event.compilerCount = executionCounts(sampleFile).compilers;
+      } catch {
+        // A missing sampler leaves this milestone unmeasured.
+        event.compilerCount = null;
+      }
+    }
+    record(event);
+  };
   const completed = new WeakMap();
   const pending = new WeakMap();
+  const qualified = new WeakSet();
   function changed({ metadata, entity: row, queryRunner: runner }) {
     if (!row) return;
     const table = metadata.tableName;
@@ -95,6 +109,19 @@ export function subscriber(record, stop) {
     }
     if (table === "ai_response_checkpoint" && row.lifecycle === "pending") return pauseAt("model");
     if (table === "ai_job") {
+      // Earliest durable solution evidence. Package completion is a different event.
+      if (
+        row.step === "testdata.candidate-qualified" &&
+        row.state?.workflow?.candidates?.some(c => c.role === "novel" && c.status === "qualified")
+      )
+        solution("qualified");
+      const passed = row.state?.solutionResult;
+      if (
+        passed?.verdict === "passed" &&
+        passed.samples > 0 &&
+        (passed.assurance === "independent-small" || passed.assurance === "protocol")
+      )
+        solution("solution");
       if (["testdata.quality-differential", "testdata.generate"].includes(row.step)) return pauseAt("judge");
       if (row.step === "testdata.upload" && !row.state) return pauseAt("transfer");
       if (row.step === "testdata.upload" && row.state?.testdataManifestId) return pauseAt("sealed");
@@ -117,13 +144,40 @@ export function subscriber(record, stop) {
       const state = parameters?.[index];
       record({ checkpoint: true, stateBytes: typeof state === "string" ? Buffer.byteLength(state) : null });
     },
-    afterInsert: changed,
+    afterInsert(event) {
+      const { metadata, entity: row, queryRunner } = event;
+      if (metadata.tableName === "ai_verification_receipt" && row?.kind === "proof.qualification") {
+        // Only acceptQualification produces this proof, after validating the
+        // samples and excluding baseline and rejected targets. A worker reply
+        // precedes that decision. The operation fence can still roll back.
+        const proof = row.summary?.receipt;
+        const cases = proof?.counters?.cases;
+        if (
+          row.outcome === "pass" &&
+          row.summary?.kind === "proof" &&
+          proof?.kind === "qualification" &&
+          proof.outcome === "pass" &&
+          proof.operationId === row.operationId &&
+          proof.attemptId === row.attemptId &&
+          Number.isSafeInteger(cases) &&
+          cases > 0 &&
+          proof.counters.passed === cases &&
+          queryRunner?.isTransactionActive
+        )
+          qualified.add(queryRunner);
+        return;
+      }
+      return changed(event);
+    },
     afterUpdate: changed,
     afterTransactionRollback({ queryRunner }) {
+      qualified.delete(queryRunner);
       pending.delete(queryRunner);
     },
     afterTransactionCommit({ queryRunner }) {
-      if (queryRunner.isTransactionActive || !pending.has(queryRunner)) return;
+      if (queryRunner.isTransactionActive) return;
+      if (qualified.delete(queryRunner)) solution("qualified");
+      if (!pending.has(queryRunner)) return;
       const point = pending.get(queryRunner);
       pending.delete(queryRunner);
       return stop(point);
@@ -172,7 +226,7 @@ function install() {
     if (source.options.database === "llmoj_dev") {
       if (process.env.LLMOJ_AI_BENCHMARK_DRAFT === draftPolicy) source.subscribers.push(draftSetup());
       if (process.env.LLMOJ_AI_BENCHMARK_QUEUE === "1") source.subscribers.push(queueClock(record));
-      source.subscribers.push(subscriber(record, stop), meter);
+      source.subscribers.push(subscriber(record, stop, path.join(dir, "judge-output", "scheduler")), meter);
       record({ observer: 1 });
     }
     return source;

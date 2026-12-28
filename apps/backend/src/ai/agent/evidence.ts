@@ -183,6 +183,7 @@ export async function evidence(db: DataSource, files: FileService, job: AiJobEnt
     });
   }
   return resultView.parse({
+    ...(report.protocol && job.input.protocol && { protocol: report.protocol }),
     verdict: outcome.verdict,
     reading: report.reading ?? null,
     decision: await decision(result, outcome),

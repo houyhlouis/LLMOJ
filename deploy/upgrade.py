@@ -1760,6 +1760,17 @@ class Upgrade:
                       "AND COALESCE(JSON_EXTRACT(state,'$.graphRetired'),'false') NOT IN ('true','1')"
         ):
             fail('Rollback refused: admitted AI job settings need the current reader. Finish or cancel these jobs first.')
+        for field, reader in (('verification', 'dist/ai/verification/package-proof.js'),
+                              ('protocol', 'dist/ai/protocol/job.js')):
+            if supports(reader):
+                continue
+            # A completed job can still have a candidate awaiting the locked proof check.
+            selected = f"JSON_EXTRACT(input,'$.{field}') IS NOT NULL"
+            if requires('ai_job', selected + " AND status IN ('queued','running','failed') "
+                        "AND COALESCE(JSON_EXTRACT(state,'$.graphRetired'),'false') NOT IN ('true','1')") or requires(
+                    'ai_testdata_manifest', "(state IN ('staging','sealed','pending') OR invalidate=1) AND EXISTS "
+                    f"(SELECT 1 FROM ai_job WHERE id=ai_testdata_manifest.jobId AND {selected})"):
+                fail(f'Rollback refused: finish or cancel AI {field} work and resolve pending candidates first.')
         if not supports('dist/ai/rollout/policy.js') and requires(
             'settings', "`key`='ai-rollout' AND (JSON_LENGTH(JSON_EXTRACT(value,'$.stops'))>0 OR "
                         "JSON_CONTAINS(JSON_EXTRACT(value,'$.rules[*].enabled'),'true')=1)"

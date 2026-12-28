@@ -11,7 +11,7 @@ import { transactionWithRetry } from "../../database/transaction-retry";
 import type { FileService } from "../../file/file.service";
 import { AiError } from "../ai.types";
 import { clock, identity, lockRun, type JobRun } from "../operation/job-lock";
-import { lockLease, type Lease } from "../operation/lease";
+import { lockLease, lockedOperation, type Lease } from "../operation/lease";
 import {
   artifact,
   artifactRole,
@@ -37,7 +37,7 @@ export type ArtifactDraft = Parsed<typeof draftSchema>;
 const parents = object({ version, refs });
 type Files = Pick<
   FileService,
-  "uploadFile" | "hashStoredObject" | "registerSealedUpload" | "readObject" | "discardSealedUpload"
+  "uploadFile" | "hashStoredObject" | "registerSealedUpload" | "readObject" | "discardSealedUpload" | "holdAiUpload"
 >;
 const sha = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 
@@ -110,12 +110,28 @@ export class AiArtifactStore {
   }
 
   private readonly roots: { row: AiArtifactEntity; bytes: Buffer; checked: boolean }[] = [];
+  private hold?: Awaited<ReturnType<FileService["holdAiUpload"]>>;
 
   // Freeze each root in memory when deciding the scope. Upload the whole batch after
   // releasing the read locks, then register it with the job after the scope is rechecked.
-  stageRoot(scope: JobScope, role: "statement" | "settings" | "solution", value: unknown) {
+  stageRoot(
+    scope: JobScope,
+    role:
+      | "statement"
+      | "settings"
+      | "solution"
+      | "interactor"
+      | "manager"
+      | "grader"
+      | "header"
+      | "sample"
+      | "input"
+      | "validator",
+    value: unknown,
+    name: string = role
+  ) {
     if (role === "solution") check(typeof value === "string" && value.trim().length > 0);
-    const bytes = Buffer.from(role === "solution" ? String(value) : JSON.stringify(value));
+    const bytes = Buffer.from(role === "settings" || role === "statement" ? JSON.stringify(value) : String(value));
     if (this.roots.reduce((sum, r) => sum + r.bytes.length, bytes.length) > this.quotaBytes)
       throw new AiError("WORKSPACE_QUOTA");
     const row: AiArtifactEntity = {
@@ -125,13 +141,25 @@ export class AiArtifactStore {
       sessionId: null,
       operationId: null,
       role,
-      nameHash: sha(role),
+      nameHash: sha(name),
       revision: 1,
       digest: sha(bytes),
       size: String(bytes.length),
-      visibility: "holdout",
+      visibility:
+        role === "header" || role === "sample"
+          ? "public"
+          : role === "input"
+            ? "development"
+            : ["interactor", "manager", "grader", "validator"].includes(role)
+              ? "author"
+              : "holdout",
       origin: "snapshot",
-      parentIds: { version: 1, refs: [] },
+      // The private protocol settings refer to the headers, examples and programs staged before them.
+      parentIds: {
+        version: 1,
+        refs:
+          role === "settings" ? this.roots.filter(r => r.row.role !== "statement").map(r => toArtifact(r.row).ref) : []
+      },
       createdAt: new Date(),
       expiresAt: null
     };
@@ -140,6 +168,7 @@ export class AiArtifactStore {
   }
 
   async uploadRoots(cleanup: string[]) {
+    this.hold = await this.files.holdAiUpload?.(this.roots.map(root => root.row.objectUuid));
     for (const root of this.roots) {
       const { row, bytes } = root;
       cleanup.push(row.objectUuid);
@@ -153,6 +182,7 @@ export class AiArtifactStore {
   }
 
   async registerRoots(manager: EntityManager) {
+    await this.hold?.transfer(manager);
     const createdAt = await clock(manager);
     for (const { row, checked } of this.roots) {
       check(checked);
@@ -167,6 +197,11 @@ export class AiArtifactStore {
       // eslint-disable-next-line no-await-in-loop -- Keep the pin atomic with root registration.
       await pinArtifact(manager, row);
     }
+  }
+
+  async releaseRootHold() {
+    // An abandoned hold also expires. A cleanup failure cannot undo an admitted job.
+    await this.hold?.release().catch(() => undefined);
   }
 
   async get(scope: JobScope, id: string, operationId: string) {
@@ -249,10 +284,13 @@ export class AiArtifactStore {
           roots.some(p => p.role === "workspace" || !canDerive(p.visibility, draft.visibility))
         )
           throw new AiError("ARTIFACT_VISIBILITY");
-        const { used, count } = await manager
+        const { used, count, previous, seconds } = await manager
           .createQueryBuilder(AiArtifactEntity, "a")
           .select("COALESCE(SUM(a.size), 0)", "used")
           .addSelect("COUNT(*)", "count")
+          .addSelect("MAX(CASE WHEN a.role = :role AND a.nameHash = :hash THEN a.revision ELSE 0 END)", "previous")
+          .addSelect("UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))", "seconds")
+          .setParameters({ role: draft.role, hash: nameHash })
           .where(scope)
           .getRawOne();
         if (
@@ -260,12 +298,7 @@ export class AiArtifactStore {
           (operation && Number(count) >= operation.budget.limits.artifacts)
         )
           throw new AiError("WORKSPACE_QUOTA");
-        const previous = await manager.findOne(AiArtifactEntity, {
-          select: ["revision"],
-          where: { ...scope, role: draft.role, nameHash },
-          order: { revision: "DESC" }
-        });
-        const createdAt = await clock(manager);
+        const createdAt = new Date(Math.round(Number(seconds) * 1000));
         const expiresAt = draft.expiresAt ? new Date(draft.expiresAt) : null;
         if (expiresAt && expiresAt <= createdAt) throw new AiError("ARTIFACT_UNAVAILABLE");
         const file = await this.files.registerSealedUpload(
@@ -280,7 +313,7 @@ export class AiArtifactStore {
           operationId: operation?.id ?? null,
           role: draft.role,
           nameHash,
-          revision: (previous?.revision || 0) + 1,
+          revision: Number(previous || 0) + 1,
           digest,
           size: String(bytes.length),
           visibility: draft.visibility,
@@ -292,7 +325,7 @@ export class AiArtifactStore {
         };
         await manager.insert(AiArtifactEntity, row);
         await pinArtifact(manager, row);
-        if (leased) await lockLease(manager, run);
+        if (leased) await lockedOperation(manager, run);
         return toArtifact(row);
       });
     } catch (e) {

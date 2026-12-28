@@ -546,17 +546,17 @@ export class AiService {
     const gaps: string[] = [];
     if (engine === "graph" && task.testdata && snapshot.type !== "Traditional")
       gaps.push("UNSUPPORTED_AI_TASK_CONTRACT");
+    const optionalUnavailable = task.searchPolicy === "off" ? ["source"] : [];
     if (task.actions.some(a => a.name === "tutorial") && !summary.unavailable.length) {
-      if (
-        (!task.testdata && !(await this.workflow.availableReference(input.problemId, snapshot))) ||
-        (task.testdata && snapshot.isPublic && (needsReview(input, aiSite().preview) || route.review))
-      )
+      if (!task.testdata && !(await this.workflow.availableReference(input.problemId, snapshot)))
         gaps.push("TUTORIAL_CORRECTION_UNAVAILABLE");
+      if (task.testdata && snapshot.isPublic && (needsReview(input, aiSite().preview) || route.review))
+        optionalUnavailable.push("tutorial");
     }
     const scope = {
       ...summary,
       actions: task.actions.map(a => a.name),
-      optionalUnavailable: task.searchPolicy === "off" ? ["source"] : [],
+      optionalUnavailable,
       gaps
     };
     return {

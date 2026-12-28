@@ -28,7 +28,7 @@ import {
 import type { Response } from "express"; // eslint-disable-line import/no-extraneous-dependencies
 
 import { AiJobReader } from "./read";
-import { AiJobActions } from "./actions";
+import { AiJobActions, JobFinished } from "./actions";
 import { AiJobEventDto } from "./contracts";
 import { positive, uuid, digest } from "./schema";
 import {
@@ -52,6 +52,7 @@ import {
 
 import { AiJobStreams, cursorFor } from "../events/streams";
 import { AiError } from "../ai.types";
+import { ProtocolProblem } from "../ai-protocol-execution";
 import { jobErrorCode } from "../ai-error-code";
 import type { UserEntity } from "../../user/user.entity";
 import { CurrentUser } from "../../common/user.decorator";
@@ -74,10 +75,16 @@ export async function respond<T>(id: string | null, work: () => Promise<T>) {
     return await work();
   } catch (error) {
     if (!(error instanceof AiError)) throw error;
+    if (!id && error instanceof ProtocolProblem)
+      throw new HttpException({ error: error.code, message: error.reason }, 400);
     const known = Object.prototype.hasOwnProperty.call(errors, error.code);
     const code = known ? error.code : jobErrorCode(error.code);
     const status = known ? errors[code] : 400;
-    const body = { error: code, message: code };
+    const body = {
+      error: code,
+      message: code,
+      ...(error instanceof JobFinished && { publication: error.publication })
+    };
     throw new HttpException(status === 409 ? conflictView.parse(body) : body, status);
   }
 }
@@ -181,6 +188,9 @@ export class AiJobsController {
   @ApiBody({ type: AiCancelV2Dto })
   @ApiCreatedResponse({ type: AiCancelledV2Dto })
   cancel(@CurrentUser() user: UserEntity, @Param("id") id: string, @Body() body: unknown) {
-    return respond(id, () => this.actions.cancel(user, id, cancelRequest.parse(body).expectedRevision));
+    return respond(id, () => {
+      const { expectedRevision, attempt } = cancelRequest.parse(body);
+      return this.actions.cancel(user, id, expectedRevision, attempt);
+    });
   }
 }

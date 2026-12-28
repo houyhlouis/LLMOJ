@@ -255,22 +255,22 @@ test("a new way of scoring is confirmed only with the proposal in view", options
   assert.equal(asked(jobRoute("/retry"), "post").length, 0);
 });
 
-test("a running job is cancelled after a question, also when it has moved on meanwhile", options, async t => {
+test("a running job is cancelled after a question, by the attempt that is shown", options, async t => {
+  const cancelled = attempt => {
+    const cancellation = {
+      ...{ state: "stopping", fence: 52, facts: ["requested", "stopping", "local-stopped"], provider: "pending" },
+      ...{ remote: "expired", cleanup: false, settled: false }
+    };
+    const status = { status: "cancelled", phase: "cancelled", revision: 52, canCancel: false, attempt };
+    return [working({ ...status, cancellation }), cancellation];
+  };
   const { tab, state, site } = await open(t, working(), {
     answers: {
-      [jobRoute("/cancel")]: (_site, { expectedRevision }) => {
-        if (expectedRevision !== 51) {
-          state.job = working({ revision: 51 });
-          return refused(409, { error: "STALE_REVISION", message: "STALE_REVISION" });
-        }
-        const cancellation = {
-          ...{ state: "stopping", fence: 52, facts: ["requested", "stopping", "local-stopped"], provider: "pending" },
-          ...{ remote: "expired", cleanup: false, settled: false }
-        };
-        state.job = working({
-          ...{ status: "cancelled", phase: "cancelled", revision: 52, canCancel: false },
-          cancellation
-        });
+      // It has moved on meanwhile. Only another attempt is another decision.
+      [jobRoute("/cancel")]: (_site, { attempt }) => {
+        if (attempt !== state.job.attempt) return refused(409, { error: "STALE_ATTEMPT", message: "STALE_ATTEMPT" });
+        const [job, cancellation] = cancelled(attempt);
+        state.job = job;
         return { version: 1, id: JOB_ID, revision: 52, status: "cancelled", cancellation, publication: none };
       }
     }
@@ -284,13 +284,39 @@ test("a running job is cancelled after a question, also when it has moved on mea
   assert.ok(!site.requests.some(({ name }) => name === jobRoute("/cancel")));
   await tap(tab, byText("button", "Cancel job"));
   await tab.until(`!!${byText("button", "Confirm cancellation")}`, true);
+  const { attempt } = state.job;
+  state.job = working({ attempt: attempt + 1 });
+  await tap(tab, byText("button", "Confirm cancellation"));
+  await tab.sees("The job was started again. Review again.");
+  await tab.until(`${byText("button", "Confirm cancellation")}?.disabled`, false);
+  state.job = working({ attempt, revision: 51 });
   await tap(tab, byText("button", "Confirm cancellation"));
   await tab.sees("Stopping");
   await tab.sees("Judge lease expired without confirmation");
   await tab.sees("Waiting for the provider");
   await tab.sees("Usage pending");
-  const revisions = site.requests.filter(({ name }) => name === jobRoute("/cancel")).map(({ body }) => body);
-  assert.deepEqual(revisions, [{ expectedRevision: 42 }, { expectedRevision: 51 }]);
+  const sent = site.requests.filter(({ name }) => name === jobRoute("/cancel")).map(({ body }) => body);
+  assert.deepEqual(
+    sent.map(body => body.attempt),
+    [attempt, attempt]
+  );
+  assert.ok(sent.every(body => body.expectedRevision >= 42));
+});
+
+test("a job that ended by itself needs no cancelling, and the page says so", options, async t => {
+  const { tab, state } = await open(t, working(), {
+    answers: {
+      [jobRoute("/cancel")]: () => {
+        state.job = failed();
+        return refused(409, { error: "JOB_FINISHED", message: "JOB_FINISHED", publication: none });
+      }
+    }
+  });
+  await tab.until(`!!${byText("button", "Cancel job")}`, true);
+  await tap(tab, byText("button", "Cancel job"));
+  await tab.until(`!!${byText("button", "Confirm cancellation")}`, true);
+  await tap(tab, byText("button", "Confirm cancellation"));
+  await tab.sees("Job failed");
 });
 
 test(

@@ -168,7 +168,13 @@ export class AiReplayService {
       });
       const message = await this.execution.replay(job, request, transfers);
       const execution = currentExecution(message);
-      const runs = parseAiReplayRuns(message?.replay?.runs, plan.repeat);
+      const runs = parseAiReplayRuns(
+        message?.replay?.runs,
+        plan.repeat,
+        plan.check === "compile"
+          ? { ...request, privateProgram: job.state.problemHelpers?.includes(plan.role) }
+          : undefined
+      );
       if (message?.validation?.profiles !== aiContractDigest(request.profiles) || !execution || !runs)
         throw new AiError("INVALID_SANDBOX_RESPONSE");
       measured = execution;

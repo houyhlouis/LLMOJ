@@ -178,7 +178,7 @@ for (const [description, answer, error, expected] of [
     "owner decision",
     () => ({
       name: "request_review",
-      args: { ambiguity: "Two output formats", alternatives: ["lines", "tokens"], evidence: [] }
+      args: { ambiguity: "Two output formats", alternatives: ["lines", "tokens"] }
     }),
     "AI_REVIEW_REQUIRED",
     1
@@ -553,6 +553,37 @@ test("a sealed report completes without its provider or worker, and missing proo
   assert.equal(s.calls.requests.length, 2);
   assert.equal(s.result().accepted.digest, sha(solver));
 });
+
+for (const goal of ["solve", "verify"]) {
+  test(goal + " waits for compound execution before the first paid turn", async t => {
+    const s = await setup(t, goal === "verify" ? { existing: solver } : {});
+    const { AI_RUNNER_CAPABILITIES: worker } = require("@libreoj/judge-protocol");
+    const fleet = [{ ...worker, compoundExecution: undefined }];
+    s.job.input.policy.execution = "judges";
+    s.job.input.task.policy.execution = "judges";
+    require("./ai-goals.fixture.cjs").queuedOperations(s.f, s);
+    const remote = s.f.workflow.execution;
+    delete remote.availableCapabilities;
+    remote.judgeGateway.availableAiCapabilities = async () => fleet;
+    remote.coordinator.assertReplayAccess = async id => assert.equal(id, s.job.id);
+    const probes = t.mock.method(remote, "judgeCapabilities");
+    const waiting = Promise.withResolvers();
+    remote.coordinator.progress = async (_, step) => {
+      if (step === "judge.queued") waiting.resolve();
+    };
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const pending = s.run();
+    await Promise.race([pending, waiting.promise]);
+    assert.equal(s.requests.length, 0);
+    assert.deepEqual(s.calls.queued, []);
+    assert.deepEqual(probes.mock.calls[0].arguments[1], s.job.input.task.contract);
+    assert(probes.mock.calls[0].arguments[2].includes("compoundExecution"));
+    fleet.push({ ...worker, selfEvalProbe: undefined });
+    t.mock.timers.tick(2000);
+    await pending;
+    assert.equal(s.result().accepted.digest, sha(solver));
+  });
+}
 
 test("statement, judging and tool capabilities are validated before any paid dispatch", async t => {
   const { checkProblem, obligations } = require("./agent/policy.ts");

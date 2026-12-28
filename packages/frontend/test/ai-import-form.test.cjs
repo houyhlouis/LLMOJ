@@ -64,7 +64,8 @@ function importForm({ uploads = [], started = [] } = {}) {
   return { h, choose, textarea, inputList, error, start, readings, uploads, started };
 }
 
-const textFile = (name, text) => Object.assign(new FakeFile([], name, { type: "text/markdown", size: text.length }), { text });
+const textFile = (name, text) =>
+  Object.assign(new FakeFile([], name, { type: "text/markdown", size: text.length }), { text });
 const photo = name => Object.assign(new FakeFile([], name, { type: "image/jpeg", size: 2000 }), {});
 const zip = (name, size = 1000) => new FakeFile([], name, { type: "application/zip", size });
 

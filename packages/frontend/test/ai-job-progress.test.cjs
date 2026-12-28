@@ -236,3 +236,20 @@ test("counts are shown for the work in progress, as they were reported", () => {
   assert.doesNotMatch(shown({ status: "completed", phase: "completed" }), /Elapsed|Cases generated/);
   assert.match(shown({}, [], true), /规划测试数据 已进行 .*编写程序 当前 .*启用数据 待处理/);
 });
+
+test("work on a helper program has steps of its own, and strengthening has those of test data", () => {
+  const { jobSteps } = page();
+  const steps = fields =>
+    Array.from(jobSteps(job({ engine: "hybrid", ...fields })), ({ name, state }) => `${name}: ${state}`);
+  const none = { planned: null, generated: null, qualified: null, models: 0, judges: 1 };
+  assert.deepEqual(steps({ goal: "validator", counters: none, phase: "verify", obligation: "controls" }), [
+    "Read problem: visited",
+    "Write programs: visited",
+    "Check examples: current",
+    "Save result: next"
+  ]);
+  assert.equal(steps({ goal: "repair", counters: none, phase: "repair", obligation: "repair" }).length, 4);
+  const strengthen = steps({ goal: "strengthen", counters: { ...none, planned: 34 }, obligation: "oracle" });
+  assert.equal(strengthen[0], "Plan test data: visited");
+  assert.equal(strengthen.length, 5);
+});

@@ -750,3 +750,137 @@ test("tutorial-only preview and generation use the active installation's named f
   assert(contents.en_US.includes(reference));
   assert.equal(job.state.tutorialReference.manifestId,manifest.id);
 });
+
+for (const protocolType of ["Interaction", "Communication"]) {
+  for (const selected of ["legacy", "graph"])
+    test(selected + " site completes import for " + protocolType + " and publishes both tutorials", async t => {
+      const { withSettings, parseAiEnvironment } = require("./configuration/site.ts");
+      const { jobRoute } = require("./configuration/job.ts");
+      const site = parseAiEnvironment({ LLMOJ_AI_ENGINE: selected });
+      const result = await withSettings(site, async () => {
+        const route = await jobRoute(undefined, { id: 1 }, "import", protocolType, true);
+        assert.equal(route.work, "protocol");
+        return authoring(t, "T8", route.engine, { protocolType });
+      });
+      assert.equal(result.discussions, 2);
+      assert.equal(result.activations, 1);
+    });
+}
+
+for (const engine of ["legacy", "graph"]) {
+  test(engine + " completes a traditional import without spending on a tutorial with incomplete agreement", async t => {
+    const result = await authoring(t, "T8", engine, { agreement: { agreed: 9, total: 10 } });
+    assert.equal(result.activations, 1);
+    assert.equal(result.discussions, 0);
+  });
+}
+
+async function installedTutorial(t, engine, type, action = "import") {
+  const { dataFixture, hash } = require("./ai-job-graph.fixture.cjs");
+  const { withAiRuntime } = require("./ai-runtime.ts");
+  const grader = type === "Communication";
+  const code = grader ? "int encode(int x) {return x;}" : "int main(){return 0;}";
+  const f = await dataFixture(t, {
+    engine,
+    program: (_name, prompt) => {
+      assert.match(prompt, /passed the installed problem data without independent verification/);
+      if (prompt.startsWith("Write")) assert(prompt.includes(code));
+      return JSON.stringify({
+        text: "The implementation follows the interface.\n<!-- REFERENCE SOLUTION -->",
+        algorithm: "direct",
+        complexity: "constant"
+      });
+    }
+  });
+  const { job, source, service, config, graph } = f;
+  const problem = { id: job.problemId, type, isPublic: false };
+  const evidence = { publication: { state: "active", activated: 10 }, reference: hash(code) };
+  const manifest = {
+    id: randomUUID(),
+    jobId: job.id,
+    digest: hash("data"),
+    state: "approved",
+    installed: true,
+    evidence: { referenceAgreement: { agreed: 0, total: 0 } },
+    judgeInfo: grader ? { grader: { filename: "grader.cpp" } } : {}
+  };
+  const manager = {
+    findOneBy: async (entity, where) => {
+      if (entity.name === "AiTestdataManifestEntity") return manifest;
+      assert.equal(entity.name, "AiManifestFileEntity");
+      assert.equal(where.manifestId, manifest.id);
+      assert.equal(where.filename, "std.cpp");
+      return { uuid: "installed", size: code.length, sha256: hash(code) };
+    },
+    update: async () => {}
+  };
+  service.db = { manager };
+  service.publications = async () => new Map([[job.id, evidence]]);
+  service.files = {
+    readObject: async uuid => {
+      assert.equal(uuid, "installed");
+      return Buffer.from(code);
+    }
+  };
+  const snapshot = { ...source, type, judgeInfo: manifest.judgeInfo };
+  const actor = { id: job.ownerId };
+  const documents = [];
+  const rights = [];
+  Object.assign(service.coordinator, {
+    editable: async () => problem,
+    assertEvidenceRead: async (_user, tx) => rights.push(!!tx),
+    saveInTransaction: async () => {}
+  });
+  Object.assign(service.publisher, {
+    snapshot: async () => snapshot,
+    lockProblemCommit: async () => ({ problem, user: actor })
+  });
+  service.discussions = {
+    userHasCreateDiscussionPermission: async () => true,
+    createDiscussion: async (_actor, _title, content, _problem, after, before) => {
+      await before(manager);
+      const row = { id: documents.length + 1, content };
+      await after(row, manager);
+      documents.push(row);
+      return row;
+    }
+  };
+  job.action = action;
+  Object.assign(job.input, { authoring: 1, metadataSteps: [], workflow: "default" });
+  if (action === "import")
+    Object.assign(job.state, { completed: ["import", "testdata"], testdataManifestId: manifest.id });
+  const execute = () => service.executeActions(job, config);
+  const run = () =>
+    withAiRuntime({ ownerId: job.ownerId, claimResponse: async () => {}, admit: async () => {} }, () =>
+      engine === "graph" ? graph.run(execute) : execute()
+    );
+  return { ...f, run, evidence, documents, code, rights };
+}
+
+for (const engine of ["legacy", "graph"]) {
+  for (const type of ["Interaction", "Communication"]) {
+    test(engine + " resumes an installed " + type + " import at its tutorial without rerunning data", async t => {
+      const f = await installedTutorial(t, engine, type);
+      await f.run();
+      await f.run();
+      assert.equal(f.calls.length, 2);
+      assert.equal(f.checks.length, 0);
+      assert.equal(f.documents.length, 2);
+      assert(f.documents.every(d => d.content.includes(f.code)));
+      assert.deepEqual(f.rights, [false, true, true]);
+      const { tutorialViews } = require("./ai-tutorial-binding.ts");
+      assert.deepEqual(
+        tutorialViews(f.job.state, f.evidence).map(view => view.assurance),
+        ["data-tested", "data-tested"]
+      );
+      f.evidence.reference = "changed";
+      assert(tutorialViews(f.job.state, f.evidence).every(view => view.assurance === "superseded"));
+    });
+  }
+  test(engine + " refuses a standalone tutorial without independent traditional agreement before spending", async t => {
+    const f = await installedTutorial(t, engine, "Traditional", "tutorial");
+    await assert.rejects(f.run(), /TUTORIAL_CORRECTION_UNAVAILABLE/);
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.documents.length, 0);
+  });
+}

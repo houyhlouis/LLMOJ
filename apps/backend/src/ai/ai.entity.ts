@@ -59,6 +59,16 @@ export class AiJobEntity {
     packageImport?: boolean;
     engine?: "legacy" | "graph";
     settings?: import("./configuration/site").AdmittedSettings;
+    protocol?: { version: 1; baseline: string; helper: boolean; extract?: true };
+    verification?: {
+      targetMeanings?: 1;
+      goal: import("./verification/goals-schema").Goal | "helper";
+      active: import("./verification/goals-plan").GoalSettings["active"];
+      helper: import("./verification/goals-plan").GoalSettings["helper"] & { interactor?: string; manager?: string };
+      baseline: string;
+      controlDigest: string;
+      repairedFrom?: import("./verification/goals-schema").GoalChoice["repair"];
+    };
     task?: import("./v2/contracts").Task;
     policy?: import("./v2/contracts").Task["policy"];
     candidatePreview?: boolean;
