@@ -3,7 +3,7 @@ import MarkdownItMath from "markdown-it-math-loose";
 import MarkdownItMergeCells from "markdown-it-merge-cells/src";
 import MarkdownItTaskLists from "@hackmd/markdown-it-task-lists";
 import { FilterXSS, escapeAttrValue, getDefaultWhiteList } from "xss";
-import { load } from "cheerio/slim";
+import { parseDocument } from "htmlparser2";
 
 import { Align, Block, Inline, ListItem, TableCell, TextStyle } from "./blocks";
 
@@ -432,10 +432,9 @@ class Walker {
 export function markdownBlocks(markdown: string, style: TextStyle = {}): Block[] {
   const formulas: Formula[] = [];
   const html = sanitizer.process(renderer(formulas).render(markdown ?? ""));
-  const $ = load(html, null, false);
   const walker = new Walker(formulas);
   const context: Context = { style };
-  for (const node of $.root().contents().toArray() as unknown as DomNode[]) walker.walk(node, context);
+  for (const node of parseDocument(html).children as unknown as DomNode[]) walker.walk(node, context);
   walker.flush(context);
   return walker.blocks;
 }
