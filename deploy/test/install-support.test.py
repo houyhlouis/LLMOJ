@@ -194,6 +194,32 @@ class InstallerBoundaries(unittest.TestCase):
             self.assertIn("https://packages.invalid/docker-ce/linux/ubuntu", result.stdout)
             self.assertIn("https://images.invalid", result.stdout)
 
+    def test_mirrors_follow_the_entry_language_and_keep_existing_docker_defaults(self):
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent) / "site"
+
+            def plan(entry):
+                return subprocess.run(["bash", str(DEPLOY / entry), "--plan", "--prefix", str(root),
+                                       "--public-url", "https://site.invalid"],
+                                      check=True, capture_output=True, text=True).stdout
+
+            english = plan("install.sh")
+            chinese = plan("install.zh-CN.sh")
+            official = "https://download.docker.com"
+            tuna = "https://mirrors.tuna.tsinghua.edu.cn/docker-ce"
+            self.assertIn(official, english)
+            for source in (tuna, "https://mirrors.tuna.tsinghua.edu.cn/nodejs-release",
+                           "https://registry.npmmirror.com", "https://mirrors.aliyun.com/golang", "https://goproxy.cn"):
+                self.assertIn(source, chinese)
+                self.assertNotIn(source, english)
+            self.assertFalse(root.exists())
+
+            (root / "config").mkdir(parents=True)
+            state = root / "config/install-state.json"
+            for entry, previous in (("install.zh-CN.sh", official), ("install.sh", tuna)):
+                state.write_text(json.dumps({"dockerSource": previous}))
+                self.assertIn(previous + "/linux/ubuntu", plan(entry))
+
     @unittest.skipUnless(os.geteuid() == 0, "private state ownership needs root")
     def test_retry_preserves_state_and_rejects_changed_arguments(self):
         with tempfile.TemporaryDirectory() as parent:

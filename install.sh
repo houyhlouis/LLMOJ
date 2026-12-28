@@ -35,7 +35,7 @@ usage() {
 默认分支 main，安装目录 /opt/LLMOJ；无需 GitHub 登录、Token 或预装 Docker。
 安装选项：--port、--listen、--public-url、--prefix、--site-name、--role all|web、
 --docker-source、--docker-mirrors、--judge-slots、--yes、--interactive、--check、--plan。
-Docker 软件包源默认 https://download.docker.com；镜像加速源默认留空，保留 Docker 默认。
+Docker 软件包源默认 https://mirrors.tuna.tsinghua.edu.cn/docker-ce；镜像加速源默认留空，保留 Docker 默认。
 --check/--plan 仅下载临时源码，不安装软件或启动服务。
 USAGE_ZH
         return

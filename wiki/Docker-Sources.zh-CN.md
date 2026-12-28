@@ -7,7 +7,7 @@
 - **软件包源**：用于安装 Docker Engine 和 buildx；
 - **Docker Hub 镜像加速源**：用于下载构建评测沙箱文件系统（rootfs）所需的基础镜像。
 
-默认使用 Docker 官方软件包源，并且不修改服务器现有的 Docker Hub 设置；对新服务器来说就是使用官方 Docker Hub。
+中文安装脚本默认使用[清华 Docker CE 软件包源](https://mirrors.tuna.tsinghua.edu.cn/help/docker-ce/)，英文安装脚本默认使用 Docker 官方软件包源。两者都默认保留服务器现有的 Docker Hub 设置。
 
 ## 选择下载源
 
@@ -26,7 +26,7 @@ sudo bash /tmp/llmoj-install.zh-CN.sh --repository houyhlouis/LLMOJ \
 | `--docker-source` | 软件包源的基础地址，例如 `https://download.docker.com`。安装器会自动加上 `/linux/ubuntu`，不要自己加 |
 | `--docker-mirrors` | Docker Hub 拉取缓存（镜像加速）地址，例如 `https://mirror.example.com` |
 
-软件包源必须提供与你的 Ubuntu 版本对应、带有 Docker 签名的软件包。签名密钥仍从 `https://download.docker.com/linux/ubuntu/gpg` 下载，因此软件包会用 Docker 官方密钥校验。已经安装的 Docker 不会被替换。参见 [Docker 的 Ubuntu 安装说明](https://docs.docker.com/engine/install/ubuntu/)。
+软件包源必须提供与你的 Ubuntu 版本对应、带有 Docker 签名的软件包。使用清华源时，安装器会比对下载的签名公钥与 Docker 官方公钥的 SHA-256。其他源仍直接从 Docker 获取公钥。已经安装的 Docker 不会被替换。参见 [Docker 的 Ubuntu 安装说明](https://docs.docker.com/engine/install/ubuntu/)。
 
 ## 安装器会修改什么
 

@@ -36,7 +36,7 @@ curl -fsSL https://raw.githubusercontent.com/houyhlouis/LLMOJ/main/install.sh -o
 sudo bash /tmp/llmoj-install.sh --repository houyhlouis/LLMOJ
 ```
 
-If curl is missing, install it first with `sudo apt-get update && sudo apt-get install -y curl ca-certificates`. For messages in Chinese, use `install.zh-CN.sh` instead.
+If curl is missing, install it first with `sudo apt-get update && sudo apt-get install -y curl ca-certificates`. The Chinese installer `install.zh-CN.sh` defaults to mirrors in China for Node.js, npm, pnpm, Go, Docker CE and the sandbox Rust toolchain. Both installers access GitHub directly.
 
 The script downloads the chosen commit of the repository and writes `config/install-complete.json` once when installation finishes (`rootfsId` is recorded on `--role all` and `null` on `--role web`; standalone remote judges don't run the installer and have no `config/install-complete.json`). Upgrades and rollbacks never rewrite that file; to read the server's currently active verified commit on either an `all` or a `web` site, run `sudo /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/active-revision.mjs --prefix /opt/LLMOJ --json`, as described in [Remote judges](Remote-Judge.md). It doesn't sign in to GitHub. For a private repository, download the source yourself and run `sudo bash deploy/install.sh` in it.
 

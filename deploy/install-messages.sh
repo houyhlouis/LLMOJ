@@ -21,7 +21,7 @@ translate() {
         'Requested judge slots: %s (0 = automatic; existing judge.yaml is retained).\n') message='请求的评测实例数：%s（0 为自动；保留已有 judge.yaml 配置）。\n' ;;
 
         'Browser hostname/IP (behind NAT, enter the real public IP or domain)') message='浏览器使用的域名/IP（NAT 环境请输入真实公网地址）' ;;
-        'Docker package source base URL (HTTPS, official by default)') message='Docker 软件包源的基础 URL（HTTPS，默认官方源）' ;;
+        'Docker package source base URL (HTTPS)') message='Docker 软件包源的基础 URL（HTTPS）' ;;
         'Docker Hub mirrors (comma-separated HTTPS URLs; blank keeps Docker defaults; changes restart Docker)') message='Docker Hub 镜像加速源（HTTPS，多个用逗号分隔；留空保留默认；修改会重启 Docker）' ;;
         'Directory: %s\nSite origin: %s\nListen address: %s:%s\nRole: %s\nSite name: %s\n') message='目录：%s\n访问地址：%s\n监听地址：%s:%s\n模式：%s\n站名：%s\n' ;;
         'Docker package source: %s/linux/ubuntu\nDocker Hub mirrors: %s\n') message='Docker 软件包源：%s/linux/ubuntu\nDocker Hub 镜像加速源：%s\n' ;;
