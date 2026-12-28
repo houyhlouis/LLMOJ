@@ -7,7 +7,7 @@ The installer uses Docker for two different downloads, and you can choose a sour
 - the **package repository** that Docker Engine and buildx are installed from;
 - a **Docker Hub mirror** for the base images used to build the judge's sandbox file system (the rootfs).
 
-By default Docker's official package repository is used, and the server's existing Docker Hub settings are left alone, which on a new server means the official Docker Hub.
+The English installer defaults to Docker's official package repository and the Chinese installer defaults to [Tsinghua's Docker CE mirror](https://mirrors.tuna.tsinghua.edu.cn/help/docker-ce/). Both keep the server's existing Docker Hub settings by default.
 
 ## Choosing sources
 
@@ -26,7 +26,7 @@ The addresses above are placeholders, not real mirrors. Use HTTPS addresses with
 | `--docker-source` | The repository's base address, such as `https://download.docker.com`. The installer adds `/linux/ubuntu` itself, so don't include it. |
 | `--docker-mirrors` | A Docker Hub pull-through mirror, such as `https://mirror.example.com` |
 
-The package repository must provide Docker's signed packages for your Ubuntu version. The signing key is still downloaded from `https://download.docker.com/linux/ubuntu/gpg`, so packages are checked against Docker's official key. If Docker is already installed, it isn't replaced. See [Docker's Ubuntu installation guide](https://docs.docker.com/engine/install/ubuntu/).
+The package repository must provide Docker's signed packages for your Ubuntu version. The installer checks the signing key from Tsinghua against the pinned SHA-256 of Docker's official key. For other repositories it gets the key directly from Docker. If Docker is already installed, it isn't replaced. See [Docker's Ubuntu installation guide](https://docs.docker.com/engine/install/ubuntu/).
 
 ## What the installer changes
 
