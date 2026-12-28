@@ -122,11 +122,17 @@ test("the repository's triage file is valid and names real frontend build tools"
 test("the pinned Node.js and pnpm are the same everywhere", () => {
   const node = read(".node-version").trim();
   assert.match(node, /^24\.\d+\.\d+$/);
-  assert.equal(/^NODE_VERSION=([0-9.]+)$/m.exec(read("deploy/install.sh"))?.[1], node, "deploy/install.sh");
+  const installer = read("deploy/install.sh");
+  assert.equal(/^NODE_VERSION=([0-9.]+)$/m.exec(installer)?.[1], node, "deploy/install.sh");
   const manifest = JSON.parse(read("package.json"));
   const pnpm = /^pnpm@(\d+\.\d+\.\d+)$/.exec(manifest.packageManager)?.[1];
   assert.ok(pnpm, "packageManager names an exact pnpm");
-  assert.match(read("deploy/install.sh"), new RegExp(`--ignore-scripts pnpm@${pnpm.replaceAll(".", "\\.")}\\n`));
+  assert.equal(/^PNPM_VERSION=([0-9.]+)$/m.exec(installer)?.[1], pnpm, "deploy/install.sh's pnpm");
+  // The registry package and the verified mirror archive must use the same pin.
+  assert.match(installer, /^PNPM_PACKAGE="pnpm@\$PNPM_VERSION"$/m);
+  assert.match(installer, /^\s*PNPM_FILE="pnpm-\$PNPM_VERSION\.tgz"$/m);
+  assert.match(installer, /^\s*PNPM_PACKAGE="\$DOWNLOADS\/\$PNPM_FILE"$/m);
+  assert.match(installer, /^npm install .*--ignore-scripts "\$PNPM_PACKAGE"$/m);
   // The upgrader refuses installations on another pnpm or Node.js major
   const upgrader = read("deploy/upgrade.py");
   assert.ok(upgrader.includes(`self.pnpm_version != '${pnpm}'`), "deploy/upgrade.py's pnpm");
