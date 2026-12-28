@@ -67,9 +67,17 @@ def main():
     parser.add_argument("--source", default=OFFICIAL_SOURCE)
     parser.add_argument("--mirrors", default="")
     parser.add_argument("--configure", action="store_true")
+    parser.add_argument("--retry-state", type=Path)
     args = parser.parse_args()
     validate_url(args.source)
     mirrors = mirrors_from(args.mirrors)
+    if args.retry_state:
+        state = args.retry_state
+        if state.is_symlink() or not state.is_file():
+            raise ValueError("Invalid installation metadata")
+        previous = json.loads(state.read_text()).get("dockerSource")
+        print(previous if previous in (OFFICIAL_SOURCE, "https://mirrors.tuna.tsinghua.edu.cn/docker-ce") else args.source)
+        return
     if not args.configure:
         return
     if os.geteuid() != 0:

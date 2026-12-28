@@ -36,7 +36,7 @@ curl -fsSL https://raw.githubusercontent.com/houyhlouis/LLMOJ/main/install.zh-CN
 sudo bash /tmp/llmoj-install.zh-CN.sh --repository houyhlouis/LLMOJ
 ```
 
-如果没有 curl，先执行 `sudo apt-get update && sudo apt-get install -y curl ca-certificates`。需要英文提示时改用 `install.sh`。
+如果没有 curl，先执行 `sudo apt-get update && sudo apt-get install -y curl ca-certificates`。中文安装脚本默认使用清华镜像（Node.js 和 Docker CE）、npmmirror、阿里云（Go）、goproxy.cn 和中科大镜像（沙箱 Rust）。英文脚本 `install.sh` 默认使用国际源。两个脚本都直接访问 GitHub，并保留现有的 Ubuntu 软件源和 Docker Hub 设置。
 
 脚本会下载仓库的指定提交，并在安装完成时一次性写入 `config/install-complete.json`（`--role all` 记录 `rootfsId`，`--role web` 记为 `null`；独立的远程评测机不运行安装器，因此没有 `config/install-complete.json`）。升级和回滚不会重写该文件；无论 `all` 还是 `web` 站点，要查看服务器当前生效的已验证提交，请运行 `sudo /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/active-revision.mjs --prefix /opt/LLMOJ --json`，见[远程评测机](Remote-Judge.zh-CN.md)。它不会登录 GitHub。私有仓库请自行下载源码，并在其中运行 `sudo bash deploy/install.zh-CN.sh`。
 
@@ -61,7 +61,7 @@ sudo bash /tmp/llmoj-install.zh-CN.sh --repository houyhlouis/LLMOJ
 | `--public-url ORIGIN` | 用户访问的地址，例如 `https://oj.example.com`，不含路径。默认根据服务器 IP 和端口推测。它本身不会配置 HTTPS |
 | `--site-name TEXT` | 站点名称，默认 `LLMOJ`，1～60 个字符 |
 | `--judge-slots NUMBER` | 评测槽数量（仅完整站点）；`0` 或省略表示自动 |
-| `--docker-source URL` | Docker 软件包源，默认 `https://download.docker.com` |
+| `--docker-source URL` | Docker 软件包源，中文脚本默认 `https://mirrors.tuna.tsinghua.edu.cn/docker-ce`，英文脚本默认 `https://download.docker.com` |
 | `--docker-mirrors URL[,URL]` | Docker Hub 镜像源；默认不设置，保留服务器现有配置 |
 | `--yes`、`--non-interactive` | 不提问，使用给出的参数，其余用默认值 |
 | `--interactive` | 即使通常不提问也进行询问（需要终端） |

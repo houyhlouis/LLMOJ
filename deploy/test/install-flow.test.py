@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Run real installer shell branches with isolated files and substitute commands.
 
-No system service, database, network endpoint or host setting is touched. PATH is
-empty of real programs: unexpected external commands fail instead of touching the
+No system service, database, network endpoint or host setting is touched. For
+service tests, PATH is empty of real programs so unexpected commands fail instead of touching the
 host. The Node/Python substitutes use absolute /bin/bash and shell builtins only.
 """
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -15,6 +16,35 @@ DEPLOY = Path(__file__).resolve().parents[1]
 
 
 class InstallationFlow(unittest.TestCase):
+    def test_verified_download_uses_the_mirror_and_falls_back_only_on_transfer_failure(self):
+        script = r'''
+set -Eeuo pipefail
+source "$1"
+response=$3
+die() { echo "$*" >&2; exit 1; }
+curl() {
+    echo "${!#}"
+    if [[ "${!#}" == https://mirror.invalid ]]; then
+        [[ "$response" != unreachable ]] || return 22
+        printf '%s' "$response" > archive.partial
+    else
+        printf verified > archive.partial
+    fi
+}
+download https://origin.invalid "$2" archive https://mirror.invalid
+'''
+        digest = hashlib.sha256(b"verified").hexdigest()
+        for response in ("verified", "unreachable", "corrupt"):
+            with self.subTest(response=response), tempfile.TemporaryDirectory() as directory:
+                result = subprocess.run(["bash", "-c", script, "test", str(DEPLOY / "minio-source.sh"), digest, response],
+                                        cwd=directory, text=True, capture_output=True)
+                expected = ["https://mirror.invalid"]
+                if response == "unreachable":
+                    expected.append("https://origin.invalid")
+                self.assertEqual(result.stdout.splitlines(), expected)
+                self.assertEqual(result.returncode == 0, response != "corrupt", result.stderr)
+                self.assertEqual((Path(directory) / "archive").exists(), response != "corrupt")
+
     def run_flow(self, branch, role="all", fail=""):
         source = (DEPLOY / "install.sh").read_text()
         if branch == "complete":

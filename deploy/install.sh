@@ -11,11 +11,24 @@ PUBLIC_ORIGIN=
 LISTEN_ADDRESS=0.0.0.0
 INSTALL_ROLE=all
 SITE_NAME=LLMOJ
+export LLMOJ_INSTALL_LANG="${LLMOJ_INSTALL_LANG:-en}"
 DOCKER_SOURCE=https://download.docker.com
+TUNA_DOCKER_SOURCE=https://mirrors.tuna.tsinghua.edu.cn/docker-ce
+NODE_MIRROR=
+GO_MIRROR=
+if [[ "$LLMOJ_INSTALL_LANG" == zh-CN ]]; then
+    DOCKER_SOURCE="$TUNA_DOCKER_SOURCE"
+    NODE_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/nodejs-release
+    GO_MIRROR=https://mirrors.aliyun.com/golang
+    RUST_MIRROR=https://mirrors.ustc.edu.cn/rust-static/dist
+    # pnpm 11 reads its own registry setting. Keep both local to this installation.
+    export npm_config_registry=https://registry.npmmirror.com
+    export pnpm_config_registry="$npm_config_registry"
+    export GOPROXY=https://goproxy.cn,direct
+fi
 DOCKER_MIRRORS=
 DOCKER_SOURCE_GIVEN=0
 DOCKER_MIRRORS_GIVEN=0
-export LLMOJ_INSTALL_LANG="${LLMOJ_INSTALL_LANG:-en}"
 source "$SOURCE_ROOT/deploy/install-messages.sh"
 JUDGE_SLOTS=0
 JUDGE_SLOTS_GIVEN=0
@@ -41,7 +54,7 @@ usage() {
 用法：sudo bash deploy/install.zh-CN.sh [--prefix /opt/LLMOJ] [--port 80]
       [--listen 0.0.0.0|127.0.0.1] [--public-url https://oj.example.com]
       [--site-name LLMOJ] [--role all|web] [--judge-slots N]
-      [--docker-source https://download.docker.com] [--docker-mirrors HTTPS镜像源]
+      [--docker-source https://mirrors.tuna.tsinghua.edu.cn/docker-ce] [--docker-mirrors HTTPS镜像源]
       [--yes | --interactive] [--check | --plan]
 Ubuntu 24.04 / 26.04（amd64 或 arm64）、systemd >=254、cgroup v2；每台服务器一个实例。
 终端安装会询问选项和评测实例数；默认与最大值均为 CPU 数减 1、内存 MiB/256 向下取整、511 的最小值。
@@ -142,11 +155,21 @@ if [[ "$MODE" == install && ( "$INTERACTIVE" == yes || ( "$INTERACTIVE" == auto 
     [[ "$PORT_GIVEN" == 1 ]] || ask PUBLIC_PORT 'HTTP port (80 needs no port suffix in the browser)' "$PUBLIC_PORT"
     [[ "$PREFIX_GIVEN" == 1 ]] || ask PROJECT_ROOT 'Installation directory' "$PROJECT_ROOT"
     [[ "$NAME_GIVEN" == 1 ]] || ask SITE_NAME 'Website name' "$SITE_NAME"
-    if [[ "$INSTALL_ROLE" == all ]]; then
-        [[ "$JUDGE_SLOTS_GIVEN" == 1 ]] || ask_judge_slots
-        [[ "$DOCKER_SOURCE_GIVEN" == 1 ]] || ask DOCKER_SOURCE 'Docker package source base URL (HTTPS, official by default)' "$DOCKER_SOURCE"
-        [[ "$DOCKER_MIRRORS_GIVEN" == 1 ]] || ask DOCKER_MIRRORS 'Docker Hub mirrors (comma-separated HTTPS URLs; blank keeps Docker defaults; changes restart Docker)' "$DOCKER_MIRRORS"
-    fi
+    INTERACTIVE=yes
+fi
+[[ "$PROJECT_ROOT" =~ ^/[A-Za-z0-9_./-]+$ ]] || die "Use an absolute prefix without spaces or special characters"
+PROJECT_ROOT="$(realpath -m "$PROJECT_ROOT")"
+case "$PROJECT_ROOT" in /|/opt|/srv|/usr|/etc|/var|/home|/root|/tmp|/run|/bin|/sbin) die "Choose a dedicated project directory" ;; esac
+# Older Chinese installations recorded the official Docker source. Preserve the
+# recorded default on retries without accepting an arbitrary URL from disk.
+if [[ "$DOCKER_SOURCE_GIVEN" == 0 && -r "$PROJECT_ROOT/config/install-state.json" ]]; then
+    DOCKER_SOURCE="$("$PYTHON" "$SOURCE_ROOT/deploy/docker-support.py" --source "$DOCKER_SOURCE" \
+        --retry-state "$PROJECT_ROOT/config/install-state.json")"
+fi
+if [[ "$MODE" == install && "$INTERACTIVE" == yes && "$INSTALL_ROLE" == all ]]; then
+    [[ "$JUDGE_SLOTS_GIVEN" == 1 ]] || ask_judge_slots
+    [[ "$DOCKER_SOURCE_GIVEN" == 1 ]] || ask DOCKER_SOURCE 'Docker package source base URL (HTTPS)' "$DOCKER_SOURCE"
+    [[ "$DOCKER_MIRRORS_GIVEN" == 1 ]] || ask DOCKER_MIRRORS 'Docker Hub mirrors (comma-separated HTTPS URLs; blank keeps Docker defaults; changes restart Docker)' "$DOCKER_MIRRORS"
 fi
 DOCKER_SOURCE="${DOCKER_SOURCE%/}"
 # amd64 (x86-64) or arm64 (AArch64); the preflight refuses any other. Selects the Node.js and Go downloads and the
@@ -157,9 +180,6 @@ case "$(uname -m)" in
     *) ARCHITECTURE="$(uname -m)"; NODE_PLATFORM= ;;
 esac
 "$PYTHON" "$SOURCE_ROOT/deploy/docker-support.py" --source "$DOCKER_SOURCE" --mirrors "$DOCKER_MIRRORS"
-[[ "$PROJECT_ROOT" =~ ^/[A-Za-z0-9_./-]+$ ]] || die "Use an absolute prefix without spaces or special characters"
-PROJECT_ROOT="$(realpath -m "$PROJECT_ROOT")"
-case "$PROJECT_ROOT" in /|/opt|/srv|/usr|/etc|/var|/home|/root|/tmp|/run|/bin|/sbin) die "Choose a dedicated project directory" ;; esac
 [[ "$PUBLIC_PORT" =~ ^[0-9]{1,5}$ ]] || die "Invalid public port"
 PUBLIC_PORT=$((10#$PUBLIC_PORT))
 if [[ -z "$PUBLIC_ORIGIN" ]]; then
@@ -168,7 +188,7 @@ if [[ -z "$PUBLIC_ORIGIN" ]]; then
         SITE_HOST="$(hostname -I | awk '{ for (i=1;i<=NF;i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) { print $i; exit } }')"
         SITE_HOST="${SITE_HOST:-127.0.0.1}"
     fi
-    if [[ "$MODE" == install && "$ORIGIN_GIVEN" == 0 && ( "$INTERACTIVE" == yes || ( "$INTERACTIVE" == auto && -t 0 ) ) ]]; then
+    if [[ "$MODE" == install && "$ORIGIN_GIVEN" == 0 && "$INTERACTIVE" == yes ]]; then
         ask SITE_HOST 'Browser hostname/IP (behind NAT, enter the real public IP or domain)' "$SITE_HOST"
     fi
     PUBLIC_ORIGIN="http://$SITE_HOST"
@@ -182,6 +202,13 @@ SUPPORT_ARGS=(--root "$PROJECT_ROOT" --origin "$PUBLIC_ORIGIN" --port "$PUBLIC_P
 if [[ "$MODE" == plan ]]; then
     say 'Directory: %s\nSite origin: %s\nListen address: %s:%s\nRole: %s\nSite name: %s\n' "$PROJECT_ROOT" "$PUBLIC_ORIGIN" "$LISTEN_ADDRESS" "$PUBLIC_PORT" "$INSTALL_ROLE" "$SITE_NAME"
     say 'Docker package source: %s/linux/ubuntu\nDocker Hub mirrors: %s\n' "$DOCKER_SOURCE" "${DOCKER_MIRRORS:-$(translate 'official/default')}"
+    if [[ "$LLMOJ_INSTALL_LANG" == zh-CN ]]; then
+        printf 'Node.js: %s\nnpm/pnpm: %s\nGo: %s\nGOPROXY: %s\n' \
+            "$NODE_MIRROR" "$pnpm_config_registry" "$GO_MIRROR" "$GOPROXY"
+        if [[ "$INSTALL_ROLE" == all && -z "${EXPERIMENTAL_BUILDKIT_SOURCE_POLICY:-}" ]]; then
+            printf 'Rust: %s\n' "$RUST_MIRROR"
+        fi
+    fi
     say 'Architecture: %s\n' "$ARCHITECTURE"
     if [[ "$INSTALL_ROLE" == all ]]; then
         "$PYTHON" "$SOURCE_ROOT/deploy/judge_capacity.py"
@@ -354,22 +381,33 @@ case "$ARCHITECTURE" in
     amd64) NODE_SHA256=fd8e59d5a511510f6a298afb548f18c7d2b1be404d8b4a27d94fbe49f56cb2d6 ;;
     arm64) NODE_SHA256=6ad1325edbdb5649c379b75a237147a666c95d4f9ae8d340fef2d1575d289ad2 ;;
 esac
-NODE_ARCHIVE="$DOWNLOADS/node-v$NODE_VERSION-$NODE_PLATFORM.tar.xz"
-download "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-$NODE_PLATFORM.tar.xz" \
-    "$NODE_SHA256" "$NODE_ARCHIVE"
+NODE_FILE="node-v$NODE_VERSION-$NODE_PLATFORM.tar.xz"
+NODE_ARCHIVE="$DOWNLOADS/$NODE_FILE"
+download "https://nodejs.org/dist/v$NODE_VERSION/$NODE_FILE" "$NODE_SHA256" "$NODE_ARCHIVE" \
+    "${NODE_MIRROR:+$NODE_MIRROR/v$NODE_VERSION/$NODE_FILE}"
 tar -xJf "$NODE_ARCHIVE" -C "$PROJECT_ROOT/runtime"
 [[ ! -d "$PROJECT_ROOT/runtime/node" || -L "$PROJECT_ROOT/runtime/node" ]] || die "runtime/node must be an installer symlink"
 ln -sfn "node-v$NODE_VERSION-$NODE_PLATFORM" "$PROJECT_ROOT/runtime/node"
 NODE="$PROJECT_ROOT/runtime/node/bin/node"
 export PATH="$PROJECT_ROOT/runtime/node/bin:$PROJECT_ROOT/runtime/tooling/node_modules/.bin:$PATH"
-npm install --prefix "$PROJECT_ROOT/runtime/tooling" --no-audit --no-fund --ignore-scripts pnpm@11.13.1
+PNPM_VERSION=11.13.1
+PNPM_PACKAGE="pnpm@$PNPM_VERSION"
+if [[ "$LLMOJ_INSTALL_LANG" == zh-CN ]]; then
+    # Bootstrap pnpm from the same bytes as the npm release before it can verify the lockfile.
+    PNPM_FILE="pnpm-$PNPM_VERSION.tgz"
+    PNPM_PACKAGE="$DOWNLOADS/$PNPM_FILE"
+    download "https://registry.npmjs.org/pnpm/-/$PNPM_FILE" \
+        10012b57d23b9673bc534168ff56b1ac655ba4a2737ff37f6d9d19a55144afaa "$PNPM_PACKAGE" \
+        "$npm_config_registry/pnpm/-/$PNPM_FILE"
+fi
+npm install --prefix "$PROJECT_ROOT/runtime/tooling" --no-audit --no-fund --ignore-scripts "$PNPM_PACKAGE"
 export CMAKE_BUILD_PARALLEL_LEVEL=2
 export npm_config_nodedir="$PROJECT_ROOT/runtime/node"
 export NODE_OPTIONS=--max-old-space-size=2300
 export pnpm_config_verify_deps_before_run=false
 
 step 'Build pinned MinIO from source and retain its AGPL license/source'
-build_minio "$PROJECT_ROOT/runtime" "$ARCHITECTURE"
+build_minio "$PROJECT_ROOT/runtime" "$ARCHITECTURE" "$GO_MIRROR"
 
 step 'Install locked workspace dependencies and build the application'
 cd "$PROJECT_ROOT"
@@ -405,9 +443,16 @@ else
     else
         # Selectable package mirror; retain Docker's official signing key.
         install -d -m 0755 /etc/apt/keyrings
-        curl --proto '=https' --tlsv1.2 --fail --location --retry 3 \
-            https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/libreoj-docker.asc
-        chmod 0644 /etc/apt/keyrings/libreoj-docker.asc
+        if [[ "$DOCKER_SOURCE" == "$TUNA_DOCKER_SOURCE" ]]; then
+            download https://download.docker.com/linux/ubuntu/gpg \
+                1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570 "$DOWNLOADS/docker.asc" \
+                "$TUNA_DOCKER_SOURCE/linux/ubuntu/gpg"
+            install -m 0644 "$DOWNLOADS/docker.asc" /etc/apt/keyrings/libreoj-docker.asc
+        else
+            curl --proto '=https' --tlsv1.2 --fail --location --retry 3 \
+                https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/libreoj-docker.asc
+            chmod 0644 /etc/apt/keyrings/libreoj-docker.asc
+        fi
         . /etc/os-release
         cat > /etc/apt/sources.list.d/libreoj-docker.sources <<DOCKER
 Types: deb
@@ -432,6 +477,19 @@ DOCKER
     ARCHIVES="$PROJECT_ROOT/runtime/sandbox-archives"
     ARCHIVE="$ARCHIVES/rootfs-$ROOTFS_ID.tar.gz"
     if [[ ! -f "$ARCHIVE" || ! -f "$ARCHIVE.sha256" ]] || ! (cd "$ARCHIVES" && sha256sum --check --status "$ARCHIVE.sha256"); then
+        # Redirect only the toolchain URLs. BuildKit still checks the Dockerfile's
+        # pinned digests and the rootfs recipe ID stays the same on both architectures.
+        if [[ "$LLMOJ_INSTALL_LANG" == zh-CN && -z "${EXPERIMENTAL_BUILDKIT_SOURCE_POLICY:-}" ]]; then
+            export EXPERIMENTAL_BUILDKIT_SOURCE_POLICY="$DOWNLOADS/rootfs-sources.json"
+            cat > "$EXPERIMENTAL_BUILDKIT_SOURCE_POLICY" <<POLICY
+{"rules": [
+    {"action": "CONVERT", "selector": {"identifier": "https://go.dev/dl/*"},
+     "updates": {"identifier": "$GO_MIRROR/\${1}"}},
+    {"action": "CONVERT", "selector": {"identifier": "https://static.rust-lang.org/dist/*"},
+     "updates": {"identifier": "$RUST_MIRROR/\${1}"}}
+]}
+POLICY
+        fi
         BUILDX_BUILDER=default OUTPUT_DIRECTORY="$ARCHIVES" bash deploy/sandbox/build.sh build
     fi
     LIBREOJ_X32_SUPPORTED=0 unshare --net --mount --propagation private -- bash deploy/sandbox/build.sh stage "$ARCHIVE"
