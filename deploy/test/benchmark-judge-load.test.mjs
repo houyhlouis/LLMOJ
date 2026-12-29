@@ -15,6 +15,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   aiLeaseSamples,
+  waitForAiStart,
   capacityFailure,
   capacityStack,
   compareWindows,
@@ -352,6 +353,43 @@ test("paired windows use only the matching fenced observation from this window",
   const missing = await measure([]);
   assert.deepEqual(missing.samples.queueMs, []);
   assert.ok(missing.unknown.includes("incomplete ordinary leases"));
+});
+
+test("paired windows require both generators and live judge work before the deadline", async () => {
+  const running = { status: "running" };
+  const make = { role: "make", status: 200, elapsedMs: 0 };
+  const ready = async (overrides = {}) => {
+    let time = 0;
+    return waitForAiStart(
+      { jobs: 2, states: async () => [running, running], calls: () => [make, make], busy: () => 1, ...overrides },
+      { now: () => time, wait: async ms => (time += ms) }
+    );
+  };
+  assert.equal(await ready(), true);
+  assert.equal(await ready({ busy: () => 0 }), false);
+  assert.equal(await ready({ calls: () => [make, { ...make, status: 429 }] }), false);
+  assert.equal(await ready({ calls: () => [make, { ...make, elapsedMs: null }] }), false);
+  assert.equal(await ready({ calls: () => [make, { ...make, aborted: true }] }), false);
+  let polls = 0;
+  assert.equal(await ready({ calls: () => [make, { ...make, elapsedMs: ++polls === 1 ? null : 100 }] }), true);
+  assert.equal(polls, 2);
+  assert.equal(await ready({ states: async () => [running, { status: "queued" }] }), false);
+  let clock = 0;
+  assert.equal(
+    await waitForAiStart(
+      {
+        jobs: 1,
+        states: async () => {
+          clock += 30000;
+          return [running];
+        },
+        calls: () => [make],
+        busy: () => 1
+      },
+      { now: () => clock }
+    ),
+    false
+  );
 });
 
 test("paired AI leases span the initial compile, retries and cancellation without exposing task ids", async t => {

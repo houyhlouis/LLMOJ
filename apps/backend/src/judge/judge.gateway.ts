@@ -794,7 +794,7 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
         submissionWaitMs: work.submissionWaitMs,
         // Pin the worker's promise at assignment, even across later announcements.
         ...(task.type === JudgeTaskType.AiExecution &&
-          capabilities?.aiCleanupAck === 1 && { waitForCleanupAck: true, deliveredAt: Date.now() })
+          capabilities?.aiCleanupAck === 1 && { waitForCleanupAck: true, deliveredAt: performance.now() })
       };
       const previousWatchdog = state.assignedTasks.get(task.taskId)?.cleanupWatchdog;
       if (previousWatchdog) clearTimeout(previousWatchdog);
@@ -939,7 +939,7 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
         for (const current of state.preparing.values())
           if (current.submissionWaitMs > delay) delay = current.submissionWaitMs;
         // At most one second and a quarter of the preceding assignment's duration.
-        const duration = Math.min(delay, 1000, (Date.now() - assignment.deliveredAt) / 4);
+        const duration = Math.min(delay, 1000, (performance.now() - assignment.deliveredAt) / 4);
         if (duration >= 1) {
           state.submissionTurn = setTimeout(() => {
             state.submissionTurn = undefined;

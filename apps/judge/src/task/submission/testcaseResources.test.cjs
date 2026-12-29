@@ -345,26 +345,185 @@ test("parallel and later references to an identical testcase share one execution
   }
 });
 
+test("a failed case keeps the submission open while sibling cases still use its binary", async () => {
+  const slow = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const finished = [];
+  const run = scoreCachedSubmission(
+    [{ testcasePoints: [50, 50] }],
+    [
+      {
+        get 0() {
+          throw new Error("case failed");
+        },
+        get 1() {
+          started.resolve();
+          return slow.promise;
+        }
+      }
+    ],
+    progress => {
+      if (progress.progressType === protocol.SubmissionProgressType.Finished) finished.push(progress.status);
+    }
+  );
+  await started.promise;
+  await nextTurn();
+  assert.deepEqual(finished, []);
+  slow.resolve(accepted);
+  await run;
+  assert.deepEqual(finished, ["SystemError"]);
+});
+
+function compilerFixture(marker, winston, runTaskQueued, ensureDirectoryEmpty = async () => {}, removed) {
+  return load("../../compile.ts", {
+    winston,
+    fs: { promises: { writeFile: async () => {} } },
+    "./config": {
+      __esModule: true,
+      default: { binaryCacheStore: "cache", binaryCacheMaxSize: 1000 },
+      serverSideConfig: { limit: { compilerMessage: 256 } }
+    },
+    "./taskQueue": { runTaskQueued },
+    "./languages": () => ({
+      getMetaOptions: () => ({ sourceFilename: "main.cpp", binarySizeLimit: 900 }),
+      compile: () => ({ messageFile: "message" })
+    }),
+    "./utils": {
+      safelyJoinPath: (dir, name) => (typeof dir === "string" ? dir + "/" + name : { outside: name, inside: name }),
+      ensureDirectoryEmpty
+    },
+    "./file": {},
+    "./executionScheduler": {},
+    "./safeFile": {},
+    "./fsNative": { remove: async path => removed?.push(path), calcSize: async () => 800, copy: async () => {} },
+    "./omittableString": { readFileOmitted: async () => marker },
+    "simple-sandbox": { SandboxStatus: { OK: "OK" } },
+    "./sandbox": {
+      CpuAffinityStrategy: { Compiler: 1 },
+      runSandbox: async () => ({ status: "OK", code: removed ? 0 : 1 })
+    }
+  });
+}
+
+for (const atStart of [true, false]) {
+  test(
+    "a failed ownership walk keeps every mount pinned until " + (atStart ? "setup" : "cleanup") + " settles",
+    async () => {
+      const slow = Promise.withResolvers();
+      const started = Promise.withResolvers();
+      const events = [];
+      const { LauncherServer } = load("../../launcher/server.ts", {
+        "./policy": { checkSandboxRequest: value => value, sandboxParameter: () => ({}) },
+        "./native": {
+          openDirectory: root => root,
+          closeDescriptor: fd => events.push("close " + fd),
+          async walkOwnership(fd, { exact }) {
+            if (exact !== atStart) {
+              if (atStart) events.push("restore " + fd);
+              return;
+            }
+            if (fd === 1) throw new Error("walk failed");
+            started.resolve();
+            await slow.promise;
+          }
+        },
+        "simple-sandbox": { startSandbox: () => ({ waitForStop: async () => ({}) }) }
+      });
+      const server = new LauncherServer({ maxSandboxes: 1 }, { uid: 1 }, { uid: 2 }, null, () => {});
+      server.reply = message => events.push(message.op);
+      const done = server.start(1, { mounts: [1, 2].map(root => ({ root, writable: true })) }, []);
+      await started.promise;
+      await nextTurn();
+      assert.deepEqual(events, atStart ? [] : ["started"]);
+      slow.resolve();
+      await done;
+      assert.deepEqual(events.slice(-3), ["close 1", "close 2", "failed"]);
+    }
+  );
+}
+
+test("failed compiler setup cannot release a slot still being emptied", async () => {
+  const slow = Promise.withResolvers();
+  const failure = new Error("unavailable directory");
+  let released = false;
+  const { compile } = compilerFixture(
+    "diagnostic",
+    { verbose() {} },
+    async (_, run) => {
+      try {
+        return await run("compiler");
+      } finally {
+        released = true;
+      }
+    },
+    async dir => {
+      if (dir.endsWith("source")) throw failure;
+      await slow.promise;
+    }
+  );
+  const done = assert.rejects(compile({ language: "cpp", code: "source", compileAndRunOptions: {} }), failure);
+  await nextTurn();
+  assert.equal(released, false);
+  slow.resolve();
+  await done;
+  assert.equal(released, true);
+});
+
+test("a caller joining during compiler cleanup receives the same compilation error", async () => {
+  const cleaning = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let launches = 0;
+  const { compile } = compilerFixture("missing symbol", { verbose() {} }, async (_, run) => {
+    launches++;
+    const result = await run("compiler");
+    cleaning.resolve();
+    await release.promise;
+    return result;
+  });
+  const source = { language: "cpp", code: "broken", compileAndRunOptions: {} };
+  const first = compile(source);
+  await cleaning.promise;
+  const late = compile(source);
+  await nextTurn();
+  release.resolve();
+  const [a, b] = await Promise.all([first, late]);
+  assert.equal(launches, 1);
+  assert.equal(a.success, false);
+  assert.equal(a.message, "missing symbol");
+  assert.deepEqual(b, a);
+  await compile(source);
+  assert.equal(launches, 2, "a completed error is not cached");
+});
+
+test("each caller owns a shared successful compilation through cache eviction", async () => {
+  let launches = 0;
+  const removed = [];
+  const { compile } = compilerFixture(
+    "",
+    { verbose() {} },
+    async (_, run) => run("slot-" + ++launches),
+    undefined,
+    removed
+  );
+  const source = { language: "cpp", code: "first", compileAndRunOptions: {} };
+  const [first, second] = await Promise.all([compile(source), compile(source)]);
+  assert.equal(first, second);
+  assert.equal(launches, 1);
+  const other = await compile({ ...source, code: "second" });
+  await other.dereference();
+  await nextTurn();
+  await first.dereference();
+  assert.equal(removed.includes(first.binaryDirectory), false);
+  await second.dereference();
+  assert.equal(removed.filter(name => name === first.binaryDirectory).length, 1);
+});
+
 test("the compiler and submission failure paths keep diagnostics in the authorized result and out of the log", async () => {
   const marker = "private-" + require("node:crypto").randomUUID();
   const messages = [];
   const log = (...args) => messages.push(...args);
   const winston = { verbose: log, error: log };
-  const { compile } = load("../../compile.ts", {
-    winston,
-    fs: { promises: { writeFile: async () => {} } },
-    "./config": { __esModule: true, default: { binaryCacheMaxSize: 1000 }, serverSideConfig: { limit: { compilerMessage: 256 } } },
-    "./taskQueue": { runTaskQueued: async (_, run) => run("compiler") },
-    "./languages": () => ({getMetaOptions: () => ({sourceFilename: "main.cpp"}), compile: () => ({messageFile:"message"})}),
-    "./utils": {
-      safelyJoinPath: (dir, name) => typeof dir === "string" ? dir + "/" + name : { outside: name, inside: name },
-      ensureDirectoryEmpty: async () => {}
-    },
-    "./file": {}, "./executionScheduler": {}, "./safeFile": {}, "./fsNative": { remove: async () => {} },
-    "./omittableString": { readFileOmitted: async () => marker },
-    "simple-sandbox": { SandboxStatus: { OK: "OK" } },
-    "./sandbox": { CpuAffinityStrategy: { Compiler: 1 }, runSandbox: async () => ({ status:"OK", code:1 }) }
-  });
+  const { compile } = compilerFixture(marker, winston, async (_, run) => run("compiler"));
   const failed = await compile({language:"cpp", code:marker, compileAndRunOptions:{}});
   assert.equal(failed.success, false);
   assert.equal(failed.message, marker);

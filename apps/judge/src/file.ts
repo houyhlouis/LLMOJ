@@ -70,12 +70,14 @@ function fileIdentity(stat: fs.BigIntStats) {
   return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 }
 
+const MAX_TICK_MS = 1001;
+
 // A coarse filesystem can give two same-size writes exactly the same timestamps. Do not retain a
 // digest observed during an open timestamp tick. Old files, and all certified hits, need only stat.
 function openTimestampTick(stat: fs.BigIntStats) {
   // Linux filesystems can use a coarse clock whose tick has a non-round nanosecond value. A second
   // covers both that clock and second-resolution filesystems. Only newly changed files can wait.
-  return Math.max(0, Math.min(1001, Number(stat.ctimeNs / 1_000_000n) + 1001 - Date.now()));
+  return Math.max(0, Math.min(MAX_TICK_MS, Number(stat.ctimeNs / 1_000_000n) + MAX_TICK_MS - Date.now()));
 }
 
 const fileHashCache = new LRUCache<string, { identity: string; digest: Promise<string> }>({ max: 1024 * 1024 });
@@ -169,7 +171,18 @@ async function hydrate(unique: string[], expected: (uuid: string) => string, con
 
 async function unchanged(uuid: string, checked: CheckedFile) {
   try {
-    return checked.identity === fileIdentity(await statFile(getFile(uuid)));
+    const stat = await statFile(getFile(uuid));
+    if (openTimestampTick(stat)) {
+      fileHashCache.delete(uuid);
+      if (checked.digest) return false;
+    }
+    if (checked.identity !== fileIdentity(stat)) return false;
+    if (!checked.digest) return true;
+    // Another task may have observed the reopened tick first.
+    const cached = fileHashCache.peek(uuid);
+    if (cached?.identity === checked.identity) return (await cached.digest) === checked.digest;
+    // Eviction alone must not force a repair or require the whole task to fit in the cache.
+    return (await readFileHash(uuid)).digest === checked.digest;
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
     return false;
@@ -221,18 +234,26 @@ export async function getFileHash(fileUuid: string) {
 
 async function readFileHash(fileUuid: string) {
   const filename = getFile(fileUuid);
-  let identity: string;
-  try {
-    let stat = await statFile(filename);
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const wait = openTimestampTick(stat);
-      if (!wait) break;
+  // Timers can wake early relative to the filesystem clock. Bound the total
+  // requested delay instead of assuming the second wake closed the tick.
+  let remaining = 2 * MAX_TICK_MS;
+  const closedIdentity = async (initial: fs.BigIntStats) => {
+    let stat = initial;
+    for (let wait = openTimestampTick(stat); wait; wait = openTimestampTick(stat)) {
+      // A clock step can let an overwrite reproduce the old identity.
+      fileHashCache.delete(fileUuid);
+      if (wait > remaining) throw new FileContentError("Task file timestamp did not settle");
+      remaining -= wait;
       // eslint-disable-next-line no-await-in-loop -- Wait for this inode's timestamp tick before verifying its bytes.
       await delay(wait);
       // eslint-disable-next-line no-await-in-loop -- The file may have been replaced during the wait.
       stat = await statFile(filename);
     }
-    identity = fileIdentity(stat);
+    return fileIdentity(stat);
+  };
+  let identity: string;
+  try {
+    identity = await closedIdentity(await statFile(filename));
   } catch (error) {
     fileHashCache.delete(fileUuid);
     throw error;
@@ -240,12 +261,17 @@ async function readFileHash(fileUuid: string) {
   const cached = fileHashCache.get(fileUuid);
   if (cached?.identity === identity) return { identity, digest: await cached.digest };
 
-  const digest = hashFileAtPath(filename).then(async hash => {
+  const verify = async (canRecheck: boolean): Promise<string> => {
+    const hash = await hashFileAtPath(filename);
     const verified = await statFile(filename);
-    if (openTimestampTick(verified) || fileIdentity(verified) !== identity)
-      throw new FileContentError(`Test data file ${fileUuid} changed while it was being hashed`);
-    return hash;
-  });
+    if (fileIdentity(verified) === identity) {
+      if (!openTimestampTick(verified)) return hash;
+      // A backwards clock step reopened the tick. Discard the uncertain read.
+      if (canRecheck && (await closedIdentity(verified)) === identity) return await verify(false);
+    }
+    throw new FileContentError(`Test data file ${fileUuid} changed while it was being hashed`);
+  };
+  const digest = verify(true);
   fileHashCache.set(fileUuid, { identity, digest });
   try {
     return { identity, digest: await digest };

@@ -118,6 +118,7 @@ import getLanguage from "./languages";
 import { executionScheduler, runTaskQueued } from "./taskQueue";
 import { COMPILE_RESERVATION } from "./executionScheduler";
 import { ensureDirectoryEmpty } from "./utils";
+import { waitForAll } from "./waitForAll";
 import { launcher } from "./launcherClient";
 import { AI_RUNNER_DESCRIPTOR_VARIABLE } from "./launcher/protocol";
 import { setCloseOnExec } from "./launcher/native";
@@ -728,7 +729,7 @@ async function buildSource(
       const sourceDirectory = path.join(taskDirectory, "source");
       const buildDirectory = path.join(taskDirectory, "build");
       const temp = path.join(taskDirectory, "temp");
-      await Promise.all([sourceDirectory, buildDirectory, temp].map(ensureDirectoryEmpty));
+      await waitForAll([sourceDirectory, buildDirectory, temp].map(ensureDirectoryEmpty));
       const probe = request.operation === "protocol" && protocolLinkSources(request as ProtocolRequest, name, source);
       await fs.promises.writeFile(path.join(sourceDirectory, "main.cpp"), probe ? probe["main.cpp"] : source);
       if (probe) await fs.promises.writeFile(path.join(sourceDirectory, "__flush.cpp"), probe["__flush.cpp"]);
@@ -891,7 +892,7 @@ async function execute(
     const working = path.join(taskDirectory, "working");
     const temp = path.join(taskDirectory, "temp");
     // The scheduler just emptied the containing directory.
-    await Promise.all([fs.promises.mkdir(working), fs.promises.mkdir(temp)]);
+    await waitForAll([fs.promises.mkdir(working), fs.promises.mkdir(temp)]);
     const preparation = preparations.get(request);
     const staged =
       !generatorDraw && preparation && Buffer.isBuffer(input) && !profile.fileIo && !Object.keys(files).length

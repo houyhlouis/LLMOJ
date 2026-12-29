@@ -8,6 +8,8 @@ import { LauncherSettings } from "./settings";
 import { JudgeMessage, LauncherMessage, SAMPLE_JOB, SAMPLE_NAME } from "./protocol";
 import * as native from "./native";
 
+import { waitForAll } from "../waitForAll";
+
 export interface Account {
   uid: number;
   gid: number;
@@ -152,7 +154,9 @@ export class LauncherServer {
   }
 
   private async giveBack(pinned: Pinned[]) {
-    await Promise.all(pinned.filter(item => item.writable).map(item => native.walkOwnership(item.fd, this.forJudge)));
+    await waitForAll(
+      pinned.filter(item => item.writable).map(async item => await native.walkOwnership(item.fd, this.forJudge))
+    );
   }
 
   private async start(id: number, request: unknown, received: number[]) {
@@ -179,8 +183,8 @@ export class LauncherServer {
       this.runs.set(id, run);
       for (const mount of checked.mounts)
         pinned.push({ fd: native.openDirectory(mount.root, mount.relative), writable: mount.writable });
-      await Promise.all(
-        pinned.map(item => native.walkOwnership(item.fd, item.writable ? this.forSandbox : this.readable))
+      await waitForAll(
+        pinned.map(async item => await native.walkOwnership(item.fd, item.writable ? this.forSandbox : this.readable))
       );
       if (run.stopped) throw new Error("Stopped before it started");
       run.sandbox = Sandbox.startSandbox(sandboxParameter(checked, this.settings, this.sandboxUser, received));

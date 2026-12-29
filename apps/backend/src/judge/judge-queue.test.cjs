@@ -1823,6 +1823,7 @@ test("a long compile under load leaves a turn for submissions between consecutiv
   const arrivals = new Map();
   const requests = [];
   let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
   const consume = thread => requests.push(gateway.onConsumeTask(client, thread));
   const enqueue = (id, priority) => {
     add(id, priority, elapsed, null, priority === 4 ? "AiExecution" : "Submission");
@@ -1879,11 +1880,16 @@ test("a long compile under load leaves a turn for submissions between consecutiv
 });
 
 test("a submission turn expires without a new arrival and never delays a canceled worker's replacement", async t => {
-  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
-  for (const [duration, canceled, bound] of [
-    [400, false, 100],
-    [5000, false, 1000],
-    [5000, true, 0]
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let elapsed = 0;
+  let wall = 1_000_000;
+  t.mock.method(performance, "now", () => elapsed);
+  t.mock.method(Date, "now", () => wall);
+  for (const [duration, canceled, bound, adjustment] of [
+    [400, false, 100, -60000],
+    [400, false, 100, 60000],
+    [5000, false, 1000, 0],
+    [5000, true, 0, 0]
   ]) {
     const { queue, add, advance, job } = waitingJobs(t);
     const workers = waitingConsumers(queue, 0, { consumerThreads: 2, executionSlots: 2, aiCleanupAck: 1 });
@@ -1899,6 +1905,8 @@ test("a submission turn expires without a new arrival and never delays a cancele
       add("second", 4, 2, null, "AiExecution");
       await gateway.onConsumeTask(client, 0);
       advance(duration);
+      elapsed += duration;
+      wall += duration + adjustment;
       t.mock.timers.tick(duration);
       add("delayed", 1, 3);
       await gateway.onConsumeTask(client, 1);

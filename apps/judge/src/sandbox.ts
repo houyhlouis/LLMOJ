@@ -14,6 +14,7 @@ import * as fsNative from "./fsNative";
 import { launcher, LauncherSandbox } from "./launcherClient";
 import { openBeneathSync } from "./safeFile";
 import { executionScheduler } from "./taskQueue";
+import { waitForAll } from "./waitForAll";
 
 export enum CpuAffinityStrategy {
   Compiler = "Compiler",
@@ -203,12 +204,12 @@ export async function startSandbox(taskId: string, sandboxConfig: SandboxConfig)
   // /tmp binds first; nested mountpoints are created only in the external work directory. A mutable image already
   // has its mountpoints: it belongs to root.
   if (config.sandbox.immutable)
-    await Promise.all(
-      mounts.map(mount => {
-        if (mount.mappedPath.inside === "/tmp") return Promise.resolve();
+    await waitForAll(
+      mounts.map(async mount => {
+        if (mount.mappedPath.inside === "/tmp") return;
         if (!mount.mappedPath.inside.startsWith("/tmp/"))
           throw new Error("Immutable rootfs mounts must be inside /tmp");
-        return fsNative.ensureDir(safelyJoinPath(sandboxConfig.tempDirectoryOutside, mount.mappedPath.inside.slice(5)));
+        await fsNative.ensureDir(safelyJoinPath(sandboxConfig.tempDirectoryOutside, mount.mappedPath.inside.slice(5)));
       })
     );
 

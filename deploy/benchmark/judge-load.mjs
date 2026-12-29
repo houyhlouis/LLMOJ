@@ -377,6 +377,8 @@ export function capacityStack(options, provider) {
   };
 }
 
+const deliveredGenerator = row => row.role === "make" && row.status === 200 && row.elapsedMs != null && !row.aborted;
+
 export async function measureCapacity(stack, options, provider, fixture, begin = () => {}) {
   begin("configuration");
   const timing = timingOptions(provider.timing.timingPreset, provider.timing.timeScale);
@@ -433,12 +435,12 @@ export async function measureCapacity(stack, options, provider, fixture, begin =
       initial = await activity();
       if (
         initial.failed ||
-        (initial.running === ids.length &&
-          provider.log.filter(row => row.role === "make" && row.status === 200).length >= ids.length)
+        (initial.running === ids.length && provider.log.filter(deliveredGenerator).length >= ids.length)
       )
         break;
       await delay(100);
     }
+    if (provider.log.filter(deliveredGenerator).length < ids.length) throw new Error("AI_START_FAILED");
     begin("concurrent");
     const during = await measureWindow(stack, manifest, options, "concurrent");
     const final = await activity();
@@ -602,6 +604,25 @@ export async function aiLeaseSamples(stack, offset, origin) {
   }));
 }
 
+export async function waitForAiStart(
+  { states, jobs, calls, busy, signal },
+  { now = () => performance.now(), wait = delay } = {}
+) {
+  const until = now() + 30000;
+  while (now() < until) {
+    const rows = await states();
+    if (rows.some(r => r.status === "failed")) return false;
+    if (
+      rows.filter(r => r.status === "running").length === jobs &&
+      calls().filter(deliveredGenerator).length >= jobs &&
+      busy()
+    )
+      return now() < until;
+    if (now() < until) await wait(100, undefined, { signal });
+  }
+  return false;
+}
+
 async function prepareArm(stack, options, provider, fixture) {
   const manifest = JSON.parse(fs.readFileSync(path.join(stack.dir, "benchmark.json"), "utf8"));
   const credentials = { username: stack.login, password: stack.password };
@@ -678,32 +699,28 @@ async function prepareArm(stack, options, provider, fixture) {
     let drained = false;
     try {
       for (let i = 0; i < options.jobs; i++) ids.push(await startJob(api, fixture, { track: "T4", count: 10 }));
-      // After its jobs were canceled in the window before, a judge takes a while to accept programs of new ones
-      const until = performance.now() + 30000;
-      let active = await states();
-      while (
-        performance.now() < until &&
-        !active.some(r => r.status === "failed") &&
-        (count(active) !== ids.length ||
-          provider.log.slice(requests).filter(r => r.role === "make" && r.status === 200).length < ids.length ||
-          !schedulerReading(stack.dir)?.runningAi)
-      ) {
-        await delay(100, undefined, { signal: stack.signal });
-        active = await states();
+      const ready = await waitForAiStart({
+        states,
+        jobs: ids.length,
+        calls: () => provider.log.slice(requests),
+        busy: () => schedulerReading(stack.dir)?.runningAi,
+        signal: stack.signal
+      });
+      if (ready) {
+        concurrent = await window(meta);
+        const final = await states();
+        const origin = Date.parse(concurrent.startedAt);
+        concurrent.ai = {
+          requested: ids.length,
+          runningBefore: ids.length,
+          runningAfter: count(final),
+          failed: final.filter(r => r.status === "failed").length,
+          requests: provider.log.length - requests,
+          calls: provider.log.slice(requests).map(({ role, startMs }) => ({ role, startMs: startMs - origin }))
+        };
+        if (!count(final) || concurrent.ai.failed || !concurrent.judge?.samplesWithAi)
+          concurrent.errors.push("unconfirmed AI overlap or failure");
       }
-      concurrent = await window(meta);
-      const final = await states();
-      const origin = Date.parse(concurrent.startedAt);
-      concurrent.ai = {
-        requested: ids.length,
-        runningBefore: count(active),
-        runningAfter: count(final),
-        failed: final.filter(r => r.status === "failed").length,
-        requests: provider.log.length - requests,
-        calls: provider.log.slice(requests).map(({ role, startMs }) => ({ role, startMs: startMs - origin }))
-      };
-      if (count(active) !== ids.length || !count(final) || concurrent.ai.failed || !concurrent.judge?.samplesWithAi)
-        concurrent.errors.push("unconfirmed AI overlap or failure");
     } finally {
       // Do not leave the other arm sharing CPU with this arm's generators.
       for (const id of ids) {
@@ -722,6 +739,12 @@ async function prepareArm(stack, options, provider, fixture) {
       }
     }
     if (!drained) throw new Error("AI_DRAIN_TIMEOUT");
+    if (!concurrent)
+      return {
+        errors: ["AI start conditions not met within 30 seconds"],
+        samples: { pageMs: [], submitMs: [], queueMs: [], verdictMs: [], gradingMs: [] },
+        admission: {}
+      };
     if (options.execution === "judges")
       concurrent.ai.leases = await aiLeaseSamples(stack, offset, Date.parse(concurrent.startedAt));
     return concurrent;

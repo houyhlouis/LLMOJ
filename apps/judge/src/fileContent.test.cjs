@@ -155,6 +155,91 @@ test("a repeated non-round timestamp during one filesystem tick cannot prime a s
   assert.equal(hashes.length, 1);
 });
 
+test("two early timer wakes cannot make a new unchanged download fail verification", async t => {
+  const { file, dataStore, stored, downloads, hashes, io } = fileCache();
+  t.after(() => fs.rmSync(dataStore, { recursive: true, force: true }));
+  stored[A] = "first case";
+  let wall = 1000000;
+  const tick = BigInt(wall) * 1_000_000n;
+  t.mock.method(Date, "now", () => wall);
+  const waits = [];
+  t.mock.method(require("node:timers/promises"), "setTimeout", async ms => {
+    waits.push(ms);
+    wall += waits.length <= 2 ? ms - 1 : ms;
+  });
+  io.promises.stat = async (name, options) => ({ ...(await fs.promises.stat(name, options)), ctimeNs: tick });
+  await file.ensureFiles([A], { [A]: sha256(stored[A]) });
+  assert.deepEqual(downloads, [A]);
+  assert.deepEqual(hashes, [A]);
+  assert.equal(await file.getFileHash(A), sha256(stored[A]));
+  assert.ok(wall >= 1001001);
+});
+
+test("a reopened timestamp tick invalidates both shared and task-local hashes", async t => {
+  const { file, dataStore, io, kept, hashes, downloads, stored } = fileCache(1);
+  t.after(() => fs.rmSync(dataStore, { recursive: true, force: true }));
+  const tick = 1_000_000_000n;
+  let wall = 3000;
+  t.mock.method(Date, "now", () => wall);
+  t.mock.method(require("node:timers/promises"), "setTimeout", async ms => (wall += ms));
+  io.promises.stat = async (name, options) => ({
+    ...(await fs.promises.stat(name, options)),
+    ctimeNs: tick,
+    mtimeNs: tick
+  });
+  fs.writeFileSync(kept(A), "aa");
+  assert.equal(await file.getFileHash(A), sha256("aa"));
+  wall = 1000;
+  stored[A] = "bb";
+  fs.writeFileSync(kept(A), stored[A]);
+  assert.equal(await file.getFileHash(A), sha256("bb"));
+  assert.deepEqual(hashes, [A, A]);
+  await file.withTaskFiles(async () => {
+    await file.ensureFiles([A], { [A]: sha256("bb") });
+    wall = 1000;
+    fs.writeFileSync(kept(A), "cc");
+    assert.equal(await file.getFileHash(A), sha256("bb"));
+    assert.equal(fs.readFileSync(kept(A), "utf8"), "bb");
+    assert.deepEqual(downloads, [A]);
+    wall = 1000;
+    fs.writeFileSync(kept(A), "dd");
+    await file.withTaskFiles(async () => assert.equal(await file.getFileHash(A), sha256("dd")));
+    assert.equal(await file.getFileHash(A), sha256("bb"));
+    assert.equal(fs.readFileSync(kept(A), "utf8"), "bb");
+    assert.deepEqual(downloads, [A, A]);
+    fs.writeFileSync(kept(B), "ee");
+    await file.ensureFiles([A, B], { [A]: sha256("bb"), [B]: sha256("ee") });
+    assert.deepEqual(downloads, [A, A], "verification survives eviction from the single-entry cache");
+  });
+});
+
+test("a clock step during hashing discards the uncertain read, and a stuck clock has a finite bound", async t => {
+  const { file, dataStore, io, kept, hashes } = fileCache();
+  t.after(() => fs.rmSync(dataStore, { recursive: true, force: true }));
+  const tick = 1_000_000_000n;
+  let wall = 3000;
+  t.mock.method(Date, "now", () => wall);
+  const waits = [];
+  t.mock.method(require("node:timers/promises"), "setTimeout", async ms => {
+    waits.push(ms);
+    if (waits.length === 1) wall += ms;
+  });
+  fs.writeFileSync(kept(A), "aa");
+  io.promises.stat = async (name, options) => {
+    if (hashes.length === 1 && !waits.length) {
+      wall = 1000;
+      fs.writeFileSync(kept(A), "bb");
+    }
+    return { ...(await fs.promises.stat(name, options)), ctimeNs: tick, mtimeNs: tick };
+  };
+  assert.equal(await file.getFileHash(A), sha256("bb"));
+  assert.deepEqual(hashes, [A, A]);
+  wall = 1000;
+  await assert.rejects(file.getFileHash(A), file.FileContentError);
+  assert.deepEqual(waits, [1001, 1001, 1001]);
+  assert.deepEqual(hashes, [A, A]);
+});
+
 test("without recorded hashes (an older server, or files from before), files are used as before", async t => {
   const { file, dataStore, stored, downloads, kept } = fileCache();
   t.after(() => fs.rmSync(dataStore, { recursive: true, force: true }));

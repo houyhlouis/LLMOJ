@@ -87,6 +87,7 @@ export async function runCommonTask<
   );
   const scorer = submissionScorer(judgeInfo.subtasks);
   task.events.startedRunning(samples.length, scorer.fullScores);
+  let aborted = false;
 
   const runTestcaseQueued = async (
     sampleId: number,
@@ -98,8 +99,10 @@ export async function runCommonTask<
     const isSample = sampleId != null;
 
     const execute = () => {
+      if (aborted) return null;
       const resources = testcaseResources(judgeInfo, testcase, isSample ? undefined : judgeInfo.subtasks[subtaskIndex]);
       return runTaskQueued({ memory: resources.peakMemory }, async (taskWorkingDirectory, disposer) => {
+        if (aborted) return null;
         if (isSample) {
           winston.verbose(`Running sample testcase ${sampleId}`);
           task.events.sampleTestcaseRunning(sampleId);
@@ -174,10 +177,15 @@ export async function runCommonTask<
 
     let results: TestcaseResult[];
     if (scoringType === "Sum") {
-      // Promise.all preserves testcase indexes while the execution queue runs cases in parallel.
-      results = await Promise.all(
-        subtask.testcases.map((testcase, i) => runTestcaseQueued(null, null, subtaskIndex, i, testcase))
-      );
+      const runs = subtask.testcases.map((testcase, i) => runTestcaseQueued(null, null, subtaskIndex, i, testcase));
+      try {
+        results = await Promise.all(runs);
+      } catch (error) {
+        // Stop queued cases and keep the binaries until all running cases settle.
+        aborted = true;
+        await Promise.allSettled(runs);
+        throw error;
+      }
     } else {
       results = [];
       for (const [i, testcase] of subtask.testcases.entries()) {
