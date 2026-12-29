@@ -165,9 +165,49 @@ The scripts under `deploy/benchmark/ai/` and `deploy/benchmark/judge-load.mjs` c
 
 The scripted provider (`deploy/benchmark/ai/provider.mjs`) listens only on loopback, logs counters and labels without request or answer bodies, and uses invented timing and price values from `arms.json`. Results obtained on a shared machine or with the scripted provider check plumbing and paired deltas only; they are not performance, cost or quality claims about a real provider or uncontended production server. No paid trial is required to run the frozen controls.
 
+## AI jobs before and after the changes of December 2026
+
+Whole AI jobs of commit `965f1b4` (before) and of `558dcca` (after) were compared, each on a fresh disposable stack on a GitHub runner, `488` jobs in all, with the scripted provider (`deploy/benchmark/ai/final.mjs`). 76 of them ran with other settings and are not listed here. The table shows the jobs with `realistic` timing; the counts below it also include those with `fast` timing.
+
+| Job | Version | Pairs | Median time | 95th percentile | Tokens | Cost | Model requests | Compilations |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Solution, tested on five cases | before | 2 | 78.2 s | 93.9 s | 100% | 100% | 9 | 14 |
+| | default settings | 2 | 85.6 s (109%) | 101.9 s (109%) | 111% | 112% | 10 | 8 |
+| | new engine | 2 | 31.0 s (40%) | 33.8 s (36%) | 111% | 112% | 10 | 8 |
+| | agent | 2 | 16.7 s (21%) | 18.5 s (20%) | 24% | 27% | 2 | 4 |
+| Test data, 10 cases | before | 52 | 77.3 s | 113.1 s | 100% | 100% | 10 | 16 |
+| | default settings | 52 | 77.8 s (101%) | 114.0 s (101%) | 102% | 102% | 10 | 10 |
+| | new engine | 10 | 34.8 s (44%) | 41.9 s (37%) | 101% | 102% | 10 | 10 |
+| | agent | 52 | 32.7 s (42%) | 52.0 s (46%) | 61% | 70% | 6 | 11 |
+| Test data, 100 cases | before | 2 | 104.8 s | 128.7 s | 100% | 100% | 10 | 16 |
+| | default settings | 2 | 109.6 s (105%) | 133.0 s (103%) | 101% | 102% | 10 | 10 |
+| | new engine | 2 | 54.1 s (52%) | 64.3 s (50%) | 101% | 102% | 10 | 10 |
+| | agent | 2 | 51.8 s (49%) | 60.1 s (47%) | 64% | 74% | 6 | 11 |
+| More data for an existing problem | before | 2 | 89.4 s | 111.3 s | 100% | 100% | 10 | 16 |
+| | default settings | 2 | 90.7 s (101%) | 112.6 s (101%) | 102% | 102% | 10 | 10 |
+| | new engine | 2 | 39.1 s (44%) | 48.6 s (44%) | 102% | 102% | 10 | 10 |
+| | agent | 2 | 33.9 s (38%) | 39.6 s (36%) | 64% | 74% | 6 | 11 |
+| Data, one program doesn't compile | before | 2 | 104.8 s | 124.8 s | 100% | 100% | 12 | 17 |
+| | default settings | 2 | 96.0 s (92%) | 113.8 s (91%) | 86% | 89% | 11 | 11 |
+| | new engine | 2 | 41.8 s (40%) | 44.1 s (35%) | 86% | 89% | 11 | 11 |
+| | agent | 2 | 38.0 s (36%) | 38.4 s (31%) | 56% | 66% | 7 | 12 |
+| Whole problem from its statement | before | 2 | 120.3 s | 139.2 s | 100% | 100% | 16 | 16 |
+| | default settings | 2 | 116.7 s (97%) | 132.9 s (96%) | 103% | 101% | 17.5 | 10 |
+| | new engine | 2 | 59.0 s (49%) | 60.8 s (44%) | 99% | 99% | 17.5 | 10 |
+
+Every percentage compares with the same jobs before the changes.
+
+Jobs that ended with a verified result: before 124/124, default settings 124/124, new engine 40/40, agent 124/124. Correct solutions rejected: 0. Illegal test cases: 0. Wrong solutions that the models never saw check the data: on the same jobs, the agent's data caught 211 of 232, and the data before the changes 212.
+
+The provider is simulated and its prices are invented, so these numbers compare two versions and do not predict a bill or the time with a real provider. With default settings an upgraded site works as before, because the new engine and the agent stay off until an administrator opens them. Every distinct program still has to be compiled once, which limits how far compilations can fall.
+
+Stopping a job: 100 running jobs were stopped on a computer with 8 cores, while a model answered, a program compiled, or data was checked or generated. From the click until the job was shown as stopped, its model requests were closed and the judge ran none of its programs any more, it took at most 0.4 seconds with local execution and 1.5 seconds through a separate judge.
+
 ## Paired judging comparison of two versions
 
-`deploy/benchmark/judge-load.mjs` (with `deploy/benchmark/judge-comparison.mjs`) also compares two revisions directly on the same machine so that shared runner noise affects both sides equally. No measured numbers are published here yet.
+`deploy/benchmark/judge-load.mjs` (with `deploy/benchmark/judge-comparison.mjs`) also compares two revisions directly on the same machine so that shared runner noise affects both sides equally.
+
+Ordinary submissions beside AI jobs were measured on 29 December 2026 for the two commits named in the section above (six configurations, 7,488 submissions per version, two judging slots, default settings). While two AI jobs ran, the 95th percentile of the time from submitting to the verdict changed by −9.4% to +1.7%; without AI jobs, by −2.4% to +1.1%. No submission was lost and no page failed. GitHub's machines were overloaded at times: the load generator skipped 213 of its 161,280 page requests over both versions. The tool marks such windows and ends with an error.
 
 ### Running on GitHub Actions
 
@@ -179,7 +219,7 @@ gh workflow run ci.yml --ref BRANCH -f baseline=COMMIT
 
 - **Prerequisite:** the workflow restores the tested amd64 sandbox image from cache (`native-rootfs-v1-amd64-<rootfs>`, `fail-on-cache-miss: true`). A run of `main` must have cached that image first.
 - **Matrix:** `execution` (`judges`, `local`) × `rate` (`10`, `20`, `40` page views/s). Each cell runs two repetitions (`--seed 1` and `--seed 2`) and merges them into `combined.json`, using `--slots 2 --memory-mib 1024 --ai-slots 1 --pairs 8 --seconds 6 --submissions 13 --jobs 2 --timing fast`.
-- **Timing and pacing:** one run stops taking new pairs after 22 minutes and is interrupted after 24 minutes (the workflow applies a 26-minute timeout wrapper). A version's next window starts at the earliest 10.5 seconds after the start of its last one (because a person gets 20 proof-of-work challenges in 10 seconds), and a window with AI jobs starts only once one of their programs is running (`runningAi > 0`).
+- **Timing and pacing:** one run stops taking new pairs after 22 minutes and is interrupted after 24 minutes (the workflow applies a 26-minute timeout wrapper). It waits until at least 10.5 seconds after the start of the previous window before launching its AI jobs (because a person gets 20 proof-of-work challenges in 10 seconds), so both versions are measured in the same phase (`aiStart: "make-after-rest-v1"`). A window with AI jobs starts only once their programs are running (`runningAi > 0`), and a window whose AI programs never started or overlapped is flagged as an error. For `execution: "judges"`, `ai.leases` records how long each AI step held its slot (`operation`, `startMs`, `heldMs`, `outcome`). In `deploy/benchmark/ai/evaluate.mjs`, a submission that ends with a system error keeps its reason (`systemMessage`) in the private result.
 - **Artifacts:** download `judging-<execution>-<rate>`, containing `1.json`, `2.json`, `combined.json` and `logs.txt`.
 
 ### Running on your own machine
@@ -267,7 +307,7 @@ done
 
 ## Final AI benchmark suite (`deploy/benchmark/ai/final.mjs`)
 
-`deploy/benchmark/ai/final.mjs` defines a credential-free comparison across `B0` and `B1` (frozen commit), `defaults` (current settings), `legacy`, `graph` and `agent` on 12 pilot problems (10 traditional plus protocol fixtures) across tracks `T2`, `T4`, `T5`, `T6` and `T7` (including `--count 1000` on `T5` and a one-file generator repair on `T7`). No measured results are published yet.
+`deploy/benchmark/ai/final.mjs` defines a credential-free comparison across `B0` and `B1` (frozen commit), `defaults` (current settings), `legacy`, `graph` and `agent` on 12 pilot problems (10 traditional plus protocol fixtures) across tracks `T2`, `T4`, `T5`, `T6` and `T7` (including `--count 1000` on `T5` and a one-file generator repair on `T7`). The results are in [AI jobs before and after the changes of December 2026](#ai-jobs-before-and-after-the-changes-of-december-2026).
 
 - **Planning and parts:** run `--plan` to print the schedule and current minimum part count; run each part with `--part K/N` (as printed by `--plan`) in a fresh disposable directory (up to four isolated child runs, 9 min each plus 1 min cleanup), passing `--baseline`, `--baseline-build`, `--baseline-account`, `--tree`, `--build`, `--account`, `--rootfs`, `--dir` and `--out part-001.jsonl`. Failed or lost parts can be rerun alone.
 - **Joined table:** combine completed parts with `--join --out result.json part-*.jsonl` (duplicate IDs, foreign plans and mixed commits are refused). The table reports attempt and failure counts, missing observations, median/p90/p95, ratio of the requested aggregate, and median matched ratio with 2,000 deterministic problem-clustered bootstrap resamples (single clusters have no interval; missing or inapplicable comparisons stay unmeasured). The private defect bank loads only in the evaluator; scripted timings and prices do not establish live-provider quality or cost.

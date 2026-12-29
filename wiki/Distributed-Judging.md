@@ -65,7 +65,7 @@ When a judge's task thread is free, it gets the waiting task of the first class,
 2. **Practice** (`practice`, priority 1): other new submissions. A user with many submissions waiting, or who used much judging time in the last 15 minutes, comes after others (`preference.serverSideOnly.dynamicTaskPriority` in `backend.yaml`).
 3. **Rejudges**, and preparing Self Eval (`rejudge`, priority 2).
 4. **Hacks** and **Self Eval** runs (`hack_and_self_evaluation`, priority 3).
-5. **AI** program runs and priority-4 shadow submissions (`ai`, priority 4). Multi-consumer judges count both together, run at most their AI slots of them at once, and always keep at least one thread for official work.
+5. **AI** program runs and priority-4 shadow submissions (`ai`, priority 4). Multi-consumer judges count both together, run at most their AI slots of them at once, and always keep at least one thread for official work. When an AI step with `aiCleanupAck` ends and a submission still in flight had to wait, the freed slot stays reserved for submissions for as long as that submission waited, at most one second and at most a quarter of the finished AI step.
 
 Two settings in **Site management** → **Judging** change this. They apply within a few seconds and are recorded in the audit log:
 

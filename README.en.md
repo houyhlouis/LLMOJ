@@ -39,6 +39,8 @@
 
 Review everything AI generates. Model and search requests always go out from the backend. The programs that validating reference solutions and generating test data write (reference solutions, generators, validators, checkers) run in a sandbox: on a full installation (`all`) its own judge runs them through the local AI worker, and a website-only installation (`web`) sends them to remote judges of protocol 9 or later. See the [AI guide](wiki/AI.md) and [Distributed judging](wiki/Distributed-Judging.md#ai).
 
+With the new engine and the agent, which an administrator opens step by step, generating test data took 42% of the time and 61% of the tokens of the version before in a comparison with a simulated provider. See [AI jobs before and after the changes of December 2026](wiki/Capacity.md#ai-jobs-before-and-after-the-changes-of-december-2026).
+
 ## Installation
 
 ### Requirements

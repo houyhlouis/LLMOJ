@@ -146,6 +146,7 @@ pnpm test
 | `LLMOJ_AI_JOB_ACTION_TEST_DB_CONFIG` | `ai/ai-job-action.mariadb.test.cjs`（持久化 AI 任务操作预留；数据库 `llmoj_test_ai_job_action`，须为空） |
 | `LLMOJ_AI_SCHEDULER_TEST_DB_CONFIG` | `ai/ai-scheduler.mariadb.test.cjs`、`deploy/benchmark/polled-reads.mjs --mariadb`（轻量 AI 队列扫描；数据库 `llmoj_test_ai_scheduler`，须为空） |
 | `LLMOJ_AI_MANIFEST_TEST_DB_CONFIG` | `ai/ai-manifest.mariadb.test.cjs`（暂存 AI 测试数据清单与影子分数对比；数据库 `llmoj_test_ai_manifest`，须为空） |
+| `LLMOJ_AI_WORKSPACE_TEST_DB_CONFIG` | `ai/ai-sql.mariadb.test.cjs`、`ai/ai-parallel.mariadb.test.cjs`（须为空数据库；两者不能在同一数据库上同时运行） |
 | `LLMOJ_AI_LIFECYCLE_SCHEMA_TEST_DB_CONFIG` | `deploy/test/ai-lifecycle-schema.mariadb.test.mjs`（AI 与审核发布表结构的增量迁移；数据库 `llmoj_test_ai_lifecycle_schema`，须为空） |
 | `LLMOJ_CONTEST_REJUDGE_TEST_DB_CONFIG` | `contest/contest-rejudge.mariadb.test.cjs`（持久化与待确认候选比赛重测；数据库 `llmoj_test_contest_rejudge`，须为空；还需要 `redis-server`） |
 | `LLMOJ_CONTEST_CLARIFICATION_TEST_DB_CONFIG` | `contest/contest-clarification.mariadb.test.cjs`（比赛提问、双语解答与公告；数据库 `llmoj_test_contest_clarification`，须为空） |

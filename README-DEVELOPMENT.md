@@ -146,6 +146,7 @@ Tests named `*.mariadb.test.*` (and a few others) use a real MariaDB. Each skips
 | `LLMOJ_AI_JOB_ACTION_TEST_DB_CONFIG` | `ai/ai-job-action.mariadb.test.cjs` (durable AI job action reservations; database `llmoj_test_ai_job_action`, empty) |
 | `LLMOJ_AI_SCHEDULER_TEST_DB_CONFIG` | `ai/ai-scheduler.mariadb.test.cjs`, `deploy/benchmark/polled-reads.mjs --mariadb` (lightweight AI queue scans; database `llmoj_test_ai_scheduler`, empty) |
 | `LLMOJ_AI_MANIFEST_TEST_DB_CONFIG` | `ai/ai-manifest.mariadb.test.cjs` (staged AI test-data manifests and shadow score comparisons; database `llmoj_test_ai_manifest`, empty) |
+| `LLMOJ_AI_WORKSPACE_TEST_DB_CONFIG` | `ai/ai-sql.mariadb.test.cjs`, `ai/ai-parallel.mariadb.test.cjs` (empty database; do not run both at the same time on the same database) |
 | `LLMOJ_AI_LIFECYCLE_SCHEMA_TEST_DB_CONFIG` | `deploy/test/ai-lifecycle-schema.mariadb.test.mjs` (incremental AI and review-publication schema migration; database `llmoj_test_ai_lifecycle_schema`, empty) |
 | `LLMOJ_CONTEST_REJUDGE_TEST_DB_CONFIG` | `contest/contest-rejudge.mariadb.test.cjs` (durable and reviewed candidate contest rejudges; database `llmoj_test_contest_rejudge`, empty; also needs `redis-server`) |
 | `LLMOJ_CONTEST_CLARIFICATION_TEST_DB_CONFIG` | `contest/contest-clarification.mariadb.test.cjs` (contest questions, bilingual answers and announcements; database `llmoj_test_contest_clarification`, empty) |
