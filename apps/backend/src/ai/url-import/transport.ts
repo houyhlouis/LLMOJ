@@ -212,8 +212,8 @@ export class UrlTransport implements OnModuleDestroy {
   private readonly client: Redis;
   private readonly robots = new Robots();
 
-  constructor(redis: RedisService) {
-    this.client = redis.getClient({
+  constructor(redisService: RedisService) {
+    this.client = redisService.getClient({
       enableOfflineQueue: false,
       enableAutoPipelining: false,
       autoResendUnfulfilledCommands: false,

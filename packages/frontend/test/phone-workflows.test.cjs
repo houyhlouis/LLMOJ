@@ -353,7 +353,8 @@ test("F40: every visible AI import caption names its control", async () => {
     "ai-import-markdown",
     "ai-import-package",
     "ai-import-statement",
-    "ai-import-type"
+    "ai-import-type",
+    "ai-import-url"
   ]);
   assert.equal(new Set(ids).size, ids.length, "no two controls share an id");
   assert.ok(start.includes("${idPrefix}-workflow") && start.includes("${idPrefix}-corpus"));
