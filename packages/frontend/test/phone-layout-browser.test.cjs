@@ -283,6 +283,8 @@ test(
     await tap(tab, submit);
     await shows(/Checking whether your submission was received/);
 
+    // The open page finds the receipt by itself as soon as it can. It has to be gone before, so that the reload finds it.
+    await tab.open("about:blank");
     offline = false;
     await tab.visit(page, /Source code/);
     await shows(/Submission #900 was received at .* No need to submit again/);
