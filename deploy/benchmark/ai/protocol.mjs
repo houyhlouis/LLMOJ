@@ -19,6 +19,10 @@ export function declaration(fixture) {
 export const submittedSource = fixture =>
   fixture.id === "relay" ? fixture.programs.std.replace("int choose(", "static int choose(") : fixture.programs.std;
 
+// Give a contestant its CPU allowance before rejecting silence. Blocking
+// costs 40% wall time, so twice the limit still fits the helper's watchdog.
+const responseWait = fixture => 2 * fixture.judgeInfo.timeLimit;
+
 // Supply the original reference helper with bounded waits for the silence
 // and broken-pipe checks. The ordinary fixture and evaluation bank are immutable.
 export function authoringFixture(fixture) {
@@ -29,19 +33,21 @@ export function authoringFixture(fixture) {
       .replace(/(int main\([^{]+\{)/, "$1 signal(SIGPIPE,SIG_IGN);")
       .replace(
         "if (!(cin>>command))",
-        "pollfd ready{0,POLLIN,0}; if(!cout||poll(&ready,1,850)!=1)reject(); if (!(cin>>command))"
+        `pollfd ready{0,POLLIN,0}; if(!cout||poll(&ready,1,${responseWait(fixture)})!=1)reject(); if (!(cin>>command))`
       )
       .replace(
         "string token;",
         "string token;" +
-          (role === "manager" ? "pollfd ready{0,POLLIN,0}; if(!cout||poll(&ready,1,850)!=1)reject();" : "")
+          (role === "manager"
+            ? `pollfd ready{0,POLLIN,0}; if(!cout||poll(&ready,1,${responseWait(fixture)})!=1)reject();`
+            : "")
       );
   return { ...fixture, programs: { ...fixture.programs, [role]: source } };
 }
 
 // A second implementation from the public protocol. Read complete lines
 // and use a separate parser and state transition for each phase.
-export function secondHelper(id) {
+export function secondHelper(id, wait = 2000) {
   const common = [
     "#include <bits/stdc++.h>",
     "#include <poll.h>",
@@ -49,7 +55,7 @@ export function secondHelper(id) {
     "using namespace std;",
     'void bad(){cerr<<"wrong answer"<<endl;exit(1);}',
     'void ok(){cin>>ws;if(!cin.eof())bad();cerr<<"ok"<<endl;exit(0);}',
-    "string line(){pollfd p{0,POLLIN,0};string s;if(!cout||poll(&p,1,850)!=1||!getline(cin,s)||cin.eof()||s.size()>64)bad();return s;}",
+    `string line(){pollfd p{0,POLLIN,0};string s;if(!cout||poll(&p,1,${wait})!=1||!getline(cin,s)||cin.eof()||s.size()>64)bad();return s;}`,
     "int main(int argc,char** a){signal(SIGPIPE,SIG_IGN);ifstream fin(a[1]);long long x,y;string rest;"
   ];
   const logic =
@@ -91,7 +97,7 @@ export function protocolProposal(fixture, states, messages, seeded, envelope) {
   if (ask.includes("Independently implement a second simulator")) {
     return envelope("oracle", {
       ...response,
-      files: [{ name: relay ? "manager" : "interactor", code: secondHelper(fixture.id) }],
+      files: [{ name: relay ? "manager" : "interactor", code: secondHelper(fixture.id, responseWait(fixture)) }],
       ...(goal === "data" && {
         controls: [
           {

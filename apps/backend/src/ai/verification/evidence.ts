@@ -2,8 +2,9 @@ import { aiContractDigest } from "@libreoj/judge-protocol";
 import { In, type EntityManager } from "typeorm";
 
 import { verifyOrigins } from "../ai-check-receipts";
+import { drawGaps, verifyDrawInputs } from "../ai-dataset";
 import { executionReceipts } from "../ai-execution-receipts";
-import { aiOperationKey } from "../ai-operation";
+import { aiOperationKey, currentExecution } from "../ai-operation";
 import { AiVerificationReceiptEntity } from "../ai-verification-receipt.entity";
 import { AiError } from "../ai.types";
 
@@ -34,6 +35,10 @@ export async function verifyPins(db: EntityManager, jobId: string, rows: { id: s
   }
 }
 
+function seededCases(request: object): request is Parameters<typeof verifyDrawInputs>[1] {
+  return "dataset" in request && !!request.dataset && "cases" in request && Array.isArray(request.cases);
+}
+
 // Reconstruct the exact physical receipt set. Graph output is immutable, but a
 // lost, expired or interrupted underlying observation must still block a seal.
 export async function confirmedAttempt(
@@ -43,7 +48,13 @@ export async function confirmedAttempt(
 ) {
   const key = aiOperationKey(request.jobId, request);
   if (result?.operation?.key !== key) throw unproven();
-  const rows = executionReceipts(request, key, result);
+  const execution = request.dataset && currentExecution(result);
+  const checks = execution?.verification?.checks;
+  const cached =
+    checks && drawGaps(checks, execution.reuse.inputs).length && seededCases(request)
+      ? await verifyDrawInputs(db, request, checks)
+      : undefined;
+  const rows = executionReceipts(request, key, result, false, undefined, cached);
   const terminal = rows[rows.length - 1];
   if (
     terminal.kind !== "operation" ||

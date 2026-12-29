@@ -12,7 +12,7 @@ import type { AiExecutionService } from "../ai-execution.service";
 import { currentAiRuntime, renewalError, withAiRuntime } from "../ai-runtime";
 import type { AiJobEntity } from "../ai.entity";
 import { AiError } from "../ai.types";
-import { transactionWithRetry } from "../../database/transaction-retry";
+import { identityTransaction, transactionWithRetry } from "../../database/transaction-retry";
 import { AiArtifactEntity } from "../artifact/artifact.entity";
 import type { AiArtifactStore } from "../artifact/artifact-store";
 import { activeNode } from "../graph/context";
@@ -53,6 +53,8 @@ export interface ModelSession extends ModelServices {
   id: string;
   role: string;
   correction?: { name: string; ref: Ref };
+  // Independent, single-turn submissions within a single author's budget.
+  proposalOnly?: true;
 }
 
 export function scopeOf({ job }: ModelServices) {
@@ -71,7 +73,7 @@ export async function openSession(
   const budget = limits.parse(job.input.task.budget);
   const policyHash = aiContractDigest(policy);
   await services.authorize();
-  const sessionId = await transactionWithRetry(db, "READ COMMITTED", async manager => {
+  const sessionId = await identityTransaction(db, "READ COMMITTED", async manager => {
     await lockRun(manager, run);
     const where = { ...identity(run), role: policy.role, ordinal };
     const prior = await manager.findOneBy(AiSessionEntity, where);
@@ -215,7 +217,9 @@ export async function sessionOperation<T>(
   } catch (error) {
     const uncertain =
       error instanceof AiError &&
-      ["PROVIDER_ACKNOWLEDGEMENT_UNKNOWN", "PROVIDER_RESULT_UNRECOVERABLE"].includes(error.code);
+      ["PROVIDER_ACKNOWLEDGEMENT_UNKNOWN", "PROVIDER_RESULT_UNRECOVERABLE", "DATABASE_CONFLICT_UNCERTAIN"].includes(
+        error.code
+      );
     await operations
       .stop(lease, uncertain ? "blocked" : "ready", uncertain ? "uncertain" : "inconclusive")
       .catch(() => undefined);

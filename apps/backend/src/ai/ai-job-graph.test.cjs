@@ -1219,3 +1219,52 @@ test("a transient patch compiler failure retains the source and resumes the same
   assert.equal(f.replayRequests.filter(r => r.replay.programs.make === brokenGenerator).length, 1);
   assert.deepEqual(f.counts(), [1, 1]);
 });
+
+test("a recovered generator repair binds qualification and final search to the replacement dataset", async t => {
+  const f = await dataFixture(t, {
+    shared: true,
+    program: (_, prompt) => prompt.startsWith("Repair ONLY make.cpp") && f.job.state.makeCode
+  });
+  const { service, job } = f;
+  job.input.features.datasetSeeds = 1;
+  const datasets = [1, 2].map(() => ({ version: 1, id: randomUUID() }));
+  service.prepareDataset = async current => {
+    current.state.datasetRevision ||= 1;
+    current.state.dataset = datasets[current.state.datasetRevision - 1];
+  };
+  const generate = service.runGenerationSandbox;
+  service.runGenerationSandbox = async () => {
+    throw Error("interrupted");
+  };
+  await assert.rejects(f.run(), /interrupted/);
+  service.runGenerationSandbox = generate;
+  const state = structuredClone(job.state);
+  state.graphRepair = { by: "automatic", role: "make", observationId: randomUUID() };
+  service.keptFailure = async (_, id) => ({
+    id,
+    observation: {
+      kind: "challenge_survived",
+      phase: "quality-adversarial",
+      role: "quality-challenge-0",
+      caseOrigin: "protected_holdout",
+      artifacts: [],
+      search: { stoppedBy: "budget" }
+    }
+  });
+  const requests = [];
+  const run = service.execution.run;
+  service.execution.run = async (current, request, ...rest) => {
+    requests.push([request.operation || "generate", current.state.dataset]);
+    return run(current, request, ...rest);
+  };
+  await f.restart(state);
+  assert.deepEqual(requests, [
+    ["qualify", datasets[1]],
+    ["generate", datasets[1]]
+  ]);
+  const { quality } = f.checks.at(-1);
+  assert.equal(quality.smallGeneratorSearch, 1);
+  assert.equal(quality.searchBatches, 1);
+  assert.equal(quality.extraAttempts, protocol.searchBudget(quality.challenges));
+  assert.equal(job.state.repair.revisions[0].result, "passed");
+});

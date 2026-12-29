@@ -167,6 +167,7 @@ export class ModelTurnStore {
     let cleanup: () => Promise<void>;
     await s.operations.completeModel(this.lease, output, async manager => {
       const active = await this.verify(manager, t);
+      if (s.proposalOnly) check(!result.continuation && !active.contextArtifactId);
       if (result.continuation) check((await this.privateRef(manager, result.continuation)).operationId === t.id);
       const updatedAt = await clock(manager);
       const { spent } = active;
@@ -186,7 +187,9 @@ export class ModelTurnStore {
           revision: active.revision + 1,
           updatedAt,
           spent,
-          contextArtifactId: output.id,
+          // Stateless submissions retain their own durable operation outputs.
+          // No parallel completion can overwrite another turn's context.
+          contextArtifactId: s.proposalOnly ? null : output.id,
           continuationArtifactId: result.continuation?.id ?? null
         }
       );

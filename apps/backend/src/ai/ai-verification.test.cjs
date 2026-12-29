@@ -388,6 +388,37 @@ function reviewKit(f) {
   return { pack, proposed, batch };
 }
 
+test("control panels reuse admitted batch binaries under their own receipt roles", async t => {
+  const f = setup(t);
+  f.job.state.workflow.contract.value = require("./ai-task-contract.ts").batchTaskContract();
+  const { stdCode, validatorCode, quality } = f.request;
+  const sources = [stdCode, quality.oracleCode, quality.alternatives[0].code];
+  for (const [i, role] of ["std", "quality-oracle", "quality-alt-0"].entries()) await f.admit(role, sources[i]);
+  await f.admit("validator", validatorCode);
+  const batch = {
+    purpose: "proposed",
+    scope: { ...f.scope, profiles: f.request.profiles, checkerCode: undefined, checker: f.request.checker },
+    fixtures: [packageCase(1, Buffer.from("2\n"), Buffer.from("4\n"))],
+    programs: ["std", "quality-alt-0", "quality-alt-1"].map((role, i) => ({ role, source: sources[i], subtasks: [1] }))
+  };
+  const { result } = await f.run(batch);
+  assert.deepEqual(f.calls.compiled, [...sources, validatorCode]);
+  assert.equal(result.execution.reuse.builds, 4);
+  assert.deepEqual(
+    result.execution.builds.items.map(item => item.role),
+    ["validator", ...batch.programs.map(p => p.role)]
+  );
+  assert.notEqual(
+    result.execution.builds.items[2].key,
+    f.rows.get(f.job.state.workflow.compiled["quality-oracle"].receiptId).subjectDigest
+  );
+  const changed = structuredClone(batch);
+  changed.scope.profiles.roles.alternative = structuredClone(changed.scope.profiles.roles.alternative);
+  changed.scope.profiles.roles.alternative.compileAndRunOptions.std = "c++20";
+  await f.run(changed);
+  assert.deepEqual(f.calls.compiled.slice(4), sources.slice(1));
+});
+
 test("manual inspection is read-only and compares proven cells, added, removed, replaced and newly caught families", async t => {
   const f = setup(t);
   const { pack, proposed, batch } = reviewKit(f);
@@ -525,6 +556,8 @@ async function generation(t, { partial = false, small = false, poor, prior = fal
   request.quality.oracleDomain = { method: "enumerate", description: "integers", maxBytes: 1048576 };
   request.quality.challenges[1].kind = "slow";
   if (small) Object.assign(request.quality, { extraAttempts: 2, smallGeneratorSearch: 1 });
+  if (small === "batch")
+    Object.assign(request.quality, { searchBatches: 1, extraAttempts: wire.searchBudget(request.quality.challenges) });
   plan.official = {
     assignment: require("./verification/engine.ts").assignment(request),
     approvedDomains: [],
@@ -602,6 +635,10 @@ async function generation(t, { partial = false, small = false, poor, prior = fal
   if (!prior) request.verification.targetMeanings = 1;
   calls.timeout = (name, input) => name === "quality-challenge-1" && Number(input) === 102;
   calls.transform = (role, out, input) => {
+    if (small === "batch" && ["quality-small-make", "make"].includes(role)) {
+      const index = Number(input.split(" ")[1]) - wire.AI_SEARCH_START;
+      if (index >= 0) return (index === 20 ? 301 : 600 + index) + "\n";
+    }
     if (small && role === "quality-small-make" && Number(input.split(" ")[1]) >= 1e9) return "301\n";
     if (role === "quality-small-make") return 10 + Number(input.split(" ")[1]) + "\n";
     if (
@@ -663,6 +700,19 @@ test("the official checker accepts a fresh adversarial small draw and preserves 
   result.corpus[2].generator = "make";
   assert.throws(() => executionReceipts(actual, actual.operationKey, result), /INVALID_SANDBOX_RESPONSE/);
   await assert.rejects(requireVerified(manager, plan, evidence));
+});
+
+test("an official custom checker binds a late search replacement and the digest of unused rows", async t => {
+  const { manager, plan, evidence, result, rows } = await generation(t, { small: "batch" });
+  const report = await requireVerified(manager, plan, evidence);
+  assert.equal(report.outcome, "pass");
+  assert.equal(result.corpus[2].scenarioIndex, wire.AI_SEARCH_START + 20);
+  assert.equal(result.corpus[2].generator, "quality-small-make");
+  assert.equal(result.execution.verification.checks.filter(c => c.phase === "confirmation").length, 2);
+  const receipt = [...rows.values()].find(r => r.summary.unusedSearch);
+  assert(receipt.summary.unusedSearch.count > 20);
+  receipt.summary.unusedSearch.digest = "0".repeat(64);
+  await assert.rejects(requireVerified(manager, plan, evidence), /OPERATION_DEPENDENCY_CONFLICT/);
 });
 
 for (const fault of ["RE", "TLE", "MLE", "constant"])

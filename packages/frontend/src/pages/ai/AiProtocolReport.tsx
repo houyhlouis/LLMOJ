@@ -158,11 +158,19 @@ function CheckLine({ check }: { check: Check }) {
 /** Whether the programs that act for the problem agree, what they found, and what nobody has looked at */
 export default function AiProtocolReport({ protocol }: { protocol: AiProtocol }) {
   const { agreement, assurance, checks, omitted } = protocol;
-  // What failed is why somebody looks here
-  const ordered = [
+  // What failed is why somebody looks here. The checks that passed, often dozens, are a list to consult.
+  const open = [
     ...checks.filter(({ status }) => status === "failed"),
-    ...checks.filter(({ status }) => status !== "failed")
+    ...checks.filter(({ status }) => !["failed", "passed"].includes(status))
   ];
+  const passed = checks.filter(({ status }) => status === "passed");
+  const lines = (list: Check[]) => (
+    <ol className={style.solutionChecks}>
+      {list.map((check, index) => (
+        <CheckLine key={index} check={check} />
+      ))}
+    </ol>
+  );
   return (
     <section aria-label={aiText("交互协议", "Protocol")}>
       <h3>{aiText("交互协议", "Protocol")}</h3>
@@ -191,12 +199,17 @@ export default function AiProtocolReport({ protocol }: { protocol: AiProtocol })
           {uncheckedList(protocol.unchecked)}
         </p>
       )}
-      {ordered.length > 0 && (
-        <ol className={style.solutionChecks}>
-          {ordered.map((check, index) => (
-            <CheckLine key={index} check={check} />
-          ))}
-        </ol>
+      {open.length > 0 && lines(open)}
+      {passed.length > 0 && (
+        <details className={style.startOptionsToggle}>
+          <summary>
+            {aiText(
+              `${formatCount(passed.length)} 项协议检查已通过`,
+              `${counted(passed.length, "protocol check")} passed`
+            )}
+          </summary>
+          {lines(passed)}
+        </details>
       )}
       {omitted > 0 && (
         <p className={style.notes}>

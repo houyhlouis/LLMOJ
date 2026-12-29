@@ -87,6 +87,7 @@ export interface Turn {
   goal: Goal;
   role: string;
   proposal?: boolean;
+  programBlocks?: true;
   instructions: string;
   messages: AuthorizedMessage[];
   tools: ToolDefinition[];

@@ -4,7 +4,7 @@ import { batchProposal, type BatchProposal } from "./batch";
 import { admittedRequirements, type GoalSettings, type Selected } from "./goals-plan";
 import type { Origin } from "./authorship";
 
-import { authorPrompt, proposalOptions, validateFiles } from "./prompt";
+import { authorPrompt, proposalOptions, validateFiles, writer, type Part } from "./prompt";
 
 import type { AiConfigurationService } from "../ai-configuration.service";
 import { reference } from "../ai-execution-receipts";
@@ -15,6 +15,7 @@ import {
   type ModelSession,
   type ModelServices
 } from "../ai-model-session";
+import { currentAiRuntime } from "../ai-runtime";
 import { providerBindingHash } from "../ai-responses";
 import { AiError } from "../ai.types";
 import { sourceRole } from "../graph/state";
@@ -33,6 +34,9 @@ export interface Draft {
   retained?: Record<string, { jobId: string; artifactId: string; session: string }>;
 }
 export { validateFiles } from "./prompt";
+
+export const proposalId = (session: string, round: number, file?: string, ...suffix: string[]) =>
+  reference(["proposal", session, round, file, ...suffix]);
 
 // Keep the programs out of the shared workspace until the verifier seals it.
 export async function importFiles(
@@ -129,14 +133,17 @@ export class GoalAuthors {
     private readonly signal: AbortSignal
   ) {}
   async request(
-    name: Selected["name"],
+    part: Part,
     round = 0,
-    repair?: { file: string; notice: object; old?: string },
+    repair?: { file: string; notice: object; old?: string; generationId?: string },
     classify?: object[],
     wave?: Participant
   ): Promise<Draft> {
     const { services, configuration, settings } = this;
-    const signal = wave?.signal ?? this.signal;
+    const name = writer(part);
+    const active = currentAiRuntime()?.signal;
+    const signal = wave?.signal ?? (active ? AbortSignal.any([active, this.signal]) : this.signal);
+    signal.throwIfAborted();
     const { job } = services;
     const selected = settings.models.find(m => m.name === name);
     if (!selected) throw new AiError("PERMISSION_DENIED");
@@ -146,6 +153,7 @@ export class GoalAuthors {
     const session = await openSession(
       {
         ...services,
+        ...(settings.split && { proposalOnly: true as const }),
         beforeGeneration: async () => {
           const need = admittedRequirements(job.input);
           if (
@@ -162,7 +170,14 @@ export class GoalAuthors {
       name === "alternative" ? 2 : 1
     );
     const labels = !!classify && !!settings.parallel;
-    const generationId = reference(["proposal", session.id, round, repair?.file, ...(labels ? ["labels"] : [])]);
+    const generationId = proposalId(
+      session.id,
+      round,
+      repair?.file,
+      ...(labels ? ["labels"] : part !== name ? [part] : [])
+    );
+    if (repair?.generationId !== undefined && repair.generationId !== generationId)
+      throw new AiError("TURN_IDENTITY_CONFLICT");
     const step = {
       generationId,
       policy,
@@ -171,8 +186,8 @@ export class GoalAuthors {
       signal,
       contextLimit: settings.context,
       allowed: ["submit_artifacts", "request_review"] as const,
-      instructions: authorPrompt(name, settings, repair?.file, labels),
-      proposal: proposalOptions(name, settings, repair?.file, labels),
+      instructions: authorPrompt(part, settings, repair?.file, labels),
+      proposal: proposalOptions(part, settings, repair?.file, labels),
       ...(classify && { notice: JSON.stringify({ classify }) }),
       ...(repair && {
         notice: JSON.stringify({ replaceOnly: repair.file, obligations: repair.notice, previousSource: repair.old })
@@ -191,7 +206,7 @@ export class GoalAuthors {
     if (call.name === "request_review") throw new AiError("AI_REVIEW_REQUIRED");
     const proposal = batchProposal.parse(call.args);
     check(accepted?.status === "ok" && !!accepted.changed[0] && call.workspaceHead === proposal.manifest);
-    validateFiles(proposal, name, settings, repair?.file, labels);
+    validateFiles(proposal, part, settings, repair?.file, labels);
     const files = labels ? {} : await importFiles(session, name, call, accepted.changed[0], proposal, signal);
     return { session: session.id, proposal, files };
   }

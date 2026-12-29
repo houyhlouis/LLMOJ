@@ -6,9 +6,13 @@ import { AiError } from "../ai.types";
 import { repairContract } from "../ai-repair";
 import type { ProposalOptions } from "../model/proposal";
 
-type Settings = Pick<GoalSettings, "choice" | "models" | "helper" | "subtasks" | "parallel">;
+type Settings = Pick<GoalSettings, "choice" | "models" | "helper" | "subtasks" | "parallel" | "split">;
+export type Part = Selected["name"] | "generator" | "targets";
+export const writer = (part: Part) => (part === "targets" ? "oracle" : part === "generator" ? "solution" : part);
 
-const roles: Record<Selected["name"], string[]> = {
+const roles: Record<Part, string[]> = {
+  generator: ["make"],
+  targets: [],
   solution: ["std", "make", "validator"],
   oracle: ["quality-oracle", "quality-small-make"],
   alternative: ["quality-alt-0"],
@@ -16,21 +20,19 @@ const roles: Record<Selected["name"], string[]> = {
   checker: ["checker"]
 };
 
-function files(name: Selected["name"], settings: Settings, only?: string) {
+function files(name: Part, settings: Settings, only?: string) {
   const solo = ["checker", "validator"].includes(settings.choice.repair?.artifact ?? settings.choice.goal);
   const support = settings.models.some(m => m.name === "oracle") && ["checker", "validator"].includes(name);
-  const expected = only ? [only] : solo && name === "alternative" ? [] : roles[name].filter(r => !settings.helper[r]);
+  const expected = only
+    ? [only]
+    : solo && name === "alternative"
+      ? []
+      : roles[name].filter(r => !settings.helper[r] && !(settings.split && r === "make" && name === "solution"));
   if (support && !only)
     expected.push("std", ...(name === "checker" && !settings.helper.validator ? ["validator"] : []));
   return { expected, solo };
 }
-export function validateFiles(
-  p: BatchProposal,
-  name: Selected["name"],
-  settings: Settings,
-  only?: string,
-  classify = false
-) {
+export function validateFiles(p: BatchProposal, name: Part, settings: Settings, only?: string, classify = false) {
   const { expected, solo } = files(name, settings, only);
   if (classify) {
     if (p.files.length || !p.labels?.length) throw new AiError("AI_PROPOSAL_REQUIRED");
@@ -46,7 +48,7 @@ export function validateFiles(
     )
       throw new AiError("INVALID_TEST_PLAN");
   }
-  if (!only && !solo && name === "oracle") {
+  if (!only && !solo && (name === "targets" || (!settings.split && name === "oracle"))) {
     if (!p.targets?.length) throw new AiError("INVALID_TEST_PLAN");
     expected.push(...p.targets.map((_, i) => `quality-challenge-${i}`));
   }
@@ -58,14 +60,9 @@ export function validateFiles(
     throw new AiError("AI_PROPOSAL_REQUIRED");
 }
 
-export function proposalOptions(
-  name: Selected["name"],
-  settings: Settings,
-  only?: string,
-  classify = false
-): ProposalOptions {
+export function proposalOptions(name: Part, settings: Settings, only?: string, classify = false): ProposalOptions {
   const { expected, solo } = files(name, settings, only);
-  const target = !only && name === "oracle" && !solo;
+  const target = !only && !solo && (name === "targets" || (name === "oracle" && !settings.split));
   const labels = classify || (!only && name === "alternative" && solo);
   const allowed = labels
     ? []
@@ -79,6 +76,13 @@ export function proposalOptions(
         ...(target ? ["targets"] : [])
       ];
   return {
+    programBlocks: settings.split,
+    concise:
+      settings.split &&
+      (labels ||
+        name === "generator" ||
+        name === "targets" ||
+        (!!only && !["std", "quality-oracle", "quality-alt-0"].includes(only))),
     fields: [
       "algorithm",
       "invariants",
@@ -95,15 +99,19 @@ export function proposalOptions(
 export const generatorInstructions =
   'Generator stdin: subtask, scenario, private 64-char std::string value, nonnegative redraw ordinal. Vary redraws within the legal family even on early indices. Include "testlib.h" first. Call char* args[]={argv[0],value.data()}; registerGen(2,args,1); once. Only rnd.next(lo,hi), including Fisher-Yates. No other entropy, time, addresses or platform-dependent order. Identical arguments and value require identical bytes. Never log or print value.';
 
-export function authorPrompt(name: Selected["name"], settings: Settings, only?: string, classify = false) {
+export function authorPrompt(name: Part, settings: Settings, only?: string, classify = false) {
   const { expected, solo } = files(name, settings, only);
   const label =
     "Classify every unlabelled example independently from the public statement. Decide input legality or output full credit. Never infer from order.";
-  const prefix = `Verification proposal ${name}. Use only public facts. Send one submit_artifacts. `;
+  const prefix = `Verification proposal ${name}. Use only public facts. Send one submit_artifacts. ${settings.split ? "Be concise. " : ""}`;
   if (classify || (!only && solo && name === "alternative")) return prefix + label;
   const instructions = [
     `GCC C++17, stdin/stdout. ${settings.subtasks || "Infer"} subtask(s). ${
-      only ? `Correct only ${only}.` : `Supply ${expected.join(", ")}.`
+      only
+        ? `Correct only ${only}.`
+        : name === "targets"
+          ? "Supply challenges and targets."
+          : `Supply ${expected.join(", ")}.`
     }`
   ];
   if (name === "solution" && !only)
@@ -127,13 +135,16 @@ export function authorPrompt(name: Selected["name"], settings: Settings, only?: 
       instructions.push(
         "Cases per subtask: legal boundary and answer, illegal input and cited constraint. For custom checking add other valid and invalid outputs."
       );
-    if (!solo && (!only || only.startsWith("quality-challenge-")))
-      instructions.push(
-        `${
-          !only ? "One quality-challenge-N per target, N from 0, at least one logically wrong. " : ""
-        }Realistic defects only. Wrong targets pass samples and some small cases per applicable subtask with two distinct correct answers overall. No answer over 90% of small outputs. Complexity targets pass all small cases. No constants, sleeps or fingerprints.`
-      );
   }
+  if (
+    name === "targets" ||
+    (name === "oracle" && !solo && ((!only && !settings.split) || only?.startsWith("quality-challenge-")))
+  )
+    instructions.push(
+      `${
+        !only ? "One quality-challenge-N per target, N from 0, at least one logically wrong. " : ""
+      }Realistic defects only. Wrong targets pass samples and some small cases per applicable subtask with two distinct correct answers overall. No answer over 90% of small outputs. Complexity targets pass all small cases. No constants, sleeps or fingerprints.`
+    );
   if (expected.some(f => f === "make" || f === "quality-small-make")) instructions.push(generatorInstructions);
   if (name === "alternative") {
     instructions.push("Independent full-size algorithm and proof. Prefer a structurally different approach.");

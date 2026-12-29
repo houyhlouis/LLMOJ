@@ -80,6 +80,22 @@ test("a resource witness must repeat on the same legal input, pinned data versio
   assert.equal(rejectedBy("slow", { verdict: tle, statuses: [tle] }, { verdict: tle, statuses: [tle] }), null);
 });
 
+test("a submission the judge could not grade keeps its reason, every other result has none", async () => {
+  const run = (status, systemMessage) =>
+    grade(
+      async route =>
+        route === "submission/submit"
+          ? { submissionId: 1 }
+          : { meta: { status, score: 0 }, progress: { systemMessage }, dataVersion: { version: 1, current: true } },
+      1,
+      "fixture",
+      1000
+    );
+  assert.equal((await run("SystemError", "x".repeat(3000))).systemMessage, "x".repeat(2000));
+  assert.equal("systemMessage" in (await run("SystemError")), false);
+  assert.equal("systemMessage" in (await run(accepted, "unused")), false);
+});
+
 function packageFixture(t, inputs, { changed = false, mismatch, missing, partial, unownedAt, badLength } = {}) {
   const fixture = problem("ledger");
   const bank = heldOut(fixture.id);

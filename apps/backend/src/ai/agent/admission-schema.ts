@@ -118,6 +118,7 @@ export const estimateView = object({
       "semanticControls",
       "datasetSeeds",
       "smallGeneratorSearch",
+      "searchBatches",
       "verificationReceipts",
       "protectedSamples",
       "sharedQualification",

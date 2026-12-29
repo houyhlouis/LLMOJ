@@ -278,7 +278,8 @@ export async function executeSessionTools(
   collectOnly = false
 ) {
   const active = await loadSession(s);
-  if (!active.contextArtifactId) return [];
+  const standalone = s.proposalOnly && !!s.job.input.verification && generationId && !active.contextArtifactId;
+  if (!active.contextArtifactId && !standalone) return [];
   const history =
     generationId &&
     (await s.db.manager.findOneBy(AiOperationEntity, {
@@ -291,6 +292,12 @@ export async function executeSessionTools(
   if (generationId && !history) throw new AiError("TURN_IDENTITY_CONFLICT");
   const saved = await storedTurn(s, history ? history.outputArtifactId : active.contextArtifactId);
   const { calls } = saved.result;
+  if (standalone)
+    check(
+      saved.generationId === generationId &&
+        calls.length === 1 &&
+        ["submit_artifacts", "request_review"].includes(calls[0].name)
+    );
   if (!calls.length) return [];
   const runtime = currentAiRuntime();
   if (!runtime || runtime.jobId !== s.job.id || runtime.ownerId !== s.job.ownerId || !runtime.checkActive)
@@ -347,7 +354,7 @@ export async function executeSessionTools(
       head,
       saved.ref,
       signal,
-      collectOnly || saved.ref.id !== active.contextArtifactId
+      collectOnly || (!standalone && saved.ref.id !== active.contextArtifactId)
     );
   });
 }

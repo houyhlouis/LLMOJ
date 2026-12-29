@@ -907,6 +907,7 @@ test("a repaired seeded generator receives the original redraw in three fresh re
   assert.ok([...objects.values()].every(bytes => !bytes.includes(marker)));
   const checks = response.execution.verification.checks;
   assert.ok(checks.every(check => !check.origin && check.phase === "diagnostic"));
+  await require("./ai-dataset.ts").verifyDrawInputs(f.manager, replay, checks);
   checks[0].input = sha("1 1\n");
   await assert.rejects(
     require("./ai-dataset.ts").verifyDrawInputs(f.manager, replay, checks),
@@ -1691,4 +1692,652 @@ test("a validator refusal prevents even a killing small search draw being judged
   });
   assert.equal(calls.executed.at(-1), "validator");
   assert.equal(calls.events.filter(e => e.type === "complete" && e.corpus?.length).length, 0);
+});
+
+test("a late small search witness is reproducible, with bounded waves and a single receipt for misses", async t => {
+  const f = await searchFixture(t);
+  const { request, job, workflow, calls } = f;
+  const quality = request.quality;
+  Object.assign(quality, { searchBatches: 1, extraAttempts: protocol.searchBudget(quality.challenges) });
+  const { aiRequirements, skippedAiRequirements } = require("../judge/ai-requirements.ts");
+  const prior = { ...protocol.AI_RUNNER_CAPABILITIES, searchBatches: undefined };
+  assert(aiRequirements(request).some(key => skippedAiRequirements(prior).includes(key)));
+  const start = protocol.AI_SEARCH_START;
+  const delayed = new Set();
+  let peak = 0;
+  calls.slots = 4;
+  calls.onLaunch = async (name, input) => {
+    const seed = Number(input.split(" ")[1]);
+    if (name !== "quality-small-make" || !(seed >= start)) return;
+    delayed.add(seed);
+    peak = Math.max(peak, delayed.size);
+    await new Promise(resolve => setTimeout(resolve, seed % 4 ? 2 : 6));
+    delayed.delete(seed);
+  };
+  const original = calls.transform;
+  calls.transform = (role, output, input) => {
+    const [, seed, , redraw] = input.split(" ").map(Number);
+    if (seed >= start && (role === "quality-small-make" || role === "make")) {
+      if (seed === start && !redraw) return "201\n";
+      if (seed === start + 1) return "101\n";
+      return seed === start + 40 ? "301\n" : String(800 + seed - start) + "\n";
+    }
+    return original(role, output, input);
+  };
+  const result = await workflow.runSandbox(job, request, noop);
+  const wire = calls.requests.at(-1);
+  assert(peak > 1 && peak <= 4);
+  const assignments = Object.entries(wire.caseValues).filter(([name]) => name.startsWith("search:"));
+  assert.equal(assignments.length, 1);
+  const [[, [key]]] = assignments;
+  assert(!JSON.stringify([result, job, ...f.rows.values()]).includes(key));
+  const replay = {
+    jobId: job.id,
+    operation: "replay",
+    dataset: job.state.dataset,
+    replay: {
+      role: "quality-small-make",
+      check: "generate",
+      subtask: 1,
+      caseIndex: start + 40,
+      generatorDraw: { dataset: job.state.dataset, ordinal: 0, purpose: "search" }
+    }
+  };
+  const { caseValues } = await drawValues(f.manager, replay);
+  const value = protocol.searchValue(key, start + 40, 0);
+  assert.deepEqual(Object.values(caseValues), [[value]]);
+  assert(
+    result.execution.verification.checks.some(
+      c => c.draw?.purpose === "search" && c.input === sha(protocol.caseStdin(1, start + 40, value, 0))
+    )
+  );
+  const invalid = {
+    role: "make",
+    args: ["1", String(start + 999)],
+    draw: { purpose: "search", ordinal: 0, repeat: 0 }
+  };
+  const bytes = protocol.caseStdin(1, start + 999, protocol.searchValue(key, start + 999, 0), 0);
+  await assert.rejects(
+    require("./ai-dataset.ts").verifyDrawInputs(
+      f.manager,
+      wire,
+      [{ ...invalid, input: sha(bytes), size: bytes.length }],
+      true
+    ),
+    /INVALID_SANDBOX_RESPONSE/
+  );
+  assert.equal(result.validation.quality.search.attempts, 44);
+  assert.equal(result.corpus[2].scenarioIndex, start + 40);
+  assert.equal(result.corpus[2].generator, "quality-small-make");
+  const rows = executionReceipts(wire, wire.operationKey, result);
+  const receipts = rows.filter(r => r.summary.item?.phase === "search");
+  const checks = result.execution.verification.checks.filter(c => c.phase === "search");
+  assert(receipts.length <= 14);
+  assert(!receipts.some(r => r.summary.item.output === sha("101\n") && r.summary.item.draw));
+  const unused = rows.at(-1).summary.unusedSearch;
+  assert.equal(unused.count, checks.length - receipts.length);
+  assert(unused.cpuMs > 43);
+  assert.equal(unused.digest.length, 64);
+  assert.equal(new Set(result.corpus.map(c => c.input.sha256)).size, 5);
+  assert(checks.filter(c => c.role === "quality-challenge-1").every(c => c.input === sha("301\n")));
+  const tampered = structuredClone(result);
+  tampered.execution.verification.checks.find(c => c.phase === "search" && c.role === "validator").input = sha("201\n");
+  assert.throws(() => executionReceipts(wire, wire.operationKey, tampered), /INVALID_SANDBOX_RESPONSE/);
+});
+
+test("a full family exhausted inside a search wave explores the domain after all draws settle", async t => {
+  const f = admissionFixture(t, true);
+  const { request, calls, job, workflow } = f;
+  await provisionDataset(t, f);
+  const quality = request.quality;
+  Object.assign(quality, {
+    smallGeneratorSearch: 1,
+    searchBatches: 1,
+    extraAttempts: protocol.searchBudget(quality.challenges)
+  });
+  const value = n => String.fromCharCode(56 + n) + "\n";
+  const members = Array.from({ length: 70 }, (_, i) => value(i + 1));
+  calls.slots = 2;
+  calls.legal = (input, subtask) => members.includes(input) || (subtask === "0" && input === "2\n");
+  calls.transform = (role, out, input) => {
+    const seed = Number(input.split(" ")[1]);
+    if (role === "quality-small-make") return seed >= protocol.AI_SEARCH_START ? value(70) : value(seed);
+    if (role === "make") return seed >= protocol.AI_SEARCH_START ? value(65) : value(64 + seed);
+    return out;
+  };
+  await assert.rejects(workflow.runSandbox(job, request, noop), error => {
+    assert.deepEqual(error.discoveredDomain?.inputs, members, error.message);
+    assert.equal(error.discoveredDomain.proof.draws, 78);
+    return true;
+  });
+  const checks = calls.discovered.verification.checks;
+  const draws = checks.filter(c => c.phase === "search" && c.draw?.repeat === 0);
+  assert.deepEqual(
+    draws.map(c => c.role),
+    [...Array(8).fill("make"), "quality-small-make"]
+  );
+  assert(checks.findIndex(c => c.phase === "domain") > checks.lastIndexOf(draws.at(-1)));
+  const wire = calls.requests.at(-1);
+  const execution = structuredClone(calls.discovered);
+  const verify = () => executionReceipts(wire, wire.operationKey, { execution }, true);
+  assert.doesNotThrow(verify);
+  // A member discovered by a later draw cannot justify an earlier collision.
+  for (const c of execution.verification.checks) if (c.input === draws[0].input) c.output = sha(value(70));
+  assert.throws(verify, /INVALID_SANDBOX_RESPONSE/);
+  const ordered = execution.verification.checks;
+  const later = ordered.filter(c => c.input === draws.at(-1).input);
+  for (const c of later) ordered.splice(ordered.indexOf(c), 1);
+  ordered.splice(
+    ordered.findIndex(c => c.phase === "search"),
+    0,
+    ...later
+  );
+  assert.throws(verify, /INVALID_SANDBOX_RESPONSE/);
+});
+
+async function searchWave(t) {
+  const f = await searchFixture(t);
+  const { calls, request } = f;
+  const quality = request.quality;
+  Object.assign(quality, { searchBatches: 1, extraAttempts: protocol.searchBudget(quality.challenges) });
+  calls.slots = 2;
+  const original = calls.transform;
+  calls.transform = (role, out, input) => {
+    const seed = Number(input.split(" ")[1]);
+    if (role === "quality-small-make" && seed >= protocol.AI_SEARCH_START)
+      return 301 + seed - protocol.AI_SEARCH_START + "\n";
+    return original(role, out, input);
+  };
+  return f;
+}
+
+test("parallel search retries only the contended alternative and compares each result once", async t => {
+  const { workflow, request, calls, job } = await searchWave(t);
+  let attempts = 0;
+  calls.timeout = (role, input) => role === "quality-alt-0" && input === "301\n" && attempts++ === 0;
+  const result = await workflow.runSandbox(job, request, noop);
+  const { checks } = result.execution.verification;
+  const row = checks.filter(c => c.input === sha("301\n"));
+  assert.deepEqual(
+    row.filter(c => c.role === "quality-alt-0").map(c => [c.phase, c.outcome, c.basis]),
+    [
+      ["contention", "TLE", undefined],
+      ["search", "pass", undefined],
+      ["search", "pass", "reference_output"]
+    ]
+  );
+  assert.equal(row.filter(c => c.role === "std").length, 2);
+  assert.equal(row.filter(c => c.role === "validator").length, 1);
+  assert.equal(checks.filter(c => c.role === "quality-alt-0" && c.input === sha("302\n")).length, 2);
+  executionReceipts(calls.requests.at(-1), calls.requests.at(-1).operationKey, result);
+});
+
+test("an unused search draw must include the verdict of the assigned challenge", async t => {
+  const { workflow, request, calls, job } = await searchWave(t);
+  const result = await workflow.runSandbox(job, request, noop);
+  const wire = calls.requests.at(-1);
+  assert(executionReceipts(wire, wire.operationKey, result).at(-1).summary.unusedSearch);
+  for (const mode of ["omitted", "uncompared", "other"]) {
+    const copy = structuredClone(result);
+    const report = copy.execution.verification;
+    const target = c => c.phase === "search" && c.role === "quality-challenge-0" && c.input === sha("302\n");
+    assert.equal(report.checks.filter(target).length, 2);
+    if (mode === "other") report.checks.filter(target).forEach(c => (c.role = "quality-challenge-1"));
+    else report.checks = report.checks.filter(c => !target(c) || (mode === "uncompared" && !c.basis));
+    assert.throws(() => executionReceipts(wire, wire.operationKey, copy), /INVALID_SANDBOX_RESPONSE/, mode);
+  }
+});
+
+test("every skipped search draw was excluded before its ordinal, including an exhausted family", async t => {
+  const { workflow, request, calls, job } = await searchWave(t);
+  const start = protocol.AI_SEARCH_START;
+  const original = calls.transform;
+  calls.transform = (role, out, input) => {
+    const [, seed, , ordinal] = input.split(" ").map(Number);
+    if (role === "quality-small-make" && seed >= start) return seed === start || !ordinal ? "101\n" : "301\n";
+    return original(role, out, input);
+  };
+  const result = await workflow.runSandbox(job, request, noop);
+  const wire = calls.requests.at(-1);
+  const accept = copy => executionReceipts(wire, wire.operationKey, copy);
+  assert(accept(result).at(-1).summary.unusedSearch);
+  const draws = result.execution.verification.checks.filter(c => c.phase === "search" && c.draw && !c.draw.repeat);
+  assert.deepEqual(
+    draws.map(c => c.draw.ordinal),
+    [0, 1, 2, 3, 4, 5, 6, 7, 0, 1]
+  );
+  for (const mode of ["seven fresh", "future", "before accepted"]) {
+    const copy = structuredClone(result);
+    for (const c of copy.execution.verification.checks) {
+      if (c.phase !== "search" || !c.draw) continue;
+      if (Number(c.args[1]) === start) {
+        if (mode === "seven fresh" && c.draw.ordinal < 7) c.output = sha(800 + c.draw.ordinal + "\n");
+        if (mode === "future") c.output = sha("301\n");
+      } else if (mode === "before accepted" && !c.draw.ordinal) c.output = sha("901\n");
+    }
+    assert.throws(() => accept(copy), /INVALID_SANDBOX_RESPONSE/, mode);
+  }
+});
+
+test("a qualification redraw cannot discard an eligible input before the validated one", async t => {
+  const f = admissionFixture(t, true);
+  await provisionDataset(t, f);
+  const { job, calls } = f;
+  job.input.features.developmentCases = 16;
+  const original = calls.transform;
+  const second = job.state.sharedQualificationOffset + 2;
+  calls.transform = (role, out, input) => {
+    const [, seed, , ordinal] = input.split(" ").map(Number);
+    if (role === "quality-small-make" && seed === second && !ordinal) return second + 9 + "\n";
+    return original(role, out, input);
+  };
+  await f.qualify([0, 1]);
+  const wire = calls.requests.at(-1);
+  const result = calls.events.filter(e => e.type === "complete").at(-1);
+  executionReceipts(wire, wire.operationKey, result);
+  const copy = structuredClone(result);
+  const draws = copy.execution.verification.checks.filter(c => c.draw && +c.args[1] === second);
+  assert.deepEqual(
+    draws.filter(c => !c.draw.repeat).map(c => c.draw.ordinal),
+    [0, 1]
+  );
+  for (const c of draws) if (!c.draw.ordinal) c.output = sha("901\n");
+  assert.throws(() => executionReceipts(wire, wire.operationKey, copy), /INVALID_SANDBOX_RESPONSE/);
+});
+
+test("an earlier search row is validated before a later generator error takes precedence", async t => {
+  const { workflow, request, calls, job } = await searchWave(t);
+  calls.legal = input => input !== "301\n";
+  calls.timeout = (role, input) =>
+    role === "quality-small-make" && Number(input.split(" ")[1]) === protocol.AI_SEARCH_START + 1;
+  await assert.rejects(workflow.runSandbox(job, request, noop), error => {
+    const first = protocol.parseAiRunFailure(error.failure).observations[0];
+    assert.equal(first.role, "validator");
+    assert.equal(first.scenarioIndex, protocol.AI_SEARCH_START);
+    return true;
+  });
+});
+
+test("fresh seeded draws cannot skip an initial or interior ordinal, even with a matching private input", async t => {
+  const f = admissionFixture(t, true);
+  const { job, workflow, calls, request, manager } = f;
+  await provisionDataset(t, f);
+  const { verifyDrawInputs } = require("./ai-dataset.ts");
+  request.boundaryCases.push({ subtask: 1, seed: 9, family: "extra" });
+  const generate = calls.transform;
+  calls.transform = (role, out, input) => {
+    const [, seed, , ordinal] = input.split(" ").map(Number);
+    if (role === "quality-small-make" && seed === 1 && ordinal < 2) return "2\n";
+    return generate(role, out, input);
+  };
+  const final = await workflow.runSandbox(job, request, noop);
+  job.input.features.developmentCases = 16;
+  await f.qualify([0, 1]);
+  const qualified = calls.events.filter(e => e.type === "complete").at(-1);
+  for (const phase of ["differential", "boundary", "holdout", "independent"]) {
+    const copy = structuredClone(phase === "differential" ? qualified : final);
+    const wire = calls.requests[Number(phase === "differential")];
+    const report = copy.execution.verification;
+    const first = report.checks.find(c => c.phase === phase && c.draw);
+    assert.equal(first.draw.ordinal, 0);
+    if (phase === "independent") {
+      report.checks = report.checks.filter(c => !(c.phase === phase && c.draw?.ordinal === 1));
+      copy.execution.work.freshSeeds--;
+    } else {
+      const [subtask, seed] = first.args.map(Number);
+      const value = wire.caseValues[protocol.caseCoordinate(first.draw.purpose, subtask, seed)][1];
+      const bytes = protocol.caseStdin(subtask, seed, value, 1);
+      const original = first.input;
+      for (const c of report.checks.filter(c => c.input === original)) {
+        c.draw.ordinal = 1;
+        c.input = sha(bytes);
+        c.size = Buffer.byteLength(bytes);
+      }
+    }
+    copy.execution.reuse.inputs++;
+    assert.throws(() => executionReceipts(wire, wire.operationKey, copy), /INVALID_SANDBOX_RESPONSE/, phase);
+    await assert.rejects(verifyDrawInputs(manager, wire, report.checks), /INVALID_SANDBOX_RESPONSE/, phase);
+  }
+});
+
+test("a confirmed cached collision can precede or interrupt fresh qualification draws after restart", async t => {
+  const f = admissionFixture(t, true);
+  const { job, calls, workflow, manager, rows } = f;
+  await provisionDataset(t, f);
+  job.input.features.developmentCases = 16;
+  const base = job.state.sharedQualificationOffset;
+  const original = calls.transform;
+  calls.transform = (role, out, input) => {
+    if (role !== "quality-small-make") return original(role, out, input);
+    const [, seed, , ordinal] = input.split(" ").map(Number);
+    if (seed === base + 1) return [5001, 5002][ordinal] + "\n";
+    if (seed === base + 2) return [5001, 5003, 5004][ordinal] + "\n";
+    if (seed === base + 999) return "5001\n";
+    if (seed === base + 998) return "5003\n";
+    return original(role, out, input);
+  };
+  await f.qualify([0, 1]);
+  const { caseValues, operationKey, ...resumed } = structuredClone(calls.requests.at(-1));
+  // A completely warm input has no launch. The second input restores its
+  // accepted ordinal one after a fresh collision at zero.
+  const warm = await workflow.runSandbox(job, resumed, noop);
+  assert.equal(warm.execution.reuse.inputs, 16);
+  assert.deepEqual(
+    warm.execution.verification.checks
+      .filter(c => c.draw && !c.draw.repeat)
+      .map(c => [+c.args[1] - base, c.draw.ordinal]),
+    [[2, 0]]
+  );
+  const fixed = resumed.quality.fuzzCases;
+  fixed.unshift(...[999, 998].map(n => ({ subtask: 1, seed: base + n })));
+  fixed.splice(-2);
+  const receipt = [...rows.values()].find(r => r.kind === "operation");
+  assert.equal(receipt.summary.draws.length, 17);
+  const result = await workflow.runSandbox(job, resumed, noop);
+  const wire = calls.requests.at(-1);
+  const fresh = result.execution.verification.checks.filter(c => c.draw && !c.draw.repeat);
+  assert.deepEqual(
+    fresh.map(c => [+c.args[1] - base, c.draw.ordinal]),
+    [
+      [999, 0],
+      [998, 0],
+      [1, 1],
+      [2, 0],
+      [2, 2]
+    ]
+  );
+  assert.equal(result.execution.reuse.inputs, 14);
+  const { connect, retire } = require("./ai-job-sql.fixture.cjs");
+  const { AiVerificationReceiptEntity } = require("./ai-verification-receipt.entity.ts");
+  const prefix = "ft_" + randomUUID().replaceAll("-", "").slice(0, 10) + "_";
+  const db = await connect({ filename: ":memory:", prefix }, [AiVerificationReceiptEntity], true);
+  t.after(() => retire(db, prefix));
+  const previous = [...rows.values()].filter(
+    r => r.attemptId === receipt.attemptId && ["build", "run"].includes(r.kind)
+  );
+  for (let i = 0; i < previous.length; i += 24)
+    await db.manager.insert(AiVerificationReceiptEntity, previous.slice(i, i + 24));
+  manager.find = db.manager.find.bind(db.manager);
+  const restarted = Object.create(AiExecutionService.prototype);
+  restarted.connection = { manager };
+  const confirm = (req, response) => restarted.confirmExecution(job, req, wire.operationKey, response);
+  await confirm(wire, structuredClone(result));
+  const saved = { ...wire };
+  delete saved.caseValues;
+  await require("./verification/evidence.ts").confirmedAttempt(manager, saved, result);
+  const short = structuredClone(result);
+  short.execution.reuse.inputs--;
+  await assert.rejects(confirm(wire, short), /INVALID_SANDBOX_RESPONSE/);
+  const without = { ...wire, confirmedDraws: wire.confirmedDraws.slice(1) };
+  await assert.rejects(confirm(without, result), /INVALID_SANDBOX_RESPONSE/);
+  const originalDraw = previous.find(r => r.summary.item.draw?.repeat === 0 && +r.summary.item.args[1] === base + 1);
+  await db.manager.delete(AiVerificationReceiptEntity, originalDraw.id);
+  await assert.rejects(confirm(wire, result), /INVALID_SANDBOX_RESPONSE/);
+});
+
+test("a final draw restored from an interrupted attempt can collide with a new boundary", async t => {
+  const f = admissionFixture(t, true);
+  const { job, workflow, calls, request } = f;
+  await provisionDataset(t, f);
+  const original = calls.transform;
+  calls.transform = (role, out, input) => {
+    const [, index, , ordinal] = input.split(" ").map(Number);
+    if (role === "make" && index === 9) return "101\n";
+    if (role === "make" && index === 1 && ordinal === 1) return "106\n";
+    return original(role, out, input);
+  };
+  calls.legal = input => input !== "103\n";
+  const error = await workflow.runSandbox(job, request, noop).catch(e => e);
+  assert.match(error.message, /validator rejected/);
+  await workflow.execution.confirmPartial(job, calls.requests.at(-1), error.partialExecution);
+  delete calls.legal;
+  request.boundaryCases.push({ subtask: 1, seed: 9, family: "extra" });
+  const result = await workflow.runSandbox(job, request, noop);
+  const first = result.execution.verification.checks.filter(c => c.phase === "holdout" && c.draw && c.args[1] === "1");
+  assert.deepEqual(
+    first.map(c => [c.draw.ordinal, c.draw.repeat]),
+    [
+      [1, 0],
+      [1, 1]
+    ]
+  );
+  assert.equal(result.corpus[0].input.sha256, sha("106\n"));
+});
+
+for (const kept of [0, 7])
+  test("a restored ordinal " + kept + " counts toward the eight collisions proving a finite domain", async t => {
+    const f = admissionFixture(t, true);
+    const { job, workflow, calls } = f;
+    await provisionDataset(t, f);
+    job.input.features.developmentCases = 16;
+    const base = job.state.sharedQualificationOffset;
+    const values = Array.from({ length: 16 }, (_, i) => i + 1 + "\n");
+    calls.legal = input => values.includes(input);
+    calls.transform = (role, out, input) => {
+      if (role !== "quality-small-make") return out;
+      const [, seed, , ordinal] = input.split(" ").map(Number);
+      if (seed === base + 16) return ordinal === kept ? "16\n" : "1\n";
+      return seed === base + 999 ? "16\n" : values[seed - base - 1];
+    };
+    await f.qualify([0, 1]);
+    const { caseValues, operationKey, ...retry } = structuredClone(calls.requests.at(-1));
+    retry.verification.developmentCases = 17;
+    retry.quality.fuzzCases.splice(15, 0, { subtask: 1, seed: base + 999 });
+    retry.quality.fuzzCases.pop();
+    await assert.rejects(workflow.runSandbox(job, retry, noop), error => {
+      assert.deepEqual(error.discoveredDomain?.inputs, values, error.message);
+      assert.equal(error.discoveredDomain.proof.draws, 24);
+      return true;
+    });
+    const raw = calls.discovered.verification.checks.filter(c => c.draw && !c.draw.repeat && +c.args[1] === base + 16);
+    assert.equal(raw.length, 7);
+    assert(!raw.some(c => c.draw.ordinal === kept));
+  });
+
+async function cachedThirdDraw(t) {
+  const f = admissionFixture(t, true);
+  const { job, calls, workflow } = f;
+  await provisionDataset(t, f);
+  job.input.features.developmentCases = 16;
+  const base = job.state.sharedQualificationOffset;
+  const original = calls.transform;
+  calls.transform = (role, output, input) => {
+    const [, seed, , ordinal] = input.split(" ").map(Number);
+    if (role === "quality-small-make" && seed === base + 3) return 5001 + ordinal + "\n";
+    if (role === "quality-small-make" && seed <= base + 2) return 5000 + seed - base + "\n";
+    return original(role, output, input);
+  };
+  await f.qualify([0, 1]);
+  const { caseValues, operationKey, ...request } = structuredClone(calls.requests.at(-1));
+  const restart = async (...prefix) => {
+    const next = structuredClone(request);
+    prefix.forEach((n, i) => (next.quality.fuzzCases[i].seed = base + n));
+    const result = await workflow.runSandbox(job, next, noop);
+    const checks = result.execution.verification.checks;
+    const target = checks.filter(c => +c.args[1] === base + 3);
+    return {
+      result,
+      wire: calls.requests.at(-1),
+      input: target.find(c => c.role === "validator").input,
+      fresh: target.filter(c => c.draw && !c.draw.repeat).map(c => c.draw.ordinal)
+    };
+  };
+  return { ...f, restart };
+}
+
+test("an honest restart visits each ordinal before accepting a cached third draw", async t => {
+  const { restart } = await cachedThirdDraw(t);
+  const same = await restart();
+  assert.deepEqual(same.fresh, [0, 1]);
+  assert.equal(same.input, sha("5003\n"));
+  const changed = await restart(1, 999, 3);
+  assert.deepEqual(changed.fresh, [0, 1]);
+  assert.equal(changed.input, sha("5002\n"));
+  const first = await restart(3, 999, 998);
+  assert.deepEqual(first.fresh, [0]);
+  assert.equal(first.input, sha("5001\n"));
+  const warm = await restart();
+  assert.deepEqual(warm.fresh, []);
+  assert.equal(warm.input, sha("5003\n"));
+  assert.equal(warm.result.execution.reuse.inputs, 18);
+  const earlier = await restart(1, 999, 3);
+  assert.deepEqual(earlier.fresh, []);
+  assert.equal(earlier.input, sha("5002\n"));
+});
+
+test("an accepted cached third draw cannot hide a now eligible second draw", async t => {
+  const { restart, manager, rows } = await cachedThirdDraw(t);
+  const { verifyDrawInputs } = require("./ai-dataset.ts");
+  const verify = async ({ wire, result }) => {
+    const cached = await verifyDrawInputs(manager, wire, result.execution.verification.checks);
+    return executionReceipts(wire, wire.operationKey, result, false, undefined, cached);
+  };
+  const changedOrder = ({ wire, result }) => {
+    const cases = wire.quality.fuzzCases;
+    [cases[1], cases[2]] = [cases[2], cases[1]];
+    result.qualification.cohort = protocol.aiContractDigest(cases);
+    delete wire.caseValues;
+    wire.operationKey = require("./ai-operation.ts").aiOperationKey(wire.jobId, wire);
+    result.execution.builds.operationKey = wire.operationKey;
+    result.operation.key = wire.operationKey;
+    return { wire, result };
+  };
+  const mixed = await restart();
+  await verify(mixed);
+  const bad = changedOrder(structuredClone(mixed));
+  const report = bad.result.execution.verification;
+  report.checks = report.checks.filter(c => c.draw?.ordinal !== 1);
+  bad.result.execution.work.freshSeeds--;
+  bad.result.execution.reuse.inputs++;
+  await assert.rejects(verify(bad), /INVALID_SANDBOX_RESPONSE/);
+  await restart(1, 999, 3);
+  await restart(3, 999, 998);
+  const warm = await restart();
+  await verify(warm);
+  assert(!warm.result.execution.verification.checks.some(c => c.draw));
+  await assert.rejects(verify(changedOrder(structuredClone(warm))), /INVALID_SANDBOX_RESPONSE/);
+  for (const [id, row] of rows) if (row.summary.item?.draw?.ordinal === 1) rows.delete(id);
+  await assert.rejects(verify(warm), /INVALID_SANDBOX_RESPONSE/);
+});
+
+async function restartedFinalRows(t) {
+  const f = admissionFixture(t, true);
+  const { job, workflow, calls, request, manager } = f;
+  await provisionDataset(t, f);
+  request.cases[3] = { subtask: 2, seed: 3 };
+  request.quality.fuzzCases[0].subtask = 2;
+  for (const challenge of request.quality.challenges) challenge.subtasks = [1, 2];
+  const original = calls.transform;
+  calls.transform = (role, output, input) => {
+    const [subtask, seed, , ordinal] = input.split(" ").map(Number);
+    if (role === "make" && subtask === 2 && seed === 3) return ordinal ? "104\n" : "103\n";
+    return original(role, output, input);
+  };
+  calls.legal = input => input !== "105\n";
+  const failed = await workflow.runSandbox(job, request, noop).catch(e => e);
+  assert.match(failed.message, /validator rejected/);
+  await workflow.execution.confirmPartial(job, calls.requests.at(-1), failed.partialExecution);
+  delete calls.legal;
+  const result = await workflow.runSandbox(job, request, noop);
+  const wire = calls.requests.at(-1);
+  const { checks } = result.execution.verification;
+  const rows = () => checks.filter(c => c.phase === "holdout" && c.role === "validator").map(c => c.args.join(":"));
+  assert.deepEqual(rows(), ["1:1", "1:2", "1:3", "2:3", "1:5"]);
+  assert.deepEqual(
+    checks.filter(c => c.draw && c.phase === "holdout" && c.args[0] === "2").map(c => c.draw.ordinal),
+    [0, 0]
+  );
+  assert.equal(result.corpus[3].input.sha256, sha("104\n"));
+  const verify = async () => {
+    const cached = await require("./ai-dataset.ts").verifyDrawInputs(manager, wire, checks);
+    return executionReceipts(wire, wire.operationKey, result, false, undefined, cached);
+  };
+  return { result, wire, checks, rows, verify };
+}
+
+test("a later final case cannot justify skipping an eligible draw after restart", async t => {
+  const { wire, result, verify } = await restartedFinalRows(t);
+  await verify();
+  for (const values of [wire.cases, result.finalCases, result.corpus]) [values[2], values[3]] = [values[3], values[2]];
+  result.corpus.forEach((c, i) => (c.index = i + 1));
+  delete wire.caseValues;
+  wire.operationKey = require("./ai-operation.ts").aiOperationKey(wire.jobId, wire);
+  result.execution.builds.operationKey = result.operation.key = wire.operationKey;
+  await assert.rejects(verify(), /INVALID_SANDBOX_RESPONSE/);
+});
+
+test("parallel final rows may arrive in reverse order across subtasks after restart", async t => {
+  const { checks, rows, verify } = await restartedFinalRows(t);
+  const earlier = checks.filter(c => c.phase === "holdout" && c.input === sha("103\n"));
+  const later = checks.filter(c => c.phase === "holdout" && c.input === sha("104\n"));
+  for (const c of earlier) checks.splice(checks.indexOf(c), 1);
+  checks.splice(checks.indexOf(later.at(-1)) + 1, 0, ...earlier);
+  assert.deepEqual(rows(), ["1:1", "1:2", "2:3", "1:3", "1:5"]);
+  await verify();
+});
+
+test("reporting a later search draw first cannot authorize an earlier redraw", async t => {
+  const { workflow, request, calls, job, manager } = await searchWave(t);
+  const first = protocol.AI_SEARCH_START;
+  const original = calls.transform;
+  calls.transform = (role, output, input) => {
+    const [, seed, , ordinal] = input.split(" ").map(Number);
+    if (role === "quality-small-make" && seed >= first) return seed === first ? (ordinal ? "302\n" : "101\n") : "301\n";
+    return original(role, output, input);
+  };
+  const result = await workflow.runSandbox(job, request, noop);
+  const wire = calls.requests.at(-1);
+  const { checks } = result.execution.verification;
+  const draws = checks.filter(c => c.phase === "search" && c.draw);
+  const later = draws.filter(c => +c.args[1] === first + 1);
+  assert.equal(later.length, 2);
+  for (const c of later) checks.splice(checks.indexOf(c), 1);
+  checks.splice(checks.indexOf(draws[0]), 0, ...later);
+  await require("./ai-dataset.ts").verifyDrawInputs(manager, wire, checks);
+  executionReceipts(wire, wire.operationKey, result);
+  for (const c of draws) if (+c.args[1] === first && !c.draw.ordinal) c.output = sha("301\n");
+  assert.throws(() => executionReceipts(wire, wire.operationKey, result), /INVALID_SANDBOX_RESPONSE/);
+});
+
+test("interleaved search across subtasks can report draws in numeric seed order", async t => {
+  const f = admissionFixture(t, true);
+  await provisionDataset(t, f);
+  const { calls, workflow, request, job, manager } = f;
+  request.cases[3] = { subtask: 2, seed: 3 };
+  const { quality } = request;
+  quality.fuzzCases[0].subtask = 2;
+  for (const challenge of quality.challenges) challenge.subtasks = [1, 2];
+  Object.assign(quality, {
+    searchBatches: 1,
+    smallGeneratorSearch: 1,
+    extraAttempts: protocol.searchBudget(quality.challenges)
+  });
+  calls.slots = 4;
+  const original = calls.transform;
+  const start = protocol.AI_SEARCH_START;
+  calls.transform = (role, out, input) => {
+    const [subtask, seed, , ordinal] = input.split(" ").map(Number);
+    if (role === "quality-challenge-0") return input === "301\n" ? "wrong\n" : Number(input) * 2 + "\n";
+    if (role === "make" && subtask === 2 && seed === 3) return "104\n";
+    if ((role === "make" || role === "quality-small-make") && seed >= start) {
+      if (seed === start + 1) return ordinal ? "301\n" : "716\n";
+      return 700 + seed - start + "\n";
+    }
+    return original(role, out, input);
+  };
+  const result = await workflow.runSandbox(job, request, noop);
+  const wire = calls.requests.at(-1);
+  const { checks } = result.execution.verification;
+  const draws = checks.filter(c => c.draw && c.phase === "search");
+  assert.deepEqual(
+    draws.filter(c => !c.draw.repeat).map(c => +c.args[1] - start),
+    [0, 16, 1, 1, 17]
+  );
+  assert.equal(result.corpus[3].input.sha256, sha("301\n"));
+  const sorted = [...draws].sort((a, b) => +a.args[1] - +b.args[1]);
+  const begin = checks.indexOf(draws[0]);
+  for (const c of draws) checks.splice(checks.indexOf(c), 1);
+  checks.splice(begin, 0, ...sorted);
+  await require("./ai-dataset.ts").verifyDrawInputs(manager, wire, checks);
+  executionReceipts(wire, wire.operationKey, result);
 });

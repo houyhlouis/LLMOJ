@@ -5,6 +5,7 @@ const features = [
   "verificationReceipts",
   "datasetSeeds",
   "smallGeneratorSearch",
+  "searchBatches",
   "generatorReplay",
   "wholeProgram",
   "selfEvalProbe",
@@ -23,7 +24,7 @@ const features = [
 export type AiRequiredFeature = (typeof features)[number];
 type Request = {
   selfEvalProbe?: 1;
-  quality?: { smallGeneratorSearch?: 1 };
+  quality?: { smallGeneratorSearch?: 1; searchBatches?: 1 };
   operation?: string;
   protocol?: import("@libreoj/judge-protocol").ProtocolPlan;
   controls?: { items?: unknown[] };
@@ -53,6 +54,7 @@ export function selfEvalRequirements(extra: { judgeInfo?: { selfEval?: { caseVal
 export function skippedAiRequirements(worker: AiRunnerCapabilities) {
   const skip = features.filter(key => worker[key] !== 1).map(name);
   if (checks.some(key => worker[key] !== 1)) skip.push(verifiedChecks);
+  if (worker.smallGeneratorSearch !== 1 && worker.searchBatches === 1) skip.push(name("searchBatches"));
   return skip;
 }
 
@@ -78,6 +80,7 @@ export function requiredAiFeatures(request: Request = {}) {
     (request.replay?.role === "quality-small-make" && request.replay.generatorDraw?.purpose === "search")
   )
     required.push("smallGeneratorSearch");
+  if (request.quality?.searchBatches) required.push("searchBatches");
   if (request.operation === "development") required.push("compoundExecution");
   if (request.buildReceipts) required.push("buildReceipts");
   if (request.selfEvalProbe) required.push("selfEvalProbe");
@@ -94,7 +97,10 @@ export function requiredAiFeatures(request: Request = {}) {
 }
 
 export function aiRequirements(request: Request = {}) {
-  const required = requiredAiFeatures(request);
+  // A batch worker must support both generator roles.
+  const required = requiredAiFeatures(request).filter(
+    key => key !== "smallGeneratorSearch" || !request.quality?.searchBatches
+  );
   if (
     request.verification?.official &&
     (request.quality?.smallGeneratorSearch || request.verification.targetMeanings) &&

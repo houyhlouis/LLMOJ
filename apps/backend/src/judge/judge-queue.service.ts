@@ -198,6 +198,7 @@ interface JudgeJobRow {
   priority: number;
   fence: number;
   availableAt: Date;
+  selectedAt: Date;
 }
 
 export interface JudgeJobLease {
@@ -501,7 +502,7 @@ export class JudgeQueueService implements OnModuleInit, OnApplicationBootstrap, 
     const first = async (aged: boolean): Promise<JudgeJobRow> => {
       const age = aged ? " AND createdAt <= NOW(3) - INTERVAL ? SECOND" : "";
       const [job] = await this.connection.query(
-        `SELECT taskId, type, priority, fence, requirements, availableAt FROM judge_job
+        `SELECT taskId, type, priority, fence, requirements, availableAt, NOW(3) AS selectedAt FROM judge_job
          WHERE state = ? AND availableAt <= NOW(3) AND type IN (?)${filter}${age}
          ORDER BY ${aged ? "" : "priority, "}createdAt, taskId LIMIT 1`,
         aged ? [...params, options.agingSeconds] : params

@@ -275,7 +275,7 @@ export async function measureWindow(
       TIMESTAMPDIFF(MICROSECOND,j.createdAt,MIN(a.startedAt))/1000 AS queueMs,
       TIMESTAMPDIFF(MICROSECOND,MIN(a.startedAt),j.finishedAt)/1000 AS gradingMs
       FROM judge_job j JOIN judge_job_attempt a ON a.taskId=j.taskId
-      WHERE j.type='Submission' AND a.id>? GROUP BY j.taskId,j.createdAt,j.finishedAt`,
+      WHERE j.type='Submission' AND a.id>? GROUP BY j.taskId,j.createdAt,j.finishedAt ORDER BY j.createdAt,j.taskId`,
     [marker]
   );
   if (options.paired) applyQueueClock(leases, readObservations(stack.dir, offset));
@@ -579,6 +579,29 @@ export function pairOptions(values) {
   };
 }
 
+// Replays can be deleted before the window closes. Match the observed
+// dispatches to the durable attempts, including interrupted and retried work.
+export async function aiLeaseSamples(stack, offset, origin) {
+  const operations = new Map(
+    readObservations(stack.dir, offset)
+      .filter(event => event.taskId && event.operation)
+      .map(event => [event.taskId, event.operation])
+  );
+  if (!operations.size) return [];
+  const rows = await stack.query(
+    `SELECT taskId, UNIX_TIMESTAMP(startedAt)*1000 AS startMs,
+      TIMESTAMPDIFF(MICROSECOND,startedAt,endedAt)/1000 AS heldMs, outcome
+      FROM judge_job_attempt WHERE taskId IN (${[...operations].map(() => "?").join(",")}) ORDER BY id`,
+    [...operations.keys()]
+  );
+  return rows.map(row => ({
+    operation: operations.get(row.taskId),
+    startMs: Number(row.startMs) - origin,
+    heldMs: row.heldMs == null ? null : Number(row.heldMs),
+    outcome: row.outcome
+  }));
+}
+
 async function prepareArm(stack, options, provider, fixture) {
   const manifest = JSON.parse(fs.readFileSync(path.join(stack.dir, "benchmark.json"), "utf8"));
   const credentials = { username: stack.login, password: stack.password };
@@ -599,9 +622,6 @@ async function prepareArm(stack, options, provider, fixture) {
   };
   let opened = -Infinity;
   async function window({ kind, seed, index }, warm = false) {
-    // A person gets 20 challenges in ten seconds, and an arm can have two windows in a row
-    const rest = opened + 10500 - performance.now();
-    if (!warm && rest > 0) await delay(rest, undefined, { signal: stack.signal });
     opened = performance.now();
     const workload = { ...options, seed, samples: { pageMs: [] }, ...(warm ? { submissions: 1, seconds: 1 } : {}) };
     const submit = kind === "contest" ? (_api, _token, ...args) => submitWork(manager, token, ...args) : submitWork;
@@ -619,6 +639,7 @@ async function prepareArm(stack, options, provider, fixture) {
       errors.push("failed, missing or repeated submissions");
     if (judge?.oomKills !== 0) errors.push("missing resource counter or OOM");
     return {
+      startedAt: result.startedAt,
       errors,
       samples,
       admission,
@@ -638,6 +659,10 @@ async function prepareArm(stack, options, provider, fixture) {
   }
   async function measure(meta) {
     stack.signal.throwIfAborted();
+    // A person gets 20 challenges in ten seconds. Do this before launching
+    // either job so consecutive windows don't skip the first compilations.
+    const rest = opened + 10500 - performance.now();
+    if (rest > 0) await delay(rest, undefined, { signal: stack.signal });
     if (!meta.ai) {
       const result = await window(meta);
       if (result.judge?.samplesWithAi !== 0) result.errors.push("unexpected AI activity");
@@ -648,6 +673,9 @@ async function prepareArm(stack, options, provider, fixture) {
       stack.query("SELECT status FROM ai_job WHERE id IN (" + ids.map(() => "?").join(",") + ")", ids);
     const count = rows => rows.filter(r => r.status === "running").length;
     const requests = provider.log.length;
+    const offset = observationStart(stack.dir);
+    let concurrent;
+    let drained = false;
     try {
       for (let i = 0; i < options.jobs; i++) ids.push(await startJob(api, fixture, { track: "T4", count: 10 }));
       // After its jobs were canceled in the window before, a judge takes a while to accept programs of new ones
@@ -663,18 +691,19 @@ async function prepareArm(stack, options, provider, fixture) {
         await delay(100, undefined, { signal: stack.signal });
         active = await states();
       }
-      const result = await window(meta);
+      concurrent = await window(meta);
       const final = await states();
-      result.ai = {
+      const origin = Date.parse(concurrent.startedAt);
+      concurrent.ai = {
         requested: ids.length,
         runningBefore: count(active),
         runningAfter: count(final),
         failed: final.filter(r => r.status === "failed").length,
-        requests: provider.log.length - requests
+        requests: provider.log.length - requests,
+        calls: provider.log.slice(requests).map(({ role, startMs }) => ({ role, startMs: startMs - origin }))
       };
-      if (count(active) !== ids.length || !count(final) || result.ai.failed || !result.judge?.samplesWithAi)
-        result.errors.push("unconfirmed AI overlap or failure");
-      return result;
+      if (count(active) !== ids.length || !count(final) || concurrent.ai.failed || !concurrent.judge?.samplesWithAi)
+        concurrent.errors.push("unconfirmed AI overlap or failure");
     } finally {
       // Do not leave the other arm sharing CPU with this arm's generators.
       for (const id of ids) {
@@ -685,15 +714,17 @@ async function prepareArm(stack, options, provider, fixture) {
       while (ids.length) {
         await delay(150, undefined, { signal: stack.signal });
         const sample = schedulerReading(stack.dir);
-        if (
+        drained =
           sample?.slots === 0 &&
           !sample.waiting &&
-          !(await states()).some(r => ["running", "queued"].includes(r.status))
-        )
-          break;
-        if (performance.now() >= drain) throw new Error("AI_DRAIN_TIMEOUT");
+          !(await states()).some(r => ["running", "queued"].includes(r.status));
+        if (drained || performance.now() >= drain) break;
       }
     }
+    if (!drained) throw new Error("AI_DRAIN_TIMEOUT");
+    if (options.execution === "judges")
+      concurrent.ai.leases = await aiLeaseSamples(stack, offset, Date.parse(concurrent.startedAt));
+    return concurrent;
   }
   return { warmup, measure };
 }
@@ -748,6 +779,7 @@ async function pairedRun(values, begin) {
           throw new Error("IMAGE_MISMATCH");
         const profile = {
           queueClock: "backend-monotonic-us-v1",
+          aiStart: "make-after-rest-v1",
           rate,
           seconds,
           submissions,

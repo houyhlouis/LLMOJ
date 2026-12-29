@@ -194,7 +194,10 @@ function waitingJobs(t) {
   const rows = new DatabaseSync(":memory:");
   t.after(() => rows.close());
   let now = 2000000;
-  rows.function("NOW", { deterministic: true }, _precision => now);
+  rows.function("NOW", { deterministic: true }, precision => {
+    assert.equal(precision, 3);
+    return now;
+  });
   rows.exec(`CREATE TABLE judge_job(taskId TEXT PRIMARY KEY, state, type, priority, createdAt, fence DEFAULT 0,
     availableAt DEFAULT 1, requirements TEXT, leaseOwner, leaseUntil, preparationFailures DEFAULT 0, unfinishedLeases DEFAULT 0);
     CREATE INDEX waiting ON judge_job(state, priority, createdAt, taskId)`);
@@ -1807,5 +1810,117 @@ for (const priority of [0, 1]) test("a committed AI result awaiting worker ackno
     assert.equal(callbacks.get("next-ai").thread, 0);
   } finally {
     await workers.stop();
+  }
+});
+
+test("a long compile under load leaves a turn for submissions between consecutive AI leases", async t => {
+  const { queue, add, rows, advance } = waitingJobs(t);
+  const workers = waitingConsumers(queue, 0, { consumerThreads: 2, executionSlots: 2, aiCleanupAck: 1 });
+  const { gateway, client } = workers;
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  const events = [];
+  const leases = [];
+  const arrivals = new Map();
+  const requests = [];
+  let elapsed = 0;
+  const consume = thread => requests.push(gateway.onConsumeTask(client, thread));
+  const enqueue = (id, priority) => {
+    add(id, priority, elapsed, null, priority === 4 ? "AiExecution" : "Submission");
+    rows.prepare("UPDATE judge_job SET availableAt=NOW(3) WHERE taskId=?").run(id);
+    arrivals.set(id, elapsed);
+    queue.notifyJobsAvailable();
+  };
+  queue.onTaskProgress = async ({ taskId }, { fence }) =>
+    rows.prepare("UPDATE judge_job SET state='Finished' WHERE taskId=? AND fence=?").run(taskId, fence).changes === 1;
+  client.emit = (name, thread, task, ack) => {
+    if (name !== "task") return;
+    const { taskId, type } = task;
+    const ai = type === "AiExecution";
+    leases.push({ taskId, at: elapsed, wait: elapsed - arrivals.get(taskId) });
+    // A single compiler invocation, or grading plus the consumer's final round trip.
+    events.push({
+      at: elapsed + (ai ? 2700 : 540),
+      run: async () => {
+        const progress = ai ? { finished: true, status: "Complete" } : { progressType: "Finished" };
+        assert.equal(await gateway.onProgress(client, { taskMeta: { taskId, type }, progress }), true);
+        ack();
+        consume(thread);
+      }
+    });
+  };
+  try {
+    enqueue("make-a", 4);
+    enqueue("make-b", 4);
+    consume(0);
+    consume(1);
+    await idle();
+    for (let i = 0; i < 13; i++)
+      events.push({ at: 75 + Math.round((6000 * i) / 13), run: () => enqueue(String(i), i % 2) });
+    while (events.length) {
+      const { at, run } = events.sort((a, b) => a.at - b.at).shift();
+      advance(at - elapsed);
+      t.mock.timers.tick(at - elapsed);
+      elapsed = at;
+      await run();
+      await idle();
+    }
+    const ordinary = leases.filter(row => !row.taskId.startsWith("make-"));
+    assert.equal(ordinary.length, 13);
+    assert.equal(ordinary[6].wait, 0, "the next arrival gets the newly available consumer");
+    assert.equal(Math.max(...ordinary.map(row => row.wait)), 392);
+    assert.deepEqual(
+      leases.filter(row => row.taskId.startsWith("make-")).map(row => row.at),
+      [0, 3240]
+    );
+  } finally {
+    await workers.stop();
+    await Promise.all(requests);
+  }
+});
+
+test("a submission turn expires without a new arrival and never delays a canceled worker's replacement", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  for (const [duration, canceled, bound] of [
+    [400, false, 100],
+    [5000, false, 1000],
+    [5000, true, 0]
+  ]) {
+    const { queue, add, advance, job } = waitingJobs(t);
+    const workers = waitingConsumers(queue, 0, { consumerThreads: 2, executionSlots: 2, aiCleanupAck: 1 });
+    const { gateway, client } = workers;
+    let ack;
+    client.emit = (name, thread, task, done) => {
+      if (name === "task" && task.taskId === "first") ack = done;
+    };
+    queue.onTaskProgress = async () => true;
+    queue.acknowledgeStopped = async () => true;
+    try {
+      add("first", 4, 1, null, "AiExecution");
+      add("second", 4, 2, null, "AiExecution");
+      await gateway.onConsumeTask(client, 0);
+      advance(duration);
+      t.mock.timers.tick(duration);
+      add("delayed", 1, 3);
+      await gateway.onConsumeTask(client, 1);
+      if (canceled) gateway.onCancelTask("first");
+      else
+        await gateway.onProgress(client, {
+          taskMeta: { taskId: "first", type: "AiExecution" },
+          progress: { finished: true, status: "Complete" }
+        });
+      ack();
+      workers.consume();
+      await idle();
+      if (bound) {
+        t.mock.timers.tick(bound - 1);
+        await idle();
+        assert.equal(job("second").state, "Queued");
+        t.mock.timers.tick(1);
+        await idle();
+      }
+      assert.equal(job("second").state, "Leased");
+    } finally {
+      await workers.stop();
+    }
   }
 });

@@ -142,7 +142,7 @@ function responses({ text, ids, usage, reason, argumentsText }) {
     frame({ type: "response.output_text.delta", delta: text.slice(0, 3) }),
     frame({ type: "response.output_text.delta", delta: text.slice(3) })
   ];
-  for (const [i, id] of ids.entries()) {
+  for (const i of ids.keys()) {
     const item = response.output[i + 2];
     item.arguments = argumentsText;
     const base = { item_id: item.id, output_index: i + 2 };
@@ -1169,6 +1169,130 @@ test("a dropped stream after complete arguments never yields an executable propo
   assert.equal(f.output.size, 0);
 });
 
+function conflict() {
+  return Object.assign(new Error(hidden), { driverError: { errno: 1213, sqlMessage: hidden } });
+}
+
+for (const operation of ["generate", "search", "tools/call"]) {
+  test(operation + " settlement conflict after dispatch is uncertain without a graph journal", async t => {
+    const f = fixture(t, "chat");
+    const { providerRequest } = require("./ai-provider.ts");
+    const { phaseOf } = require("./events/phase.ts");
+    const { attention } = require("./ai-job-view.ts");
+    const logs = [];
+    t.mock.method(require("../logger.ts").logger, "error", text => logs.push(text));
+    f.runtime.record = async () => {
+      throw conflict();
+    };
+    f.scripts.push({ json: { usage: operation === "generate" ? chatUsage : { credits: 1 } } });
+    await assert.rejects(
+      withAiRuntime(f.runtime, () =>
+        operation === "generate"
+          ? generateText(f.config, "system", "prompt")
+          : providerRequest(f.config.baseUrl, {}, {}, 1000, { target: "search", provider: "tavily", operation })
+      ),
+      error => {
+        assert.equal(error.code, "DATABASE_CONFLICT_UNCERTAIN");
+        assert.equal(phaseOf("failed", "source", error.code).blocker, "uncertain");
+        assert.equal(attention({ status: "failed", state: {}, error: error.code }).retryable, false);
+        return true;
+      }
+    );
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.released, 1);
+    assertPrivate(f, logs);
+  });
+}
+
+test("a settlement conflict after a local refusal stays retryable", async t => {
+  const f = fixture(t, "chat");
+  t.mock.method(require("../logger.ts").logger, "error", () => {});
+  f.block = true;
+  f.runtime.record = async () => {
+    throw conflict();
+  };
+  noCalls(await f.run(), "DATABASE_CONFLICT");
+  assert.equal(f.requests.length, 0);
+  assert.equal([...f.rows.values()][0].lifecycle, "prepared");
+});
+
+test("a lease conflict during a POST leaves the session operation blocked", async t => {
+  const f = fixture(t, "chat");
+  const { currentAiRuntime, renewalError } = require("./ai-runtime.ts");
+  const { sessionOperation } = require("./model/session.ts");
+  const { op } = f;
+  const operation = { ...op, logicalKey: "d".repeat(64) };
+  const lease = { runToken: "live" };
+  const stopped = [];
+  const session = {
+    id: op.sessionId,
+    job: { id: op.jobId, ownerId: op.ownerId, runToken: lease.runToken },
+    db: {},
+    authorize: async () => {},
+    operations: {
+      enqueue: async () => ({ operation, status: "ready" }),
+      claim: async () => ({ operation, lease }),
+      start: async () => operation,
+      renew: async () => {},
+      stop: async (_, status, outcome) => stopped.push([status, outcome])
+    }
+  };
+  t.mock.method(require("../logger.ts").logger, "error", () => {});
+  f.runtime.admit = async () => {
+    f.rows.get(operation.logicalKey).lifecycle = "dispatching";
+    return { release() {} };
+  };
+  await assert.rejects(
+    withAiRuntime(f.runtime, () =>
+      sessionOperation(session, operation, f.controller.signal, {}, assert.fail, async () => {
+        f.runtime = currentAiRuntime();
+        const result = await f.run(() => {
+          f.controller.abort(renewalError(conflict()));
+          return { lost: true };
+        });
+        throw new AiError(result.errorCode);
+      })
+    ),
+    /DATABASE_CONFLICT_UNCERTAIN/
+  );
+  assert.deepEqual(stopped, [["blocked", "uncertain"]]);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.records[0].errorCode, "DATABASE_CONFLICT_UNCERTAIN");
+  assert.equal(f.output.size, 0);
+});
+
+test("a synchronous proposal lost to a write conflict is unrecoverable immediately", async t => {
+  const f = fixture(t, "chat");
+  const messages = [];
+  t.mock.method(require("../logger.ts").logger, "error", text => messages.push(text));
+  f.store.commit = async () => {
+    throw Object.assign(new Error(hidden), {
+      driverError: { errno: 1205, sqlMessage: hidden },
+      query: "INSERT INTO `ai_artifact` VALUES (?)",
+      parameters: [hidden]
+    });
+  };
+  noCalls(await f.run(script("chat")), "PROVIDER_RESULT_UNRECOVERABLE");
+  assert.match(messages.join(" "), /1205.*INSERT ai_artifact/);
+  assertPrivate(f, messages);
+  noCalls(await f.run(), "PROVIDER_RESULT_UNRECOVERABLE");
+  assert.equal(f.requests.length, 1);
+});
+
+test("a saved proposal survives a conflict acknowledging its write", async t => {
+  const f = fixture(t, "chat");
+  t.mock.method(require("../logger.ts").logger, "error", () => {});
+  const commit = f.store.commit;
+  f.store.commit = async (...args) => {
+    await commit(...args);
+    throw conflict();
+  };
+  const result = await f.run(script("chat", { usage: false }));
+  assert.deepEqual(result, f.output.get(f.op.id));
+  assert.equal(result.status, "tool");
+  assert.equal(f.requests.length, 1);
+});
+
 test("a post-transport accounting failure cannot masquerade as preflight refusal", async t => {
   const f = fixture(t, "chat");
   f.runtime.record = async () => {
@@ -1868,7 +1992,7 @@ test("reported tokens and money replace holds under the owner lock and a fresh w
   const f = fixture(t, "chat");
   const db = ledgerFixture(f);
   f.policy.limits.turns = 1;
-  const first = await f.run(wire => {
+  const first = await f.run(() => {
     const totals = budgetTotals(db.ledger());
     assert.equal(totals.turns, 1);
     assert(totals.tokens > f.turn.outputLimit);

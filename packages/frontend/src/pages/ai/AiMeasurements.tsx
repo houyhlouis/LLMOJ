@@ -179,6 +179,8 @@ function SpanItem({ span, ids }: { span: Span; ids?: boolean }) {
 
 function Milestones({ measurements, job }: { measurements: AiMeasurementsData; job: AiJobSummary }) {
   const running = job.state === "queued" || job.state === "running";
+  // Older servers don't tell when the job was created
+  const start = Date.parse(job.createdAt);
   const expected = (key: string) => running && job.action === "testdata" && EXPECTED.includes(key);
   const shown = MILESTONES.filter(([key]) => measurements.milestones[key] || expected(key));
   // Announced once each: a poll that brings nothing new stays silent
@@ -208,7 +210,7 @@ function Milestones({ measurements, job }: { measurements: AiMeasurementsData; j
                 {at ? (
                   <>
                     <time dateTime={at}>{formatDateTime(at)[1]}</time>
-                    {` · +${durationText(Math.max(0, Date.parse(at) - Date.parse(job.createdAt)))}`}
+                    {Number.isFinite(start) && ` · +${durationText(Math.max(0, Date.parse(at) - start))}`}
                   </>
                 ) : (
                   aiText("尚未完成", "Pending")

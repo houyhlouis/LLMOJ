@@ -85,7 +85,7 @@ node deploy/dev/judge.mjs stop --dir "$dev"
 - `deploy/benchmark/ai/final.mjs`：在轨道 `T2` 和 `T4`～`T8` 上将完整任务与更早的提交进行对比（`--plan` 打印分片列表）。
 - `deploy/benchmark/ai/stops.mjs`：测量停止操作生效的速度（`--help` 列出选项）。
 
-在 GitHub Actions 中，手动触发（`workflow_dispatch`）`.github/workflows/ci.yml` 时可填写 `baseline` 输入（要与评测和 AI 执行对比的提交）。
+在 GitHub Actions 中，手动触发（`workflow_dispatch`）`.github/workflows/ci.yml` 时可填写 `baseline`（用于对比的提交）和 `only`（默认 `judging and execution`，可选 `judging`、`execution`、`engines` 或 `final`）。`engines` 在 5 个场景下对比同一版本的两个 AI 引擎；`final` 分 40 个并行组（每组最多 3 个分片，约需 1 小时）将完整 AI 任务与 `baseline` 进行对比。
 
 ## 测试
 

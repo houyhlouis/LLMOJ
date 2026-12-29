@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { setTimeout as pause } from "node:timers/promises";
 
-import { proposal } from "./proposal.mjs";
+import { blockReply, proposal } from "./proposal.mjs";
 import frozen from "./arms.json" with { type: "json" };
 
 export const scriptedModel = "fixture-v1";
@@ -11,11 +11,13 @@ const { tokenModel, timingPresets } = frozen.scripted;
 export const defaultTiming = Object.freeze({ ...tokenModel, ...timingPresets.fast });
 
 // Role and scripted output are stable across different dispatch orders and random candidate IDs.
-export function answerDelay(seed,role,value,timeScale) {
-  if(!Number.isSafeInteger(seed) || !Number.isFinite(timeScale) || timeScale<=0)
+export function answerDelay(seed, role, value, timeScale) {
+  if (!Number.isSafeInteger(seed) || !Number.isFinite(timeScale) || timeScale <= 0)
     throw new Error("INVALID_PROVIDER_TIMING");
-  const hash=createHash("sha256").update(JSON.stringify([seed,role,value])).digest();
-  return Math.round((8000 + hash.readUInt32BE(0)%32001)/timeScale);
+  const hash = createHash("sha256")
+    .update(JSON.stringify([seed, role, value]))
+    .digest();
+  return Math.round((8000 + (hash.readUInt32BE(0) % 32001)) / timeScale);
 }
 
 export function timingOptions(timingPreset = "realistic", timeScale = 1) {
@@ -77,18 +79,24 @@ function challenge(fixture, prompt) {
 // Keep the original scripted response for old prompts. A seeded job
 // explicitly supplies the new generator interface, including a redraw index.
 function caseGenerator(source) {
-  const body=source.replace(/std::random_device rd;[\s\S]*?auto draw = .*?; };/,
-    "auto draw = [&](ll lo, ll hi) { return rnd.next(lo, hi); };")
-    .replace("const int subtask = atoi(argv[1]), k = atoi(argv[2]);", `
+  const body = source
+    .replace(
+      /std::random_device rd;[\s\S]*?auto draw = .*?; };/,
+      "auto draw = [&](ll lo, ll hi) { return rnd.next(lo, hi); };"
+    )
+    .replace(
+      "const int subtask = atoi(argv[1]), k = atoi(argv[2]);",
+      `
     int taskNumber, scenario, redraw;
     string caseValue;
     if (!(cin >> taskNumber >> scenario >> caseValue >> redraw)) return 1;
     char* args[] = {argv[0], caseValue.data()};
     registerGen(2, args, 1);
-    const int subtask = taskNumber, k = redraw ? 10000 + redraw : scenario;`)
+    const int subtask = taskNumber, k = redraw ? 10000 + redraw : scenario;`
+    )
     .replace("shuffle(bits.begin(),bits.end(),rnd)", "::shuffle(bits.begin(),bits.end())");
-  if(!body.includes("registerGen(") || body.includes("random_device")) throw new Error("MISSING_SEEDED_GENERATOR");
-  return '#include "testlib.h"\n'+body;
+  if (!body.includes("registerGen(") || body.includes("random_device")) throw new Error("MISSING_SEEDED_GENERATOR");
+  return '#include "testlib.h"\n' + body;
 }
 
 export function answerFor(fixture, prompt) {
@@ -98,19 +106,34 @@ export function answerFor(fixture, prompt) {
     const source = name === "challenge" ? challenge(fixture, prompt) : fixture.programs[name];
     if (!Object.hasOwn(fixture.programs, name) && name !== "challenge") throw new Error("UNKNOWN_PROGRAM");
     if (typeof source !== "string" || !source) throw new Error("MISSING_PROGRAM");
-    const seeded = ["make","small-make"].includes(name) && prompt.includes("private 64-character case value");
+    const seeded = ["make", "small-make"].includes(name) && prompt.includes("private 64-character case value");
     return { role: name, value: seeded ? caseGenerator(source) : source };
   }
   const locale = prompt.match(/^Translate the statement into (zh_CN|en_US)/)?.[1];
   if (locale) return { role: "translate", value: fixture.translation[locale] };
-  const language=prompt.match(/^Write a rigorous original tutorial in (en_US|zh_CN)/)?.[1];
-  const translated=prompt.match(/^Translate this accepted explanation from (?:en_US|zh_CN) to (en_US|zh_CN)/)?.[1];
-  if(language||translated){
-    const text=fixture.tutorial[language||translated].split("\n\n```cpp")[0]+"\n\n<!-- REFERENCE SOLUTION -->";
-    return {role:language?"tutorial":"tutorial.translate",value:language?{text,algorithm:fixture.qualityPlan.correctAlgorithms[0],complexity:fixture.tutorial[language].split("\n\n```cpp")[0].slice(-500)}:{text}};
+  const language = prompt.match(/^Write a rigorous original tutorial in (en_US|zh_CN)/)?.[1];
+  const translated = prompt.match(/^Translate this accepted explanation from (?:en_US|zh_CN) to (en_US|zh_CN)/)?.[1];
+  if (language || translated) {
+    const text = fixture.tutorial[language || translated].split("\n\n```cpp")[0] + "\n\n<!-- REFERENCE SOLUTION -->";
+    return {
+      role: language ? "tutorial" : "tutorial.translate",
+      value: language
+        ? {
+            text,
+            algorithm: fixture.qualityPlan.correctAlgorithms[0],
+            complexity: fixture.tutorial[language].split("\n\n```cpp")[0].slice(-500)
+          }
+        : { text }
+    };
   }
   const actions = [
-    ["Extract this programming problem", "import",prompt.includes("AMBIGUOUS_TYPE")?{...fixture.extraction,communicationMode:fixture.communicationMode??null,error:null}:fixture.extraction],
+    [
+      "Extract this programming problem",
+      "import",
+      prompt.includes("AMBIGUOUS_TYPE")
+        ? { ...fixture.extraction, communicationMode: fixture.communicationMode ?? null, error: null }
+        : fixture.extraction
+    ],
     ["Extract the exact PUBLIC task contract", "contract", fixture.contract],
     ["Classify the algorithms", "tags", { tags: fixture.tags }],
     ["Estimate Codeforces", "difficulty", { difficulty: fixture.difficulty === "difficult" ? 2200 : 1000 }],
@@ -129,7 +152,7 @@ export function answerFor(fixture, prompt) {
 // The subset of JSON Schema in the application's strict structured-output and function requests.
 function matches(value, schema) {
   if (!schema || typeof schema !== "object") return false;
-  if (Array.isArray(schema.anyOf)) return schema.anyOf.some(option=>matches(value,option));
+  if (Array.isArray(schema.anyOf)) return schema.anyOf.some(option => matches(value, option));
   if (schema.enum && !schema.enum.includes(value)) return false;
   if (Object.hasOwn(schema, "const") && value !== schema.const) return false;
   switch (schema.type) {
@@ -174,8 +197,8 @@ function matches(value, schema) {
 
 function turn(fixture, body, toolScript) {
   const messages = body.input || body.messages;
-  const action=Array.isArray(messages)&&proposal(fixture,messages,caseGenerator);
-  if(action)return action;
+  const action = Array.isArray(messages) && proposal(fixture, messages, caseGenerator);
+  if (action) return action;
   const prompt = text(Array.isArray(messages) ? messages.at(-1) : messages);
   if (body.tools?.length && body.tool_choice !== "none") {
     const definitions = body.tools.map(tool => tool.function ?? tool);
@@ -455,12 +478,14 @@ export function responder({
       const answer = turn(fixture, body, toolScript);
       row.role = answer.role;
       if (answer.role === "make" && take("broken")) {
-        const file=answer.value?.args?.files?.find?.(f=>f.name==="make");
-        const broken="int main() { return missing_symbol; }";
-        if(file) file.code=broken;
-        else answer.value=broken;
+        const file = answer.value?.args?.files?.find?.(f => f.name === "make");
+        const broken = "int main() { return missing_symbol; }";
+        if (file) file.code = broken;
+        else answer.value = broken;
         row.injected = "broken";
       }
+      if (answer.value?.name === "submit_artifacts" && text(body.messages?.[0]).includes("prefer plain C++ blocks"))
+        answer.value = blockReply(answer.value);
       const report = simulation(body, answer, adapter, fixture.difficulty, clock);
       if (delaySeed != null) {
         const total = answerDelay(delaySeed, answer.role, answer.value, timeScale);

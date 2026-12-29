@@ -24,6 +24,7 @@ import { AiError } from "./ai.types";
 import type { AiReplayRecord } from "./ai-replay";
 
 import { logger } from "../logger";
+import { retryTransaction } from "../database/transaction-retry";
 import { FileService, MinioSignFor, TEMPORARY_OBJECT_PREFIX } from "../file/file.service";
 
 const OBJECT_PREFIX = `${TEMPORARY_OBJECT_PREFIX}ai-evidence/`;
@@ -171,7 +172,9 @@ export class AiEvidenceService {
       });
     }
     // Recorded at the same time elsewhere (e.g. by the cleanup of another backend): the same rows and objects
-    await this.repository.createQueryBuilder().insert().into(AiObservationEntity).values(rows).orIgnore().execute();
+    await retryTransaction(() =>
+      this.repository.createQueryBuilder().insert().into(AiObservationEntity).values(rows).orIgnore().execute()
+    );
     return ids[0];
   }
 
@@ -201,7 +204,7 @@ export class AiEvidenceService {
       attemptId,
       ...(options.context ? { context: options.context } : {})
     };
-    await this.repository
+    const insert = this.repository
       .createQueryBuilder()
       .insert()
       .into(AiObservationEntity)
@@ -217,8 +220,8 @@ export class AiEvidenceService {
         createdAt: now,
         expiresAt: new Date(+now + EVIDENCE_RETENTION)
       })
-      .orIgnore()
-      .execute();
+      .orIgnore();
+    await retryTransaction(() => insert.execute());
     return id;
   }
 

@@ -99,10 +99,13 @@ function privateDirectory(dir) {
     throw new Error("EXPECTED_PRIVATE_BUILD");
 }
 
-// Share only pinned third-party modules. Local imports, including the backend's
-// @libreoj/judge-protocol, must resolve to this build's own workspace packages.
-function dependencies(dir, create) {
-  if (hashFiles(kit, manifests) !== hashFiles(dir, manifests)) throw new Error("DEPENDENCY_DEFINITIONS_DIFFER");
+// Share only pinned third-party modules: those installed here when both versions pin the same ones, else those
+// installed in the measured checkout itself. Local imports, including the backend's @libreoj/judge-protocol, must
+// resolve to this build's own workspace packages.
+function dependencies(dir, tree, create) {
+  const pinned = hashFiles(dir, manifests);
+  const installed = [kit, tree].find(root => hashFiles(root, manifests) === pinned);
+  if (!installed) throw new Error("DEPENDENCY_DEFINITIONS_DIFFER");
   for (const pkg of packages) {
     const manifest = JSON.parse(fs.readFileSync(path.join(dir, pkg, "package.json")));
     for (const name of Object.keys({ ...manifest.dependencies, ...manifest.devDependencies })) {
@@ -110,7 +113,7 @@ function dependencies(dir, create) {
         "@libreoj/judge-protocol": "packages/judge-protocol",
         "simple-sandbox": "packages/simple-sandbox"
       }[name];
-      const target = local ? path.join(dir, local) : fs.realpathSync(path.join(kit, pkg, "node_modules", name));
+      const target = local ? path.join(dir, local) : fs.realpathSync(path.join(installed, pkg, "node_modules", name));
       const link = path.join(dir, pkg, "node_modules", name);
       if (create) {
         fs.mkdirSync(path.dirname(link), { recursive: true });
@@ -217,7 +220,7 @@ export function buildStep(step, tree, dir) {
     fs.mkdirSync(dir, { mode: 0o700 });
     privateDirectory(dir);
     const source = hashFiles(tree, inputs(tree), dir);
-    dependencies(dir, true);
+    dependencies(dir, tree, true);
     compileJS(dir);
     const record = {
       version: 1,
@@ -234,7 +237,7 @@ export function buildStep(step, tree, dir) {
   const record = read(dir, "javascript-record.json");
   if (!isDeepStrictEqual(record.revision, revision)) throw new Error("BUILD_REVISION_MISMATCH");
   verifySource(tree, dir, record);
-  dependencies(dir, false);
+  dependencies(dir, tree, false);
   compileNative(dir);
   verifySource(tree, dir, record);
   const output = buildOutputs(dir);
@@ -269,7 +272,7 @@ export function identifyTree(tree, dir) {
   const revision = checkout(tree);
   if (!isDeepStrictEqual(record.revision, revision)) throw new Error("BUILD_REVISION_MISMATCH");
   verifySource(tree, dir, record);
-  dependencies(dir, false);
+  dependencies(dir, tree, false);
   const output = buildOutputs(dir);
   if (!Object.entries(output).every(([field, value]) => record[field] === value))
     throw new Error("BUILD_OUTPUT_MISMATCH");

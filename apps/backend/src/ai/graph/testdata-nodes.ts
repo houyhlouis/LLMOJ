@@ -5,7 +5,7 @@ import { promises as fs } from "fs";
 
 import path from "path";
 
-import { aiContractDigest } from "@libreoj/judge-protocol";
+import { aiContractDigest, searchBudget } from "@libreoj/judge-protocol";
 
 import yaml from "js-yaml";
 
@@ -15,7 +15,7 @@ import { currentGraph } from "./context";
 
 import { graphPrograms, legacyPrograms, startAuthors, type Programs } from "./programs";
 
-import { compactState, stableSnapshot } from "./state";
+import { stableSnapshot } from "./state";
 
 import { SYSTEM, generateRoleText } from "./text-port";
 
@@ -55,7 +55,6 @@ import { sampleOrigin } from "../ai-sample-provenance";
 import { corpusContext, validationCorpus } from "../ai-corpus";
 
 import { withTransfers } from "../ai-storage";
-import { admitDataset } from "../ai-dataset";
 import { AiJobEntity } from "../ai.entity";
 import { AiConfiguration, AiError } from "../ai.types";
 
@@ -605,12 +604,7 @@ export abstract class TestdataNodes extends VerificationNodes {
     const manifestBase = await this.manifests.baseline(problem, snapshot, job);
     if (job.input.verification && job.input.verification.baseline !== manifestBase)
       throw new AiError("PROBLEM_CHANGED_DURING_AI");
-    const datasetJob = graph ? { ...job, state: compactState(job) } : job;
-    await admitDataset(this.db, datasetJob, manager => this.coordinator.assertJob(job, manager));
-    if (graph) {
-      job.state.dataset = datasetJob.state.dataset;
-      job.state.datasetRevision = datasetJob.state.datasetRevision;
-    }
+    await this.prepareDataset(job);
     const protocolProblem = problem.type !== ProblemType.Traditional;
     const existingJudgeInfo = snapshot.judgeInfo;
     const protectedSources = [
@@ -1257,9 +1251,11 @@ export abstract class TestdataNodes extends VerificationNodes {
         }),
         group: shared
           ? async () => {
-              const indexes = qualityPlan.targets.map(target =>
-                artifacts.challenges.findIndex(item => item?.id === target.id)
-              );
+              const indexes =
+                graph && job.input.verification
+                  ? graph.outdated()
+                  : qualityPlan.targets.map(target => artifacts.challenges.findIndex(item => item?.id === target.id));
+              if (!indexes.length) return;
               sharedQualified = await this.qualifyCandidate(job, problem, snapshot, indexes, config);
               if (graph) job.state.graphShared = sharedQualified;
               if (!sharedQualified)
@@ -1287,7 +1283,9 @@ export abstract class TestdataNodes extends VerificationNodes {
         oracleCode: artifacts.oracleCode,
         alternatives: artifacts.alternatives,
         challenges: artifacts.challenges,
-        extraAttempts: 16
+        ...(job.state.dataset && job.input.features?.smallGeneratorSearch && job.input.features.searchBatches
+          ? { searchBatches: 1, extraAttempts: searchBudget(artifacts.challenges) }
+          : { extraAttempts: 16 })
       };
     }
     if (graph) await this.coordinator.saveGraph(job);

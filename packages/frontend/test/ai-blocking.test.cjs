@@ -43,3 +43,14 @@ test("judges that can't run such programs at all are named as before", () => {
   assert.match(said[0], /Retry once a capable judge is installed/);
   assert.equal(facts.at(-1), "mode:interactive_stdio, Search with new small inputs");
 });
+
+test("a wrong solution that every case accepts is named by its number", () => {
+  const reason = { kind: "qualification_failed", role: "quality-challenge-0", failureKind: "challenge_survived" };
+  const h = componentHarness("pages/ai/AiBlocking.tsx", {
+    deps: aiModules(async () => ({})),
+    props: { reason: { ...reason, replay: "pending" } }
+  });
+  const shown = text(h.all(node => node.type?.name === "Message.Header" || node.type === "Message.Header")[0]);
+  assert.equal(shown, "No test case catches wrong or slow solution 1");
+  assert.deepEqual(h.all(node => node.type === "dd").map(text), ["not replayed yet"]);
+});

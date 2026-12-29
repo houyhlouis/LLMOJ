@@ -1,5 +1,6 @@
 import type { ModelOperation, Turn } from "./contracts";
 import type { Continuation } from "./continuation";
+import { blockInstructions, programAction } from "./program-blocks";
 import { signatures } from "./proposal";
 import { rejectCredential } from "./provider-evidence";
 import {
@@ -22,7 +23,7 @@ function actionInstructions(turn: Turn) {
   if (turn.proposal)
     return `${
       turn.instructions
-    }\nReply with only {"type":"tool","callId":"unique_id","name":"tool_name","args":{...}} (optional text string) or {"type":"final","text":"..."}.`;
+    }\nReply with only {"type":"tool","callId":"unique_id","name":"tool_name","args":{...}} (optional text string) or {"type":"final","text":"..."}.${turn.programBlocks ? blockInstructions : ""}`;
   return [
     turn.instructions,
     'Reply with one JSON object only. Use {"type":"final","text":"..."} or ' +
@@ -217,10 +218,10 @@ function parseMessages(data: ProviderResponse): Completion {
   return { text, calls, items: [{ role: "assistant", content }] };
 }
 
-function parseAction(completion: Completion): Completion {
+function parseAction(completion: Completion, blocks?: boolean): Completion {
   try {
     if (completion.calls.length) invalid();
-    const action = object(parseJson(completion.text));
+    const action = blocks ? programAction(completion.text) : object(parseJson(completion.text));
     const keys = Object.keys(action);
     if (action.type === "final" && keys.length === 2) return { text: string(action.text), calls: [], items: [] };
     if (action.type !== "tool" || keys.some(key => !["type", "callId", "name", "args", "text"].includes(key)))
@@ -250,7 +251,7 @@ export function parseTurn(
       : config.type === "chat"
         ? parseChat(config, data)
         : parseMessages(data);
-  const { text, calls: raw, items } = turn.mode === "action" ? parseAction(result) : result;
+  const { text, calls: raw, items } = turn.mode === "action" ? parseAction(result, turn.programBlocks) : result;
   const calls = parseCalls(turn, op, raw);
   rejectCredential({ text, calls }, config.apiKey);
   if (!calls.length && !text.trim()) throw new AiError("EMPTY_MODEL_OUTPUT");

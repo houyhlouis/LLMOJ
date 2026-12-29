@@ -27,6 +27,7 @@ export interface AiRunnerCapabilities {
   verificationReceipts?: 1;
   datasetSeeds?: 1;
   smallGeneratorSearch?: 1;
+  searchBatches?: 1;
   generatorReplay?: 1;
   wholeProgram?: 1;
   selfEvalProbe?: 1;
@@ -55,6 +56,7 @@ export const AI_RUNNER_CAPABILITIES: AiRunnerCapabilities = {
   verificationReceipts: 1,
   datasetSeeds: 1,
   smallGeneratorSearch: 1,
+  searchBatches: 1,
   generatorReplay: 1,
   wholeProgram: 1,
   selfEvalProbe: 1,

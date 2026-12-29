@@ -10,6 +10,7 @@ import { mandatoryWork, samplesOf, validateJob, type Settings } from "./policy";
 import { milestone } from "../observability/trace";
 
 import type { FileService } from "../../file/file.service";
+import { transactionWithRetry } from "../../database/transaction-retry";
 import type { AiArtifactPublisher, AiProblemSnapshot } from "../ai-artifact-publisher.service";
 import type { AiConfigurationService } from "../ai-configuration.service";
 import type { AiExecutionService } from "../ai-execution.service";
@@ -149,7 +150,7 @@ async function install(
   const { db, publisher, coordinator } = deps;
   const { job } = runner;
   const spent = await account(runner, startedAt);
-  await db.transaction(async manager => {
+  await transactionWithRetry(db, undefined, async (manager, afterCommit) => {
     const { user } = await publisher.lockProblemCommit(job, snapshot, manager);
     await coordinator.assertEvidenceRead(user, manager);
     if ((await coordinator.policy(manager)).paused) throw new AiError("AI_PAUSED");
@@ -216,7 +217,9 @@ async function install(
       }
     };
     await coordinator.saveInTransaction(manager, job, { state });
-    job.state = state;
+    afterCommit(() => {
+      job.state = state;
+    });
   });
 }
 
@@ -332,6 +335,7 @@ export async function runSolution(job: AiJobEntity, deps: Dependencies) {
       let saved = await restoreSeal(runner);
       if (!saved) {
         await ready();
+        if (settings.parallel) await authors.startPair(runner.run, signal);
         const result = await loop.run();
         if (result.outcome.verdict === "passed" && result.samples > 0 && result.assurance === "independent-small") {
           milestone("sampleTested");

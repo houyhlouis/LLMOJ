@@ -63,6 +63,10 @@ export async function jobAccount(manager: EntityManager, scope: JobScope) {
     .select("SUM(JSON_VALUE(receipt.summary, '$.item.timeMs'))", "cpuMs")
     .where({ jobId: scope.jobId, kind: In(["build", "run", "comparison"]), fresh: 1 })
     .getRawOne();
+  const searchCpuMs = summaries.reduce(
+    (sum, { summary }) => sum + (summary.kind === "operation" ? summary.unusedSearch?.cpuMs || 0 : 0),
+    0
+  );
   const totals = await manager
     .createQueryBuilder(AiArtifactEntity, "a")
     .select("COUNT(*)", "artifacts")
@@ -76,7 +80,7 @@ export async function jobAccount(manager: EntityManager, scope: JobScope) {
     outstanding: reservations.filter(item => !item.settledAt).length,
     verifier: {
       ...verificationUsage(summaries),
-      reportedCpuMs: measured.cpuMs == null ? null : Number(measured.cpuMs)
+      reportedCpuMs: measured.cpuMs == null && !searchCpuMs ? null : Number(measured.cpuMs ?? 0) + searchCpuMs
     },
     artifacts: Number(totals.artifacts),
     storedBytes: Number(totals.bytes)

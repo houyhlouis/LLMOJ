@@ -1,3 +1,4 @@
+import { headers, main, validator } from "./fixtures/builders.mjs";
 import { protocolProposal } from "./protocol.mjs";
 // Only material available on the authoring side of a fixture belongs here.
 const examples = {
@@ -12,6 +13,41 @@ const examples = {
   ferry: ["1 1\n1\n", "1\n", "3 4\n1 1 1\n", "Crossings cannot exceed the crate count."],
   reservoir: ["1 1\n2 1 1\n", "0\n", "1 1\n1 1 1\n", "At least one request is required."]
 };
+
+// Encode only exact matches for the templates offered by the authoring
+// endpoint. The byte-for-byte expanded program is checked by the kit.
+export function blockReply(value) {
+  const { files } = value.args;
+  if (!files || !Object.keys(files).length) return value;
+  const entries = Array.isArray(files) ? files.map(file => [file, "code"]) : Object.keys(files).map(k => [files, k]);
+  const blocks = [];
+  for (const [file, key] of entries) {
+    const source = file[key];
+    const testlib = '#include "testlib.h"\n';
+    const gen = source.startsWith(testlib);
+    const raw = gen ? source.slice(testlib.length) : source;
+    const prefix = main("").split("\n    return 0;")[0];
+    const validation = raw.slice(
+      validator("").split("\n    cin >> ws;")[0].length,
+      -"\n    cin >> ws;\n    ensure(cin.eof());\n    return 0;\n}\n".length
+    );
+    const body = raw.slice(prefix.length, -"\n    return 0;\n}\n".length);
+    if ((file.name === "validator" || key === "validator") && validator(validation) === source) {
+      blocks.push(validation);
+      file[key] = "@ints";
+    } else if (main(body) === raw) {
+      blocks.push(body);
+      file[key] = gen ? "@gen" : "@main";
+    } else if (source.startsWith(headers)) {
+      blocks.push(source.slice(headers.length));
+      file[key] = "@cpp";
+    } else {
+      blocks.push(source);
+      file[key] = "@raw";
+    }
+  }
+  return [JSON.stringify(value), ...blocks].join("\n@@\n") + "\n@@end";
+}
 
 export function proposal(fixture, messages, seeded) {
   const states = messages.flatMap(m => {
@@ -49,7 +85,7 @@ export function proposal(fixture, messages, seeded) {
   const author = messages
     .map(m => m.content)
     .join("\n")
-    .match(/Verification proposal (solution|alternative|oracle)\./)?.[1];
+    .match(/Verification proposal (solution|alternative|oracle|generator|targets)\./)?.[1];
   if (!author || !["data", "strengthen", "repair"].includes(goal)) return null;
   const replace = states.find(s => s?.replaceOnly)?.replaceOnly;
   const args = {
@@ -65,27 +101,38 @@ export function proposal(fixture, messages, seeded) {
   function add(name, code) {
     if (!replace || replace === name) files.push({ name, code });
   }
-  if (author === "solution") {
+  const split =
+    author === "targets" ||
+    author === "generator" ||
+    (author === "solution" && !replace && state.tools?.includes("name:std") && !state.tools.includes("|make")) ||
+    (author === "oracle" &&
+      !replace &&
+      state.tools?.includes("smallInputStrategy") &&
+      !state.tools.includes("targets:"));
+  if (author === "generator") add("make", seeded(p.make));
+  else if (author === "solution") {
     add("std", p.std);
-    add("make", seeded(p.make));
+    if (!split) add("make", seeded(p.make));
     add("validator", p.validator);
     if (!replace)
       args.subtasks = fixture.plan.subtasks.map(({ id, points, constraints }) => ({ id, points, constraints }));
-  } else if (author === "oracle") {
-    for (const [i, t] of fixture.wrong.entries()) {
-      const name = "quality-challenge-" + i;
-      // An alternative endpoint error from the same public task. Processing
-      // transfers in pairs overlooks an unpaired final balance.
-      const code =
-        fixture.id === "ledger" && i === 0 && replace === name
-          ? t.source.replace(
-              "for (ll x : a) { total += balance; balance += x; }",
-              "for (int i=0; i+1<n; i+=2) { balance+=a[i]; total+=balance; balance+=a[i+1]; total+=balance; }"
-            )
-          : t.source;
-      add(name, code);
-    }
-    if (!replace) {
+  } else if (author === "oracle" || author === "targets") {
+    const targets = !split || author === "targets";
+    if (targets)
+      for (const [i, t] of fixture.wrong.entries()) {
+        const name = "quality-challenge-" + i;
+        // An alternative endpoint error from the same public task. Processing
+        // transfers in pairs overlooks an unpaired final balance.
+        const code =
+          fixture.id === "ledger" && i === 0 && replace === name
+            ? t.source.replace(
+                "for (ll x : a) { total += balance; balance += x; }",
+                "for (int i=0; i+1<n; i+=2) { balance+=a[i]; total+=balance; balance+=a[i+1]; total+=balance; }"
+              )
+            : t.source;
+        add(name, code);
+      }
+    if (!replace && targets) {
       args.targets = q.targets.map(({ kind, algorithm, subtasks, reason, construction }) => ({
         family:
           kind === "slow"
@@ -105,9 +152,11 @@ export function proposal(fixture, messages, seeded) {
         construction
       }));
     }
-    add("quality-oracle", p.oracle);
-    add("quality-small-make", seeded(p["small-make"]));
-    if (!replace) {
+    if (author === "oracle") {
+      add("quality-oracle", p.oracle);
+      add("quality-small-make", seeded(p["small-make"]));
+    }
+    if (!replace && author === "oracle") {
       args.smallInputStrategy = q.smallInputStrategy;
       const [input, answer, illegal, reason] = examples[fixture.id];
       args.cases = fixture.plan.subtasks.map(({ id: subtask }) => ({
@@ -142,7 +191,12 @@ export function proposal(fixture, messages, seeded) {
                 : "uncertain"
       }));
   }
+  if (author === "generator" || author === "targets" || (state.tools && !state.tools.includes("invariants:"))) {
+    delete args.algorithm;
+    delete args.invariants;
+  }
   if (!files.length && args.labels) return envelope("alternative", args);
   if (!files.length) throw new Error("UNSCRIPTED_REPAIR");
-  return envelope(author === "solution" ? "make" : author, { ...args, files });
+  const charge = { generator: "make", targets: "challenge", solution: split ? "std" : "make" };
+  return envelope(charge[author] ?? author, { ...args, files });
 }

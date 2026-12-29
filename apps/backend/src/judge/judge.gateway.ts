@@ -76,12 +76,14 @@ interface JudgeTaskAssignment extends LeasedJudgeTask {
   cancelled?: boolean;
   aiProgress?: AiProgressWindow;
   waitForCleanupAck?: boolean;
+  deliveredAt?: number;
+  submissionWaitMs?: number;
   cleanupWatchdog?: ReturnType<typeof setTimeout>;
   // What it's judged with, recorded with its result
   judgeRuntimeId: number;
 }
 
-type LeaseClass = Pick<JudgeTaskPayload<unknown>, "type" | "priorityType">;
+type LeaseClass = Pick<JudgeTaskPayload<unknown>, "type" | "priorityType"> & { submissionWaitMs?: number };
 
 interface PendingRelease {
   fence: number;
@@ -106,6 +108,7 @@ interface JudgeClientState {
   preparing: Map<JudgeJobLease, LeaseClass>;
   empty: Map<string, { version: number; until: number; waiting?: Promise<void> }>;
   capacity?: AbortController;
+  submissionTurn?: ReturnType<typeof setTimeout>;
   // The chain ends when a successful lease counts against its actual class.
   claimFinished: Promise<void>;
   // A failed release still owns SQL capacity. Retry it before granting any other lease on this connection.
@@ -492,6 +495,7 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
 
     this.mapSessionIdToJudgeClient.delete(client.id);
     state.capacity?.abort();
+    clearTimeout(state.submissionTurn);
     for (const assignment of state.assignedTasks.values()) {
       if (assignment.cleanupWatchdog) clearTimeout(assignment.cleanupWatchdog);
       assignment.aiProgress?.cancel();
@@ -708,7 +712,8 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
     )
       skipRequirements.push(seededPreparation);
     const threads = state.capabilities?.consumerThreads ?? 0;
-    const background = active.filter(task => judgeWorkClass(task) === "background").length;
+    const background =
+      active.filter(task => judgeWorkClass(task) === "background").length + (state.submissionTurn ? 1 : 0);
     const limits = {
       ...(skipRequirements.length ? { skipRequirements } : {}),
       ...(threads > 1 && background >= backgroundLimit(state.capabilities) ? { excludeBackground: true } : {})
@@ -748,7 +753,11 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
     capabilities: JudgeClientCapabilities
   ): Promise<boolean> {
     const { job, fence, owner } = lease;
-    const work = { type: job.type, priorityType: judgeTaskPriorityTypeOf(job.priority) };
+    const work: LeaseClass = { type: job.type, priorityType: judgeTaskPriorityTypeOf(job.priority) };
+    const kind = judgeWorkClass(work);
+    // Both timestamps come from the queue's clock, before preparation.
+    if (capabilities?.aiCleanupAck === 1 && (kind === "ordinary" || kind === "live_contest"))
+      work.submissionWaitMs = +job.selectedAt - +job.availableAt;
     state.preparing.set(lease, work);
     let assignment: JudgeTaskAssignment;
     let release = true;
@@ -782,8 +791,10 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
       assignment = {
         ...ready,
         judgeRuntimeId: owner.judgeRuntimeId,
+        submissionWaitMs: work.submissionWaitMs,
         // Pin the worker's promise at assignment, even across later announcements.
-        ...(task.type === JudgeTaskType.AiExecution && capabilities?.aiCleanupAck === 1 && { waitForCleanupAck: true })
+        ...(task.type === JudgeTaskType.AiExecution &&
+          capabilities?.aiCleanupAck === 1 && { waitForCleanupAck: true, deliveredAt: Date.now() })
       };
       const previousWatchdog = state.assignedTasks.get(task.taskId)?.cleanupWatchdog;
       if (previousWatchdog) clearTimeout(previousWatchdog);
@@ -917,6 +928,26 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
     // assignment through the grace period for late progress from old clients.
     if (!assignment.finished) {
       assignment.finished = true;
+      // A long assignment can leave a stream of submissions one turn behind,
+      // even though the queue briefly empties at each dispatch. Lend one
+      // background slot for the delay of work still in flight. New arrivals
+      // cannot extend it or consume the next background turn's allowance.
+      if (assignment.waitForCleanupAck && !assignment.cancelled && client.connected && !state.submissionTurn) {
+        let delay = 0;
+        for (const current of state.assignedTasks.values())
+          if (!current.finished && current.submissionWaitMs > delay) delay = current.submissionWaitMs;
+        for (const current of state.preparing.values())
+          if (current.submissionWaitMs > delay) delay = current.submissionWaitMs;
+        // At most one second and a quarter of the preceding assignment's duration.
+        const duration = Math.min(delay, 1000, (Date.now() - assignment.deliveredAt) / 4);
+        if (duration >= 1) {
+          state.submissionTurn = setTimeout(() => {
+            state.submissionTurn = undefined;
+            state.capacity?.abort();
+          }, duration);
+          state.submissionTurn.unref();
+        }
+      }
       state.capacity?.abort();
     }
     if (this.mapTaskIdToSocket.get(task.taskId) === client) this.mapTaskIdToSocket.delete(task.taskId);

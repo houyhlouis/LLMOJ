@@ -7,6 +7,7 @@ export function aiJobFeatures(env?: Record<string, string | undefined>) {
   return {
     ...(env ? parseAiEnvironment(env) : aiSite()).features,
     smallGeneratorSearch: 1 as const,
+    searchBatches: 1 as const,
     targetMeanings: 1 as const
   };
 }
@@ -28,7 +29,10 @@ export function dataRequirements(
   const requires = fromSolution ? workerRequirements(!!features?.wholeProgram, false) : [];
   if (features?.datasetSeeds === 1) {
     requires.push("datasetSeeds");
-    if (traditional && features.smallGeneratorSearch === 1) requires.push("smallGeneratorSearch");
+    if (traditional && features.smallGeneratorSearch === 1) {
+      requires.push("smallGeneratorSearch");
+      if (features.searchBatches) requires.push("searchBatches");
+    }
   }
   return requires;
 }

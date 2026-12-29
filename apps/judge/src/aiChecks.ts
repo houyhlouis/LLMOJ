@@ -207,6 +207,20 @@ export class AiChecks {
     this.confirmed = new Set([this.attempt, ...(request.confirmedAttempts || [])]);
   }
 
+  /** Search draws cannot be reused or supply an origin. Only generator runs
+   * overlap here. Keep each draw beside its repetitions, in sampling order. */
+  async searchDraws<T>(seeds: number[], draw: () => Promise<T>) {
+    const { checks } = this.observations;
+    const start = checks.length;
+    const result = await draw();
+    const batch = checks.slice(start);
+    if (batch.some(item => item.phase !== "search" || !item.draw || item.origin || !seeds.includes(+item.args[1])))
+      throw new Error("Invalid generator search policy");
+    batch.sort((a, b) => seeds.indexOf(+a.args[1]) - seeds.indexOf(+b.args[1]));
+    checks.splice(start, batch.length, ...batch);
+    return result;
+  }
+
   private role(name: string) {
     const ordinal = /^quality-challenge-(\d+)$/.exec(name);
     const original = ordinal && this.request.buildReceipts.challenges?.[Number(ordinal[1])];

@@ -90,6 +90,13 @@ function statement(p) {
   };
 }
 
+export function providerTime(arm, durations) {
+  if (arm === "graph") return (durations[0] ?? 0) + Math.max(0, ...durations.slice(1));
+  // Only the initial solver and verifier overlap. Later turns require feedback.
+  if (arm === "agent") return durations.slice(2).reduce((n, v) => n + v, Math.max(0, ...durations.slice(0, 2)));
+  return durations.reduce((n, v) => n + v, 0);
+}
+
 export async function trial({ arm, profile, p, scenario, repetition, judge }) {
   if (!arms.includes(arm) || !["clean", "defect"].includes(scenario)) throw new Error("Invalid T2 arm");
   const clock = { ...frozen.scripted.tokenModel, ...frozen.scripted.timingPresets[profile], ...timingOptions(profile) };
@@ -124,8 +131,7 @@ export async function trial({ arm, profile, p, scenario, repetition, judge }) {
   });
   const measured = scriptedUsage(log, "chat");
   const durations = log.map(r => r.firstTokenMs + r.decodeMs);
-  const providerMs =
-    arm === "graph" ? (durations[0] ?? 0) + Math.max(0, ...durations.slice(1)) : durations.reduce((n, v) => n + v, 0);
+  const providerMs = providerTime(arm, durations);
   const correct =
     !!run.accepted &&
     solution === candidate &&

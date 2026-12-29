@@ -96,7 +96,7 @@ export function observe(
 // Only server-controlled harness faults can corroborate a regression.
 // Provider errors, rejected statements and unknown account faults stay informational.
 const infrastructure =
-  /^(?:INTERNAL_ERROR|SANDBOX_(?:DISCONNECTED|UNAVAILABLE|TIMEOUT|PROTOCOL_ERROR|FAILED)|INVALID_SANDBOX_(?:RESPONSE|FILE)|AI_(?:INFRASTRUCTURE_ERROR|PROTOCOL_ERROR)|JUDGE_UNAVAILABLE)$/;
+  /^(?:INTERNAL_ERROR|DATABASE_CONFLICT(?:_UNCERTAIN)?|SANDBOX_(?:DISCONNECTED|UNAVAILABLE|TIMEOUT|PROTOCOL_ERROR|FAILED)|INVALID_SANDBOX_(?:RESPONSE|FILE)|AI_(?:INFRASTRUCTURE_ERROR|PROTOCOL_ERROR)|JUDGE_UNAVAILABLE)$/;
 
 // The job's terminal write is fenced by runToken. Counters commit with it, so
 // a failed commit or a lost lease never counts twice.

@@ -3,6 +3,7 @@ import type { DevelopmentKind } from "@libreoj/judge-protocol";
 import { batchProposal, isBatchGoal } from "../verification/batch";
 import { AiError } from "../ai.types";
 import type { ToolName, ToolDefinition, ToolCall, Goal } from "../model/contracts";
+import { sourceTag } from "../model/program-blocks";
 import { ref } from "../v2/contracts";
 import {
   digest,
@@ -40,7 +41,8 @@ const content = refine(
 );
 const explanation = refine(string(4096), s => !!s.trim());
 const complexity = refine(string(512), s => !!s.trim());
-const small = { oracle: content, "small-generator": content, validator: content };
+const program = refine(content, s => !sourceTag(s));
+const small = { oracle: program, "small-generator": program, validator: program };
 export const submission = (role: string) =>
   object({
     manifest: digest,
@@ -49,10 +51,10 @@ export const submission = (role: string) =>
     files: optional<Partial<Record<"solution" | "oracle" | "small-generator" | "validator", string>>>(
       role === "solver"
         ? object({
-            solution: content,
-            oracle: optional(content),
-            "small-generator": optional(content),
-            validator: optional(content)
+            solution: program,
+            oracle: optional(program),
+            "small-generator": optional(program),
+            validator: optional(program)
           })
         : object(small)
     )

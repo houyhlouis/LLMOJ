@@ -1,9 +1,13 @@
 import { createHash, createCipheriv, createDecipheriv, createHmac, randomBytes, randomUUID } from "crypto";
 
 import {
+  AI_SEARCH_START,
+  searchValue,
   caseCoordinate,
   caseCoordinates,
   caseStdin,
+  aiContractDigest,
+  executable,
   validGeneratorDraw,
   type AiReplayRequest,
   drawSampler,
@@ -12,9 +16,10 @@ import {
   type AiDataset,
   type AiCheck
 } from "@libreoj/judge-protocol";
-import { LessThanOrEqual, IsNull, type DataSource, type EntityManager } from "typeorm";
+import { In, LessThanOrEqual, IsNull, Raw, type DataSource, type EntityManager } from "typeorm";
 
 import { AiDatasetSeedEntity } from "./ai-dataset-seed.entity";
+import { AiVerificationReceiptEntity } from "./ai-verification-receipt.entity";
 import { AiJobEntity } from "./ai.entity";
 import { AiError } from "./ai.types";
 import { lockRun } from "./operation/job-lock";
@@ -37,7 +42,17 @@ function fields(...values: (string | number)[]) {
   );
 }
 
+// A worker can expand just the search draws of an assigned subtask. Neither
+// the dataset root nor a key for any other cohort leaves the server.
+function searchKey(root: Buffer, subtask: number) {
+  return createHmac("sha256", root)
+    .update(fields("llmoj.search", 1, subtask))
+    .digest("hex");
+}
+
 export function deriveCase(root: Buffer, purpose: AiPurpose, subtask: number, scenario: number, ordinal: number) {
+  if (purpose === "search" && scenario >= AI_SEARCH_START)
+    return searchValue(searchKey(root, subtask), scenario, ordinal);
   return createHmac("sha256", root)
     .update(fields("llmoj.dataset", 1, purpose, subtask, scenario, ordinal))
     .digest("hex");
@@ -71,6 +86,16 @@ function openRoot(row: AiDatasetSeedEntity, key: Buffer) {
   } catch {
     throw unavailable();
   }
+}
+
+/** Only a generator retry after an exhausted search may keep identical source.
+ * Persist the next revision with the repair, before another final dispatch. */
+export function redrawAfterSearch(job: AiJobEntity, file: string, kind: string) {
+  if (file !== "make" || kind !== "challenge_survived" || !job.state.dataset || job.input?.features?.datasetSeeds !== 1)
+    return false;
+  job.state.datasetRevision = (job.state.datasetRevision || 1) + 1;
+  delete job.state.dataset;
+  return true;
 }
 
 /** The row and its non-secret job pointer commit under the same ownership fence. */
@@ -154,6 +179,7 @@ export async function admitDataset(
 type DrawRequest = Parameters<typeof caseCoordinates>[0] & {
   dataset: AiDataset;
   jobId: string;
+  confirmedDraws?: string[];
   replay?: AiReplayRequest;
 };
 export async function deriveValues(root: Buffer, request: Parameters<typeof caseCoordinates>[0]) {
@@ -162,6 +188,10 @@ export async function deriveValues(root: Buffer, request: Parameters<typeof case
   for (const { purpose, subtask, seed } of caseCoordinates(request)) {
     if (++count > 20000 || ![seed, subtask].every(n => Number.isSafeInteger(n) && n >= 0 && n <= 2147483647))
       throw unavailable();
+    if (purpose === "search" && request.quality?.searchBatches) {
+      values[caseCoordinate(purpose, subtask, 0)] ??= [searchKey(root, subtask)];
+      continue;
+    }
     // Keep the backend responsive for jobs with thousands of scenarios.
     // eslint-disable-next-line no-await-in-loop -- Yield after a bounded batch of HMACs.
     if (count % 64 === 0) await new Promise<void>(resolve => setImmediate(resolve));
@@ -251,13 +281,166 @@ export async function sweepDatasets(db: DataSource, now = new Date()) {
   }
 }
 
+export type RestoredDraws = Map<string, Map<string, string>>;
+type Sequence = Pick<AiCheck, "phase" | "args" | "role"> & { draw: { purpose: AiPurpose } };
+
+// Exhaustion is the only case where the last cache hit has neither a
+// following launch nor a successful validation of the selected input.
+export function exhaustedSequence(
+  request: { operation?: string; quality?: { fuzzCases?: { subtask: number; seed: number }[] } },
+  checks: AiCheck[]
+): Sequence | undefined {
+  const args = checks.find(c => c.phase === "domain")?.args;
+  if (!args || checks.some(c => c.phase === "search" && c.draw)) return undefined;
+  if (request.operation === "qualify")
+    return { args, phase: "differential", role: "quality-small-make", draw: { purpose: "development" } };
+  const [subtask, seed] = args.map(Number);
+  if (
+    request.quality?.fuzzCases?.some(c => c.subtask === subtask && c.seed === seed) &&
+    !checks.some(c => c.phase === "independent" && c.role === "validator" && c.args.join() === args.join())
+  )
+    return { args, phase: "independent", role: "quality-small-make", draw: { purpose: "holdout" } };
+  return { args, phase: "holdout", role: "make", draw: { purpose: "final" } };
+}
+
+const purposes: Partial<Record<AiCheck["phase"], AiPurpose>> = {
+  differential: "development",
+  independent: "holdout",
+  boundary: "qualification",
+  holdout: "final"
+};
+
+// The judge visits cache slots in ordinal order and retests eligibility on
+// every hit. It stops at the first eligible input, even on a fully warm run.
+export function drawGaps(checks: AiCheck[], limit: number, exhausted?: Sequence) {
+  const last = new Map<string, AiCheck>();
+  const gaps: { item: Sequence; ordinal: number; accepted?: string }[] = [];
+  for (const item of checks) {
+    const purpose = purposes[item.phase];
+    if (
+      !item.draw &&
+      !(purpose && item.role === "validator" && !item.basis && item.outcome === "pass" && item.args[0] !== "0")
+    )
+      continue;
+    const key = [item.phase, ...item.args].join(":");
+    const previous = last.get(key);
+    const expected = (previous?.draw.ordinal ?? -1) + 1;
+    if (!item.draw) {
+      if (previous?.output === item.input) continue;
+      if (expected >= 8 || gaps.length >= limit) throw new AiError("INVALID_SANDBOX_RESPONSE");
+      const role = purpose === "development" || purpose === "holdout" ? "quality-small-make" : "make";
+      gaps.push({
+        item: { phase: item.phase, args: item.args, role, draw: { purpose } },
+        ordinal: expected,
+        accepted: item.input
+      });
+      continue;
+    }
+    const { ordinal } = item.draw;
+    if (item.draw.repeat) {
+      if (ordinal !== expected - 1) throw new AiError("INVALID_SANDBOX_RESPONSE");
+      continue;
+    }
+    if (
+      ordinal < expected ||
+      ordinal > 7 ||
+      gaps.length + ordinal - expected > limit ||
+      (item.phase === "search" && ordinal !== expected)
+    )
+      throw new AiError("INVALID_SANDBOX_RESPONSE");
+    for (let i = expected; i < ordinal; i++)
+      gaps.push({ item: { phase: item.phase, args: item.args, role: item.role, draw: item.draw }, ordinal: i });
+    last.set(key, item);
+  }
+  if (exhausted) {
+    const key = [exhausted.phase, ...exhausted.args].join(":");
+    for (let i = (last.get(key)?.draw.ordinal ?? -1) + 1; i < 8; i++) gaps.push({ item: exhausted, ordinal: i });
+    if (gaps.length > limit) throw new AiError("INVALID_SANDBOX_RESPONSE");
+  }
+  return gaps;
+}
+
+async function restoreGaps(
+  manager: EntityManager,
+  request: DrawRequest,
+  gaps: ReturnType<typeof drawGaps>,
+  values: AiCaseValues
+): Promise<RestoredDraws> {
+  const confirmed = new Set(request.confirmedDraws);
+  const missing = new Map<string, string>();
+  for (const { item, ordinal, accepted } of gaps) {
+    const [subtask, seed] = item.args.map(Number);
+    // The validator reports only the selected bytes. Look up the possible
+    // remaining slots by private stdin, then match the producing executable.
+    const assigned = values[caseCoordinate(item.draw.purpose, subtask, seed)];
+    for (let i = ordinal; i < (accepted ? 8 : ordinal + 1); i++) {
+      if (!assigned?.[i]) throw new AiError("INVALID_SANDBOX_RESPONSE");
+      const input = createHash("sha256")
+        .update(caseStdin(subtask, seed, assigned[i], i))
+        .digest("hex");
+      missing.set(input, [item.phase, ...item.args, i].join(":"));
+    }
+  }
+  const restored: RestoredDraws = new Map();
+  const inputs = [...missing.keys()];
+  for (let i = 0; i < inputs.length; i += 500) {
+    const batch = inputs.slice(i, i + 500);
+    const { jobId } = request;
+    // eslint-disable-next-line no-await-in-loop -- Only missing coordinates need historical reads.
+    const runs = await manager.find(AiVerificationReceiptEntity, {
+      select: ["attemptId", "summary", "expiresAt"],
+      where: {
+        jobId,
+        kind: "run",
+        fresh: 1,
+        outcome: "pass",
+        summary: Raw(column => `JSON_VALUE(${column}, '$.item.input') IN (:...inputs)`, { inputs: batch })
+      }
+    });
+    const matches = runs.filter(row => row.summary.kind === "run" && missing.has(row.summary.item.input));
+    if (!matches.length) continue;
+    // eslint-disable-next-line no-await-in-loop -- Match the executable of the original physical attempt.
+    const builds = await manager.find(AiVerificationReceiptEntity, {
+      select: ["attemptId", "summary", "expiresAt"],
+      where: { jobId, kind: "build", attemptId: In([...new Set(matches.map(row => row.attemptId))]) }
+    });
+    const programs = new Map<string, string>();
+    for (const { attemptId, summary, expiresAt } of builds)
+      if (
+        summary.kind === "build" &&
+        summary.item.binary &&
+        !summary.item.selfEval &&
+        (!expiresAt || +expiresAt > Date.now())
+      )
+        programs.set(`${attemptId}:${summary.item.role}`, executable(summary.item));
+    for (const { summary, attemptId, expiresAt } of matches) {
+      if (summary.kind !== "run" || (expiresAt && +expiresAt <= Date.now())) continue;
+      const { item } = summary;
+      if (!item.draw || item.draw.repeat || item.origin || item.outcome !== "pass") continue;
+      const key = [item.phase, ...item.args, item.draw.ordinal].join(":");
+      const program = programs.get(`${attemptId}:${item.role}`);
+      if (
+        missing.get(item.input) !== key ||
+        !program ||
+        !confirmed.has(aiContractDigest([program, request.dataset.id, item.phase, ...item.args, item.output]))
+      )
+        continue;
+      if (!restored.has(key)) restored.set(key, new Map());
+      restored.get(key).set(program, item.output);
+    }
+  }
+  if (restored.size < gaps.length) throw new AiError("INVALID_SANDBOX_RESPONSE");
+  return restored;
+}
+
 /** Bind a worker's draw proof to the actual stdin, without retaining that
  * stdin in its operation, program arguments, diagnostic or SQL summary. */
 export async function verifyDrawInputs(
   manager: EntityManager,
   request: DrawRequest,
   checks: AiCheck[],
-  partial = false
+  partial = false,
+  discovery = false
 ) {
   if (request.operation === "replay") {
     const { role, subtask, caseIndex, generatorDraw, repeat } = request.replay;
@@ -281,10 +464,19 @@ export async function verifyDrawInputs(
       )
     )
       throw new AiError("INVALID_SANDBOX_RESPONSE");
-    return;
+    return undefined;
   }
-  if (!checks.some(c => c.draw)) return;
+  const exhausted = discovery ? exhaustedSequence(request, checks) : undefined;
+  const gaps = drawGaps(checks, request.confirmedDraws?.length || 0, exhausted);
+  if (!gaps.length && !checks.some(c => c.draw)) return undefined;
   const { caseValues } = await drawValues(manager, request);
+  const assigned = request.quality?.searchBatches
+    ? new Set(
+        [...caseCoordinates(request)]
+          .filter(c => c.purpose === "search")
+          .map(c => caseCoordinate(c.purpose, c.subtask, c.seed))
+      )
+    : null;
   const seen = new Set<string>();
   const reproduce = drawSampler();
   for (const [index, { draw, input, size, args, role }] of checks.entries()) {
@@ -292,7 +484,11 @@ export async function verifyDrawInputs(
     const { purpose, ordinal, repeat } = draw;
     const [subtask, scenario] = args;
     const coordinate = caseCoordinate(purpose, Number(subtask), Number(scenario));
-    const value = caseValues[coordinate]?.[ordinal];
+    if (assigned && purpose === "search" && !assigned.has(coordinate)) throw new AiError("INVALID_SANDBOX_RESPONSE");
+    const value =
+      assigned && purpose === "search"
+        ? searchValue(caseValues[caseCoordinate(purpose, Number(subtask), 0)][0], Number(scenario), ordinal)
+        : caseValues[coordinate]?.[ordinal];
     if (!value) throw new AiError("INVALID_SANDBOX_RESPONSE");
     const data = caseStdin(Number(subtask), Number(scenario), value, ordinal);
     const event = `${coordinate}:${ordinal}:${repeat}`;
@@ -308,4 +504,5 @@ export async function verifyDrawInputs(
       throw new AiError("INVALID_SANDBOX_RESPONSE");
     seen.add(event);
   }
+  return gaps.length ? await restoreGaps(manager, request, gaps, caseValues) : undefined;
 }

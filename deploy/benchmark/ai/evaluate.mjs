@@ -221,7 +221,10 @@ export async function grade(api, problemId, code, timeoutMs, installed = []) {
       evaluated: evaluated.length,
       witness: finals.findIndex(result => result?.status && result.status !== "Accepted") + 1 || null,
       statuses: [...new Set(evaluated.map(result => result.status))],
-      resourceWitnesses
+      resourceWitnesses,
+      // The judge's log names no reason. These stacks hold synthetic data only.
+      ...(infrastructure.has(meta.status) &&
+        typeof progress?.systemMessage === "string" && { systemMessage: progress.systemMessage.slice(0, 2000) })
     };
   }
   throw new Error("GRADING_TIMEOUT");

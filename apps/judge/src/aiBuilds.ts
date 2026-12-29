@@ -8,6 +8,7 @@ import {
   aiBuildSubject,
   aiContractDigest,
   type AiBuildReport,
+  type AiBuildSubject,
   type AiRuntimeIdentity
 } from "@libreoj/judge-protocol";
 
@@ -16,6 +17,37 @@ import { roleProfile } from "./aiProfile";
 import type { Request } from "./aiRunner";
 import { timed } from "./aiTelemetry";
 import { currentCancelScope, runInTurn, withCancelScope } from "./cancelScope";
+
+// A control panel can run the oracle in an alternative slot. In a
+// single-source batch build neither the slot nor its execution limits
+// enter the compiler. Keep both in the logical receipt and every run key.
+function executableKey(request: Request, subject: AiBuildSubject, key: string) {
+  const abi = request.taskContract?.interface;
+  if (
+    request.problemType !== "Traditional" ||
+    request.protocol ||
+    request.graderCode ||
+    (request.taskContract && request.taskContract.mode !== "batch") ||
+    abi?.headers.length ||
+    abi?.functions.length ||
+    Object.keys(request.extraSourceFiles || {}).length
+  )
+    return key;
+  const { profile, dependencies, role } = subject;
+  const solution = role === "quality-oracle" || /^quality-(alt|challenge)-/.test(role);
+  // Use the ordinary std cache address when nothing is mounted. Preserve
+  // every actual compiler option, including the testlib and link settings.
+  if (solution && request.profiles.roles.std) {
+    const { timeLimitMs, memoryLimitMiB, extraSources } = request.profiles.roles.std;
+    return aiContractDigest({
+      ...subject,
+      role: "std",
+      dependencies: { ...dependencies, abi: null, headers: extraSources ? {} : null },
+      profile: { ...profile, extraSources, timeLimitMs, memoryLimitMiB }
+    });
+  }
+  return dependencies.abi ? aiContractDigest({ ...subject, dependencies: { ...dependencies, abi: null } }) : key;
+}
 
 const digest = (data: Buffer) => crypto.createHash("sha256").update(data).digest("hex");
 
@@ -187,11 +219,12 @@ export class AiBuilds extends JobBuilds {
             ? { role: name, profile, contract: AI_EXECUTION_PROTOCOL_VERSION }
             : undefined
         );
+    const cacheKey = subject ? executableKey(request, subject, key) : key;
     const diagnostic =
       request.operation === "replay" && request.replay.check === "compile" && !request.buildReceipts?.admission;
     const caller = currentCancelScope();
     const work = async () => {
-      const kept = diagnostic ? null : await this.take(key);
+      const kept = diagnostic ? null : await this.take(cacheKey);
       let binary = kept;
       let binaryDigest: string;
       let steps = 0;
@@ -210,7 +243,7 @@ export class AiBuilds extends JobBuilds {
             if (!caller?.isCanceled()) await install(binary);
             const scope = currentCancelScope();
             if (scope?.isCanceled()) throw scope.error();
-            if (!diagnostic) await this.keep(key, binary, scope?.isCanceled);
+            if (!diagnostic) await this.keep(cacheKey, binary, scope?.isCanceled);
           });
         }
       } finally {
@@ -230,6 +263,6 @@ export class AiBuilds extends JobBuilds {
       // Downstream evidence also depends on the actual executable bytes.
       return report ? aiContractDigest({ key, binary: binaryDigest }) : key;
     };
-    return diagnostic ? await work() : await serialized(request.jobId.toLowerCase() + key, work);
+    return diagnostic ? await work() : await serialized(request.jobId.toLowerCase() + cacheKey, work);
   }
 }

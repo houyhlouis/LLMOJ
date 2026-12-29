@@ -12,6 +12,7 @@ import { compileRequest } from "./proposal-build";
 import { replayOperation } from "./execution-port";
 
 import { currentGraph } from "./context";
+import { compactState } from "./state";
 
 import { judgeNode, participants, acceptQualification } from "./judges";
 
@@ -23,6 +24,7 @@ import { drain } from "./programs";
 
 import { SYSTEM, generateRoleText } from "./text-port";
 
+import { admitDataset, redrawAfterSearch } from "../ai-dataset";
 import { type AiModelOutput } from "../ai-model-dispatch";
 import { mathematicalContext } from "../ai-model-policy";
 
@@ -142,6 +144,15 @@ export abstract class VerificationNodes {
   ): Promise<ReturnType<typeof parseModelJson>>;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- The runner response is checked by each operation.
   protected abstract runSandbox(job: AiJobEntity, request: any, progress: (value: any) => Promise<void>): Promise<any>;
+  protected async prepareDataset(job: AiJobEntity) {
+    const saved = currentGraph() ? { ...job, state: compactState(job) } : job;
+    await admitDataset(this.db, saved, manager => this.coordinator.assertJob(job, manager));
+    if (saved !== job) {
+      job.state.dataset = saved.state.dataset;
+      job.state.datasetRevision = saved.state.datasetRevision;
+    }
+  }
+
   protected boundaryCases(job: AiJobEntity) {
     return job.state.plan.subtasks.flatMap(subtask => [
       { subtask: subtask.id, seed: 1, family: "minimum" },
@@ -711,6 +722,7 @@ export abstract class VerificationNodes {
         request.validatorCode !== job.state.validatorCode
       )
         throw new ValidatorChanged();
+      if (!job.state.dataset && job.state.datasetRevision) await this.prepareDataset(job);
       if (currentGraph()) await this.recheckChanged(job, problem, snapshot, config);
       syncRequestPrograms(request, job.state);
       if (currentGraph() && dependencyReceipts(job))
@@ -884,6 +896,9 @@ export abstract class VerificationNodes {
       ))
     )
       throw new AiError("AI_REPAIR_REVIEW_REQUIRED", repairs.review?.reason || "");
+    // A resumed generator repair can advance the revision after initial setup.
+    // Bind the new dataset before qualification and final policy selection.
+    if (!job.state.dataset && job.state.datasetRevision) await this.prepareDataset(job);
   }
 
   /**
@@ -1040,6 +1055,16 @@ export abstract class VerificationNodes {
       to: sha256Of(proposal),
       at: new Date().toISOString()
     };
+    if (revision.from === revision.to && role === "make" && observation.kind === "challenge_survived")
+      await authorize();
+    if (revision.from === revision.to && redrawAfterSearch(job, role, observation.kind)) {
+      revision.test = "untested";
+      repairs.revisions.push(revision);
+      delete job.state.graphRepair;
+      await this.coordinator.checkpoint(job, "testdata.repair", job.progress);
+      if (graph) await this.coordinator.saveGraph(job);
+      return revision;
+    }
     // A rejected proposal is kept too: the same failure isn't sent to the model again for the same program
     const rejected =
       (!grader && !/\bmain\s*\(/.test(proposal)) ||
@@ -1085,6 +1110,7 @@ export abstract class VerificationNodes {
     }
     const user = await authorize();
     job.state.repairProposal.status = "accepted";
+    redrawAfterSearch(job, role, observation.kind);
     // What the repair changes, for the owner (shown on request: see AiService.repairChange)
     if (!protectedOrigin(revision.caseOrigin)) revision.diff = unifiedDiff(current, proposal);
     if (revision.diff) await currentGraph()?.diff(revision.round, role, revision.diff.text);

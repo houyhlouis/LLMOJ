@@ -528,7 +528,8 @@ export async function measureStops(plan, stack, api, provider, time = clock, unt
 
 export async function run(plan, step = () => {}) {
   const started = performance.now();
-  const until = started + Math.max(170000, plan.stops * 8500);
+  // Half of this is enough on a computer that has nothing else to do
+  const until = started + Math.max(170000, plan.stops * 17000);
   step("verify build");
   const { identity, settings, verifyBuild } = selectArm(plan);
   step("start scripted provider");

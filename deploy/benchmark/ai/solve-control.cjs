@@ -31,7 +31,10 @@ function control(f, arm, answers, measure) {
     };
   }
   const original = provider.generateText;
-  const author = Authors.prototype.run;
+  const { run, startPair } = Authors.prototype;
+  // These controls supply all drafts in run(). Starting the paired turns
+  // as well would pay for two extra drafts and move the workspace head.
+  Authors.prototype.startPair = async () => {};
   provider.generateText = async (model, system, prompt) => {
     const role = Object.keys(prompts).find(k => prompt.startsWith(prompts[k]));
     if (!role) throw new Error("Unexpected role");
@@ -120,7 +123,8 @@ function control(f, arm, answers, measure) {
   };
   return () => {
     provider.generateText = original;
-    Authors.prototype.run = author;
+    Authors.prototype.startPair = startPair;
+    Authors.prototype.run = run;
   };
 }
 

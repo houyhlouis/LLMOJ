@@ -35,8 +35,9 @@ export function jobScope(head: Head): JobScope {
 }
 const identity = ({ id, revision }: Head) => ({ version: 1, id, revision });
 const count = (n: unknown) => (n != null && Number.isSafeInteger(Number(n)) && Number(n) >= 0 ? Number(n) : null);
-const generatedCount =
-  "COALESCE(JSON_VALUE(j.state,'$.generated.count'),JSON_VALUE(j.projection,'$.generated'),JSON_VALUE(j.state,'$.caseProgress.generated'))";
+/** What the generation step saved when it ended. The cases made so far are progress and install nothing. */
+const generationResult = "JSON_VALUE(j.state,'$.generated.count')";
+const generatedCount = `COALESCE(${generationResult},JSON_VALUE(j.projection,'$.generated'),JSON_VALUE(j.state,'$.caseProgress.generated'))`;
 
 export async function reservations(db: Pick<DataSource, "createQueryBuilder">, scope: JobScope) {
   const row = await db
@@ -131,8 +132,8 @@ export class AiJobReader {
     }
   }
 
-  private async publication(head: Head, row: { manifest?: string; generated?: number }) {
-    const state = { testdataManifestId: row.manifest, generated: row.generated != null };
+  private async publication(head: Head, row: { manifest?: string; result?: string }) {
+    const state = { testdataManifestId: row.manifest, generated: row.result != null };
     const proof =
       (row.manifest ? (await this.workflow.publications([{ ...head, state }])).get(head.id) : null) ??
       unverifiedPublication(state);
@@ -149,7 +150,7 @@ export class AiJobReader {
       .select("j.revision", "revision")
       .addSelect("j.status", "status")
       .addSelect("JSON_VALUE(j.state,'$.testdataManifestId')", "manifest")
-      .addSelect(generatedCount, "generated")
+      .addSelect(generationResult, "result")
       .addSelect("COALESCE(JSON_EXTRACT(s.payload,'$.result'),JSON_EXTRACT(j.state,'$.stop'))", "receipt")
       .where({ id, ownerId: head.ownerId })
       .getRawOne();
@@ -184,6 +185,7 @@ export class AiJobReader {
       .addSelect("JSON_VALUE(j.state,'$.testdataManifestId')", "manifest")
       .addSelect("JSON_VALUE(j.state,'$.caseAllocation.count')", "planned")
       .addSelect(generatedCount, "generated")
+      .addSelect(generationResult, "result")
       .addSelect(
         "COALESCE(JSON_VALUE(j.state,'$.generated.count'),JSON_VALUE(j.projection,'$.qualified'),JSON_VALUE(j.state,'$.caseProgress.qualified'))",
         "qualified"

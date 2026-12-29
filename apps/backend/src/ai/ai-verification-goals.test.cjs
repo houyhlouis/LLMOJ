@@ -76,6 +76,7 @@ test("statement-only estimate binds all sessions, shareable DTO, optional contro
     assert.equal(v.models[0].mode, "action");
     assert(v.requires.includes("semanticControls"));
     assert.equal(v.requires.includes("smallGeneratorSearch"), goal === "data");
+    assert.equal(v.requires.includes("searchBatches"), goal === "data");
     assert.equal(v.generations.minimum, goal === "data" ? 4 : 3);
   }
   s.problem.judgeInfo.subtasks = [{ points: 100, testcases: [] }];
@@ -160,6 +161,7 @@ for (const variant of [
   "queued data",
   "after scoring approval",
   "after a worker crash",
+  "after a survivor with an unchanged generator",
   "after repeated target rejection"
 ])
   test(
@@ -206,7 +208,8 @@ for (const variant of [
           return draft(by, context.workspaceHead, {
             files: [
               ...draft(by, context.workspaceHead).args.files,
-              ...single("quality-challenge-0", brute + " // mutant")
+              ...single("quality-challenge-0", brute + " // mutant"),
+              ...(queued && !strengthen ? single("quality-challenge-1", brute + " // other") : [])
             ],
             targets: [
               {
@@ -215,7 +218,18 @@ for (const variant of [
                 reason: "Fails on the maximum",
                 subtasks: [1],
                 construction: "x=100"
-              }
+              },
+              ...(queued && !strengthen
+                ? [
+                    {
+                      family: "state",
+                      algorithm: "Miss an update",
+                      reason: "Fails on an extra update",
+                      subtasks: [1],
+                      construction: "x=99"
+                    }
+                  ]
+                : [])
             ]
           });
         if (JSON.stringify(body).includes("proposal alternative."))
@@ -231,6 +245,49 @@ for (const variant of [
           );
         return draft(by, context.workspaceHead);
       };
+      if (variant === "after a survivor with an unchanged generator") {
+        const { AiError } = require("./ai.types.ts");
+        const { admitDataset, drawValues } = require("./ai-dataset.ts");
+        const old = process.env.HYHOJ_AI_STATE_DIR;
+        process.env.HYHOJ_AI_STATE_DIR = s.f.root;
+        t.after(() => {
+          if (old === undefined) delete process.env.HYHOJ_AI_STATE_DIR;
+          else process.env.HYHOJ_AI_STATE_DIR = old;
+        });
+        s.db.manager.exists = async () => false;
+        const reply = s.respond;
+        s.respond = ask => {
+          if (s.requests.length <= 4) return reply(ask);
+          assert.equal(ask.by, "solver");
+          const notice = JSON.parse(ask.body.messages.find(m => m.content.startsWith('{"replaceOnly"')).content);
+          assert.equal(notice.replaceOnly, "make");
+          return draft(ask.by, ask.context.workspaceHead, { files: [{ name: "make", code: generator }] });
+        };
+        const values = [];
+        const work = async () => {
+          assert.equal(j.state.makeCode, generator);
+          require("./ai-workflow-state.ts").workflowState(j.state).contract = { available: [AI_RUNNER_CAPABILITIES] };
+          await admitDataset(s.db, j, async () => s.user);
+          const { caseValues } = await drawValues(s.db.manager, {
+            jobId: j.id,
+            dataset: j.state.dataset,
+            cases: [{ subtask: 1, seed: 3 }],
+            quality: { challenges: [{ subtasks: [1] }], fuzzCases: [], extraAttempts: 1 }
+          });
+          values.push(caseValues["search:1:1000000000"][0]);
+          if (values.length === 1)
+            throw Object.assign(new AiError("SANDBOX_GENERATION_FAILED"), {
+              failure: { kind: "challenge_survived", role: "quality-challenge-0", search: { stoppedBy: "budget" } }
+            });
+        };
+        await s.execute(j, work);
+        assert.equal(values.length, 2);
+        assert.notEqual(values[0], values[1]);
+        assert.equal(j.state.datasetRevision, 2);
+        assert.equal(s.requests.length, 5);
+        assert.equal(j.state.verificationCorrections[0].redraw, true);
+        return;
+      }
       if (variant === "after repeated target rejection") {
         const { AiError } = require("./ai.types.ts");
         const marker = randomUUID();
@@ -838,8 +895,15 @@ async function packageThroughQueue(t, s, j, strengthen) {
     // Qualification uses a random offset starting at 4096. Keep these
     // synthetic inputs disjoint even on a 256-case search for a small pass.
     if (role === "quality-small-make") return String(seed >= 4096 ? 200 + (seed % 280) : 10 + seed) + "\n";
+    if (role === "quality-challenge-1") return Number(input) === 504 ? "wrong\n" : String(2 * Number(input)) + "\n";
     if (role === "quality-challenge-0") return Number(input) === 505 ? "wrong\n" : String(2 * Number(input)) + "\n";
     return out;
+  };
+  const groups = [];
+  const remote = f.remote;
+  f.remote = async (request, ...rest) => {
+    if (request.operation === "qualify") groups.push(request.quality.challenges.map(c => c.id));
+    return await remote(request, ...rest);
   };
   const work = () => f.workflow.runDataPath(j, user, problem, { llm: s.model }, problem, 0, 100);
   if (strengthen) {
@@ -853,7 +917,8 @@ async function packageThroughQueue(t, s, j, strengthen) {
   assert.equal(s.requests.length, strengthen ? 4 : 5);
   assert(f.calls.queued.indexOf("controls") < f.calls.queued.indexOf("qualify"));
   // One verified replay per admitted program, plus only the replacement if any.
-  assert.equal(f.calls.queued.filter(n => n === "replay").length, strengthen ? 7 : 8);
+  assert.equal(f.calls.queued.filter(n => n === "replay").length, strengthen ? 7 : 9);
+  if (!strengthen) assert.deepEqual(groups, [["target-0", "target-1"], ["target-0"]]);
   assert.equal(f.calls.queued.filter(op => op === "qualify").length, strengthen ? 1 : 2);
   const final = s
     .rows(AiVerificationReceiptEntity)
@@ -1279,4 +1344,286 @@ test("one provider slot can reserve three authors atomically, reclaim unsent hol
   assert(ledger().every(e => !e.proposalHold && !e.confirmed));
   assert.equal(reservations().length, ledger().length);
   assert.equal(gate.load().running, 0);
+});
+
+test(
+  "five parallel submissions start the blind vote and a rejected generator's replacement before the last author finishes",
+  { timeout: 30000 },
+  async t => {
+    const { problem } = await import("../../../../deploy/benchmark/ai/fixtures/index.mjs");
+    const { responder, answerFor } = await import("../../../../deploy/benchmark/ai/provider.mjs");
+    const { statementOf } = await import("../../../../deploy/benchmark/ai/site.mjs");
+    const ledger = problem("ledger");
+    const provider = responder({ fixture: ledger, timingPreset: "realistic", failures: ["broken"] });
+    const s = await fixture(t);
+    s.problem.statements = statementOf(ledger).localizedContents;
+    s.problem.samples = ledger.samples;
+    s.site.jobRequests = 5;
+    assert.equal((await s.api.estimate(s.user, s.base)).generations.ordinary, 4);
+    s.site.jobRequests = 12;
+    const estimate = await s.api.estimate(s.user, s.base);
+    assert.equal(estimate.generations.ordinary, 6);
+    assert.equal(estimate.budget.sessions, 3);
+    const j = await s.start(s.base);
+    const { workflowState } = require("./ai-workflow-state.ts");
+    workflowState(j.state).contract = {
+      available: [AI_RUNNER_CAPABILITIES],
+      value: j.input.task.contract,
+      status: "verified"
+    };
+    const gate = Promise.withResolvers(),
+      voted = Promise.withResolvers(),
+      repaired = Promise.withResolvers();
+    s.f.calls.linkError = source => (source.includes("missing_symbol") ? "no declaration" : null);
+    s.respond = async ({ context, body, signal }) => {
+      assert.equal(s.reservations[0].length, 5);
+      if (s.requests.length === 5) gate.resolve();
+      await gate.promise;
+      const notice = body.messages[3]?.content && JSON.parse(body.messages[3].content);
+      const wire = JSON.stringify(body);
+      if (notice?.classify) {
+        assert.doesNotMatch(wire, /There must be at least one transaction|quality-challenge|smallInputStrategy/);
+        voted.resolve();
+      } else if (notice?.replaceOnly) {
+        assert.equal(notice.replaceOnly, "make");
+        assert.match(notice.previousSource, /missing_symbol/);
+        assert.doesNotMatch(wire, /quality-challenge|smallInputStrategy/);
+        repaired.resolve();
+      } else if (context.instructions.includes("proposal alternative.")) {
+        await Promise.race([
+          Promise.all([voted.promise, repaired.promise]),
+          new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }))
+        ]);
+        signal.throwIfAborted();
+      }
+      const reply = provider.request("POST", "/chat/completions", body);
+      assert.equal(reply.status, 200);
+      return reply.data.choices[0].message.content;
+    };
+    const verify = async () => {
+      assert.equal(j.state.stdCode, ledger.programs.std);
+      assert.equal(j.state.validatorCode, ledger.programs.validator);
+      assert.equal(j.state.makeCode, answerFor(ledger, "Generate ONLY make.cpp private 64-character case value").value);
+      assert.equal(j.state.qualityArtifacts.oracleCode, ledger.programs.oracle);
+      assert.equal(j.state.qualityArtifacts.alternatives[0].code, ledger.programs.alternative);
+      assert.deepEqual(
+        j.state.qualityArtifacts.challenges.map(c => c.code),
+        ledger.wrong.map(w => w.source)
+      );
+      assert.deepEqual(
+        j.state.verificationCorrections.map(r => r.file),
+        ["make"]
+      );
+    };
+    await s.execute(j, verify);
+    assert.equal(s.requests.length, 7);
+    assert.equal(s.f.calls.compiled.length, 9);
+    assert.equal(new Set(s.f.calls.compiled).size, 9);
+    assert.deepEqual(
+      s
+        .rows(AiSessionEntity)
+        .map(r => r.spent.modelTurns)
+        .sort(),
+      [2, 2, 3]
+    );
+    await require("./ai-goals.fixture.cjs").reclaim(s, j, null);
+    await s.execute(j, verify);
+    assert.equal(s.requests.length, 7);
+    assert.equal(s.f.calls.compiled.length, 9);
+  }
+);
+
+test("four compiler rejections keep the same three paid repairs across a lost worker", async t => {
+  const { problem } = await import("../../../../deploy/benchmark/ai/fixtures/index.mjs");
+  const { responder } = await import("../../../../deploy/benchmark/ai/provider.mjs");
+  const { statementOf } = await import("../../../../deploy/benchmark/ai/site.mjs");
+  const { programAction } = require("./model/program-blocks.ts");
+  const { currentNode } = require("./graph/context.ts");
+  const { AiJobCoordinator } = require("./ai-job-coordinator.service.ts");
+  const { AiError } = require("./ai.types.ts");
+  const ledger = problem("ledger");
+  const provider = responder({ fixture: ledger, timingPreset: "realistic" });
+  const s = await fixture(t);
+  s.problem.statements = statementOf(ledger).localizedContents;
+  s.problem.samples = ledger.samples;
+  const j = await s.start(s.base);
+  assert.equal(j.input.task.budget.repairs, 3);
+  require("./ai-workflow-state.ts").workflowState(j.state).contract = {
+    available: [AI_RUNNER_CAPABILITIES],
+    value: j.input.task.contract,
+    status: "verified"
+  };
+  Object.assign(s.coordinator, {
+    db: s.db,
+    assertJob: async () => {},
+    saveInTransaction: AiJobCoordinator.prototype.saveInTransaction,
+    saveGraph: AiJobCoordinator.prototype.saveGraph
+  });
+  const failed = ["std", "validator", "quality-oracle", "quality-small-make"];
+  s.f.calls.linkError = source => (source.endsWith("// broken") ? "no declaration" : null);
+  const paid = new Map();
+  const reserved = [];
+  s.respond = ({ body }) => {
+    const notice = body.messages[3]?.content && JSON.parse(body.messages[3].content);
+    if (notice?.replaceOnly) {
+      const file = notice.replaceOnly;
+      const op = s.operations().find(o => o.id === currentNode().operation.id);
+      paid.set(op.id, { file, generationId: op.generationId });
+      reserved.push(s.owner[0].state.verificationCorrections?.find(r => r.file === file)?.generationId);
+      const args = { files: [{ name: file, code: notice.previousSource.replace(/\/\/ broken$/, "") }] };
+      if (["std", "quality-oracle"].includes(file)) Object.assign(args, { algorithm: "sum", invariants: "sum" });
+      return { name: "submit_artifacts", args };
+    }
+    const reply = provider.request("POST", "/chat/completions", body);
+    const action = programAction(reply.data.choices[0].message.content);
+    for (const file of action.args.files || []) if (failed.includes(file.name)) file.code += "// broken";
+    return action;
+  };
+  let committed = 0;
+  s.after = (_, op) => {
+    if (paid.has(op?.id) && ++committed === 3) throw new AiError("JOB_LEASE_LOST");
+  };
+  await assert.rejects(s.execute(j), /JOB_LEASE_LOST|MODEL_TURN_FAILED/);
+  assert.equal(committed, 3);
+  const first = Array.from(paid.values());
+  assert.deepEqual(
+    reserved,
+    first.map(r => r.generationId)
+  );
+  const saved = structuredClone(s.owner[0].state.verificationCorrections);
+  assert.deepEqual(new Set(saved.map(r => r.generationId)), new Set(reserved));
+  await require("./ai-goals.fixture.cjs").reclaim(s, j, null);
+  const remaining = failed.find(file => !first.some(r => r.file === file));
+  await assert.rejects(
+    s.execute(j, async () => {
+      const { jobProgram } = require("./ai-replay.ts");
+      assert.deepEqual(
+        failed.filter(file => jobProgram(j.state, file).endsWith("// broken")),
+        [remaining]
+      );
+      j.state.compileFailure = { role: remaining };
+      throw new AiError("AI_ARTIFACT_COMPILE_FAILED");
+    }),
+    /AI_REVIEW_REQUIRED/
+  );
+  assert.deepEqual(Array.from(paid.values()), first);
+  assert.deepEqual(j.state.verificationCorrections, saved);
+  assert.equal(j.state.verificationFailure.file, remaining);
+});
+
+test("plain program blocks and native tools expand to the same bounded roles, examples and defect sources", async () => {
+  const { problems } = await import("../../../../deploy/benchmark/ai/fixtures/index.mjs");
+  const { responder, answerFor } = await import("../../../../deploy/benchmark/ai/provider.mjs");
+  const { statementOf } = await import("../../../../deploy/benchmark/ai/site.mjs");
+  const { programAction } = require("./model/program-blocks.ts");
+  const { initialTurn } = require("./ai-model-session.ts");
+  const { definitions } = require("./tools/registry.ts");
+  const { fitContext, taskSpecification } = require("./model/context.ts");
+  const { parseTurn } = require("./model/adapters.ts");
+  const { parseCalls } = require("./model/validation.ts");
+  const { authorPrompt, proposalOptions, writer } = require("./verification/prompt.ts");
+  const { authorInstructions, initialVerifierTools } = require("./agent/author.ts");
+  const cfg = {
+    type: "chat",
+    model: "fixture-v1",
+    baseUrl: "https://provider.invalid/v1",
+    maxTokens: 8192,
+    apiKey: randomUUID()
+  };
+  const head = "c".repeat(64);
+  const op = { workspaceHead: head, limits: { resultBytes: 6144, argumentBytes: 262144, toolCalls: 1 } };
+  const settings = {
+    choice: { goal: "data" },
+    helper: {},
+    models: [1, 2, 3],
+    subtasks: 0,
+    parallel: true,
+    split: true
+  };
+  const prefixes = [];
+  const tested = problems.filter(f => f.type === "Traditional");
+  assert.equal(tested.length, 10);
+  for (const problem of tested) {
+    const script = responder({ fixture: problem, timingPreset: "realistic" });
+    const statements = statementOf(problem).localizedContents;
+    const spec = taskSpecification({ ...problem, statements }, {});
+    assert(
+      statements.flatMap(row => row.contentSections).reduce((n, c) => n + Buffer.byteLength(c.text), 0) >= 128,
+      problem.id
+    );
+    const files = {};
+    let questions;
+    for (const part of ["solver", "verifier", "solution", "generator", "oracle", "targets", "alternative", "labels"]) {
+      const solve = ["solver", "verifier"].includes(part);
+      const labels = part === "labels";
+      const key = labels ? "alternative" : part;
+      const goal = solve ? "solve" : "data";
+      const role = solve ? part : writer(key) === "solution" ? "solver" : "verifier";
+      const tools = definitions(role, goal, true, true).filter(t =>
+        solve
+          ? role !== "verifier" || initialVerifierTools.includes(t.name)
+          : ["submit_artifacts", "request_review"].includes(t.name)
+      );
+      const step = {
+        outputLimit: 8192,
+        proposal: solve ? { firstDraft: true, programBlocks: true } : proposalOptions(key, settings, undefined, labels),
+        instructions: solve ? authorInstructions(role) : authorPrompt(key, settings, undefined, labels),
+        ...(labels && { notice: JSON.stringify({ classify: questions }) })
+      };
+      const turn = initialTurn(cfg, goal, role, spec, head, tools, step, [], "action");
+      const { body } = fitContext(cfg, turn, op, undefined, 49152, { stream: false, storeFalse: true });
+      const reply = script.request("POST", "/chat/completions", body);
+      const title = problem.id + " " + part;
+      assert.equal(reply.status, 200, title);
+      assert(reply.row.visibleOutput <= 700, title + " " + reply.row.visibleOutput);
+      const text = reply.data.choices[0].message.content;
+      assert.equal(reply.row.visibleOutput, Math.ceil(Buffer.byteLength(text) / 4));
+      const first = parseTurn(cfg, turn, op, reply.data, []).calls[0].args;
+      const native = initialTurn(cfg, goal, role, spec, head, tools, step, [], "native");
+      const expanded = programAction(text);
+      const parse = args => parseCalls(native, op, [{ id: "batch", name: "submit_artifacts", args }])[0].args;
+      assert.deepEqual(parse(expanded.args), first);
+      if (!labels) {
+        prefixes.push(text);
+        assert.throws(
+          () => parse({ ...expanded.args, files: [{ name: "checker", code: validator }] }),
+          /INVALID_TOOL_CALL/
+        );
+      }
+      if (solve) {
+        if (role === "solver") assert.equal(first.files.solution, problem.programs.std);
+        else
+          assert.deepEqual(first.files, {
+            oracle: problem.programs.oracle,
+            validator: problem.programs.validator,
+            "small-generator": problem.programs["small-make"]
+          });
+      } else
+        for (const { name, code } of first.files) {
+          assert(!files[name]);
+          files[name] = code;
+        }
+      if (part === "oracle")
+        questions = labelQuestions(
+          first.cases,
+          settings.choice,
+          problem.plan.subtasks.length === 1 ? problem.samples[0].inputData : undefined
+        ).map(q => q.question);
+    }
+    const seeded = role => answerFor(problem, "Generate ONLY " + role + ".cpp private 64-character case value").value;
+    assert.deepEqual(files, {
+      std: problem.programs.std,
+      validator: problem.programs.validator,
+      make: seeded("make"),
+      "quality-small-make": seeded("small-make"),
+      "quality-oracle": problem.programs.oracle,
+      "quality-alt-0": problem.programs.alternative,
+      ...Object.fromEntries(problem.wrong.map(({ source }, i) => ["quality-challenge-" + i, source]))
+    });
+  }
+  for (const text of prefixes) {
+    assert.throws(() => programAction(text.slice(0, -1)));
+    assert.throws(() => programAction(text.replace("\n@@end", "\n@@\nextra\n@@end")));
+    assert.throws(() => programAction(text.replace('"submit_artifacts"', '"request_review"')));
+  }
 });

@@ -26,6 +26,7 @@ const requirements: Record<string, [zh: string, en: string]> = {
   protectedSamples: ["受保护的样例", "Protected samples"],
   datasetSeeds: ["可重现的数据", "Reproducible data"],
   smallGeneratorSearch: ["用新的小数据查找错误", "Search with new small inputs"],
+  searchBatches: ["分批查找错误", "Search in batches"],
   holdoutExclusion: ["排除已用数据", "Exclusion of used cases"],
   filteredQualification: ["分批检查数据", "Case checks in batches"],
   sharedQualification: ["共享检查", "Shared checks"],
@@ -67,7 +68,7 @@ const scoringName = (scoring: AiTaskContract["scoring"] | string) => {
 
 const replayName = (replay: string) =>
   ({
-    pending: aiText("待重放", "replay pending"),
+    pending: aiText("尚未重放", "not replayed yet"),
     passed: aiText("重放通过", "replay passed"),
     failed: aiText("重放仍失败", "replay still fails"),
     unstable: aiText("重放结果不稳定", "replay unstable"),
@@ -133,6 +134,8 @@ function headline(reason: AiBlockingReason): string {
           )
         : aiText("提出的待拦截算法已被题面样例拦截", "Proposed challenge already rejected by a public example");
     case "qualification_failed":
+      if (r.failureKind === "challenge_survived")
+        return aiText(`没有测试点能拦截${program(r.role)}`, `No test case catches ${program(r.role)}`);
       return aiText(
         `${program(r.role)}：${failureKindName(r.failureKind)}${r.subject ? `（${r.subject}）` : ""}`,
         `${program(r.role)}: ${failureKindName(r.failureKind)}${r.subject ? ` on ${r.subject}` : ""}`

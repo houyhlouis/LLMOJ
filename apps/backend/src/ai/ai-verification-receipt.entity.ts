@@ -38,6 +38,7 @@ interface ExecutionSummary {
     verifiedTargets?: 1;
     targetMeanings?: 1;
     smallGeneratorSearch?: 1;
+    searchBatches?: 1;
     compoundExecution?: 1;
   };
   startedAt: string;
@@ -82,6 +83,7 @@ export type OperationSummary = ExecutionSummary & {
   generatorDraw?: import("@libreoj/judge-protocol").AiGeneratorDraw;
   runtime: AiRuntimeIdentity;
   builds: string[];
+  unusedSearch?: { count: number; digest: string; cpuMs: number };
   draws?: string[];
   inputs?: string[];
   development?: { source: string; inputs: AiDevelopmentInput[] };

@@ -25,9 +25,9 @@ function request(adapter, prompt) {
 }
 
 test("every pilot problem drives the production quality prompts and task contract up to final judge dispatch", async () => {
-  const previous=process.env.HYHOJ_AI_STATE_DIR;
-  const root=fs.mkdtempSync(path.join(os.tmpdir(),"ai-provider-"));
-  process.env.HYHOJ_AI_STATE_DIR=root;
+  const previous = process.env.HYHOJ_AI_STATE_DIR;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ai-provider-"));
+  process.env.HYHOJ_AI_STATE_DIR = root;
   const saved = provider.generateText;
   try {
     for (const fixture of problems) {
@@ -43,14 +43,21 @@ test("every pilot problem drives the production quality prompts and task contrac
         judgeInfo: { ...fixture.judgeInfo, subtasks: null }
       };
       const job = {
-        id: randomUUID(),ownerId:1,runToken:randomUUID(),
+        id: randomUUID(),
+        ownerId: 1,
+        runToken: randomUUID(),
         input: { count: 10, features: aiJobFeatures({}) },
         state: { completed: [], communicationMode: fixture.communicationMode },
         progress: 0
       };
-      const manager={findOneBy:async()=>null,insert:async()=>{},update:async()=>({affected:1}),exists:async()=>false};
-      svc.services.workflow.db.transaction=async(_,work)=>work(manager);
-      svc.assertJob=async()=>({id:1});
+      const manager = {
+        findOneBy: async () => null,
+        insert: async () => {},
+        update: async () => ({ affected: 1 }),
+        exists: async () => false
+      };
+      svc.services.workflow.db.transaction = async (_, work) => work(manager);
+      svc.assertJob = async () => ({ id: 1 });
       delete svc.services.workflow.ensureTaskContract;
       svc.execution = { availableCapabilities: async () => [AI_RUNNER_CAPABILITIES], mode: () => "local" };
       svc.checkpoint = async (job, step, progress) => Object.assign(job, { step, progress });
@@ -71,8 +78,8 @@ test("every pilot problem drives the production quality prompts and task contrac
       await assert.rejects(svc.testdata(job, { id: 1 }, target, config, snapshot, 0, 100), /DISPATCH_RECORDED/);
       assert.match(job.state.allocationBaseline, /^[a-f0-9]{64}$/);
       assert.equal(job.state.allocationReview, undefined);
-      assert.match(final.makeCode,/registerGen/);
-      assert.doesNotMatch(final.makeCode,/random_device/);
+      assert.match(final.makeCode, /registerGen/);
+      assert.doesNotMatch(final.makeCode, /random_device/);
       assert.equal(final.stdCode, fixture.programs.std.trim(), fixture.id);
       if (fixture.type === "Traditional") {
         assert.deepEqual(
@@ -89,9 +96,9 @@ test("every pilot problem drives the production quality prompts and task contrac
       if (fixture.programs.checker) assert.equal(final.checkerCode, fixture.programs.checker.trim());
     }
   } finally {
-    if(previous===undefined) delete process.env.HYHOJ_AI_STATE_DIR;
-    else process.env.HYHOJ_AI_STATE_DIR=previous;
-    fs.rmSync(root,{recursive:true,force:true});
+    if (previous === undefined) delete process.env.HYHOJ_AI_STATE_DIR;
+    else process.env.HYHOJ_AI_STATE_DIR = previous;
+    fs.rmSync(root, { recursive: true, force: true });
     provider.generateText = saved;
   }
 });
@@ -237,6 +244,49 @@ test("real import validates every extracted statement and metadata hint before d
   } finally {
     provider.generateText = saved;
   }
+});
+
+test("every scripted role has finite fast and realistic timings, including translated tutorials", async () => {
+  const { default: config } = await import("./arms.json", { with: { type: "json" } });
+  const seen = new Set();
+  const both = (fixture, body) => {
+    const rows = ["fast", "realistic"].map(timingPreset => {
+      const reply = responder({ fixture, timingPreset }).request("POST", endpoints.chat, body);
+      assert.equal(reply.status, 200, reply.row.role);
+      assert(Number.isFinite(reply.waitMs) && reply.waitMs > 0);
+      seen.add(reply.row.role);
+      return reply.row;
+    });
+    assert.equal(rows[0].visibleOutput, rows[1].visibleOutput);
+  };
+  for (const item of problems) {
+    const prompts = [
+      "Extract this programming problem",
+      "Translate the statement into en_US",
+      "Write a rigorous original tutorial in en_US",
+      "Translate this accepted explanation from en_US to zh_CN",
+      "Classify the algorithms",
+      "Estimate Codeforces",
+      "Write an original",
+      "Design a test-data plan",
+      "Independently analyze this programming problem",
+      "Identify candidate original",
+      "Reply OK."
+    ];
+    if (item.contract) prompts.push("Extract the exact PUBLIC task contract");
+    if (item.grader) prompts.push("Generate a GCC 14 C++17 communication grader");
+    for (const [name, program] of Object.entries(item.programs)) {
+      if (!program) continue;
+      if (name === "challenge") {
+        if (item.wrong.length)
+          prompts.push("Generate ONLY challenge.cpp " + JSON.stringify(item.qualityPlan.targets[0]));
+      } else prompts.push("Generate ONLY " + name + ".cpp");
+    }
+    for (const prompt of prompts) both(item, request("chat", prompt));
+  }
+  for (const role of ["user", "tool"])
+    both(fixture, { messages: [{ role, content: "OK" }], tools: [{ name: "read" }] });
+  assert.deepEqual([...seen].sort(), Object.keys(config.scripted.timingPresets.realistic.reasoningFactor).sort());
 });
 
 test("realistic timing charges hidden work once, uses input cache categories and leaves visible output unchanged", async () => {

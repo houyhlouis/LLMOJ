@@ -4,6 +4,8 @@ import { AiError } from "../ai.types";
 
 export interface ProposalOptions {
   firstDraft?: boolean;
+  programBlocks?: boolean;
+  concise?: boolean;
   fields?: string[];
   required?: string[];
   files?: string[];
@@ -53,6 +55,10 @@ export function proposalTools(tools: ToolDefinition[], head: string, options: Pr
         const allowed = submit ? options.fields : ["ambiguity", "alternatives"];
         for (const key of Object.keys(shape.properties))
           if (key === "manifest" || (allowed && !allowed.includes(key))) delete shape.properties[key];
+        if (submit && options.concise) {
+          delete shape.properties.algorithm;
+          delete shape.properties.invariants;
+        }
         shape.required = [
           ...new Set([
             ...shape.required.filter(k => k in shape.properties),
@@ -63,7 +69,7 @@ export function proposalTools(tools: ToolDefinition[], head: string, options: Pr
           const { files } = shape.properties;
           files.items.properties.name.enum = options.files;
           files.maxItems = options.files.length;
-          files.minItems = shape.properties.targets ? 3 : options.files.length;
+          files.minItems = shape.properties.targets ? options.files.length - 4 + 1 : options.files.length;
         }
         if (submit && shape.properties.cases) {
           delete shape.properties.cases.items.properties.edges;
@@ -77,7 +83,12 @@ export function proposalTools(tools: ToolDefinition[], head: string, options: Pr
         parse(value) {
           if (review) return tool.parse({ ...value, evidence: [] });
           if (!submit) return tool.parse(value);
-          const parsed = tool.parse({ ...value, manifest: head, ...(options.files?.length === 0 && { files: [] }) });
+          const parsed = tool.parse({
+            ...value,
+            manifest: head,
+            ...(options.files?.length === 0 && { files: [] }),
+            ...(options.concise && { algorithm: "Not applicable", invariants: "Not applicable" })
+          });
           if (
             (parsed.cases as Record<string, unknown>[] | undefined)?.some(item => "bounds" in item || "edges" in item)
           )

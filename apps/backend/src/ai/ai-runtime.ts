@@ -6,6 +6,9 @@ import { measure } from "./observability/trace";
 import { AiError } from "./ai.types";
 import type { ProviderResponse } from "./ai-provider";
 
+import { conflictPlace, isDuplicateEntry, isTransactionConflict } from "../database/transaction-retry";
+import { logger } from "../logger";
+
 /** MariaDB advisory locks are server-wide, so isolate independent application databases. */
 export function aiWorkerLockName(database?: unknown): string {
   const name = typeof database === "string" && database ? database : "default";
@@ -129,6 +132,7 @@ export interface AiRuntimeContext {
   checkActive?: () => Promise<void>;
   /** Order the synchronous handoff to HTTP against a job cancellation. Never await the response here. */
   startProviderRequest?: (start: () => void) => Promise<void>;
+  onRequestSent?: () => void;
   loadResponse?: (requestHash: string) => Promise<AiResponseCheckpoint | null>;
   claimResponse?: (
     requestHash: string,
@@ -156,10 +160,34 @@ export function currentAiPurpose(): string | undefined {
 export function currentAiRuntime() {
   return runtime.getStore();
 }
+
+/** Only fixed SQL labels and our own call site can cross the worker's error boundary. */
+export function databaseConflictCode(error: unknown, sent: boolean, jobId = currentAiRuntime()?.jobId) {
+  const result = sent ? "DATABASE_CONFLICT_UNCERTAIN" : "DATABASE_CONFLICT";
+  if (error instanceof AiError && error.code === "DATABASE_CONFLICT_UNCERTAIN") return error.code;
+  if (error instanceof AiError && error.code === "DATABASE_CONFLICT") return result;
+  if (!isTransactionConflict(error) && !isDuplicateEntry(error)) return undefined;
+  const failure = error as { query?: string; driverError?: { errno?: number }; errno?: number };
+  const errno = failure.driverError?.errno ?? failure.errno;
+  const code = [1020, 1062, 1205, 1213].includes(errno) ? errno : "conflict";
+  const sql = typeof failure.query === "string" ? failure.query : "";
+  const verb = /^(SELECT|UPDATE|INSERT|DELETE|COMMIT)\b/i.exec(sql)?.[1] ?? "transaction";
+  const table =
+    /\b(?:FROM|UPDATE|INTO)\s+`?(ai_(?:job|operation|operation_dependency|session|artifact|response_checkpoint|model_budget|reservation|usage|job_event|execution|verification_receipt|observation)|judge_job|file_pin|file|user)\b/i.exec(
+      sql
+    )?.[1];
+  logger.error(
+    `AI database conflict (${code}) for ${jobId ?? "request"} at ${conflictPlace(error) ?? "worker"} [${verb} ${table ?? "unknown"}]`
+  );
+  return result;
+}
+
 /** Convert refresh failures at their source. A generic abort supplied by a caller
  * remains an explicit cancellation, while database failures can never become one. */
-export function renewalError(error: unknown) {
-  return error instanceof AiError ? error : new AiError("OPERATION_RENEWAL_FAILED");
+export function renewalError(error: unknown, sent = false) {
+  return error instanceof AiError
+    ? error
+    : new AiError(databaseConflictCode(error, sent) ?? "OPERATION_RENEWAL_FAILED");
 }
 export function aiCancellationError(signal: AbortSignal): AiError {
   const { reason } = signal;
@@ -232,10 +260,10 @@ function responseFailure(data: ProviderResponse): string | null {
 }
 export async function meterProviderRequest<T extends { data: ProviderResponse }>(
   metadata: AiRequestMetadata | undefined,
-  work: () => Promise<T>
+  work: (onSent: () => void) => Promise<T>
 ): Promise<T> {
   const context = runtime.getStore();
-  if (!context || !metadata) return await work();
+  if (!context || !metadata) return await work(() => undefined);
   const captured = {
     ...metadata,
     ...(metadata.target === "search" && { price: prices("") }),
@@ -248,6 +276,17 @@ export async function meterProviderRequest<T extends { data: ProviderResponse }>
     { cause: "provider" },
     async () => await context.admit?.(captured)
   );
+  // Polls and cancellations can settle an earlier generation. MCP setup
+  // and model discovery have no charge to recover.
+  const billable = isBillableRequest(metadata);
+  const settlesGeneration =
+    metadata.target === "llm" && ["responses.poll", "responses.cancel"].includes(metadata.operation);
+  let sent = false;
+  const onSent = () => {
+    if (!billable && !settlesGeneration) return;
+    sent = true;
+    context.onRequestSent?.();
+  };
   try {
     const request = { ...captured };
     delete request.reserveTokens;
@@ -258,7 +297,7 @@ export async function meterProviderRequest<T extends { data: ProviderResponse }>
     try {
       const kind =
         metadata.target === "search"
-          ? isBillableRequest(metadata)
+          ? billable
             ? "searchCall"
             : "searchSetup"
           : metadata.operation === "responses.poll"
@@ -274,7 +313,8 @@ export async function meterProviderRequest<T extends { data: ProviderResponse }>
           ...(metadata.requestAttempt ? { attempt: metadata.requestAttempt } : {})
         },
         async span => {
-          const reply = await work();
+          const reply = await work(onSent);
+          if (!sent) onSent();
           if (span && responseFailure(reply?.data)) span.outcome = "error";
           return reply;
         }
@@ -284,7 +324,7 @@ export async function meterProviderRequest<T extends { data: ProviderResponse }>
     }
     const errorCode = failure
       ? failure instanceof AiError
-        ? failure.code
+        ? (databaseConflictCode(failure, sent) ?? failure.code)
         : "PROVIDER_NETWORK_ERROR"
       : metadata.operation === "responses.cancel" && result?.data?.status === "cancelled"
         ? null
@@ -318,6 +358,10 @@ export async function meterProviderRequest<T extends { data: ProviderResponse }>
     );
     if (failure) throw failure;
     return result;
+  } catch (error) {
+    // Settlement can fail for a sent request or for a local preflight refusal.
+    if (sent && databaseConflictCode(error, true)) throw new AiError("DATABASE_CONFLICT_UNCERTAIN");
+    throw error;
   } finally {
     admission?.release();
   }

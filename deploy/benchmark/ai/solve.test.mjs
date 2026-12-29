@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { trial, summarize } from "./solve.mjs";
+import { trial, summarize, providerTime } from "./solve.mjs";
 import { problem } from "./fixtures/index.mjs";
+
+test("T2 overlaps the initial pair in either completion order and adds subsequent turns", () => {
+  assert.equal(providerTime("agent", [8, 20]), 20);
+  assert.equal(providerTime("agent", [20, 8, 7, 3]), 30);
+  assert.equal(providerTime("agent", [8]), 8);
+  assert.equal(providerTime("legacy", [8, 20, 7, 3]), 38);
+  assert.equal(providerTime("graph", [8, 20, 7, 3]), 28);
+});
 
 test("T2 projects separate author schedules over identical samples and comparisons", async () => {
   const p = problem("ledger");

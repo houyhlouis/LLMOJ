@@ -20,6 +20,7 @@ import {
 } from "../dev/stack.mjs";
 import {
   builtIn,
+  dependenciesFor,
   judge,
   judgeOptions,
   launchUnit,
@@ -350,6 +351,27 @@ test("the mounted dependency paths resolve pnpm links to the sandbox, protocol a
   const args = unitArguments(state, { ...options, tree: root }, caller);
   for (const name of ["node_modules/.pnpm", "apps/judge/node_modules", "packages/simple-sandbox/node_modules"])
     assert.ok(args.includes("--property=BindReadOnlyPaths=" + root + "/" + name + ":" + dir + "/tree/" + name));
+});
+
+test("a build of another version runs on the packages of the checkout its links lead to, if both pin the same", t => {
+  const checkout = temporary(t),
+    build = temporary(t);
+  const installed = "node_modules/.pnpm/dep@1/node_modules/dep";
+  for (const dir of [checkout, build]) {
+    for (const name of ["apps/judge/node_modules", "packages/simple-sandbox/node_modules"])
+      fs.mkdirSync(path.join(dir, name), { recursive: true });
+    fs.writeFileSync(path.join(dir, "apps/judge/package.json"), JSON.stringify({ dependencies: { dep: "1" } }));
+    fs.writeFileSync(path.join(dir, "packages/simple-sandbox/package.json"), JSON.stringify({ dependencies: {} }));
+    for (const name of ["pnpm-lock.yaml", "pnpm-workspace.yaml"]) fs.writeFileSync(path.join(dir, name), "pins");
+  }
+  fs.mkdirSync(path.join(checkout, installed), { recursive: true });
+  const link = path.join("apps/judge/node_modules/dep");
+  fs.symlinkSync(path.join("../../..", installed), path.join(checkout, link));
+  fs.symlinkSync(path.join(checkout, installed), path.join(build, link));
+  assert.equal(dependenciesFor(build), checkout);
+  assert.equal(dependenciesFor(checkout), checkout);
+  fs.writeFileSync(path.join(checkout, "pnpm-lock.yaml"), "other pins");
+  assert.throws(() => dependenciesFor(build));
 });
 
 test("judge snapshot copies the runtime only, handles restrictive builder modes and refuses links", t => {

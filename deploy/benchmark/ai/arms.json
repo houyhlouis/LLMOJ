@@ -45,6 +45,7 @@
         "reasoningFactor": {
           "import": 0.25,
           "translate": 0.1,
+          "tutorial.translate": 0.1,
           "source": 0.25,
           "tags": 0.25,
           "difficulty": 1,

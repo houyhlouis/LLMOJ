@@ -46,6 +46,7 @@ interface Selection {
 }
 export interface Settings {
   version: 1;
+  parallel?: true;
   reading?: string;
   independent: boolean;
   cases: number;
@@ -164,6 +165,7 @@ export async function solutionPlan(
   const { turns } = limits;
   const settings: Settings = {
     version: 1,
+    ...(roles.length === 2 && { parallel: true as const }),
     ...(choice.reading && { reading: choice.reading }),
     models,
     independent,

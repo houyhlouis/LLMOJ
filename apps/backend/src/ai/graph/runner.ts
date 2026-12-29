@@ -6,7 +6,13 @@ import { LEASE_MS, ReadyQueue } from "./queue";
 
 import { transactionWithRetry } from "../../database/transaction-retry";
 import { AiError } from "../ai.types";
-import { aiCancellationError, currentAiRuntime, renewalError, withAiRuntime } from "../ai-runtime";
+import {
+  aiCancellationError,
+  currentAiRuntime,
+  databaseConflictCode,
+  renewalError,
+  withAiRuntime
+} from "../ai-runtime";
 import type { AiJobEntity } from "../ai.entity";
 import { AiArtifactStore, sameRef, toArtifact } from "../artifact/artifact-store";
 import { AiArtifactEntity } from "../artifact/artifact.entity";
@@ -48,6 +54,7 @@ export type Product = {
 };
 export type Value = Output & { bytes: Buffer; operation: Operation; reused: boolean };
 const transports = new Set([
+  "DATABASE_CONFLICT_UNCERTAIN",
   "PROVIDER_ACKNOWLEDGEMENT_UNKNOWN",
   "PROVIDER_RESULT_UNRECOVERABLE",
   "RESPONSE_RECOVERY_EXPIRED"
@@ -171,8 +178,9 @@ export class NodeRunner {
     const { lease } = claim;
     const lost = new AbortController();
     const signal = AbortSignal.any([lost.signal, parent]);
+    let sent = false;
     const timer = setInterval(() => {
-      this.operations.renew(lease, LEASE_MS).catch(error => lost.abort(renewalError(error)));
+      this.operations.renew(lease, LEASE_MS).catch(error => lost.abort(renewalError(error, sent)));
     }, LEASE_MS / 3);
     timer.unref();
     try {
@@ -192,18 +200,38 @@ export class NodeRunner {
           };
         const draft = product.existing
           ? { ref: product.existing }
-          : await this.artifacts.put(
-              lease,
-              {
-                role: node.role,
-                origin: node.origin || "verifier",
-                name: node.name,
-                visibility: "holdout",
-                parents: node.parents.map(p => p.input.ref),
-                expiresAt: null
-              },
-              product.bytes
-            );
+          : await this.artifacts
+              .put(
+                lease,
+                {
+                  role: node.role,
+                  origin: node.origin || "verifier",
+                  name: node.name,
+                  visibility: "holdout",
+                  parents: node.parents.map(p => p.input.ref),
+                  expiresAt: null
+                },
+                product.bytes
+              )
+              .catch(async error => {
+                if (!sent || node.kind !== "model" || node.role !== "proposal" || !databaseConflictCode(error, true))
+                  throw error;
+                // Renew the lease even for a negative read. A committed draft can
+                // survive a lost write acknowledgement and must match this answer.
+                await currentAiRuntime().checkActive();
+                const saved = await this.proposal(lease).catch(() => undefined);
+                if (saved?.bytes.equals(product.bytes)) return { ref: saved.existing };
+                if (saved === null) {
+                  const checkpoint = await context.loadResponse?.(operation.logicalKey).catch(() => undefined);
+                  if (
+                    checkpoint?.lifecycle === "terminal" &&
+                    !checkpoint.responseId &&
+                    checkpoint.terminalStatus === "completed"
+                  )
+                    throw new AiError("PROVIDER_RESULT_UNRECOVERABLE");
+                }
+                throw new AiError("DATABASE_CONFLICT_UNCERTAIN");
+              });
         const workspace = await finish?.(lease, draft.ref);
         try {
           await this.operations.complete(lease, {
@@ -243,6 +271,10 @@ export class NodeRunner {
               {
                 ...context,
                 signal,
+                onRequestSent: () => {
+                  sent = true;
+                  context.onRequestSent?.();
+                },
                 checkActive: async () => {
                   signal.throwIfAborted();
                   await context.checkActive?.();
@@ -254,10 +286,14 @@ export class NodeRunner {
           : run()
       );
     } catch (error) {
-      const uncertain = error instanceof AiError && transports.has(error.code);
+      const transport = error instanceof AiError && transports.has(error.code);
+      const conflict =
+        sent && !transport && (databaseConflictCode(error, true) ?? databaseConflictCode(signal.reason, true));
+      const uncertain = transport || conflict;
       await this.operations
         .stop(lease, uncertain ? "blocked" : "ready", uncertain ? "uncertain" : "inconclusive")
         .catch(() => undefined);
+      if (conflict) throw new AiError(conflict);
       if (signal.aborted && !uncertain) throw aiCancellationError(signal);
       throw error;
     } finally {

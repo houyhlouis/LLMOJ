@@ -4,7 +4,7 @@ import { performance } from "perf_hooks";
 import { dispatch } from "./ai-model-dispatch";
 import { requestGeneration, validateBaseUrl } from "./ai-provider";
 import { providerBindingHash, responsesRecoveryEnabled } from "./ai-responses";
-import { aiCancellationError, currentAiRuntime, withAiRuntime } from "./ai-runtime";
+import { aiCancellationError, currentAiRuntime, databaseConflictCode, withAiRuntime } from "./ai-runtime";
 import { validateLlmConfiguration } from "./ai-validation";
 import { AiError, type LlmConfiguration } from "./ai.types";
 import { parseTurn } from "./model/adapters";
@@ -23,6 +23,8 @@ import { taskRequest, type BudgetRequest } from "./model/budget";
 export type * from "./model/contracts";
 
 const safeFailures = new Set([
+  "DATABASE_CONFLICT",
+  "DATABASE_CONFLICT_UNCERTAIN",
   "AI_BUDGET_EXCEEDED",
   "AI_CAPABILITY_REQUIRED",
   "AI_PRICE_UNKNOWN",
@@ -159,6 +161,9 @@ export async function modelTurn(config: LlmConfiguration, turn: Turn, options: T
   let signal: AbortSignal;
   let timeout: AbortSignal;
   let budgetDeadline: number;
+  let request: BudgetRequest;
+  let recovering = false;
+  let needsProposal = false;
   try {
     const { operation: op, store, encryptionKey } = options;
     const runtime = currentAiRuntime();
@@ -243,7 +248,7 @@ export async function modelTurn(config: LlmConfiguration, turn: Turn, options: T
     const reserve = turn.outputLimit + context.requestBytes + 128;
     if (reserve > limits.tokens || reserve > siteMaximum("LLMOJ_AI_AGENT_MAX_CONTEXT"))
       throw new AiError("AI_BUDGET_EXCEEDED");
-    const request: BudgetRequest = {
+    request = {
       ownerId: op.ownerId,
       jobId: op.jobId,
       sessionId: op.sessionId,
@@ -275,6 +280,7 @@ export async function modelTurn(config: LlmConfiguration, turn: Turn, options: T
             model: selected.model,
             generationId: turn.generationId,
             bindIdentity: async checkpoint => {
+              recovering = !!checkpoint.responseId;
               price = checkpoint.pricing?.price ?? null;
               if (checkpoint.generationId !== turn.generationId || checkpoint.stageId !== op.id)
                 throw new AiError("TURN_IDENTITY_CONFLICT");
@@ -293,6 +299,7 @@ export async function modelTurn(config: LlmConfiguration, turn: Turn, options: T
         )
       )
     );
+    needsProposal = !turn.background;
     if (data?.usage)
       usage = requestAccounting(data, {
         price,
@@ -311,7 +318,8 @@ export async function modelTurn(config: LlmConfiguration, turn: Turn, options: T
       if (calls.length > limits.toolCalls) throw new AiError("AI_TOOL_LIMIT");
       await runtime.reserveTools(request, calls.length);
     }
-    const submitted = turn.proposal && calls.length === 1 && calls[0].name === "submit_artifacts";
+    const submitted =
+      turn.proposal && calls.length === 1 && ["submit_artifacts", "request_review"].includes(calls[0].name);
     const sealed = !submitted && state && sealContinuation(encryptionKey, turn, op, { ...state, units, summaries });
     if (firstTextMs == null && text) emit(text);
     await runtime.checkActive();
@@ -329,11 +337,37 @@ export async function modelTurn(config: LlmConfiguration, turn: Turn, options: T
       usage,
       timing: timing()
     };
-    const continuation = await store.commit(identity, result, sealed);
+    needsProposal = false;
+    let continuation: TurnResult["continuation"];
+    try {
+      continuation = await store.commit(identity, result, sealed);
+    } catch (error) {
+      if (turn.background || !databaseConflictCode(error, true)) throw error;
+      // The proposal may have committed before advancing the operation failed.
+      // Recover only through the same fenced read used on restart.
+      const draft = await store.begin(identity).catch(() => undefined);
+      if (draft === null) throw new AiError("PROVIDER_RESULT_UNRECOVERABLE");
+      if (!draft) throw new AiError("DATABASE_CONFLICT_UNCERTAIN");
+      active();
+      rejectCredential(draft, config.apiKey);
+      return draft;
+    }
     active();
     if (!!continuation !== !!sealed) throw new AiError("TURN_STORAGE_UNAVAILABLE");
     return continuation ? { ...result, continuation } : result;
   } catch (error) {
+    if (
+      error instanceof AiError &&
+      ["PROVIDER_ACKNOWLEDGEMENT_UNKNOWN", "PROVIDER_RESULT_UNRECOVERABLE"].includes(error.code)
+    )
+      return { status: "error", calls: [], usage, errorCode: error.code, timing: timing() };
+    const sent = recovering || !!request?.sent;
+    const conflict =
+      databaseConflictCode(error, sent) ?? (signal?.aborted && databaseConflictCode(signal.reason, sent));
+    if (conflict) {
+      const errorCode = needsProposal ? "PROVIDER_RESULT_UNRECOVERABLE" : conflict;
+      return { status: "error", calls: [], usage, errorCode, timing: timing() };
+    }
     if (error instanceof AiError && ["PROVIDER_MODEL_CHANGED", "PROVIDER_OUTPUT_LIMIT_EXCEEDED"].includes(error.code)) {
       const proof = options.policy?.proof;
       if (proof)

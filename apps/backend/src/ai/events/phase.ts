@@ -34,8 +34,8 @@ export function stepObligation(step: string): Obligation {
 export function failureBlocker(error: string): JobView["blocker"] {
   if (/PERMISSION|PRIVILEGE/.test(error)) return "permission";
   if (/BUDGET|QUOTA|LIMIT|DEADLINE/.test(error)) return "budget";
-  if (/CHANGED|STALE|EXPIRED|CONFLICT/.test(error)) return "stale-input";
   if (/ACKNOWLEDGEMENT|UNCERTAIN|DISPATCH_UNKNOWN/.test(error)) return "uncertain";
+  if (/CHANGED|STALE|EXPIRED|CONFLICT/.test(error)) return "stale-input";
   if (/REVIEW_REQUIRED/.test(error)) return "review";
   if (/CONFIG|CAPABILITY|ENDPOINT|MODEL_|PAUSED|BINDING/.test(error)) return "configuration";
   if (/JUDGE|SANDBOX|EXECUTION/.test(error)) return "judge";

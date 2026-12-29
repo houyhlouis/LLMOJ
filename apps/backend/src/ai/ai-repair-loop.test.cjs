@@ -702,3 +702,66 @@ test("a private declaration quoted at a use in the program cannot reach its auth
   assert(!prompts[0].includes(marker));
   assert(!prompts[0].includes("private.hpp"));
 });
+
+for (const engine of ["legacy", "graph"])
+  test(engine + " retries a surviving challenge with a fresh dataset even when make is unchanged", async t => {
+    const failure = {
+      caseOrigin: "protected_holdout",
+      kind: "challenge_survived",
+      phase: "quality-adversarial",
+      role: "quality-challenge-0",
+      search: { attempts: 16, budget: 16, stoppedBy: "budget" }
+    };
+    const f = fixture({ runs: [failure] });
+    const { job } = f;
+    const { workflow, coordinator } = f.svc.services;
+    const { admissionFixture, provisionDataset } = require("./ai-runner-contract.fixture.cjs");
+    const managerFixture = admissionFixture(t, true);
+    const { manager } = managerFixture;
+    job.input = { features: {} };
+    job.state.workflow = managerFixture.job.state.workflow;
+    await provisionDataset(t, { ...managerFixture, job });
+    job.input.engine = engine;
+    Object.assign(manager, {
+      queryRunner: { isTransactionActive: true },
+      createQueryBuilder: () => ({
+        select() {
+          return this;
+        },
+        addSelect() {
+          return this;
+        },
+        where() {
+          return this;
+        },
+        andWhere() {
+          return this;
+        },
+        setLock() {
+          return this;
+        },
+        getRawOne: async () => ({ status: "running", runToken: job.runToken })
+      })
+    });
+    workflow.db = { transaction: (_, write) => write(manager) };
+    coordinator.assertJob = async () => ({ id: job.ownerId });
+    const { drawValues } = require("./ai-dataset.ts");
+    const seeds = [];
+    const run = workflow.runSandbox;
+    workflow.runSandbox = async (j, req, progress) => {
+      const { caseValues } = await drawValues(manager, {
+        ...req,
+        dataset: j.state.dataset,
+        cases: [{ subtask: 1, seed: 3 }]
+      });
+      seeds.push(caseValues["search:1:1000000000"][0]);
+      return run(j, req, progress);
+    };
+    const prompts = await withModel(job.state.makeCode, async () => assert((await f.run()).ok));
+    assert.equal(prompts.length, 1);
+    assert.equal(job.state.datasetRevision, 2);
+    assert.equal(seeds.length, 2);
+    assert.notEqual(seeds[0], seeds[1]);
+    assert.deepEqual(f.log.runs[0], f.log.runs[1]);
+    assert.equal(job.state.repair.revisions[0].result, "passed");
+  });

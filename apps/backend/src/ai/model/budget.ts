@@ -5,6 +5,7 @@ import type { EntityManager } from "typeorm";
 import { effectiveLimits, quote, type TaskClass, type TaskLimits } from "./limits";
 import type { ModelPolicy } from "./settings";
 
+import { afterPrimary } from "../../database/primary-key";
 import { AiReservationEntity } from "../ai-reservation.entity";
 import { AiModelBudgetEntity } from "../ai-model-budget.entity";
 import type { AiRequestMetadata, AiUsageRecord } from "../ai-runtime";
@@ -120,8 +121,8 @@ export async function dropHolds(
   const removed = ledger.entries.filter(row => row.proposalHold && match(row.proposalHold, row.generationId));
   if (!removed.length) return;
   for (const row of removed)
-    // eslint-disable-next-line no-await-in-loop -- Three or fewer rows in one transaction.
-    await manager.delete(AiReservationEntity, { id: row.proposalHold, ownerId, jobId });
+    // eslint-disable-next-line no-await-in-loop -- All holds in one owner transaction.
+    await manager.delete(AiReservationEntity, { id: row.proposalHold, ...afterPrimary(manager, { ownerId, jobId }) });
   ledger.entries = ledger.entries.filter(row => !removed.includes(row));
   await manager.update(AiModelBudgetEntity, { ownerId, jobId }, { ledger });
 }

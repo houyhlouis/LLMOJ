@@ -34,6 +34,114 @@ test("a solve is sealed from isolated checks, with costs and exact sample and ag
   assert.equal(s.proofs().length, result.checks.length);
 });
 
+test(
+  "a paired solve reserves both first generations and aborts a pending peer on review",
+  { timeout: 10000 },
+  async t => {
+    const s = await setup(t, { limits: { turns: 2 } });
+    const sent = Promise.withResolvers();
+    let aborted;
+    s.respond = async ({ by, signal }) => {
+      assert.equal(s.reservations[0].length, 2);
+      if (s.requests.length === 2) sent.resolve();
+      await sent.promise;
+      if (by === "verifier")
+        return { name: "request_review", args: { ambiguity: "Ambiguous", alternatives: ["Clarify"] } };
+      if (!signal.aborted) await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+      aborted = signal.aborted;
+      signal.throwIfAborted();
+    };
+    await assert.rejects(s.run(), /AI_REVIEW_REQUIRED/);
+    assert.equal(aborted, true);
+    assert.equal(s.calls.requests.length, 0);
+    assert.equal(s.result().outcome.reason, "request");
+    assert.equal(s.cancel.signal.aborted, false);
+  }
+);
+
+test("simultaneous answers survive a restart between the two draft commits", { timeout: 15000 }, async t => {
+  const s = await setup(t);
+  const both = Promise.withResolvers();
+  s.respond = async () => {
+    if (s.requests.length === 2) both.resolve();
+    await both.promise;
+  };
+  s.after = (_, op) => {
+    if (op?.budget.node.startsWith("draft.")) throw new AiError("JOB_LEASE_LOST");
+  };
+  await assert.rejects(s.run(), /JOB_LEASE_LOST/);
+  const models = s.operations().filter(op => op.kind === "model");
+  assert.equal(models.length, 2);
+  assert(models.every(op => op.status === "completed" && op.workspaceHead === models[0].workspaceHead));
+  const first = s.job.state.workspace;
+  assert.equal(JSON.parse(s.read(first)).base, models[0].workspaceHead);
+  s.after = () => {};
+  await s.run();
+  const head = s.job.state.workspace;
+  assert.equal(JSON.parse(s.read(head)).base, first.digest);
+  assert.equal(s.result().head, head.digest);
+  assert.equal(s.result().assurance, "independent-small");
+  assert.equal(s.requests.length, 2);
+  assert.equal(s.artifacts().filter(item => item.role === "workspace").length, 3);
+});
+
+test("a refused paired reservation costs neither generation", async t => {
+  const s = await setup(t);
+  s.runtime.reserveAuthors = async (_, holds) => {
+    assert.equal(holds.length, 2);
+    throw new AiError("AI_BUDGET_EXCEEDED");
+  };
+  await assert.rejects(s.run(), /AI_BUDGET_EXCEEDED/);
+  assert.deepEqual(s.requests, []);
+});
+
+test("a committed verifier refusal stops recovery before reserving the unsent solver", { timeout: 10000 }, async t => {
+  const s = await setup(t);
+  const { currentNode } = require("./graph/context.ts");
+  const { currentAiRuntime } = require("./ai-runtime.ts");
+  const select = s.runtime.modelPolicy;
+  s.runtime.modelPolicy = async (task, role) => {
+    if (role === "solver" && currentNode()?.operation.kind === "model") {
+      const { signal } = currentAiRuntime();
+      if (!signal.aborted) await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+      signal.throwIfAborted();
+    }
+    return select(task, role);
+  };
+  s.respond = () => ({ name: "request_review", args: { ambiguity: "Ambiguous", alternatives: ["Clarify"] } });
+  s.onStep = step => {
+    if (step === "oracle.tools") throw new AiError("JOB_LEASE_LOST");
+  };
+  await assert.rejects(s.run(), /JOB_LEASE_LOST/);
+  assert.deepEqual(
+    s.requests.map(r => r.by),
+    ["verifier"]
+  );
+  assert.equal(s.operations().filter(o => o.kind === "model" && o.status === "completed").length, 1);
+  s.onStep = undefined;
+  s.runtime.modelPolicy = select;
+  await assert.rejects(s.run(), /AI_REVIEW_REQUIRED/);
+  assert.equal(s.result().outcome.reason, "request");
+  assert.equal(s.reservations.length, 1);
+  assert.equal(s.requests.length, 1);
+  assert.equal(s.calls.requests.length, 0);
+});
+
+test("a complete JSON action without the promised source blocks cannot reach compilation", async t => {
+  const { programAction } = require("./model/program-blocks.ts");
+  const { submission } = require("./tools/registry.ts");
+  const s = await setup(t);
+  s.respond = ({ by }) => (by === "solver" ? submit(undefined, { solution: "@main" }) : undefined);
+  await assert.rejects(s.run(), /INVALID_MODEL_ACTION/);
+  assert.equal(s.calls.compiled.length, 0);
+  for (const tag of ["@raw", "@cpp", "@ints", "@main", "@gen"]) {
+    const call = submit("a".repeat(64), { solution: solver, validator: tag });
+    assert.throws(() => programAction(JSON.stringify({ type: "tool", ...call })));
+    assert.throws(() => submission("solver").parse(call.args));
+    assert.throws(() => submission("verifier").parse({ ...call.args, files: { ...helpers, oracle: tag } }));
+  }
+});
+
 function program(s) {
   return s.calls.requests.at(-1).development.programs.std ?? "";
 }
@@ -76,7 +184,10 @@ for (const [description, from, to, verdict] of [
     assert.equal(s.read(result.repairs[0].before.ref), broken);
     assert.equal(s.read(result.repairs[0].after.ref), solver);
     assert.notEqual(original.id, s.job.state.workspace.id);
-    assert.equal(s.requests.length, 3);
+    assert.deepEqual(
+      s.requests.map(r => r.by),
+      ["solver", "verifier", "solver"]
+    );
     assert.equal(s.calls.compiled.filter(code => code === brute).length, 1);
     assert.equal(s.calls.compiled.filter(code => code === solver).length, 1);
     const tests = s.calls.requests.map(r => r.development);
@@ -186,9 +297,15 @@ for (const [description, answer, error, expected] of [
 ]) {
   test(description + " stops with zero judge work", async t => {
     const s = await setup(t);
-    s.respond = answer;
+    const dispatched = Promise.withResolvers();
+    s.respond = async ({ by }) => {
+      if (s.requests.length === 2) dispatched.resolve();
+      await dispatched.promise;
+      if (by === "solver") return answer();
+    };
     await assert.rejects(s.run(), new RegExp(error));
-    assert.equal(s.requests.length, expected);
+    assert.equal(s.requests.filter(r => r.by === "solver").length, expected);
+    assert.equal(s.requests.filter(r => r.by === "verifier").length, 1);
     assert.equal(s.calls.requests.length, 0);
     assert(!s.job.state.solutionResult || s.result().accepted === null);
     assert.equal(s.artifacts().filter(a => a.role === "solution").length, 0);
@@ -205,7 +322,10 @@ test("an unchanged patch cannot re-enter deterministic compiler rejection", asyn
   };
   s.respond = ({ notice }) => (notice ? patch(notice, solver, "2*x", "2*x") : undefined);
   await assert.rejects(s.run(), /AI_UNCHANGED_PATCH/);
-  assert.equal(s.requests.length, 2);
+  assert.deepEqual(
+    s.requests.map(r => r.by),
+    ["solver", "verifier", "solver"]
+  );
   assert.equal(s.calls.requests.length, 1);
   assert.equal(s.artifacts().filter(a => a.role === "solution").length, 1);
 });
@@ -267,15 +387,23 @@ test("each committed operation can lose its reply without repeating turns, check
 
 test("an unacknowledged paid turn blocks a fresh coordinator and keeps the original generation", async t => {
   const s = await setup(t);
-  s.respond = () => {
+  const accepted = Promise.withResolvers();
+  s.after = (_, op) => {
+    if (op?.kind === "model") accepted.resolve();
+  };
+  s.respond = async ({ by }) => {
+    if (by === "verifier") return;
+    await accepted.promise;
     throw new AiError("PROVIDER_ACKNOWLEDGEMENT_UNKNOWN");
   };
   for (let i = 0; i < 2; i++) await assert.rejects(s.run(), /PROVIDER_ACKNOWLEDGEMENT_UNKNOWN/);
-  assert.equal(s.requests.length, 1);
+  assert.deepEqual(
+    s.requests.map(r => r.by),
+    ["solver", "verifier"]
+  );
   const op = s.operations().filter(o => o.kind === "model");
-  assert.equal(op.length, 1);
-  assert.equal(op[0].status, "blocked");
-  assert(op[0].generationId);
+  assert.deepEqual(op.map(o => o.status).sort(), ["blocked", "completed"]);
+  assert(op.every(o => o.generationId));
   assert.equal(s.calls.requests.length, 0);
 });
 
@@ -319,7 +447,7 @@ test("revoked permission and a changed statement stop the next action", async t 
   s.denied = false;
   s.problem.statementRevision = "11";
   await assert.rejects(s.run(), /PROBLEM_CHANGED_DURING_AI/);
-  assert.equal(s.requests.length, 1);
+  assert.equal(s.requests.length, 2);
   assert.equal(s.calls.requests.length, 0);
 });
 
@@ -495,7 +623,10 @@ for (const [key, allowance] of Object.entries({
     await s.run();
     assert.equal(s.result().outcome.verdict, "passed");
     assert.equal(s.result().checks.length, 2);
-    assert.deepEqual(s.calls.requests.map(q => q.development.kind), ["compile", "compile", "run_samples"]);
+    assert.deepEqual(
+      s.calls.requests.map(q => q.development.kind),
+      ["compile", "compile", "run_samples"]
+    );
     assert.equal(s.operations().filter(o => ["tool", "judge", "verify"].includes(o.kind)).length, 7);
     assert(!s.operations().some(o => o.budget.node.startsWith("recovery.")));
   });
@@ -506,7 +637,7 @@ test("an unstable time witness is inconclusive, never automatic repair", async t
   let executions = 0;
   s.calls.timeout = role => role === "std" && executions++ < 2;
   await assert.rejects(s.run(), /AI_REVIEW_REQUIRED/);
-  assert.equal(s.requests.length, 1);
+  assert.equal(s.requests.length, 2);
   assert.equal(s.result().outcome.reason, "unstable");
   assert.equal(s.result().accepted, null);
 });
@@ -516,7 +647,7 @@ test("a different spelling of the same failure stops without advancing the works
   s.calls.transform = (role, out) => (role === "std" ? "9\n" : out);
   s.respond = ({ notice }) => (notice ? patch(notice, solver, "2*x", "x+x") : undefined);
   await assert.rejects(s.run(), /AI_REVIEW_REQUIRED/);
-  assert.equal(s.requests.length, 2);
+  assert.equal(s.requests.length, 3);
   assert.equal(s.result().outcome.reason, "repeat");
   assert.equal(s.result().accepted, null);
   const visible = JSON.parse(s.read(s.job.state.workspace)).entries;

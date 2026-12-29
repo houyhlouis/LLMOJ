@@ -972,10 +972,12 @@ test("summary titles require current problem-view permission and missing problem
   service.problems = { getProblemLocalizedTitles: async () => assert.fail("No unreadable title is fetched") };
   const problem = (await service.problemRows([{ problemId: 1 }], { id: 2 })).get(1);
   assert.deepEqual(problem, { id: 1, displayId: null, title: null });
-  assert.deepEqual(
-    jobSummary({ id: "job", problemId: 1, status: "queued", step: "queued", updatedAt: new Date() }, null).problem,
-    { id: 1, displayId: null, title: null }
-  );
+  const createdAt = new Date();
+  const row = { id: "job", problemId: 1, status: "queued", step: "queued", createdAt, updatedAt: createdAt };
+  const summary = jobSummary(row, null);
+  assert.deepEqual(summary.problem, { id: 1, displayId: null, title: null });
+  // The page counts a job's milestones from here
+  assert.equal(summary.createdAt, createdAt);
 });
 
 test("known completed synchronous work is distinguished from a lost acknowledgement", async () => {

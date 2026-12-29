@@ -5,7 +5,9 @@ import { type Author, type Answer, type Correction, type Fault, type Proposal, t
 import { reference } from "../ai-execution-receipts";
 import { executeSessionTools, sessionTurn, type ModelSession, type Step } from "../ai-model-session";
 import { AiError, type LlmConfiguration } from "../ai.types";
-import type { ToolCall, ToolName } from "../model/contracts";
+import { authorWave } from "../model/author-wave";
+import type { ToolCall, ToolName, ToolResult } from "../model/contracts";
+import type { JobRun } from "../operation/job-lock";
 import { scopeOf, sessionOperation } from "../model/session";
 import { parseTool, submission, type Submission } from "../tools/registry";
 import { ToolWorkspace } from "../tools/workspace";
@@ -91,7 +93,8 @@ async function importProposal(
   proposal: Ref,
   call: ToolCall,
   args: Submission,
-  signal: AbortSignal
+  signal: AbortSignal,
+  head = call.workspaceHead
 ): Promise<Proposal> {
   const { task } = s.job.input;
   const plan = {
@@ -100,7 +103,7 @@ async function importProposal(
     node: `draft.${proposal.id}`,
     jobId: s.job.id,
     sessionId: s.id,
-    workspaceHead: call.workspaceHead,
+    workspaceHead: head,
     deadline: call.deadline,
     inputs: [proposal],
     requires: [],
@@ -123,7 +126,18 @@ async function importProposal(
     },
     async (lease, op, stop) => {
       const w = await ToolWorkspace.load(s, lease);
-      if (w.head !== call.workspaceHead) throw new AiError("WORKSPACE_CONFLICT");
+      if (w.head !== head) throw new AiError("WORKSPACE_CONFLICT");
+      if (head !== call.workspaceHead) {
+        // Only the other author's private files may have been added since submission.
+        const { bytes } = await s.artifacts.read(lease, proposal, "verifier");
+        const saved = JSON.parse(bytes.toString());
+        if (
+          author !== "verifier" ||
+          saved.workspaceHead !== call.workspaceHead ||
+          saved.view !== aiContractDigest(w.entries)
+        )
+          throw new AiError("WORKSPACE_CONFLICT");
+      }
       const { entries } = await s.workspace.snapshot(lease, "verifier");
       const files: Source[] = w.entries.flatMap(item =>
         ["solution", "oracle", "validator", "small-generator", "generator"].includes(item.role)
@@ -171,7 +185,18 @@ export interface SessionOptions {
   model: LlmConfiguration;
   step: Omit<Step, "generationId">;
 }
+class Review {
+  constructor(readonly review: Ref) {}
+}
+
+// Both first turns read the same public workspace. The verifier can list
+// files to continue with the full tool set after the solver's import.
+export const initialVerifierTools: ToolName[] = ["submit_artifacts", "request_review", "list_files", "search_files"];
+
 export class Authors {
+  private readonly first = new Map<Author, { calls: ToolCall[]; generation: string; results?: ToolResult[] }>();
+  private solverHead: string;
+  private review: Review;
   readonly turns: { author: Author; calls: number; generation: string }[] = [];
   private readonly seen = new Set<string>();
   constructor(
@@ -179,48 +204,104 @@ export class Authors {
     private readonly progress: (step: string) => Promise<void>
   ) {}
 
+  async startPair(run: JobRun, signal: AbortSignal) {
+    const roles: Author[] = ["solver", "verifier"];
+    try {
+      const pair = await authorWave(run, signal, roles, async (role, wave) => {
+        const { session: s, model, step } = await this.session(role);
+        const generation = reference(["turn", s.id, roles.indexOf(role) + 1]);
+        const phase = role === "solver" ? "solution" : "oracle";
+        await this.progress(`${phase}.wait-model`);
+        const { calls } = await sessionTurn(s, model, {
+          ...step,
+          wave,
+          signal: wave.signal,
+          generationId: generation,
+          proposal: { firstDraft: true, programBlocks: true },
+          instructions: authorInstructions(role),
+          ...(role === "verifier" && { allowed: initialVerifierTools })
+        });
+        wave.signal.throwIfAborted();
+        validateBatch(calls, role, "solve");
+        await this.progress(`${phase}.tools`);
+        // Submit the blind proposal before any writer can change the shared head.
+        const refusal = calls[0].name === "request_review";
+        const results =
+          role === "verifier" || refusal ? await executeSessionTools(s, wave.signal, generation) : undefined;
+        if (refusal) {
+          check(results[0]?.status === "ok" && !!results[0].changed[0]);
+          throw new Review(results[0].changed[0]);
+        }
+        return { calls, generation, results };
+      });
+      roles.forEach((role, index) => this.first.set(role, pair[index]));
+    } catch (error) {
+      if (!(error instanceof Review)) throw error;
+      this.review = error;
+    }
+  }
+
   async run(role: Author): Promise<Answer>;
   async run(role: Author, fault: Fault): Promise<Correction>;
   async run(role: Author, fault?: Fault): Promise<Correction | Answer> {
+    if (this.review) return this.review;
     const { session, model, step } = await this.session(role);
     const s = fault ? { ...session, correction: { name: fault.source.name, ref: fault.source.ref } } : session;
     const { task } = s.job.input;
     if (!(task.goal === "solve" || task.goal === "verify")) throw new AiError("INVALID_AI_CONTRACT");
     const { signal } = step;
     const phase = fault ? "repair" : role === "solver" ? "solution" : "oracle";
-    while (this.turns.length < task.budget.modelTurns) {
+    let pending = this.first.get(role);
+    this.first.delete(role);
+    while (pending || this.turns.length + this.first.size < task.budget.modelTurns) {
       signal.throwIfAborted();
-      const generation = reference(["turn", s.id, this.turns.length + 1]);
-      // eslint-disable-next-line no-await-in-loop -- A turn may require the prior batch's committed results.
-      await this.progress(`${phase}.wait-model`);
-      // eslint-disable-next-line no-await-in-loop -- The generation identity never changes on recovery.
-      const result = await sessionTurn(s, model, {
-        ...step,
-        generationId: generation,
-        proposal: { firstDraft: !fault && !this.turns.some(v => v.author === role) },
-        instructions: authorInstructions(role),
-        ...(fault && { allowed: repairTools, notice: correctionNotice(fault) })
-      });
-      signal.throwIfAborted();
-      const { calls } = result;
+      const draft = pending;
+      pending = undefined;
+      const generation = draft?.generation ?? reference(["turn", s.id, this.turns.length + this.first.size + 1]);
+      let calls = draft?.calls;
+      if (!draft) {
+        // eslint-disable-next-line no-await-in-loop -- A turn may require the prior batch's committed results.
+        await this.progress(`${phase}.wait-model`);
+        // eslint-disable-next-line no-await-in-loop -- The generation identity never changes on recovery.
+        const result = await sessionTurn(s, model, {
+          ...step,
+          generationId: generation,
+          proposal: { firstDraft: !fault && !this.turns.some(v => v.author === role) },
+          instructions: authorInstructions(role),
+          ...(fault && { allowed: repairTools, notice: correctionNotice(fault) })
+        });
+        signal.throwIfAborted();
+        calls = result.calls;
+        validateBatch(calls, role, task.goal, fault);
+        // eslint-disable-next-line no-await-in-loop -- Publish the wait state before applying the generation.
+        await this.progress(`${phase}.tools`);
+      }
       this.turns.push({ author: role, calls: calls.length, generation });
-      validateBatch(calls, role, task.goal, fault);
       const key = aiContractDigest([s.id, s.correction?.ref, calls.map(c => [c.name, c.args, c.workspaceHead])]);
       if (this.seen.has(key)) throw new AiError("AI_NO_PROGRESS");
       this.seen.add(key);
-      // eslint-disable-next-line no-await-in-loop -- Publish the wait state before applying the generation.
-      await this.progress(`${phase}.tools`);
       // eslint-disable-next-line no-await-in-loop -- Run the immutable batch exactly once before asking for more work.
-      const results = await executeSessionTools(s, signal, generation);
+      const results = draft?.results ?? (await executeSessionTools(s, signal, generation));
       signal.throwIfAborted();
       if (results.length !== calls.length || results.some(r => r.status === "denied" || r.status === "cancelled"))
         throw new AiError("PERMISSION_DENIED");
       if (results.some(r => r.status === "conflict")) throw new AiError("WORKSPACE_CONFLICT");
       const [call] = calls;
       if (call.name === "request_review") return { review: results[0].changed[0] };
-      if (call.name === "submit_artifacts")
+      if (call.name === "submit_artifacts") {
         // eslint-disable-next-line no-await-in-loop -- The loop ends when the complete proposal is durable.
-        return await importProposal(s, role, results[0].changed[0], call, submission(role).parse(call.args), signal);
+        const proposal = await importProposal(
+          s,
+          role,
+          results[0].changed[0],
+          call,
+          submission(role).parse(call.args),
+          signal,
+          draft && role === "verifier" ? this.solverHead : undefined
+        );
+        if (role === "solver") this.solverHead = proposal.head;
+        return proposal;
+      }
       if (fault && call.name === "apply_patch") {
         const head = results[0].diagnostics.find(d => d.code === "DRAFT_HEAD")?.text;
         check(!!head && !!results[0].changed[0]);

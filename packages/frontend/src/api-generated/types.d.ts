@@ -512,6 +512,7 @@ declare namespace ApiTypes {
       | "semanticControls"
       | "datasetSeeds"
       | "smallGeneratorSearch"
+      | "searchBatches"
       | "verificationReceipts"
       | "protectedSamples"
       | "sharedQualification"

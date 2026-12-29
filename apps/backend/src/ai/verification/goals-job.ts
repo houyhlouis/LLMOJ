@@ -1,7 +1,8 @@
 /* eslint-disable no-await-in-loop -- Each revision depends on the preceding proof and author session. */
 import { AsyncLocalStorage } from "async_hooks";
 
-import { GoalAuthors, origin, type Draft } from "./authors";
+import { writer, type Part } from "./prompt";
+import { GoalAuthors, origin, proposalId, type Draft } from "./authors";
 import { artifact, controlDigest, standalone } from "./goals-schema";
 import { checkActive, policyFor, type GoalSettings, type Selected } from "./goals-plan";
 import { finish, helperEvidence, Rejected, type Context } from "./official";
@@ -13,6 +14,7 @@ import type { Author, Obligation } from "./policy";
 import { RejectedTarget } from "../ai-check-receipts";
 import type { AiConfigurationService } from "../ai-configuration.service";
 import { resolveAiFileIo } from "../ai-file-io";
+import { redrawAfterSearch } from "../ai-dataset";
 import { routeAiFailure, routedFailure } from "../ai-repair";
 import { aiRunProfiles } from "../ai-run-profiles";
 import { currentAiRuntime } from "../ai-runtime";
@@ -150,7 +152,14 @@ async function helper(ctx: Context, role: "validator" | "checker", source: strin
   await finish(ctx, result);
 }
 
-type Correction = { file: string; obligation: Obligation; kind: string };
+type Correction = {
+  file: string;
+  obligation: Obligation;
+  kind: string;
+  early?: true;
+  generationId?: string;
+  redraw?: true;
+};
 export function route(error: unknown, ctx: Context, drafts: Drafts): Correction | null {
   const { job } = ctx.graph.runner;
   if (error instanceof RejectedTarget) return { file: error.role, obligation: "challenge", kind: error.reason };
@@ -203,9 +212,9 @@ export function route(error: unknown, ctx: Context, drafts: Drafts): Correction 
   };
 }
 
-function change(draft: Draft, file: string, edit: Draft) {
+function change(draft: Draft, file: string, edit: Draft, redraw = false) {
   const prior = draft.proposal.files.find(f => f.name === file);
-  if (!prior || prior.code === text(edit, file)) throw new AiError("AI_NO_PROGRESS");
+  if (!prior || (!redraw && prior.code === text(edit, file))) throw new AiError("AI_NO_PROGRESS");
   draft.reads ??= {};
   draft.reads[file] = [
     ...(draft.reads[file] || []),
@@ -335,64 +344,123 @@ export async function runVerified(
   );
   const builds: Promise<void>[] = [];
   const drafts: Drafts = {};
+  const corrections: Correction[] = job.state.verificationCorrections ?? [];
+  const restored = corrections.length;
+  const max = job.input.task.budget.repairs;
+  // The blind turn may precede the plan. A partially reviewed package can
+  // have just one unreviewed example in a higher numbered subtask.
+  const subtaskCount = () =>
+    settings.subtasks ||
+    drafts.solution?.proposal.subtasks?.length ||
+    Math.max(
+      1,
+      ...(drafts.oracle?.proposal.cases ?? []).map(c => c.subtask),
+      ...(choice.controls ?? []).map(c => c.subtask)
+    );
   const classify = () =>
     labelQuestions(
       drafts.oracle?.proposal.cases,
       choice,
-      (settings.subtasks ||
-        drafts.solution?.proposal.subtasks?.length ||
-        drafts.oracle?.proposal.cases?.length ||
-        1) === 1
-        ? snapshot.samples[0]?.inputData
-        : undefined
+      subtaskCount() === 1 ? snapshot.samples[0]?.inputData : undefined
     ).map(x => x.question);
   if (settings.original) {
     await coordinator.checkpoint(job, "verification.repair", job.progress);
     await recover(ctx, authors, drafts);
   } else if (settings.parallel) {
-    const names = settings.models.map(m => m.name).filter(n => n !== "alternative" || !standalone(choice));
+    const names: Part[] = settings.models.map(m => m.name).filter(n => n !== "alternative" || !standalone(choice));
+    if (settings.split) names.push("generator", "targets");
     if (names.length) await coordinator.checkpoint(job, `verification.${names[0]}`, job.progress);
 
     const stop = new AbortController();
     const drafting = AbortSignal.any([signal, stop.signal]);
+    let checkpoint = Promise.resolve();
     try {
-      const completed = await authorWave(runner.run, drafting, names, async (name, wave) => {
-        const draft = await authors.request(name, 0, undefined, undefined, wave);
-
-        if (names.length === 1) return draft;
-        const work = buildDraft(
-          graph,
-          snapshot,
-          draft,
-          {
-            timeLimitMs: snapshot.judgeInfo.timeLimit || 1000,
-            memoryLimitMiB: snapshot.judgeInfo.memoryLimit || 256,
-            needsSpj: standalone(choice) ? artifact(choice) === "checker" : !!authored.checker
-          },
-          wave.signal
+      const plan = {
+        timeLimitMs: snapshot.judgeInfo.timeLimit || 1000,
+        memoryLimitMiB: snapshot.judgeInfo.memoryLimit || 256,
+        needsSpj: standalone(choice) ? artifact(choice) === "checker" : !!authored.checker
+      };
+      let votes: Draft;
+      const label = async () => {
+        const domains = publicDomains(snapshot, subtaskCount());
+        const questions = classify().filter(q =>
+          q.output !== undefined
+            ? (!standalone(choice) && !!settings.helper.checker) || artifact(choice) === "checker"
+            : !domains.has(q.subtask)
         );
+        if (questions.length) {
+          await runner.syncWorkspace();
+          await coordinator.checkpoint(job, "verification.alternative", job.progress);
+          votes = await authors.request("alternative", 0, undefined, questions);
+        }
+      };
+      const completed = await authorWave(runner.run, drafting, names, async (part, wave) => {
+        const draft = await authors.request(part, 0, undefined, undefined, wave);
+        if (part === "oracle") drafts.oracle = draft;
+        if (names.length === 1) return draft;
+        // A definitive, receipted rejection can be corrected while unrelated
+        // authors are still writing. Each first edit has a stable per-file ID.
+        const correct = async (file: string) => {
+          const { budget } = job.input.task;
+          if (
+            corrections.length >= max ||
+            Math.min(budget.modelTurns, budget.tools) <= names.length + 1 + corrections.length
+          )
+            return;
+          // Claim the slot synchronously. Serialize fenced saves so a slower
+          // checkpoint cannot erase a peer's reservation after dispatch.
+          const generationId = proposalId(draft.session, 1, file);
+          corrections.push({ file, kind: "compile", obligation: "compile", early: true, generationId });
+          job.state.verificationCorrections = corrections;
+          checkpoint = checkpoint.then(() => coordinator.saveGraph(job));
+          await checkpoint;
+          wave.signal.throwIfAborted();
+          const edit = await authors.request(writer(part), 1, {
+            file,
+            generationId,
+            notice: { repair: ["compile"] },
+            old: text(draft, file)
+          });
+          change(draft, file, edit);
+          await buildDraft(graph, snapshot, edit, plan, wave.signal);
+        };
+        // On recovery apply the recorded edits first, before considering
+        // any new rejection of the original programs.
+        const work = restored
+          ? Promise.resolve()
+          : buildDraft(graph, snapshot, draft, plan, wave.signal, settings.split ? correct : undefined);
         work.catch(() => undefined);
         builds.push(work);
+        if (settings.split) {
+          // The oracle supplies the unlabelled questions. No other author
+          // needs to finish before the independent vote can start.
+          if (part === "oracle") {
+            const voting = label();
+            builds.push(voting);
+            await Promise.all([work, voting]);
+          } else await work;
+        }
         return draft;
       });
-      names.forEach((name, i) => (drafts[name] = completed[i]));
-      const domains = publicDomains(
-        snapshot,
-        settings.subtasks || drafts.solution?.proposal.subtasks?.length || drafts.oracle?.proposal.cases?.length || 1
-      );
-      const questions = classify().filter(q =>
-        q.output !== undefined
-          ? (!standalone(choice) && !!settings.helper.checker) || artifact(choice) === "checker"
-          : !domains.has(q.subtask)
-      );
-      if (questions.length) {
-        await runner.syncWorkspace();
-        await coordinator.checkpoint(job, "verification.alternative", job.progress);
-        const result = await authors.request("alternative", 0, undefined, questions);
+      names.forEach((part, i) => {
+        const draft = completed[i];
+        const name = writer(part);
+        if (part === name) drafts[name] = draft;
+        else {
+          const primary = drafts[name];
+          check(primary.session === draft.session);
+          primary.proposal.files.push(...draft.proposal.files);
+          Object.assign(primary.files, draft.files);
+          if (draft.reads) primary.reads = { ...primary.reads, ...draft.reads };
+          if (part === "targets") primary.proposal.targets = draft.proposal.targets;
+        }
+      });
+      if (!settings.split) await label();
+      if (votes) {
         if (drafts.alternative) {
-          check(drafts.alternative.session === result.session);
-          drafts.alternative.proposal.labels = result.proposal.labels;
-        } else drafts.alternative = result;
+          check(drafts.alternative.session === votes.session);
+          drafts.alternative.proposal.labels = votes.proposal.labels;
+        } else drafts.alternative = votes;
       }
     } catch (error) {
       // A later request for blind labels can also decline the proposal.
@@ -414,18 +482,17 @@ export async function runVerified(
   ctx.supportValidator = authored.validator;
   ctx.step = async step => await coordinator.checkpoint(job, `verification.${step}`, job.progress);
   const solo = standalone(choice);
-  const max = job.input.task.budget.repairs;
-  const corrections: { file: string; kind: string; obligation: Obligation }[] = job.state.verificationCorrections ?? [];
   if (corrections.length || solo) await drain(builds.splice(0));
-  for (let i = 0; i < corrections.length; i++) {
+  for (let i = 0; i < restored; i++) {
     const repair = corrections[i];
     const owner = solo ? (artifact(choice) as Role) : fileOwner(repair.file);
-    const edit = await authors.request(owner, i + 1, {
+    const edit = await authors.request(owner, repair.early ? 1 : i + 1, {
       file: repair.file,
+      generationId: repair.generationId,
       notice: { repair: [repair.obligation], ...(repair.obligation === "challenge" && { reason: repair.kind }) },
       old: text(drafts[owner], repair.file)
     });
-    change(drafts[owner], repair.file, edit);
+    change(drafts[owner], repair.file, edit, !!repair.redraw);
   }
   for (;;) {
     const { state } = job;
@@ -541,12 +608,18 @@ export async function runVerified(
         old: text(draft, next.file)
       });
       if (target && text(draft, next.file) === text(edit, next.file)) await review();
-      change(draft, next.file, edit);
+      if (redrawAfterSearch(job, next.file, next.kind)) next.redraw = true;
+      change(draft, next.file, edit, next.redraw);
       if (target && state.workflow) delete state.workflow.blocking;
       corrections.push(next);
       state.verificationCorrections = corrections;
-      delete state.graphShared;
-      graph.qualified.clear();
+      // The graph fingerprints each target with all shared builds. Replacing
+      // one challenge invalidates only its own qualification, new draws all.
+      if (next.redraw) {
+        delete state.graphShared;
+        graph.qualified.clear();
+      }
+      await coordinator.saveGraph(job);
     }
   }
 }

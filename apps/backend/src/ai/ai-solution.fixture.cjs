@@ -223,7 +223,17 @@ async function setup(t, options = {}) {
   const { calls, workflow } = f;
   calls.scenarios = 100;
   const dbState = tables();
+  // One owner and one job. Serialize the job lock through each revision CAS.
+  const transaction = dbState.db.transaction;
+  let locked = Promise.resolve();
+  dbState.db.transaction = (...args) => {
+    const pending = locked.then(() => transaction(...args));
+    locked = pending.catch(() => {});
+    return pending;
+  };
   const { db, files, rows } = dbState;
+  const create = db.createQueryRunner;
+  db.createQueryRunner = () => ({ ...create(), manager: { ...db.manager, transaction: db.transaction } });
   const goal = options.existing ? "verify" : "solve";
   const problem = options.problem ?? {
     id: 23,
@@ -392,7 +402,10 @@ async function setup(t, options = {}) {
     const answer =
       (await state.respond?.(ask)) ??
       submit(context.workspaceHead, by === "solver" ? { solution: state.planned, oracle: brute } : state.submitted);
-    const content = JSON.stringify(answer.type ? answer : { ...answer, type: "tool", callId: "turn_" + paid.size });
+    const content =
+      typeof answer === "string"
+        ? answer
+        : JSON.stringify(answer.type ? answer : { ...answer, type: "tool", callId: "turn_" + paid.size });
     const usage = state.measure?.(by, body, content);
     rows(AiUsageEntity).push({ ...scope, id: randomUUID(), operation: "generate", target: "llm", generationId: op.id });
     return {

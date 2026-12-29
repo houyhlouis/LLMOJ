@@ -5,7 +5,7 @@
  */
 import crypto from "crypto";
 
-import { AI_MALFORMED_OUTPUT, type AiCheckBasis } from "@libreoj/judge-protocol";
+import { AI_MALFORMED_OUTPUT, searchSchedule, searchBudget, type AiCheckBasis } from "@libreoj/judge-protocol";
 
 import { developmentChecks, developmentRuns, inParallelGroup, type DevelopmentCheck } from "./aiBatch";
 import { timed, startTiming } from "./aiTelemetry";
@@ -26,6 +26,7 @@ interface DifferentialInput extends QualityCase {
 export interface QualityRequest {
   version: 1;
   smallGeneratorSearch?: 1;
+  searchBatches?: 1;
   oracleDomain?: { maxBytes: number; method: string; description: string };
   fuzzCases: QualityCase[];
   smallMakeCode: string;
@@ -83,6 +84,7 @@ export interface QualityRow {
 /** A fresh search draw, or a small counterexample on the original unseeded contract. */
 export interface QualityCandidate extends QualityCase {
   generator?: "make" | "quality-small-make";
+  target?: number;
   // A small counterexample's bytes, and the challenge it was kept for
   input?: Buffer;
   promoted?: number;
@@ -192,7 +194,15 @@ export function validateQuality(
   }
   if (!preflight && !quality.challenges.some(challenge => challenge.kind === "wrong"))
     throw new Error("Quality verification requires at least one incorrect-solution challenge");
-  if (!Number.isSafeInteger(quality.extraAttempts) || quality.extraAttempts < 0 || quality.extraAttempts > 32)
+  if (quality.searchBatches !== undefined) {
+    if (
+      quality.searchBatches !== 1 ||
+      quality.smallGeneratorSearch !== 1 ||
+      preflight ||
+      quality.extraAttempts !== searchBudget(quality.challenges)
+    )
+      throw new Error("Invalid generator search policy");
+  } else if (!Number.isSafeInteger(quality.extraAttempts) || quality.extraAttempts < 0 || quality.extraAttempts > 32)
     throw new Error("Quality adversarial search is limited to 32 additional attempts");
   const independent = new Set([stdCode.trim()]);
   for (const [name, source] of qualitySources(quality)) {
@@ -260,6 +270,8 @@ export class AiQuality {
   private readonly searchedSeeds = new Set<string>();
 
   private readonly searches = new Map<number, number>();
+
+  private assignments?: QualityCandidate[][];
 
   // Why the extra search stopped, if it did before every challenge was rejected
   private searchStoppedBy: "budget" | "capacity" = null;
@@ -752,39 +764,77 @@ export class AiQuality {
   }
 
   async checkCorrect(input: QualityData, answer: QualityData, subtask: number, label: string, oracle?: Buffer) {
-    this.environment.checkCanceled();
-    await within({ role: "std", expectedBasis: "reference_output" }, async () => {
-      await this.environment.compare(input, answer, answer, `${label} standard output`, "std", "reference_output");
-    });
+    await this.checkCorrectRows([{ input, answer, subtask, label, oracle }], 1);
+  }
+
+  private async checkCorrectRows(
+    rows: {
+      input: QualityData;
+      answer: QualityData;
+      subtask: number;
+      label: string;
+      oracle?: Buffer;
+      details?: FailureDetails;
+    }[],
+    slots: number,
+    reject?: (index: number, error: unknown) => void
+  ) {
+    const failed = (index: number, error: unknown) => {
+      if (!reject) throw error;
+      rows.length = index;
+      reject(index, error);
+    };
+    const standard = await Promise.allSettled(
+      rows.map(({ input, answer, label, details }) =>
+        within({ ...details, role: "std", expectedBasis: "reference_output" }, async () => {
+          this.environment.checkCanceled();
+          await this.environment.compare(input, answer, answer, `${label} standard output`, "std", "reference_output");
+        })
+      )
+    );
+    for (const [index, result] of standard.entries())
+      if (result.status === "rejected") {
+        failed(index, result.reason);
+        break;
+      }
     for (const [index, alternative] of this.request.alternatives.entries()) {
-      this.environment.checkCanceled();
-      await within(
-        {
-          role: `quality-alt-${index}`,
-          candidate: alternative.id,
-          expectedBasis: "reference_output",
-          data: { input, expected: answer }
-        },
-        async () => {
-          const actual = await this.environment.execute(`quality-alt-${index}`, input);
-          if (oracle)
-            await this.environment.compare(
-              input,
-              actual,
-              oracle,
-              `${label} alternative ${alternative.id}`,
-              `quality-alt-${index}`,
-              "candidate_oracle"
-            );
-          await this.environment.compare(
-            input,
-            actual,
-            answer,
-            `${label} alternative ${alternative.id} (subtask ${subtask})`,
-            `quality-alt-${index}`,
-            "reference_output"
-          );
-        }
+      const role = `quality-alt-${index}`;
+      // Retry a contended execution alone, never its comparisons or an
+      // already successful alternative on the same input.
+      await developmentChecks(
+        rows.map(({ input, answer, subtask, label, oracle, details }) => async () => {
+          this.environment.checkCanceled();
+          const info: FailureDetails = {
+            ...details,
+            role,
+            candidate: alternative.id,
+            expectedBasis: "reference_output",
+            data: { input, expected: answer }
+          };
+          const actual = await within(info, () => this.environment.execute(role, input));
+          return () =>
+            within(info, async () => {
+              if (oracle)
+                await this.environment.compare(
+                  input,
+                  actual,
+                  oracle,
+                  `${label} alternative ${alternative.id}`,
+                  role,
+                  "candidate_oracle"
+                );
+              await this.environment.compare(
+                input,
+                actual,
+                answer,
+                `${label} alternative ${alternative.id} (subtask ${subtask})`,
+                role,
+                "reference_output"
+              );
+            });
+        }),
+        slots,
+        failed
       );
     }
   }
@@ -793,8 +843,14 @@ export class AiQuality {
    * Runs the challenges that apply to a case's subtask on it. `all`: every one of them (a candidate's whole row);
    * otherwise only those no final case has rejected yet.
    */
-  async findKills(input: QualityData, answer: QualityData, subtask: number, all = false): Promise<QualityRow> {
-    const row: QualityRow = { killed: [], passed: [] };
+  async findKills(
+    input: QualityData,
+    answer: QualityData,
+    subtask: number,
+    all = false,
+    only?: number,
+    row: QualityRow = { killed: [], passed: [] }
+  ): Promise<QualityRow> {
     // Evaluate survivors first. If the input becomes a witness, finish its
     // entire applicable row, including targets already caught elsewhere.
     const applicable = this.request.challenges
@@ -803,6 +859,12 @@ export class AiQuality {
     const pending = applicable.filter(index => !this.killed.has(index));
     const prior = applicable.filter(index => this.killed.has(index));
     for (const index of [...pending, ...prior]) {
+      if (
+        (only !== undefined && index !== only) ||
+        row.killed.some(k => k.index === index) ||
+        row.passed.includes(index)
+      )
+        continue;
       if (!all && !this.environment.exhaustive?.has(subtask) && !row.killed.length && this.killed.has(index)) break;
       const challenge = this.request.challenges[index];
       this.environment.checkCanceled();
@@ -827,6 +889,7 @@ export class AiQuality {
       } catch (error) {
         const verdict = verdictOf(error);
         if (!verdict) throw error;
+        if (inParallelGroup() && (verdict === "TLE" || verdict === "MLE")) throw error;
         if (this.environment.resourceTrials === 3 && challenge.kind === "wrong" && verdict !== "WA")
           throw reclassify(new Error("Incorrect-solution challenge needs a wrong answer on legal input"), error, {
             kind: "invalid_challenge",
@@ -895,7 +958,7 @@ export class AiQuality {
    */
   placeCandidate(cases: QualityCase[], subtask: number, row: QualityRow): { index: number; moved: number[] } | null {
     const kills = new Set(row.killed.map(kill => kill.index));
-    if (!row.killed.some(kill => !this.killed.has(kill.index))) return null;
+    if (!this.newWitness(row)) return null;
     let covered: { index: number; moved: number[] } = null;
     for (let index = 0; index < cases.length; index++) {
       if (!this.replaceable(cases, index, subtask)) continue;
@@ -906,9 +969,98 @@ export class AiQuality {
     return covered;
   }
 
+  newWitness(row: QualityRow) {
+    return row.killed.some(kill => !this.killed.has(kill.index));
+  }
+
+  async searchRows(
+    draws: { candidate: QualityCandidate; input: Buffer; details: FailureDetails }[],
+    slots: number,
+    finish?: (index: number, row: QualityRow, answer: Buffer) => Promise<void>
+  ) {
+    // A later failure must leave earlier rows eligible for every remaining
+    // check, including completion of a possible replacement.
+    let failure: { error: unknown };
+    const failed = (index: number, error: unknown) => {
+      draws.length = index;
+      failure = { error };
+    };
+    const group = <T>(work: (input: Buffer, candidate: QualityCandidate, label: string) => Promise<T>) =>
+      developmentRuns(
+        draws.map(
+          ({ input, candidate, details }) =>
+            () =>
+              within(details, () => work(input, candidate, details.subject))
+        ),
+        slots,
+        failed
+      );
+    await group((input, { subtask, seed }, label) => this.environment.validate(input, subtask, seed, label));
+    const answers = await group(input => this.environment.execute("std", input));
+    // Complete agreement even on a miss. A resource retry of one candidate
+    // must never rerun the validator or another challenge's observation.
+    await this.checkCorrectRows(
+      draws.map(({ input, candidate, details }, i) => ({
+        input,
+        answer: answers[i],
+        subtask: candidate.subtask,
+        label: details.subject,
+        details
+      })),
+      slots,
+      failed
+    );
+    const rows = await developmentRuns(
+      draws.map(({ input, candidate, details }, i) => async () => ({
+        answer: answers[i],
+        row: await within(details, () => this.findKills(input, answers[i], candidate.subtask, true, candidate.target))
+      })),
+      slots,
+      failed
+    );
+    if (finish) for (const [index, { row, answer }] of rows.entries()) await finish(index, row, answer);
+    if (failure) throw failure.error;
+    return rows;
+  }
+
+  private nextAssigned(cases: QualityCase[]): QualityCandidate | null {
+    this.assignments ??= searchSchedule(
+      cases,
+      this.request.challenges,
+      new Set(this.environment.exhaustive),
+      this.environment.smallFailures,
+      new Set(this.smallCounterexamples.keys())
+    );
+    const pending = this.request.challenges.map((_, i) => i).filter(i => !this.killed.has(i));
+    const open = pending.filter(i => this.assignments[i].length);
+    const target = open.find(i => this.assignments[i].length > (this.searches.get(i) || 0));
+    if (target === undefined) {
+      this.searchStoppedBy = open.length ? "budget" : "capacity";
+      return null;
+    }
+    const turn = this.searches.get(target) || 0;
+    this.searches.set(target, turn + 1);
+    this.extraAttemptsUsed++;
+    return this.assignments[target][turn];
+  }
+
+  nextBatch(cases: QualityCase[], slots: number): QualityCandidate[] {
+    const batch: QualityCandidate[] = [];
+    const width = this.request.searchBatches ? Math.max(1, Math.min(4, slots)) : 1;
+    while (batch.length < width) {
+      const candidate = this.nextCandidate(cases);
+      if (!candidate) break;
+      batch.push(candidate);
+    }
+    if (batch.length && this.request.searchBatches)
+      this.environment.progress("quality-search", this.extraAttemptsUsed, this.request.extraAttempts);
+    return batch;
+  }
+
   /** A small failure guides the search, but never supplies bytes to a seeded final case. */
   nextCandidate(cases: QualityCase[]): QualityCandidate | null {
     if (this.killed.size === this.request.challenges.length) return null;
+    if (this.request.searchBatches) return this.nextAssigned(cases);
     const open = (subtask: number) => cases.some((_, index) => this.replaceable(cases, index, subtask));
     for (const [index, counterexample] of this.promotable) {
       if (this.killed.has(index) || this.promotionsTried.has(index) || !open(counterexample.subtask)) continue;
@@ -969,6 +1121,11 @@ export class AiQuality {
   placement(cases: QualityCase[], candidate: QualityCandidate, row: QualityRow): number {
     const surviving = row.killed.filter(kill => !this.killed.has(kill.index));
     if (!surviving.length) return -1;
+    if (
+      candidate.generator === "quality-small-make" &&
+      row.killed.some(kill => this.request.challenges[kill.index].kind === "slow")
+    )
+      return -1;
     if (
       candidate.generator === "quality-small-make" &&
       !surviving.some(kill => this.request.challenges[kill.index].kind === "wrong")

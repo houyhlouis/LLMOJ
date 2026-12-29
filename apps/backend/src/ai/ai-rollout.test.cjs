@@ -77,7 +77,7 @@ function fixture() {
       audit.push(row);
     }
   };
-  const db = { transaction: async (_, run) => run(manager) };
+  const db = { manager, transaction: async (_, run) => run(manager) };
   return { values, manager, db, first: new AiRolloutService(db), second: new AiRolloutService(db), audit };
 }
 
@@ -195,7 +195,8 @@ test("two processes see the same saved rules, revisions, pause, audit, stops and
   assert.equal(audit.length, 5);
 });
 test("minimum samples, independent windows and manual recovery of both targets", async () => {
-  const now = Date.now();
+  // Signals count whole minutes. From the start of one, the outcomes two seconds later are in the same minute.
+  const now = Math.floor(Date.now() / 60000) * 60000;
   for (const reason of ["errors", "cost", "time", "submissions"]) {
     const s = defaults();
     const n = reason === "submissions" ? 20 : 10;
@@ -230,11 +231,17 @@ test("minimum samples, independent windows and manual recovery of both targets",
   assert.equal(resumed.stops.length, 0);
   assert(resumed.signals.every(s => !s.total));
 });
-test("ordinary queue snapshot cannot double count the same delayed jobs on two workers", async () => {
+test("ordinary queue snapshots count only arrivals since the exact resume time", async t => {
   const { first, db } = fixture();
+  const minute = Math.floor(Date.now() / 60000) * 60000;
+  let now = minute + 5000;
+  t.mock.method(Date, "now", () => now);
   let total = 19;
-  let slot = Math.floor(Date.now() / 60000) - 1;
-  db.query = async q => (q.includes("ai_job") ? [{ agent: 0 }] : [{ slot, bad: 9, total }]);
+  let submitted = minute - 60000;
+  db.query = async (q, [agent, graph] = []) =>
+    q.includes("ai_job")
+      ? [{ agent: 0 }]
+      : [{ slot: Math.floor(submitted / 60000), agent: submitted >= agent, graph: submitted >= graph, bad: 9, total }];
   for (let i = 0; i < 2; i++) await new AiRolloutMonitor(db).sample();
   assert.equal((await first.get(admin)).stops.length, 0);
   total = 20;
@@ -246,9 +253,23 @@ test("ordinary queue snapshot cannot double count the same delayed jobs on two w
   await first.update(admin, { ...update(result), stopGraph: false });
   await new AiRolloutMonitor(db).sample();
   assert.equal((await first.get(admin)).stopGraph, false);
-  slot += 2;
+  submitted = minute + 10000;
+  now = minute + 50000;
   await new AiRolloutMonitor(db).sample();
   assert.equal((await first.get(admin)).stopGraph, true);
+});
+test("a resume during queue sampling invalidates only that target's snapshot", async () => {
+  const { first, db } = fixture();
+  await first.update(admin, { ...update(await first.get(admin)), stopGraph: true });
+  db.query = async q => {
+    if (q.includes("ai_job")) return [{ agent: 0 }, { agent: 1 }];
+    await first.update(admin, { ...update(await first.get(admin)), stopGraph: false });
+    return [{ agent: 1, graph: 1, bad: 5, total: 20 }];
+  };
+  await new AiRolloutMonitor(db).sample();
+  const result = await first.get(admin);
+  assert.equal(result.stopGraph, false);
+  assert.equal(result.stopAgent, true);
 });
 test("activation readback fails closed and records the stop outside the aborted transaction", async () => {
   for (const incorrect of [true, false]) {

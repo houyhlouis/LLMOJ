@@ -229,12 +229,15 @@ for (const [locale, words] of [
       }
     });
     for (const text of words) await tab.sees(text);
-    const shown = await tab.evaluate(`document.getElementById("root").innerText`);
+    // What passed is a closed list below the failures
+    const read = () => tab.evaluate(`document.getElementById("root").innerText`);
+    const broken = locale === "en_US" ? "broken connection" : "连接中断";
+    assert.equal((await read()).includes(broken), false);
+    await tab.click(locale === "en_US" ? "2 protocol checks passed" : "2 项协议检查已通过");
+    await tab.sees(broken);
+    const shown = await read();
     assert.doesNotMatch(shown, /undefined|null|NaN|\[object/);
-    assert.ok(
-      shown.indexOf(words[1]) < shown.indexOf(locale === "en_US" ? "broken connection" : "连接中断"),
-      "failures first"
-    );
+    assert.ok(shown.indexOf(words[1]) < shown.indexOf(broken), "failures first");
     if (locale === "zh_CN") assert.doesNotMatch(shown, /\b(Passed|Failed|Query|Answer|Simulation|helper)\b/);
     for (const [width, height] of [
       [320, 568],

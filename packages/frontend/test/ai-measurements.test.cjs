@@ -136,6 +136,8 @@ test("milestones show when they happened; expected ones are pending only while d
   const running = panel().text();
   assert.match(running, /First solution compiled · long 2026-12-24T12:40:01\.000Z · \+30\.0 s/);
   assert.match(running, /Dataset sealed · Pending/);
+  // An older server doesn't tell when the job was created
+  assert.doesNotMatch(panel({ job: summary({ createdAt: undefined }) }).text(), /NaN|\+/);
   const ended = panel({ job: summary({ state: "failed" }), measurements: measurements({ complete: false }) }).text();
   assert.doesNotMatch(ended, /Pending/);
   assert.match(ended, /Some records are missing/);

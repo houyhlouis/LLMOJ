@@ -17,6 +17,7 @@ import {
   validStorage,
   aiProgressCounter,
   AiProgressWindow,
+  AI_FULL_PROBES,
   AI_PROGRESS_PHASE_LIMIT,
   AI_EVIDENCE_FILE,
   AI_EVIDENCE_LIMITS,
@@ -194,7 +195,9 @@ export function aiExecutionBudget(request: RunnerRequest): number {
         (request.sampleFiles?.length || 0) +
         (request.protocolSamples?.length || 0) +
         (request.quality
-          ? (request.quality.fuzzCases.length + request.cases.length + request.quality.extraAttempts) *
+          ? (request.quality.fuzzCases.length +
+              request.cases.length +
+              (request.quality.searchBatches ? AI_FULL_PROBES : request.quality.extraAttempts)) *
             (3 + request.quality.alternatives.length + request.quality.challenges.length)
           : 0) +
         // A replay's runs: its program, the one it's compared with, and the checker
@@ -343,7 +346,7 @@ export class AiExecutionService
     await this.coordinator.progress(job, step, job.progress);
     if (requestFeatures && !ready) {
       const needsUpgrade =
-        requestFeatures.some(f => f === "smallGeneratorSearch" || f === "targetMeanings") &&
+        requestFeatures.some(f => f === "smallGeneratorSearch" || f === "searchBatches" || f === "targetMeanings") &&
         !available.some(worker => requestFeatures.every(f => worker[f] === 1));
       throw new AiError("AI_CAPABILITY_UNSUPPORTED", needsUpgrade ? "This task needs a newer judge" : "");
     }
@@ -490,16 +493,20 @@ export class AiExecutionService
     let rejection: AiError;
     if (request.buildReceipts) {
       if (request.jobId !== job.id) throw new AiError("INVALID_SANDBOX_RESPONSE");
-      const rows = executionReceipts(request, key, message, incomplete, error => {
-        rejection = error;
-      });
-      if (request.dataset && request.verification)
-        await verifyDrawInputs(
-          this.connection.manager,
-          request,
-          currentExecution(message).verification.checks,
-          incomplete
-        );
+      const report = request.dataset && request.verification && currentExecution(message)?.verification;
+      const cached =
+        report &&
+        (await verifyDrawInputs(this.connection.manager, request, report.checks, incomplete, !!report.discovery));
+      const rows = executionReceipts(
+        request,
+        key,
+        message,
+        incomplete,
+        error => {
+          rejection = error;
+        },
+        cached
+      );
       await storeExecutionReceipts(this.connection.manager, rows);
       if (request.operation === "protocol" && !incomplete) message.protocolReceiptId = rows[rows.length - 1].id;
       if (request.buildReceipts.admission && !incomplete) message.buildReceiptId = rows[0].id;

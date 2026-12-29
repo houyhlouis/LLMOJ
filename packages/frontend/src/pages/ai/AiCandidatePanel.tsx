@@ -69,6 +69,12 @@ function stateText({ state, publication, expiresAt }: AiCandidate) {
   }[state];
 }
 
+/** Wrong solutions that a job wrote for its own checks have numbers only, others a name */
+function programLabel(name: string): string {
+  const [, index] = /^target-(\d+)$/.exec(name) ?? [];
+  return index ? aiText(`第 ${Number(index) + 1} 个`, `No. ${Number(index) + 1}`) : name;
+}
+
 const countsText = (c: Comparisons) =>
   aiText(
     `请求 ${c.requested} · 已授权 ${c.authorized} · 进行中 ${c.running} · 已完成 ${c.completed} · 失败 ${c.failed} · 已跳过 ${c.skipped} · 权限已撤销 ${c.revoked}`,
@@ -277,14 +283,20 @@ export const AiCandidatePanel: React.FC<{ jobId: string; refreshKey?: unknown; o
       </p>
       <p>
         {aiText(
-          `新增 ${cases.added} 个测试点，删除 ${cases.removed} 个，保留 ${cases.kept} 个；参考程序在 ${referenceAgreement.agreed}/${referenceAgreement.total} 个测试点上结果一致。`,
-          `${cases.added} test cases added, ${cases.removed} removed, ${cases.kept} kept; the reference programs agree on ${referenceAgreement.agreed} of ${referenceAgreement.total}.`
+          `新增 ${cases.added} 个测试点，删除 ${cases.removed} 个，保留 ${cases.kept} 个`,
+          `${cases.added} test cases added, ${cases.removed} removed, ${cases.kept} kept`
         )}
+        {referenceAgreement.total > 0 &&
+          aiText(
+            `；参考程序在 ${referenceAgreement.agreed}/${referenceAgreement.total} 个测试点上结果一致`,
+            `; the reference programs agree on ${referenceAgreement.agreed} of ${referenceAgreement.total}`
+          )}
+        {aiText("。", ".")}
       </p>
       {candidate.rejectedPrograms.length > 0 && (
         <p>
           {aiText("被拒绝的错误程序：", "Incorrect programs it rejects: ")}
-          {candidate.rejectedPrograms.map(p => `${p.name} (${p.verdict})`).join(", ")}
+          {candidate.rejectedPrograms.map(p => `${programLabel(p.name)} (${p.verdict})`).join(aiText("、", ", "))}
         </p>
       )}
       {comparisons ? (

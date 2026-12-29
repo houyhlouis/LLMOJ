@@ -9,7 +9,7 @@ import { workName } from "./AiJobProgress";
 import AiProtocolReport from "./AiProtocolReport";
 import AiWorkDialog, { AiRepairable } from "./AiWorkDialog";
 import { AiJobStatus, AiVerificationReport } from "./jobClient";
-import { formatCount } from "./modelSettings";
+import { counted, formatCount } from "./modelSettings";
 import style from "./Ai.module.less";
 
 /*
@@ -180,35 +180,52 @@ function Helper({ helper }: { helper: Report["helper"] }) {
   );
 }
 
+function CheckTable({ rows }: { rows: Report["obligations"] }) {
+  return (
+    <Table unstackable compact="very" basic="very" className={style.checkTable}>
+      <Table.Header>
+        <Table.Row>
+          <Table.HeaderCell scope="col">{aiText("检查", "Check")}</Table.HeaderCell>
+          <Table.HeaderCell scope="col">{aiText("结果", "Result")}</Table.HeaderCell>
+        </Table.Row>
+      </Table.Header>
+      <Table.Body>
+        {rows.map(({ id, outcome, evidence, missing }) => (
+          <Table.Row key={id}>
+            <Table.Cell>
+              {named(checks, id)}
+              {!!evidence?.length && (
+                <small>
+                  {aiText("依据：", "Based on ")}
+                  {evidence.map(source => named(sources, source)).join(aiText("、", ", "))}
+                </small>
+              )}
+              {missing && <small>{missingText(missing)}</small>}
+            </Table.Cell>
+            <Table.Cell data-outcome={outcome}>{aiText(...outcomes[outcome])}</Table.Cell>
+          </Table.Row>
+        ))}
+      </Table.Body>
+    </Table>
+  );
+}
+
 function Tables({ report }: { report: Report }) {
   const { obligations, coverage, targets } = report;
+  // What needs a look comes first. The checks that passed are a list to consult.
+  const open = obligations.filter(check => check.outcome !== "pass");
+  const passed = obligations.filter(check => check.outcome === "pass");
   return (
     <>
-      <Table unstackable compact="very" basic="very" className={style.checkTable}>
-        <Table.Header>
-          <Table.Row>
-            <Table.HeaderCell scope="col">{aiText("检查", "Check")}</Table.HeaderCell>
-            <Table.HeaderCell scope="col">{aiText("结果", "Result")}</Table.HeaderCell>
-          </Table.Row>
-        </Table.Header>
-        <Table.Body>
-          {obligations.map(({ id, outcome, evidence, missing }) => (
-            <Table.Row key={id}>
-              <Table.Cell>
-                {named(checks, id)}
-                {!!evidence?.length && (
-                  <small>
-                    {aiText("依据：", "Based on ")}
-                    {evidence.map(source => named(sources, source)).join(aiText("、", ", "))}
-                  </small>
-                )}
-                {missing && <small>{missingText(missing)}</small>}
-              </Table.Cell>
-              <Table.Cell data-outcome={outcome}>{aiText(...outcomes[outcome])}</Table.Cell>
-            </Table.Row>
-          ))}
-        </Table.Body>
-      </Table>
+      {open.length > 0 && <CheckTable rows={open} />}
+      {passed.length > 0 && (
+        <details className={style.startOptionsToggle}>
+          <summary>
+            {aiText(`${formatCount(passed.length)} 项检查已通过`, `${counted(passed.length, "check")} passed`)}
+          </summary>
+          <CheckTable rows={passed} />
+        </details>
+      )}
       {coverage.length > 0 && (
         <Table unstackable compact="very" basic="very" className={style.checkTable}>
           <Table.Header>

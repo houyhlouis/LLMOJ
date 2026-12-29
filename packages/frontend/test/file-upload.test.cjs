@@ -489,6 +489,32 @@ test("tutorial fact errors are localized without rendering arbitrary backend det
   assert.match(api.actionName("repair-make"), /修复/);
 });
 
+test("every error that an AI job can end with has a text of its own in both languages", () => {
+  const appState = { locale: "en_US", token: null };
+  const api = load("pages/ai/api.ts", {
+    axios: mockAxios(),
+    "@/utils/callApiWithFileUpload": {},
+    "@/appState": { appState }
+  });
+  const server = fs.readFileSync(path.join(__dirname, "../../../apps/backend/src/ai/ai-error-code.ts"), "utf8");
+  // Shown by the pages for test data files and problem packages, by the assistant (authoring.ts), or no longer used
+  const elsewhere =
+    /ZIP|^(?:INVALID_PACKAGE|INVALID_HIDDEN_SAMPLES|INVALID_IMPORT_MATERIAL|AI_SCOPE_CONFIRMATION_REQUIRED|SAMPLE_MISMATCH|UNCLASSIFIED_ERROR)$/;
+  const codes = [...server.matchAll(/"([A-Z][A-Z0-9_]+)"/g)].map(([, code]) => code).filter(c => !elsewhere.test(c));
+  assert.ok(codes.length > 140);
+  for (const locale of ["en_US", "zh_CN"]) {
+    appState.locale = locale;
+    const unknown = api.aiError("NOT_A_CODE");
+    assert.deepEqual(
+      codes.filter(
+        code => api.aiError(code) === unknown || /[\u4e00-\u9fff]/.test(api.aiError(code)) !== (locale === "zh_CN")
+      ),
+      [],
+      locale
+    );
+  }
+});
+
 // Review Part IV, W01: a rejected testing plan says how many fields broke the rules and that no program ran; the fields
 // themselves are listed with the job (AiPlanIssues), never the provider's text in the message
 test("a rejected testing plan is reported as invalid fields, not as an incomplete answer", () => {

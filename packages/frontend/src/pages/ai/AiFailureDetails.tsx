@@ -46,12 +46,15 @@ export const programName = (role?: string, candidate?: string) => {
     manager: aiText("通信管理程序", "communication manager"),
     grader: "grader",
     "quality-small-make": aiText("小规模数据生成器", "small-case generator"),
-    "quality-oracle": aiText("独立暴力解", "brute-force oracle")
+    "quality-oracle": aiText("独立暴力解", "brute-force oracle"),
+    challenge: aiText("错误或慢速解法", "wrong or slow solution")
   };
   if (names[role]) return names[role];
-  if (role.startsWith("quality-alt-")) return aiText(`另一种正解 ${candidate || ""}`, `alternative ${candidate || ""}`);
-  if (role.startsWith("quality-challenge-"))
-    return aiText(`对抗程序 ${candidate || ""}`, `challenge ${candidate || ""}`);
+  // Those without a name have a number, from 1 as everywhere on the page
+  const [, kind, index] = /^quality-(alt|challenge)-(\d+)$/.exec(role) ?? [];
+  const which = candidate || Number(index) + 1;
+  if (kind === "alt") return aiText(`另一种正解 ${which}`, `alternative ${which}`);
+  if (kind === "challenge") return aiText(`错误或慢速解法 ${which}`, `wrong or slow solution ${which}`);
   return role;
 };
 

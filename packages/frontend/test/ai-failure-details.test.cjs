@@ -139,7 +139,7 @@ test("a challenge that survived says whether its search could run, and its small
   });
   let h = componentHarness(page, { component: "ObservationView", props: { job: job(), observation: survived }, deps: aiApi({}, []) });
   let all = text(h.all(node => node.type === "p"));
-  assert.match(all, /A wrong or slow algorithm wasn't rejected · challenge greedy/);
+  assert.match(all, /A wrong or slow algorithm wasn't rejected · wrong or slow solution greedy/);
   assert.match(all, /stopped after 0 of 16 attempts: no test case could be replaced, so it couldn't go on/);
   assert.doesNotMatch(all, /Evidence kept/);
   const related = observation({ fatal: false, current: false, relation: "small_counterexample", role: "quality-challenge-0", candidate: "greedy", execution: undefined });

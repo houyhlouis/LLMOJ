@@ -833,3 +833,126 @@ test("parallel differential failures resolve by input, then by check, exactly as
     assert.deepEqual(await run(2), sequential);
   }
 });
+
+test("a surviving target gets enough independent draws, stopping on the first successful wave", () => {
+  const { searchBudget, caseCoordinates } = require("@libreoj/judge-protocol");
+  const [wrong] = request().challenges;
+  const slow = { ...wrong, kind: "slow", id: "slow", code: "slow-source" };
+  const challenges = [wrong, slow];
+  const policy = request({
+    challenges,
+    smallGeneratorSearch: 1,
+    searchBatches: 1,
+    extraAttempts: searchBudget(challenges)
+  });
+  validateQuality(policy, cases, "std");
+  assert.throws(() => validateQuality({ ...policy, extraAttempts: 16 }, cases, "std"), /search/);
+  for (const known of [true, false]) {
+    const q = new AiQuality(policy, fake({ seeded: true, disjoint: true, smallFailures: [Number(known)] }));
+    const draws = [];
+    for (;;) {
+      const group = q.nextBatch(cases, 4);
+      if (!group.length) break;
+      assert(group.length <= 4);
+      draws.push(...group);
+    }
+    const small = draws.filter(d => d.generator === "quality-small-make");
+    assert.equal(small.length, 227);
+    assert(0.97 ** small.length < 0.001);
+    assert(small.every(d => d.target === 0));
+    assert.equal(draws.filter(d => d.target === 1).length, 227);
+    const invalid = {
+      killed: [
+        { index: 0, verdict: "WA" },
+        { index: 1, verdict: "TLE" }
+      ],
+      passed: []
+    };
+    assert.equal(q.placement(cases, small[0], invalid), -1);
+    assert.equal(draws[0].generator, known ? "quality-small-make" : "make");
+    const coords = [...caseCoordinates({ cases, quality: policy })].filter(d => d.purpose === "search");
+    assert.equal(coords.length, policy.extraAttempts);
+    assert.deepEqual(
+      draws.map(d => d.seed),
+      coords.map(d => d.seed)
+    );
+    assert.equal(new Set(coords.map(c => c.seed)).size, coords.length);
+    assert.throws(
+      () => q.result(),
+      e => e.aiFailureDetails.search.attempts === policy.extraAttempts
+    );
+  }
+  const q = new AiQuality(policy, fake({ seeded: true, disjoint: true }));
+  q.recordCase(0, {
+    killed: [
+      { index: 0, verdict: "WA" },
+      { index: 1, verdict: "TLE" }
+    ],
+    passed: []
+  });
+  assert.deepEqual(q.nextBatch(cases, 4), []);
+  assert.equal(q.result().extraAttemptsUsed, 0);
+});
+
+test("full and small search probes rotate independently through the applicable subtasks", async () => {
+  const { caseCoordinates, searchBudget } = require("@libreoj/judge-protocol");
+  const two = [...cases, ...cases.map(c => ({ ...c, subtask: 2 }))];
+  const challenges = [{ ...request().challenges[0], subtasks: [1, 2] }];
+  const policy = request({
+    challenges,
+    searchBatches: 1,
+    smallGeneratorSearch: 1,
+    extraAttempts: searchBudget(challenges)
+  });
+  for (const hint of [0, 1]) {
+    const smallFailures = [hint];
+    const q = new AiQuality(policy, fake({ seeded: true, disjoint: true, smallFailures }));
+    const assigned = [...caseCoordinates({ cases: two, quality: policy, verification: { smallFailures } })]
+      .filter(c => c.purpose === "search")
+      .map(c => [c.seed, c.subtask]);
+    const draws = [];
+    for (let c; (c = q.nextCandidate(two));) draws.push(c);
+    assert.deepEqual(
+      draws.map(d => [d.seed, d.subtask]).sort(([a], [b]) => a - b),
+      assigned
+    );
+    const full = draws.filter(d => d.generator === "make");
+    const small = draws.filter(d => d.generator === "quality-small-make");
+    assert.equal(full.length, 16);
+    assert.equal(small.length, 227);
+    for (const lane of [full, small]) assert(lane.every((draw, i) => !i || draw.subtask !== lane[i - 1].subtask));
+    const witness = draws.find(d => d.generator === "make" && d.subtask === 2);
+    const row = await q.findKills(Buffer.from("20"), Buffer.from("40"), 2, true, witness.target);
+    assert.equal(q.placement(two, witness, row), 7);
+  }
+});
+
+for (const later of ["quality-alt-0", "validator", "std", "standard comparison", "previous alternative"]) {
+  test("search compares the earlier answer before a later failure in " + later, async () => {
+    const first = later === "previous alternative" ? "quality-alt-1" : "quality-alt-0";
+    const q = new AiQuality(
+      request({ alternatives: [{ id: "one" }, { id: "two" }] }),
+      fake({
+        validate: async input => {
+          if (later === "validator" && Number(input) === 2) throw Error("later validation");
+        },
+        execute: async (role, input) => {
+          if (Number(input) === 2 && role === (later === "previous alternative" ? "quality-alt-0" : later))
+            throw Error("later crash");
+          return Number(input) === 1 && role === first ? Buffer.from("wrong") : input;
+        },
+        compare: async (input, actual, expected, _label, role) => {
+          if (Number(input) === 2 && role === "std" && later === "standard comparison") throw Error("later comparison");
+          if (!actual.equals(expected)) throw rejected("WA");
+        }
+      })
+    );
+    const draws = [1, 2].map(seed => ({
+      input: Buffer.from(String(seed)),
+      candidate: { subtask: 1, seed, target: 0 },
+      details: { subject: "search", scenarioIndex: seed }
+    }));
+    const error = await q.searchRows(draws, 2).catch(e => e);
+    assert.deepEqual([error.message, detailsOf(error)?.role, detailsOf(error)?.scenarioIndex], ["WA", first, 1]);
+  });
+}

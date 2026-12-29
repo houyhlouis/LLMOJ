@@ -8,6 +8,8 @@ import { Transform } from "stream";
 
 import {
   AI_RUNNER_CAPABILITIES,
+  AI_FULL_PROBES,
+  searchValue,
   aiCompilerDiagnostic,
   CONTROL_WALL_MS,
   validControls,
@@ -93,7 +95,14 @@ import {
 import { testcaseResources } from "./task/submission/testcaseResources";
 import { caseInputPipe, Disposer } from "./posixUtils";
 import { CompileResultSuccess } from "./compile";
-import { AiQuality, QualityRequest, QualityVerdict, qualitySources, validateQuality } from "./aiQuality";
+import {
+  AiQuality,
+  type QualityCandidate,
+  QualityRequest,
+  QualityVerdict,
+  qualitySources,
+  validateQuality
+} from "./aiQuality";
 import { describe, detailsOf, reclassify, runnerDiagnostic, within } from "./aiFailure";
 import { LocalOperations, operationDirectory, pruneScratchOutputs } from "./aiLocalOperations";
 import { CancelScope, runInTurn } from "./cancelScope";
@@ -1064,9 +1073,16 @@ function generatorInvocation(
 ) {
   const args = [String(subtask), String(scenarioIndex)];
   if (!!request.dataset !== !!generatorDraw) throw new Error("Invalid generator assignment");
-  const value = generatorDraw
-    ? request.caseValues?.[caseCoordinate(generatorDraw.purpose, subtask, scenarioIndex)]?.[generatorDraw.ordinal]
-    : undefined;
+  let value: string;
+  if (generatorDraw?.purpose === "search" && request.quality?.searchBatches)
+    value = searchValue(
+      request.caseValues[caseCoordinate("search", subtask, 0)][0],
+      scenarioIndex,
+      generatorDraw.ordinal
+    );
+  else if (generatorDraw)
+    value =
+      request.caseValues?.[caseCoordinate(generatorDraw.purpose, subtask, scenarioIndex)]?.[generatorDraw.ordinal];
   const data = generatorDraw ? Buffer.from(caseStdin(subtask, scenarioIndex, value, generatorDraw.ordinal)) : legacy;
   const run = () =>
     within({ role: name, subtask, scenarioIndex, generatorDraw }, async () => {
@@ -1670,14 +1686,15 @@ async function generateWithSamples(
       work: { freshBuilds: builds.fresh, freshSeeds },
       reuse: { builds: builds.reused, inputs: [...inputs.values()].reduce((sum, kept) => sum + kept.reused, 0) }
     });
-  let confirmReplacement: () => Promise<void>;
+  type SearchTurn = { previous: Promise<void>; confirm?: () => Promise<void>; explore?: () => Promise<never> };
   let discoveryError: Error;
   const smallPurpose = request.operation === "qualify" ? "development" : "holdout";
   async function generated(
     name: string,
     subtask: number,
     caseIndex: number,
-    purpose: AiPurpose = name === "make" ? "final" : smallPurpose
+    purpose: AiPurpose = name === "make" ? "final" : smallPurpose,
+    turn?: SearchTurn
   ) {
     const enumerated = name === "make" && cohorts?.exhaustive.get(subtask);
     if (enumerated) return Buffer.from(enumerated[caseIndex - 1]);
@@ -1739,6 +1756,8 @@ async function generateWithSamples(
           : run();
       // eslint-disable-next-line no-await-in-loop -- Retry only an excluded draw.
       const input = await draw(0);
+      // Only the raw draws race. Exclusion, sampling and redraws commit in order.
+      if (turn && !attempt) await turn.previous;
       const verify = async () => {
         checkCanceled();
         if (input.equals(await draw(1))) return;
@@ -1754,10 +1773,10 @@ async function generateWithSamples(
       };
       if (request.dataset) {
         // Never confirm an earlier, excluded draw when a redraw was already sampled.
-        if (purpose === "search") confirmReplacement = undefined;
+        if (turn) turn.confirm = undefined;
         // eslint-disable-next-line no-await-in-loop -- Fresh process on the same coordinate.
         if (reproduce(name, subtask, purpose, value)) await verify();
-        else if (purpose === "search") confirmReplacement = verify;
+        else if (turn) turn.confirm = verify;
       }
       cohorts?.draw(subtask, input);
       if (retired.has(fileHash(input).sha256) || (cohorts && !cohorts.accept(input, phase))) continue;
@@ -1768,25 +1787,32 @@ async function generateWithSamples(
     // Exhausting an optional small family says nothing about the full domain.
     if (purpose === "search" && name === "quality-small-make") return null;
     if (checks) {
-      checks.phase = "domain";
-      checks.report.discovery = await cohorts
-        .discover(name, subtask, async input => {
-          checkCanceled();
-          try {
-            await executeKept("validator", input, [String(subtask), String(caseIndex)]);
-            return true;
-          } catch (error) {
-            const result = detailsOf(error)?.execution;
-            if (result?.termination === "exited" && result.exitCode && ["OK", "RuntimeError"].includes(result.status))
-              return false;
-            throw error;
-          }
-        })
-        .finally(() => {
-          checks.phase = phase;
-        });
-      discoveryError = new Error("Reallocate the closed validator domain");
-      throw discoveryError;
+      const explore = async (): Promise<never> => {
+        checks.phase = "domain";
+        checks.report.discovery = await cohorts
+          .discover(name, subtask, async input => {
+            checkCanceled();
+            try {
+              await executeKept("validator", input, [String(subtask), String(caseIndex)]);
+              return true;
+            } catch (error) {
+              const result = detailsOf(error)?.execution;
+              if (result?.termination === "exited" && result.exitCode && ["OK", "RuntimeError"].includes(result.status))
+                return false;
+              throw error;
+            }
+          })
+          .finally(() => {
+            checks.phase = phase;
+          });
+        discoveryError = new Error("Reallocate the closed validator domain");
+        throw discoveryError;
+      };
+      if (!turn) return await explore();
+      // Domain probes use the validator and a different receipt phase.
+      // Wait until the whole generator wave has been ordered.
+      turn.explore = explore;
+      return null;
     }
     throw new Error("Independent replacement unavailable");
   }
@@ -2273,58 +2299,90 @@ async function generateWithSamples(
       });
     }
     if (quality) {
-      // Replacement candidates (see AiQuality.nextCandidate): each is checked as a final case is, and run against every
-      // challenge of its subtask before it's placed; one that can't be placed is left out
       if (checks) checks.phase = "search";
-      let next = quality.nextCandidate(finalCases);
-      while (next) {
-        checkCanceled();
-        const candidate = next;
-        const { subtask, seed } = candidate;
-        const promoted = candidate.promoted != null;
+      const slots = Math.max(1, Math.min(4, executionScheduler?.aiSlots ?? 1));
+      const draw = async (candidate: QualityCandidate, turn: SearchTurn) => {
+        const { subtask, seed, promoted } = candidate;
         const details = {
           phase: "quality-search",
           generator: candidate.generator,
-          subject: promoted
-            ? `small counterexample of ${request.quality.challenges[candidate.promoted].id} (subtask ${subtask}, differential case index ${seed})`
-            : `adversarial search (subtask ${subtask}, case index ${seed})`,
+          subject:
+            promoted != null
+              ? `small counterexample of ${request.quality.challenges[promoted].id} (subtask ${subtask}, differential case index ${seed})`
+              : `adversarial search (subtask ${subtask}, case index ${seed})`,
           subtask,
           scenarioIndex: seed,
           caseOrigin: "protected_holdout" as const,
           classification: "hidden-test" as const
         };
-        const input = promoted
-          ? candidate.input
-          : await within(details, () => generated(candidate.generator || "make", subtask, seed, "search"));
-        if (!input) {
-          next = quality.nextCandidate(finalCases);
-          continue;
+        const input =
+          candidate.input ??
+          (await within(details, () => generated(candidate.generator || "make", subtask, seed, "search", turn)));
+        return { candidate, turn, input, details: { ...details, data: { input } } };
+      };
+      for (;;) {
+        checkCanceled();
+        const batch = quality.nextBatch(finalCases, slots);
+        if (!batch.length) break;
+        const generateBatch = async () => {
+          let previous = Promise.resolve();
+          const draws = batch.map(candidate => {
+            const pending = draw(candidate, { previous });
+            previous = Promise.allSettled([previous, pending]).then(() => undefined);
+            return pending;
+          });
+          return await Promise.allSettled(draws);
+        };
+        const drawn =
+          checks && batch.length > 1
+            ? await checks.searchDraws(
+                batch.map(c => c.seed),
+                generateBatch
+              )
+            : await generateBatch();
+        const eligible: Awaited<ReturnType<typeof draw>>[] = [];
+        let stop: () => Promise<never>;
+        for (const result of drawn) {
+          if (result.status === "rejected") {
+            stop = async () => {
+              throw result.reason;
+            };
+            break;
+          }
+          const { turn, details, input } = result.value;
+          if (turn.explore) {
+            stop = () => within(details, turn.explore);
+            break;
+          }
+          if (input) eligible.push(result.value);
         }
-        // eslint-disable-next-line no-loop-func -- Awaited before the loop goes on
-        await within({ ...details, data: { input } }, async () => {
-          await validateInput(input, subtask, seed, details.subject);
-          const answer = await executeKept("std", input);
-          await quality.checkCorrect(input, answer, subtask, details.subject);
-          const row = await quality.findKills(input, answer, subtask, true);
-          const index = quality.placement(finalCases, candidate, row);
-          if (index < 0) return;
-          if (!promoted) await confirmReplacement?.();
-          checkCanceled();
-          await replaceCase(index, input, answer);
-          finalCases[index] = { subtask, seed };
-          corpus[index] = {
-            index: index + 1,
-            subtask,
-            scenarioIndex: seed,
-            caseOrigin: "protected_holdout",
-            origin: "adversarial",
-            ...(candidate.generator && { generator: candidate.generator }),
-            input: fileHash(input),
-            output: fileHash(answer)
-          };
-          quality.recordReplacement(index, candidate, row);
+        await quality.searchRows(eligible, slots, async (i, row, answer) => {
+          const { candidate, input, details, turn } = eligible[i];
+          const { subtask, seed } = candidate;
+          if (!quality.newWitness(row)) return;
+          await within(details, async () => {
+            // Only a possible replacement needs the complete applicable row.
+            if (candidate.target !== undefined) await quality.findKills(input, answer, subtask, true, undefined, row);
+            const index = quality.placement(finalCases, candidate, row);
+            if (index < 0) return;
+            await turn.confirm?.();
+            checkCanceled();
+            await replaceCase(index, input, answer);
+            finalCases[index] = { subtask, seed };
+            corpus[index] = {
+              index: index + 1,
+              subtask,
+              scenarioIndex: seed,
+              caseOrigin: "protected_holdout",
+              origin: "adversarial",
+              ...(candidate.generator && { generator: candidate.generator }),
+              input: fileHash(input),
+              output: fileHash(answer)
+            };
+            quality.recordReplacement(index, candidate, row);
+          });
         });
-        next = quality.nextCandidate(finalCases);
+        if (stop) await stop();
       }
     }
     const qualityResult = quality?.result();
@@ -2629,7 +2687,9 @@ async function runTraced(
       (request.protocolSamples?.length || 0);
     const boundaryExecutions = (request.boundaryCases?.length || 0) * (3 + (request.quality?.alternatives.length || 0));
     const qualityExecutions = request.quality
-      ? (request.quality.fuzzCases.length + request.cases.length + request.quality.extraAttempts) *
+      ? (request.quality.fuzzCases.length +
+          request.cases.length +
+          (request.quality.searchBatches ? AI_FULL_PROBES : request.quality.extraAttempts)) *
         (3 + request.quality.alternatives.length + request.quality.challenges.length)
       : 0;
     // A replay's runs: its program, the one it's compared with, and the checker

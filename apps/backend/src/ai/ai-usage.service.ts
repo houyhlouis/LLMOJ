@@ -19,7 +19,7 @@ import { accountRequests } from "./observability/accounting";
 
 import { afterPrimary } from "../database/primary-key";
 
-import { retryTransaction, transactionWithRetry } from "../database/transaction-retry";
+import { identityTransaction, retryTransaction, transactionWithRetry } from "../database/transaction-retry";
 import { UserEntity } from "../user/user.entity";
 
 const aggregate = `COUNT(*) AS requests, SUM(success = 1) AS succeeded, SUM(success = 0) AS failed,
@@ -140,7 +140,7 @@ export class AiUsageService {
       },
       nextResponseAttempt: requestHash => this.nextAttempt(ownerId, scopeId, requestHash, runToken, !jobId),
       claimResponse: async (requestHash, value) =>
-        await transactionWithRetry(this.db, undefined, async manager => {
+        await identityTransaction(this.db, undefined, async manager => {
           if (jobId) {
             const job = await manager.findOne(AiJobEntity, {
               where: { id: jobId, ...afterPrimary(manager, { ownerId }) },

@@ -85,7 +85,7 @@ Three scripts under `deploy/benchmark/ai/` run with a scripted provider and need
 - `deploy/benchmark/ai/final.mjs`: compares whole jobs against an earlier commit across tracks `T2` and `T4` to `T8` (`--plan` prints the parts).
 - `deploy/benchmark/ai/stops.mjs`: measures how fast a stop takes effect (`--help` lists options).
 
-In GitHub Actions, a manual run (`workflow_dispatch`) of `.github/workflows/ci.yml` accepts the `baseline` input (a commit to compare judging and AI execution with).
+In GitHub Actions, a manual run (`workflow_dispatch`) of `.github/workflows/ci.yml` accepts `baseline` (a commit to compare with) and `only` (`judging and execution` by default, `judging`, `execution`, `engines`, or `final`). `engines` compares the two AI engines of the same version across five scenarios; `final` compares whole AI jobs against `baseline` in 40 parallel groups (up to three parts each, about an hour).
 
 ## Tests
 

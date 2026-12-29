@@ -28,6 +28,7 @@ import { EntityManager, In } from "typeorm";
 
 import { compilerExit, interrupted, type CompilerExit } from "./tools/development-evidence";
 import { checkEvidence, verifyOrigins, type RejectedTarget, type VerificationResult } from "./ai-check-receipts";
+import type { RestoredDraws } from "./ai-dataset";
 import { currentExecution } from "./ai-operation";
 
 import { AiVerificationReceiptEntity } from "./ai-verification-receipt.entity";
@@ -35,7 +36,7 @@ import type { AiWorkflowState } from "./ai-workflow-state";
 import type { AiJobEntity } from "./ai.entity";
 import { AiError } from "./ai.types";
 
-import { retryTransaction, transactionWithRetry } from "../database/transaction-retry";
+import { isDuplicateEntry, retryTransaction, transactionWithRetry } from "../database/transaction-retry";
 import { requiredAiFeatures, type AiRequiredFeature } from "../judge/ai-requirements";
 
 export function executionCapabilityGaps(
@@ -52,8 +53,10 @@ export function executionCapabilityGaps(
     job.input?.features?.datasetSeeds &&
     job.input.features.smallGeneratorSearch &&
     (job.input.verification ? job.input.candidatePreview : job.input.authoring || job.action === "testdata")
-  )
+  ) {
     required.add("smallGeneratorSearch");
+    if (job.input.features.searchBatches) required.add("searchBatches");
+  }
   if (job.input?.protocol) required.add("protocolExecution");
   if (job.input?.verification && (!job.input.protocol || job.input.candidatePreview)) {
     required.add("semanticControls");
@@ -147,6 +150,7 @@ interface Request extends AiCheckRequest {
   managerCode?: string;
   quality?: {
     smallGeneratorSearch?: 1;
+    searchBatches?: 1;
     smallMakeCode: string;
     oracleCode: string;
     alternatives: { code: string }[];
@@ -205,7 +209,8 @@ export function executionReceipts(
     protocol?: ProtocolReport;
   },
   incomplete = false,
-  rejected?: (error: RejectedTarget) => void
+  rejected?: (error: RejectedTarget) => void,
+  cached?: RestoredDraws
 ): AiVerificationReceiptEntity[] {
   const execution = currentExecution(result);
   const builds = execution?.builds;
@@ -350,7 +355,7 @@ export function executionReceipts(
   });
   const buildIds = rows.map(row => row.id);
   if (!!request.verification !== !!execution.verification) throw invalid();
-  const evidence = request.verification ? checkEvidence(request, execution, result, incomplete) : null;
+  const evidence = request.verification ? checkEvidence(request, execution, result, incomplete, cached) : null;
   for (const { item, id: checkId, observation, credit, subjectDigest, profileHash } of evidence?.rows || []) {
     const kind = item.basis ? "comparison" : "run";
     rows.push({
@@ -394,7 +399,13 @@ export function executionReceipts(
       ...summary,
       kind: "operation",
       // Search changes the final operation key, not the policy for reusing sample checks.
-      ...(features.includes("smallGeneratorSearch") && { capability: { ...capability, smallGeneratorSearch: 1 } }),
+      ...(features.includes("smallGeneratorSearch") && {
+        capability: {
+          ...capability,
+          smallGeneratorSearch: 1,
+          ...(request.quality?.searchBatches && { searchBatches: 1 })
+        }
+      }),
       ...(evidence?.rejection && {
         rejectedTarget: { role: evidence.rejection.role, reason: evidence.rejection.reason }
       }),
@@ -423,6 +434,7 @@ export function executionReceipts(
       ...(request.replay?.generatorDraw && { generatorDraw: request.replay.generatorDraw }),
       runtime,
       builds: buildIds,
+      ...(evidence?.unusedSearch && { unusedSearch: evidence.unusedSearch }),
       ...(evidence?.draws && { draws: evidence.draws }),
       ...(evidence?.inputs && { inputs: evidence.inputs }),
       ...(evidence?.development && { development: evidence.development }),
@@ -486,7 +498,7 @@ export async function storeExecutionReceipts(manager: EntityManager, rows: AiVer
         }
       });
   } catch (error) {
-    if (error.code !== "ER_DUP_ENTRY" && error.driverError?.code !== "ER_DUP_ENTRY") throw error;
+    if (!isDuplicateEntry(error)) throw error;
     for (const batch of chunks) {
       // eslint-disable-next-line no-await-in-loop -- Bound replay validation memory.
       const previous = await manager.findBy(AiVerificationReceiptEntity, {

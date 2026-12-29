@@ -12,6 +12,7 @@ import type { EntityManager } from "typeorm";
 
 import { compilerExit, type CompilerExit } from "./development-evidence";
 
+import { transactionWithRetry } from "../../database/transaction-retry";
 import { AiError } from "../ai.types";
 import { AiArtifactEntity } from "../artifact/artifact.entity";
 import { toArtifact } from "../artifact/artifact-store";
@@ -109,7 +110,7 @@ async function reserve(s: ModelServices, request: Request) {
   if (!lease || lease.jobId !== s.job.id || lease.ownerId !== s.job.ownerId || lease.runToken !== s.job.runToken)
     throw new AiError("OPERATION_LEASE_LOST");
   const digest = aiContractDigest(request);
-  return await s.db.transaction(async m => {
+  return await transactionWithRetry(s.db, undefined, async m => {
     const { row } = await lockLease(m, lease);
     check(row.id === request.development.operationId && row.kind === "judge" && row.status === "running");
     if (row.budget.development) {
@@ -254,7 +255,7 @@ export async function dispatchDevelopment(s: ModelServices, original: Request, s
     // A returned failure consumed resources too. A lost or invalid report
     // has no trustworthy counters, so its original hold remains in force.
     const usage = { cases, bytes, cpuMs, launches, wallMs, comparisons };
-    await s.db.transaction(async m => {
+    await transactionWithRetry(s.db, undefined, async m => {
       const { row } = await lockLease(m, lease);
       check(row.budget.development?.digest === allocation.digest && !row.budget.development.settled);
       const update = await m.update(

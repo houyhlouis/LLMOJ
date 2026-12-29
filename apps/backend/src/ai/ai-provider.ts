@@ -184,6 +184,7 @@ async function rawProviderRequest(
   headers: Record<string, string>,
   body: unknown,
   timeout: number,
+  onSent: () => void,
   transport?: ProviderTransport,
   billable = false
 ): Promise<{ data: ProviderResponse | null; headers: http.IncomingHttpHeaders }> {
@@ -346,6 +347,7 @@ async function rawProviderRequest(
             : new AiError("PROVIDER_NETWORK_ERROR")
       )
     );
+    onSent();
     if (data !== null) {
       if (transport) transport.postStarted = true;
       const task = taskRequest.getStore();
@@ -386,12 +388,13 @@ export async function providerRequest(
             : {})
         }
       : metadata,
-    () =>
+    onSent =>
       rawProviderRequest(
         urlText,
         headers,
         body,
         timeout ?? 300000,
+        onSent,
         transport,
         !!metadata && isBillableRequest(metadata)
       )

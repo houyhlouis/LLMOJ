@@ -160,7 +160,7 @@ export class AiAdmissionService {
   }
 
   async reserveAuthors(run: JobRun, requests: AuthorReservation[]) {
-    if (requests.length > 3) throw new AiError("AI_BUDGET_EXCEEDED");
+    if (requests.length > 5) throw new AiError("AI_BUDGET_EXCEEDED");
     const { ownerId, jobId } = run;
     const held = requests.map(() => randomUUID());
     const lock = async (manager: EntityManager) => {

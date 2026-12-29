@@ -11,7 +11,7 @@ import { saveProofs } from "./receipts";
 
 import { afterPrimary } from "../../database/primary-key";
 
-import { transactionWithRetry } from "../../database/transaction-retry";
+import { identityTransaction, transactionWithRetry } from "../../database/transaction-retry";
 
 import { AiError } from "../ai.types";
 import { artifactRows } from "../artifact/artifact-store";
@@ -77,7 +77,7 @@ export class AiOperationStore {
     const work = plan.parse(request);
     const key = logicalKey(work);
     check(work.jobId === run.jobId);
-    return await transactionWithRetry(this.db, "READ COMMITTED", async manager => {
+    return await identityTransaction(this.db, "READ COMMITTED", async manager => {
       const job = await lockRun(manager, run);
       const scope = identity(job);
       const prior = await manager.findOneBy(AiOperationEntity, { ...scope, logicalKey: key });

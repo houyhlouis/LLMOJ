@@ -231,6 +231,15 @@ for (const [locale, words] of [
       "inconclusive"
     ]);
     if (locale === "zh_CN") assert.doesNotMatch(shown, /\b(Detected|Subtask|Passed|Validator|Repair)\b/);
+    // Checks that passed are a closed list below those that need a look
+    const passed = `[...document.querySelectorAll("details")].find(d => /check.* passed|项检查已通过/.test(d.innerText))`;
+    assert.equal(await tab.evaluate(`${passed}.open`), false);
+    assert.deepEqual(
+      await tab.evaluate(`[...${passed}.querySelectorAll("td[data-outcome]")].map(cell => cell.dataset.outcome)`),
+      reportOf()
+        .report.obligations.map(check => check.outcome)
+        .filter(outcome => outcome === "pass")
+    );
     for (const [width, height] of [
       [320, 568],
       [390, 844],
@@ -239,6 +248,12 @@ for (const [locale, words] of [
     ]) {
       await tab.resize(width, height);
       fits(await tab.settled(), `${width}x${height}`);
+      const lines = `cell => { const range = document.createRange(); range.selectNodeContents(cell); return new Set([...range.getClientRects()].map(r => Math.round(r.top))).size; }`;
+      const headings = `[...document.querySelectorAll("th")].filter(cell => cell.checkVisibility()).map(${lines})`;
+      assert.ok(
+        (await tab.evaluate(headings)).every(count => count === 1),
+        `a heading breaks at ${width}`
+      );
     }
     assert.deepEqual(await tab.evaluate("pageErrors"), []);
   });

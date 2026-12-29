@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { createRequire } from "node:module";
 import { plan, part, table, minimumParts, partTiming, project } from "./final.mjs";
 import { digest, settingsFor } from "./arms.mjs";
-import { responder } from "./provider.mjs";
+import { answerFor, responder } from "./provider.mjs";
 import { problems } from "./fixtures/index.mjs";
 import { bankCounts } from "./evaluate.mjs";
 import { beginGoal, finishGoal } from "./goals.mjs";
@@ -279,9 +279,17 @@ test("protocol agent pilot uses the same public fixtures for a separate simulato
       assert.equal(solver.files[0].code, submittedSource(fixture));
       assert.equal(simulator.files[0].name, role);
       assert.notEqual(simulator.files[0].code, primary.programs[role]);
+      for (const code of [primary.programs[role], simulator.files[0].code]) {
+        const wait = Number(code.match(/poll\(&\w+,1,(\d+)\)/)?.[1]);
+        assert(wait > fixture.judgeInfo.timeLimit);
+        assert(wait * 0.4 < fixture.judgeInfo.timeLimit);
+      }
       assert(!JSON.stringify(simulator).includes(fixture.programs.std));
       if (goal === "data") {
-        assert.match(solver.files.find(f => f.name === "make").code, /registerGen/);
+        const make = solver.files.find(f => f.name === "make").code;
+        assert.match(make, /registerGen/);
+        if (fixture.type === "Interaction")
+          assert.equal(make, answerFor(fixture, "Generate ONLY make.cpp private 64-character case value").value);
         assert(simulator.controls.length);
         if (fixture.id === "relay") assert(!solver.files.find(f => f.name === "make").code.includes("32767\\n"));
       }

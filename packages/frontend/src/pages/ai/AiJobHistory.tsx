@@ -120,7 +120,9 @@ const requestCount = (count: number) => `${count} ${count === 1 ? "request" : "r
 /** One timeline: each step's attempts, with the model and search dispatches made in it (review Part V, §10.2). */
 export function Timeline({ detail }: { detail: AiJobDetail }) {
   const { entries, omitted, legacyHistoryUnavailable } = detail.timeline;
-  if (!entries.length && !legacyHistoryUnavailable) return null;
+  // Jobs whose steps are recorded elsewhere have nothing here but their waiting
+  const steady = entries.every(entry => entry.scope !== "dispatch" && entry.stage === "queued");
+  if (steady && !legacyHistoryUnavailable) return null;
   const steps = new Set(entries.filter(entry => entry.scope !== "dispatch").map(entry => entry.id));
   const children = new Map<string, AiTimelineEntry[]>();
   for (const entry of entries)

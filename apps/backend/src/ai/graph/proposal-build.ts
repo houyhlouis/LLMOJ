@@ -1,4 +1,4 @@
-import { aiContractDigest } from "@libreoj/judge-protocol";
+import { aiContractDigest, parseAiReplayRuns } from "@libreoj/judge-protocol";
 
 import { judgeNode } from "./judges";
 import type { GraphRun } from "./engine";
@@ -51,12 +51,13 @@ export async function buildDraft(
   snapshot: AiProblemSnapshot,
   draft: { proposal: { files: { name: string; code: string }[] }; files: Record<string, Output> },
   plan: Parameters<typeof aiRunProfiles>[2],
-  stop: AbortSignal
+  stop: AbortSignal,
+  rejected?: (file: string) => Promise<void>
 ) {
   const { runner } = graph;
   const { job } = runner;
   const controls = !job.input.candidatePreview;
-  if (job.state.verificationCorrections?.length || job.state.workflow?.contract?.status !== "verified") return;
+  if (job.state.workflow?.contract?.status !== "verified") return;
   const admission = buildPolicy(job, { admission: true });
   if (!admission.buildReceipts) return;
   const run = aiRunProfiles(snapshot.type, snapshot.judgeInfo, plan, null, job.state.wholeProgram === 1);
@@ -74,10 +75,24 @@ export async function buildDraft(
       graph.links[`src.${role}`] = source;
       const request = compileRequest(job, snapshot.type, role, code, run, admission);
       if (controls) delete request.taskContract;
-      await judgeNode(request, () => {
+      const result = await judgeNode(request, () => {
         stop.throwIfAborted();
         return replayOperation(graph.execution, runner.db, job, request, []);
       });
+      if (rejected && result.buildReceiptId) {
+        const replay = parseAiReplayRuns(result.replay?.runs, 1, request)?.[0];
+        const measure = replay?.execution;
+        if (
+          replay?.outcome === "failed" &&
+          replay.kind === "compile_error" &&
+          measure?.termination === "exited" &&
+          measure.exitCode > 0 &&
+          ["OK", "RuntimeError"].includes(measure.status)
+        ) {
+          stop.throwIfAborted();
+          await rejected(name);
+        }
+      }
     })
   );
 }

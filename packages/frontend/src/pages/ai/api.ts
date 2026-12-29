@@ -7,6 +7,14 @@ export const aiText = (zh: string, en: string) => (appState.locale === "zh_CN" ?
 const errors: Record<string, [string, string]> = {
   // Work on a solution
   AI_SOLUTION_DISABLED: ["本站尚未启用此功能。", "This feature is off on this site."],
+  AI_GRAPH_STOPPED: [
+    "本站暂停接收此类新任务。请稍后再试，或联系站点管理员。",
+    "This site isn't accepting new jobs of this kind right now. Try again later or ask the site administrator."
+  ],
+  AI_AGENT_STOPPED: [
+    "本站暂停接收此类新任务。请稍后再试，或联系站点管理员。",
+    "This site isn't accepting new jobs of this kind right now. Try again later or ask the site administrator."
+  ],
   AI_INDEPENDENT_REQUIRED: ["本站要求独立核对答案。", "This site requires an independent check."],
   UNSUPPORTED_AI_TASK_CONTRACT: [
     "请使用统一限制和内置比较器的传统题。仅检查样例时需有公开样例。",
@@ -391,6 +399,14 @@ const errors: Record<string, [string, string]> = {
     "服务商可能已对此请求计费。请先核对用量，再决定是否授权新请求。",
     "The provider may have charged for this request. Check usage before authorizing another one."
   ],
+  DATABASE_CONFLICT: [
+    "数据库繁忙，此步骤未能保存，请重试。",
+    "The database was busy and couldn't save this step. Please retry."
+  ],
+  DATABASE_CONFLICT_UNCERTAIN: [
+    "数据库繁忙，服务商的回复可能未保存，但可能已计费。请先核对用量，再决定是否重试。",
+    "The database was busy, so the provider's reply may not have been saved, but it may have been charged. Check usage before you retry."
+  ],
   PROVIDER_RESULT_UNRECOVERABLE: [
     "无法恢复回复。再次请求可能产生额外费用。",
     "The reply could not be recovered. A new request may cost extra."
@@ -507,6 +523,27 @@ const errors: Record<string, [string, string]> = {
     "题目自带的评测辅助程序使用了 AI 无法按原设置检验的编译选项或限制（时限至多 60 秒、内存至多 4096 MiB）。请调整其设置后重试。",
     "The problem's own judging helper has compile options or limits that AI generation can't check it with (at most 60 seconds and 4096 MiB). Change its settings and retry."
   ],
+  AI_ALLOCATION_REVIEW_REQUIRED: [
+    "测试点数量的变化需要你确认，任务会在确认后继续。",
+    "The test case counts would change. The job continues once you approve them."
+  ],
+  ALLOCATION_REVIEW_CHANGED: [
+    "建议的测试点数量已经变化，请刷新后重新核对。",
+    "The proposed test case counts have changed. Reload the page and check them again."
+  ],
+  TEST_COUNT_COVERAGE_EXCEEDED: [
+    "覆盖全部要求需要超过 1000 个测试点，请减少子任务或要求。",
+    "Covering every requirement would take more than 1000 test cases. Use fewer subtasks or requirements."
+  ],
+  AI_SOURCE_BUDGET_EXHAUSTED: [
+    "查找原题已用完允许的模型请求次数。请自行填写来源，或重试。",
+    "The search for the original problem used all its model requests. Enter the source yourself or retry."
+  ],
+  FILE_HASH_MISMATCH: [
+    "文件内容与上传时的记录不一致，请重新上传后再试。",
+    "A file's content doesn't match what was recorded at upload. Upload it again, then retry."
+  ],
+  INVALID_AI_ACTION: ["无法用所选步骤开始任务，请重新选择。", "A job can't start with these steps. Choose them again."],
   AI_SCORING_REVIEW_REQUIRED: [
     "生成的数据无法按题目现有的计分设置发布。请查看下方的差异：确认后可按新的设置继续，或先在评测设置中修改子任务后重试。",
     "The generated data can't be published with the problem's current scoring settings. Review the difference below: approve it to continue with the new settings, or change the subtasks in the judging settings first and retry."
@@ -1720,10 +1757,15 @@ export const attentionText = (attention: AiAttention) =>
     allocation_review: aiText("需要确认测试点数量的变化", "Test case counts need your approval"),
     provider_request_failed: aiText("模型或搜索服务请求失败", "A model or search request failed"),
     provider_recovery: aiText("正在恢复模型服务的回答", "Recovering the model's answer"),
-    provider_accounting_unknown: aiText(
-      "与模型服务的确认丢失，用量与结果未知",
-      "The provider's acknowledgement was lost; usage and outcome are unknown"
-    ),
+    provider_accounting_unknown: attention.message?.startsWith("A database conflict")
+      ? aiText(
+          "数据库冲突中断了记录，用量与结果未知",
+          "A database conflict interrupted recording; usage and outcome are unknown"
+        )
+      : aiText(
+          "与模型服务的确认丢失，用量与结果未知",
+          "The provider's acknowledgement was lost; usage and outcome are unknown"
+        ),
     qualification_failed: aiText("程序验证失败", "A program failed qualification"),
     permission_changed: aiText("权限已变化", "Permissions changed"),
     job_failed: aiText("任务失败", "The job failed")

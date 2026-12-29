@@ -92,26 +92,37 @@ export function validateModules(tree) {
   }
 }
 
-function dependenciesFor(tree) {
+/** The checkout in whose installed packages a tree's own links end, if it isn't the tree itself */
+function linkedCheckout(tree) {
+  const { dependencies } = JSON.parse(fs.readFileSync(path.join(tree, "apps/judge/package.json"), "utf8"));
+  for (const name of Object.keys(dependencies)) {
+    const link = path.join(tree, "apps/judge/node_modules", name);
+    if (!fs.existsSync(link)) continue;
+    const [checkout, inside] = fs.realpathSync(link).split("/node_modules/.pnpm/");
+    if (inside && checkout !== tree && safePath(checkout) && !installation(checkout)) return checkout;
+  }
+  return null;
+}
+
+export function dependenciesFor(tree) {
   try {
     validateModules(tree);
     return tree;
   } catch (error) {
-    // A linked or private secondary worktree can use this checkout's dependency
-    // store when both use exactly the same dependency definitions.
+    // A linked or private secondary worktree can use the dependency store of this checkout, or of the one its links
+    // lead to, when both use exactly the same dependency definitions.
     const inputs = [
       "apps/judge/package.json",
       "packages/simple-sandbox/package.json",
       "pnpm-lock.yaml",
       "pnpm-workspace.yaml"
     ];
-    if (
-      tree === root ||
-      !inputs.every(file => fs.readFileSync(path.join(tree, file)).equals(fs.readFileSync(path.join(root, file))))
-    )
-      throw error;
-    validateModules(root);
-    return root;
+    const same = checkout =>
+      inputs.every(file => fs.readFileSync(path.join(tree, file)).equals(fs.readFileSync(path.join(checkout, file))));
+    const store = [root, linkedCheckout(tree)].find(checkout => checkout && checkout !== tree && same(checkout));
+    if (!store) throw error;
+    validateModules(store);
+    return store;
   }
 }
 

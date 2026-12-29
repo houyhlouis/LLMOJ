@@ -167,6 +167,11 @@ export function attention(job: Pick<AiJobEntity, "status" | "error" | "projectio
       false
     ],
     RESPONSE_RECOVERY_INTERRUPTED: ["provider_recovery", "Resume polling the existing provider response.", true],
+    DATABASE_CONFLICT_UNCERTAIN: [
+      "provider_accounting_unknown",
+      "A database conflict interrupted recording. Usage and remote outcome are unknown.",
+      false
+    ],
     PROVIDER_ACKNOWLEDGEMENT_UNKNOWN: [
       "provider_accounting_unknown",
       "The provider acknowledgement was lost; usage and remote outcome are unknown.",
@@ -201,7 +206,9 @@ export function workflowAttention(reason?: AiBlockingReason): AiAttention | null
       code: "needs_configuration",
       message:
         reason.kind === "needs_configuration" &&
-        reason.missing?.some(key => key === "smallGeneratorSearch:1" || key === "targetMeanings:1")
+        reason.missing?.some(
+          key => key === "smallGeneratorSearch:1" || key === "searchBatches:1" || key === "targetMeanings:1"
+        )
           ? newerJudge
           : "The task requires unavailable runner or scoring capabilities.",
       retryable: false
@@ -428,6 +435,7 @@ export function jobSummary(
     },
     attention: blocking,
     relevantAction: { kind: active ? "cancel" : blocking?.retryable ? "retry" : "details", jobId: job.id },
+    createdAt: job.createdAt,
     updatedAt: job.updatedAt,
     revision: job.revision || 1
   };

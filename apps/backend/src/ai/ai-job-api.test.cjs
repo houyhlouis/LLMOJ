@@ -524,6 +524,16 @@ test(
   }
 );
 
+test("cases made so far aren't an installation; only an old result without a proof leaves it unknown", async t => {
+  const { seed, db, reader, Job } = await stopFixture(t);
+  const job = await seed();
+  const state = { ...job.state, caseProgress: { generated: 10, qualified: 0 } };
+  await db.manager.update(Job, job.id, { status: "failed", runToken: null, state });
+  assert.deepEqual((await reader.stopReceipt(user, job.id)).publication, { state: "none", activated: 0 });
+  await db.manager.update(Job, job.id, { state: { ...state, generated: { count: 10 } } });
+  assert.deepEqual((await reader.stopReceipt(user, job.id)).publication, { state: "unknown", activated: null });
+});
+
 test("a stop cannot cross a new claim and reports an installation committed before the fence", async t => {
   const { seed, db, reader, controller, Job, audit } = await stopFixture(t);
   const job = await seed();

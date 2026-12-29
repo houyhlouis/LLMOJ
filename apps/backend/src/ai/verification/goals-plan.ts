@@ -3,7 +3,7 @@ import type { EntityManager } from "typeorm";
 
 import { artifact, controlDigest, reviewedControls, standalone, type GoalChoice } from "./goals-schema";
 import { publicDomains } from "./examples";
-import { authorPrompt, proposalOptions } from "./prompt";
+import { authorPrompt, proposalOptions, writer, type Part } from "./prompt";
 
 import { verificationPolicy } from "./policy";
 
@@ -74,6 +74,7 @@ export interface Selected {
 export interface GoalSettings {
   version: 1;
   parallel?: true;
+  split?: true;
   choice: GoalChoice;
   models: Selected[];
   subtasks: number;
@@ -92,11 +93,18 @@ export interface GoalSettings {
   };
 }
 const required = ["buildReceipts", "semanticControls"] as const;
-export function requirements(official: boolean, whole: boolean, meanings = false, smallSearch = false) {
+export function requirements(
+  official: boolean,
+  whole: boolean,
+  meanings = false,
+  smallSearch = false,
+  batches = false
+) {
   return [
     ...required,
     ...(meanings ? (["targetMeanings"] as const) : []),
     ...(official && smallSearch ? (["smallGeneratorSearch"] as const) : []),
+    ...(official && smallSearch && batches ? (["searchBatches"] as const) : []),
     ...(official
       ? ([
           "verifiedTargets",
@@ -117,7 +125,8 @@ export function admittedRequirements(input: AiJobEntity["input"]) {
     input.candidatePreview,
     !!input.features?.wholeProgram,
     !!input.verification?.targetMeanings,
-    !!input.features?.smallGeneratorSearch
+    !!input.features?.smallGeneratorSearch,
+    !!input.features?.searchBatches
   );
 }
 export function policyFor(s: GoalChoice) {
@@ -367,7 +376,7 @@ export async function prepareGoal(
     models.push({ name, policy: bound, outputLimit, mode: "action" });
     providers.push(model);
   }
-  const minimum = roles.length + Number(needsLabels);
+  let minimum = roles.length + Number(needsLabels);
   const { budget } = plan.task;
   const limits = siteLimits(third ? "complete" : "data", policy.site, ceilings, ...models.map(m => m.policy.limits));
   budget.modelTurns = Math.min(budget.modelTurns, limits.turns);
@@ -380,7 +389,13 @@ export async function prepareGoal(
   if (budget.sessions < roles.length || budget.tools < minimum || budget.modelTurns < minimum || !budget.wallMs)
     throw new AiError("AI_BUDGET_EXCEEDED");
   const meanings = official && (configured?.type === "custom" || configured?.type === "floats");
-  const requires = requirements(official, !!features.wholeProgram, meanings, !!features.smallGeneratorSearch);
+  const requires = requirements(
+    official,
+    !!features.wholeProgram,
+    meanings,
+    !!features.smallGeneratorSearch,
+    !!features.searchBatches
+  );
   const revision = aiContractDigest([snapshot, baseline, active, s, check.digest, original || null]);
   const context = Math.min(49152, siteMaximum("LLMOJ_AI_AGENT_MAX_CONTEXT"));
   if (!context) throw new AiError("AI_BUDGET_EXCEEDED");
@@ -390,11 +405,35 @@ export async function prepareGoal(
       subtasks: info.subtasks.map((g, i) => ({ id: i + 1, points: g.points, constraints: undefined }))
     })
   });
+  // Tiny statements and tight budgets keep the combined drafts. Separate
+  // programs still use the original three author identities and limits.
+  const prose = snapshot.statements.reduce(
+    (n, statement) => n + statement.contentSections.reduce((m, c) => m + Buffer.byteLength(c.text || ""), 0),
+    0
+  );
+  const split =
+    official &&
+    !original &&
+    prose >= 128 &&
+    Math.min(budget.modelTurns, budget.tools, policy.site.userDailyRequests || Infinity) >= minimum + 2 &&
+    budget.totalTokens >= (minimum + 2) * (limits.outputTokens + Buffer.byteLength(spec) + 4096);
+  const parts: Part[] = split ? [...roles, "generator", "targets"] : roles;
+  if (split) minimum += 2;
+  const prompt = {
+    helper,
+    models,
+    subtasks,
+    choice: s,
+    parallel: true as const,
+    ...(split && { split: true as const })
+  };
   let firstTokens = 0;
   let firstCost = 0;
-  for (const [index, selected] of models.entries()) {
+  for (const name of parts) {
+    const index = models.findIndex(m => m.name === writer(name));
+    const selected = models[index];
     const model = providers[index];
-    const { policy: bound, outputLimit, name } = selected;
+    const { policy: bound, outputLimit } = selected;
     const tools = definitions(bound.role, goal, true, true).filter(t =>
       ["submit_artifacts", "request_review"].includes(t.name)
     );
@@ -405,8 +444,8 @@ export async function prepareGoal(
       contextLimit: context,
       generationId: "",
       signal: new AbortController().signal,
-      instructions: authorPrompt(name, { helper, models, subtasks, choice: s, parallel: true }, only),
-      proposal: proposalOptions(name, { helper, models, subtasks, choice: s, parallel: true }, only)
+      instructions: authorPrompt(name, prompt, only),
+      proposal: proposalOptions(name, prompt, only)
     });
     const { turn, stream, retention } = authorizeTurn(model, initial, bound, bound, false);
     const fitted = fitContext(
@@ -418,14 +457,15 @@ export async function prepareGoal(
       { stream, storeFalse: model.type === "chat" && retention !== "background" }
     ).context;
     selected.mode = turn.mode;
-    descriptions.push({
-      role: name,
-      model: model.model,
-      outputTokens: fitted.reservedOutput,
-      mode: turn.mode,
-      reasoning: turn.reasoningBudget || null,
-      retention: turn.mode === "native" ? retention : "none"
-    });
+    if (name !== "generator" && name !== "targets")
+      descriptions.push({
+        role: name,
+        model: model.model,
+        outputTokens: fitted.reservedOutput,
+        mode: turn.mode,
+        reasoning: turn.reasoningBudget || null,
+        retention: turn.mode === "native" ? retention : "none"
+      });
     if (needsLabels && name === "alternative") {
       // The examples do not yet exist. Reserve the same-sized envelope as
       // the independent full solution. Actual labels are fitted again.
@@ -440,6 +480,7 @@ export async function prepareGoal(
     version: 1,
     choice: s,
     parallel: true,
+    ...(split && { split: true as const }),
     models,
     subtasks,
     context,
@@ -501,7 +542,7 @@ export async function prepareGoal(
     models.map(m => ({ ...m.policy, startedAt: 0 })),
     requires,
     helper,
-    { parallel: true, minimum }
+    { parallel: true, minimum, ...(split && { split: true }) }
   ]);
 
   if (firstTokens > budget.totalTokens) throw new AiError("AI_BUDGET_EXCEEDED");

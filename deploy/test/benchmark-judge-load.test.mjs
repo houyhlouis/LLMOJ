@@ -14,6 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  aiLeaseSamples,
   capacityFailure,
   capacityStack,
   compareWindows,
@@ -189,6 +190,7 @@ test("seeded page workload, window scrapes and ordinary lease SQL produce one co
     async query(sql, args) {
       if (sql.includes("MAX(id)")) return [{ marker: 8 }];
       assert.match(sql, /j.type='Submission' AND a\.id>\?/);
+      assert.match(sql, /ORDER BY j\.createdAt,j\.taskId/);
       assert.deepEqual(args, [8]);
       return [{ attempts: 2, queueMs: "12.125", gradingMs: "70" }];
     }
@@ -350,6 +352,38 @@ test("paired windows use only the matching fenced observation from this window",
   const missing = await measure([]);
   assert.deepEqual(missing.samples.queueMs, []);
   assert.ok(missing.unknown.includes("incomplete ordinary leases"));
+});
+
+test("paired AI leases span the initial compile, retries and cancellation without exposing task ids", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "judge-load-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "observations.ndjson");
+  const record = event => fs.appendFileSync(file, JSON.stringify(event) + "\n");
+  record({ taskId: "previous", operation: "replay" });
+  const offset = fs.statSync(file).size;
+  record({ taskId: "compile", operation: "replay" });
+  record({ taskId: "ordinary", queueUs: 500 });
+  record({ taskId: "later", operation: "qualify" });
+  const stack = {
+    dir,
+    async query(sql, ids) {
+      assert.deepEqual(ids, ["compile", "later"]);
+      assert.match(sql, /TIMESTAMPDIFF\(MICROSECOND,startedAt,endedAt\)/);
+      assert.match(sql, /ORDER BY id/);
+      return [
+        { taskId: "compile", startMs: "920", heldMs: "2700.000", outcome: "Finished" },
+        { taskId: "later", startMs: "4000", heldMs: 30, outcome: "Disconnected" },
+        { taskId: "later", startMs: "4190", heldMs: 2300, outcome: "Canceled" },
+        { taskId: "later", startMs: "6600", heldMs: null, outcome: null }
+      ];
+    }
+  };
+  assert.deepEqual(await aiLeaseSamples(stack, offset, 1000), [
+    { operation: "replay", startMs: -80, heldMs: 2700, outcome: "Finished" },
+    { operation: "qualify", startMs: 3000, heldMs: 30, outcome: "Disconnected" },
+    { operation: "qualify", startMs: 3190, heldMs: 2300, outcome: "Canceled" },
+    { operation: "qualify", startMs: 5600, heldMs: null, outcome: null }
+  ]);
 });
 
 test("the backend clock records only the first committed attempt for an ordinary job", () => {

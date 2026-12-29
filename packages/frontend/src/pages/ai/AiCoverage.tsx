@@ -4,6 +4,12 @@ import style from "./Ai.module.less";
 
 const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
 
+/** Wrong solutions that a job wrote for its own checks have numbers only, others a name */
+function targetName(id: string): string {
+  const [, index] = /^target-(\d+)$/.exec(id) ?? [];
+  return index ? aiText(`错误解法 ${Number(index) + 1}`, `incorrect solution ${Number(index) + 1}`) : id;
+}
+
 /**
  * How a test data job's cases cover its quality targets (review Part III, W05): the differential checks and their
  * distinct inputs, each target's witness and how many cases it ran on, the cases replaced by counterexamples, the
@@ -17,12 +23,12 @@ export default function AiCoverage({ result }: { result: AiJob["result"] }) {
       {(result.caseCapacity || []).map(item => (
         <p className={style.jobDetail} key={`capacity-${item.subtask}`}>
           {aiText(
-            `子任务 ${item.subtask} 有 ${item.to} 个测试点（按分值应为 ${item.from} 个），以便为 ${item.targets.join(
-              "、"
-            )} 构造反例；其分值由这 ${item.to} 个测试点平分。`,
+            `子任务 ${item.subtask} 有 ${item.to} 个测试点（按分值应为 ${item.from} 个），以便为 ${item.targets
+              .map(targetName)
+              .join("、")} 构造反例；其分值由这 ${item.to} 个测试点平分。`,
             `Subtask ${item.subtask} has ${item.to} test cases instead of ${
               item.from
-            }, so that a counterexample can be built for ${item.targets.join(", ")}; its points are shared by its ${
+            }, so that a counterexample can be built for ${item.targets.map(targetName).join(", ")}; its points are shared by its ${
               item.to
             } test cases.`
           )}
@@ -48,7 +54,7 @@ export default function AiCoverage({ result }: { result: AiJob["result"] }) {
           </p>
           {quality.challengeResults.map(target => (
             <p className={style.jobDetail} key={target.id}>
-              {target.id}
+              {targetName(target.id)}
               {" · "}
               {aiText(
                 `第 ${target.killedBy} 个测试点：${target.verdict}`,
@@ -67,13 +73,13 @@ export default function AiCoverage({ result }: { result: AiJob["result"] }) {
               {aiText(
                 `第 ${item.case} 个测试点已替换为${
                   item.source === "small_counterexample" ? "对拍中发现的小规模反例" : "额外搜索找到的反例"
-                }（拦截 ${item.kills.join("、")}${item.moved.length ? `；${item.moved.join("、")} 的见证转移到它` : ""}）`,
+                }（拦截 ${item.kills.map(targetName).join("、")}${item.moved.length ? `；${item.moved.map(targetName).join("、")} 的见证转移到它` : ""}）`,
                 `Test case ${item.case} replaced by ${
                   item.source === "small_counterexample"
                     ? "a small counterexample from differential testing"
                     : "a counterexample found by search"
-                } (rejects ${item.kills.join(", ")}${
-                  item.moved.length ? `; the witness for ${item.moved.join(", ")} moved to it` : ""
+                } (rejects ${item.kills.map(targetName).join(", ")}${
+                  item.moved.length ? `; the witness for ${item.moved.map(targetName).join(", ")} moved to it` : ""
                 })`
               )}
             </p>

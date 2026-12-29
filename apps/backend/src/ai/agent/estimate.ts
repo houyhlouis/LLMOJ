@@ -1,7 +1,7 @@
 import { aiContractDigest } from "@libreoj/judge-protocol";
 import type { EntityManager } from "typeorm";
 
-import { authorInstructions } from "./author";
+import { authorInstructions, initialVerifierTools } from "./author";
 import { checkSource, mandatoryWork, solutionPlan } from "./policy";
 import { estimateView, type EstimateModel, type Selection } from "./admission-schema";
 
@@ -97,12 +97,14 @@ export async function estimateSolution(
   let price: { currency: string; date: string; maximumMicros: number } = null;
   const models = settings.models.map(({ role, policy: admitted, outputLimit }): EstimateModel => {
     const model = selected.get(role);
-    const tools = definitions(role, goal, true, true);
+    const tools = definitions(role, goal, true, true).filter(
+      t => !settings.parallel || role !== "verifier" || initialVerifierTools.includes(t.name)
+    );
     const turn = initialTurn(model, goal, role, spec, EMPTY_HEAD, tools, {
       policy: admitted,
       outputLimit,
       contextLimit: settings.context,
-      proposal: { firstDraft: true },
+      proposal: { firstDraft: true, programBlocks: settings.parallel },
       instructions: authorInstructions(role),
       generationId: "",
       signal: new AbortController().signal

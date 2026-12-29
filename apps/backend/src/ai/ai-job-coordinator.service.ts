@@ -58,7 +58,7 @@ import { AiUsageService } from "./ai-usage.service";
 import { AiAdmissionService } from "./ai-admission.service";
 import { AiConfigurationService } from "./ai-configuration.service";
 
-import { withAiRuntime, aiWorkerLockName, AiUsageRecord } from "./ai-runtime";
+import { withAiRuntime, aiWorkerLockName, AiUsageRecord, databaseConflictCode } from "./ai-runtime";
 import { purposeOfStep, tallyUsage } from "./ai-session";
 
 import { afterPrimary } from "../database/primary-key";
@@ -73,7 +73,7 @@ import { ProblemService } from "../problem/problem.service";
 import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-access.service";
 import { lockProblemRow } from "../problem/problem-row-lock";
 import { ProblemEntity } from "../problem/problem.entity";
-import { retryTransaction, transactionWithRetry } from "../database/transaction-retry";
+import { isTransactionConflict, retryTransaction, transactionWithRetry } from "../database/transaction-retry";
 import { logger } from "../logger";
 import { MetricsService, sharedReading } from "../metrics/metrics.service";
 
@@ -933,7 +933,8 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     ownerId: number,
     job: AiJobEntity | undefined,
     work: () => Promise<T>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onRequestSent?: () => void
   ): Promise<T> {
     // Legacy isolated unit harnesses construct the service without its injected metering or admission.
     if (!this.usage && !this.admission && !signal) return work();
@@ -952,16 +953,24 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     return withAiRuntime(
       {
         ...context,
+        onRequestSent,
         ...(job?.input?.engine === "graph"
           ? {
-              startProviderRequest: (start: () => void) =>
-                this.db.transaction("READ COMMITTED", async manager => {
-                  const node = currentNode();
-                  if (node) await lockLease(manager, node.lease);
-                  else await lockRun(manager, { jobId: job.id, ownerId, runToken: job.runToken });
-                  // The admission transaction has already committed. Never retry a transport handoff.
-                  start();
-                })
+              startProviderRequest: (start: () => void) => {
+                let started = false;
+                return retryTransaction(
+                  () =>
+                    this.db.transaction("READ COMMITTED", async manager => {
+                      const node = currentNode();
+                      if (node) await lockLease(manager, node.lease);
+                      else await lockRun(manager, { jobId: job.id, ownerId, runToken: job.runToken });
+                      // Only retry lock acquisition. Never repeat a transport handoff, even on a failed COMMIT.
+                      started = true;
+                      start();
+                    }),
+                  error => !started && isTransactionConflict(error)
+                );
+              }
             }
           : {}),
         ...(!job && this.db
@@ -1372,6 +1381,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
 
   private async runClaimed(job: AiJobEntity) {
     const controller = new AbortController();
+    let sent = false;
     // Isolated harnesses may construct a service without invoking its constructor.
     this.activeRuns ||= new Map();
     this.activeRuns.set(job.id, controller);
@@ -1420,7 +1430,15 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
       });
       if (started.affected === 0) throw new AiError("JOB_LEASE_LOST");
       await this.recordAiAudit(job.ownerId, "job.start", job);
-      await this.withRuntime(job.ownerId, job, () => this.workflow.execute(job), controller.signal);
+      await this.withRuntime(
+        job.ownerId,
+        job,
+        () => this.workflow.execute(job),
+        controller.signal,
+        () => {
+          sent = true;
+        }
+      );
       await this.assertJob(job);
       advanceStage(job, job.step, "completed");
       const completed = await this.writeStage(job, {
@@ -1463,12 +1481,14 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
       await this.recordAiAudit(job.ownerId, "job.complete", job);
     } catch (error) {
       if (currentSpan()) currentSpan().outcome = "error";
+      const conflict = databaseConflictCode(error, sent, job.id);
       const code =
-        error instanceof AiError
+        conflict ??
+        (error instanceof AiError
           ? error.failure || error.code.startsWith("SANDBOX_")
             ? error.code
             : error.message
-          : "INTERNAL_ERROR";
+          : "INTERNAL_ERROR");
       const current = await this.jobs.findOneBy({ id: job.id });
       const cancelled =
         current?.status === "cancelled" ||
@@ -1478,7 +1498,8 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
         milestone("cancelled");
       }
       // A cancelled job's aborted requests aren't errors
-      if (!(error instanceof AiError) && !cancelled) this.workerFailed("job", error, job.id);
+      if (!cancelled && code.startsWith("DATABASE_CONFLICT")) this.metricWorkerErrors?.inc({ stage: "job" });
+      else if (!(error instanceof AiError) && !cancelled) this.workerFailed("job", error, job.id);
       if (!cancelled && error instanceof AiError && error.code === "AI_PAUSED") {
         // The site paused AI: return the job to the queue. Its checkpoints let it resume where it stopped.
         const requeued = await this.writeStage(job, { status: "queued", runToken: null });
@@ -1503,7 +1524,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
       );
       if (failed.affected && !cancelled)
         await this.recordAiAudit(job.ownerId, "job.fail", job, {
-          errorCode: error instanceof AiError ? error.code : "INTERNAL_ERROR"
+          errorCode: conflict ?? (error instanceof AiError ? error.code : code)
         });
     } finally {
       clearInterval(cancellationTimer);

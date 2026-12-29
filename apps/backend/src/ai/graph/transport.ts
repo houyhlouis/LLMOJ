@@ -3,7 +3,7 @@ import type { EntityManager } from "typeorm";
 import { currentNode } from "./context";
 
 import { AiError } from "../ai.types";
-import { currentAiRuntime, withAiRuntime, type AiRequestMetadata } from "../ai-runtime";
+import { currentAiRuntime, databaseConflictCode, withAiRuntime, type AiRequestMetadata } from "../ai-runtime";
 import { AiResponseCheckpointEntity } from "../ai-usage.entity";
 import { lockLease, leaseWhere } from "../operation/lease";
 import { identity } from "../operation/job-lock";
@@ -53,8 +53,10 @@ export function journalText<T>(work: () => Promise<T>) {
     },
     work
   ).catch(async error => {
+    if (error instanceof AiError && error.code === "DATABASE_CONFLICT_UNCERTAIN") throw error;
     const saved = await context.loadResponse?.(key);
-    if (saved?.lifecycle === "dispatching" && !saved.responseId) throw new AiError("PROVIDER_ACKNOWLEDGEMENT_UNKNOWN");
+    if (saved?.lifecycle === "dispatching" && !saved.responseId)
+      throw new AiError(databaseConflictCode(error, true) ?? "PROVIDER_ACKNOWLEDGEMENT_UNKNOWN");
     throw error;
   });
 }

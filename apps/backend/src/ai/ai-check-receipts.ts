@@ -8,6 +8,7 @@ import {
   checkSubject,
   closureProbes,
   permitsReuse,
+  searchSchedule,
   validGeneratorDraw,
   validVerificationPolicy,
   type AiCheck,
@@ -23,6 +24,7 @@ import {
 import { EntityManager, In } from "typeorm";
 
 import { AiVerificationReceiptEntity, type CheckSummary } from "./ai-verification-receipt.entity";
+import { drawGaps, exhaustedSequence, type RestoredDraws } from "./ai-dataset";
 import { selectionRows, type Selection, type Target } from "./verification/selection";
 import { protectedInputs } from "./ai-sample-origin";
 import { AiError } from "./ai.types";
@@ -43,6 +45,7 @@ interface Request extends AiCheckRequest {
   sampleSnapshot?: AiSampleSnapshot;
   quality?: {
     smallGeneratorSearch?: 1;
+    searchBatches?: 1;
     smallMakeCode?: string;
     oracleCode?: string;
     extraAttempts?: number;
@@ -308,17 +311,92 @@ export function credibleTarget(checks: TargetCheck[], slow = false) {
 
 type SearchDraw = { role: string; output: string; ordinal: number; repeated: boolean };
 
+function initialExclusions(request: Request) {
+  const seen = new Set([...(request.holdoutExclusion?.retired || []), ...(request.verification.exclude || [])]);
+  for (const domain of request.verification.exhaustive || []) for (const input of domain.inputs) seen.add(sha(input));
+  return seen;
+}
+
+// Only used coordinates participate. A target caught before search, or in
+// an earlier wave, need not consume the rest of its assignment.
+function searchOrder(request: Request, checks: AiCheck[], keys: Iterable<string>) {
+  const used = new Set(keys);
+  const order = new Map<string, number>();
+  if (!used.size) return order;
+  if (!request.quality.searchBatches) {
+    // Single-probe requests increment the scenario number on each attempt.
+    const seed = (key: string) => Number(key.split(":")[1]);
+    for (const key of [...used].sort((a, b) => seed(a) - seed(b) || a.localeCompare(b))) order.set(key, -1);
+    return order;
+  }
+  const failed = new Set<string>();
+  for (const c of checks)
+    if (
+      c.phase === "independent" &&
+      ((c.basis === "candidate_oracle" && c.outcome === "WA") || (!c.basis && ["RE", "TLE", "MLE"].includes(c.outcome)))
+    )
+      failed.add(c.role);
+  const observed = new Set<number>();
+  const targets = request.quality.challenges.map(({ kind, subtasks }, i) => {
+    if (failed.has(`quality-challenge-${request.buildReceipts.challenges?.[i] ?? i}`)) observed.add(i);
+    return { kind, subtasks };
+  });
+  const plans = searchSchedule(
+    request.cases,
+    targets,
+    new Set(request.verification.exhaustive?.map(d => d.subtask)),
+    request.verification.smallFailures,
+    observed
+  );
+  for (const plan of plans)
+    for (const { subtask, seed, target } of plan) {
+      const key = `${subtask}:${seed}`;
+      if (used.has(key)) order.set(key, target);
+    }
+  if (order.size !== used.size) throw invalid();
+  return order;
+}
+
+function exclusionsBefore(request: Request, checks: AiCheck[], phase: string, coordinate: string) {
+  const seen = phase === "differential" ? new Set<string>() : initialExclusions(request);
+  const accepted = new Map<string, string>();
+  const searches = new Set<string>();
+  for (const c of checks) {
+    if (c.phase === "search" && c.draw) searches.add(c.args.join(":"));
+    if (c.role !== "validator" || c.outcome !== "pass" || c.phase === "domain") continue;
+    if (c.args[0] === "0" && phase !== "differential" && ["sample", "independent"].includes(c.phase)) seen.add(c.input);
+    const key = [c.phase, ...c.args].join(":");
+    if (accepted.has(key)) throw invalid();
+    accepted.set(key, c.input);
+  }
+  const visit = (kind: string, key: string) => {
+    if (kind === phase && key === coordinate) return true;
+    const input = accepted.get(`${kind}:${key}`);
+    if (input) seen.add(input);
+    return false;
+  };
+  const small = phase === "differential" ? "differential" : "independent";
+  for (const { subtask, seed } of request.quality.fuzzCases) if (visit(small, `${subtask}:${seed}`)) return seen;
+  const official = new Set(request.cases.map(c => `${c.subtask}:${c.seed}`));
+  for (const { subtask, seed } of request.boundaryCases || [])
+    if (!official.has(`${subtask}:${seed}`)) visit("boundary", `${subtask}:${seed}`);
+  for (const { subtask, seed } of request.cases) if (visit("holdout", `${subtask}:${seed}`)) return seen;
+  for (const key of searchOrder(request, checks, searches).keys()) if (visit("search", key)) return seen;
+  throw invalid();
+}
+
 function validateCoverage(
   request: Request,
   result: VerificationResult,
+  checks: AiCheck[],
   groups: Map<string, AiCheck[]>,
-  searches: Map<string, SearchDraw>
+  searches: Map<string, SearchDraw>,
+  outputs: Map<string, string[]>
 ) {
   const strict = request.verification.official === 1;
   const preflight = request.operation === "qualify";
-  const seen = new Set([...(request.holdoutExclusion?.retired || []), ...(request.verification.exclude || [])]);
-  if (strict)
-    for (const domain of request.verification.exhaustive || []) for (const input of domain.inputs) seen.add(sha(input));
+  const retired = new Set(request.holdoutExclusion?.retired);
+  const seen = initialExclusions(request);
   const validating = request.operation === "validate-reference";
   const quality: Request["quality"] = validating
     ? { fuzzCases: [], challenges: [], alternatives: [] }
@@ -327,13 +405,29 @@ function validateCoverage(
   const alternatives = quality.alternatives.map((_, i) => `quality-alt-${i}`);
   const cases = new Map<string, AiCheck[]>();
   for (const group of groups.values()) {
-    for (const check of group)
+    for (const check of group) {
+      if (check.draw && !check.draw.repeat) {
+        const key = [check.phase, ...check.args].join(":");
+        if (!outputs.has(key)) outputs.set(key, []);
+        outputs.get(key)[check.draw.ordinal] = check.output;
+      }
       if (check.role === "validator" && !check.basis && check.outcome === "pass") {
         const key = [check.phase, ...check.args].join(":");
         if (cases.has(key)) throw invalid();
         cases.set(key, group);
       }
+    }
   }
+  // Replay fresh and restored outputs together against this attempt's exclusions.
+  const checkDraws = (key: string, accepted: string | undefined, excluded: Set<string>) => {
+    const draws = outputs.get(key);
+    if (!draws) return;
+    for (const [index, output] of draws.entries()) {
+      if (index === draws.length - 1 && output === accepted) continue;
+      if (!retired.has(output) && !excluded.has(output)) throw invalid();
+    }
+    outputs.delete(key);
+  };
   const row = (phase: string, subtask: number, seed: number) => {
     const group = cases.get(`${phase}:${subtask}:${seed}`);
     if (!group) throw invalid();
@@ -534,8 +628,8 @@ function validateCoverage(
     covered++;
     const group = row(phase, subtask, seed);
     const { input } = group[0];
-    if (unique.has(input) || (!preflight && seen.has(input)) || request.holdoutExclusion?.retired.includes(input))
-      throw invalid();
+    checkDraws(`${phase}:${subtask}:${seed}`, input, preflight ? unique : seen);
+    if (unique.has(input) || (!preflight && seen.has(input)) || retired.has(input)) throw invalid();
     if (strict && group[0].size > 1048576) throw invalid();
     unique.add(input);
     seen.add(input);
@@ -568,26 +662,39 @@ function validateCoverage(
     if (!baseline.has(id) && (missing || failedSlow.has(id)) !== rejected.has(id)) throw invalid();
   }
   if (preflight) {
-    if (result.qualification?.fuzzPassed !== covered) throw invalid();
+    if (result.qualification?.fuzzPassed !== covered || outputs.size) throw invalid();
     return undefined;
   }
   const ordinary = new Set(request.cases.map(c => `${c.subtask}:${c.seed}`));
   for (const { subtask, seed } of request.boundaryCases || []) {
     if (ordinary.has(`${subtask}:${seed}`)) continue;
     const boundary = row("boundary", subtask, seed);
+    checkDraws(`boundary:${subtask}:${seed}`, boundary[0].input, retired);
+    if (retired.has(boundary[0].input)) throw invalid();
     requireAgreement(boundary, "reference_output");
     seen.add(boundary[0].input);
   }
-  // Include the original cases, and even unused search draws, before checking
-  // exported replacements. A replaced witness cannot silently re-enter.
-  for (const group of cases.values()) {
-    const first = group[0];
-    if (!["holdout", "search"].includes(first.phase)) continue;
-    if (seen.has(first.input)) throw invalid();
-    seen.add(first.input);
-    requireAgreement(group, "reference_output");
-  }
+  // Collisions are decided in request order across all subtasks. A parallel
+  // worker can report a later row first, but cannot use it to skip a draw.
   const domains = new Map(request.verification.exhaustive?.map(d => [d.subtask, d.inputs]));
+  for (const { subtask, seed } of request.cases) {
+    if (domains.has(subtask)) continue;
+    const group = row("holdout", subtask, seed);
+    requireAgreement(group, "reference_output");
+    checkDraws(`holdout:${subtask}:${seed}`, group[0].input, seen);
+    if (seen.has(group[0].input)) throw invalid();
+    seen.add(group[0].input);
+  }
+  const unseededSearch = new Set<string>();
+  for (const [key, group] of cases) {
+    if (group[0].phase === "holdout" && !ordinary.has(key.slice("holdout:".length))) throw invalid();
+    if (group[0].phase !== "search") continue;
+    requireAgreement(group, "reference_output");
+    if (!request.dataset) {
+      if (seen.has(group[0].input) || unseededSearch.has(group[0].input)) throw invalid();
+      unseededSearch.add(group[0].input);
+    }
+  }
   if (
     !Array.isArray(result.corpus) ||
     result.corpus.length !== request.cases.length ||
@@ -604,6 +711,16 @@ function validateCoverage(
     new Set(report.matrix.map(entry => entry.case)).size !== report.matrix.length
   )
     throw invalid();
+  const confirmResource = (run: AiCheck) => {
+    if (!["TLE", "MLE"].includes(run.outcome)) return;
+    const repeats = groups.get(`confirmation:${run.input}`)?.filter(c => c.role === run.role) || [];
+    if (
+      run.origin ||
+      (strict ? repeats.length !== 2 || repeats.some((r, i) => r.trial !== i + 1) : !repeats.length) ||
+      repeats.some(c => c.origin || c.outcome !== run.outcome || c.size !== run.size)
+    )
+      throw invalid();
+  };
   if (request.dataset) {
     const { search, replacements } = report;
     if (
@@ -618,9 +735,11 @@ function validateCoverage(
       replacements.some(item => item.source !== "search" || !!item.generator !== !!quality.smallGeneratorSearch)
     )
       throw invalid();
-    for (const [key, draw] of searches) {
+    for (const [key, targetIndex] of searchOrder(request, checks, searches.keys())) {
+      const draw = searches.get(key);
       const [subtask, seed] = key.split(":").map(Number);
       const group = cases.get(`search:${key}`);
+      checkDraws(`search:${key}`, group?.[0].input, seen);
       if (
         seed < 1000000000 ||
         ordinary.has(key) ||
@@ -629,12 +748,43 @@ function validateCoverage(
         !challenges.some(c => c.subtasks.includes(subtask) && (draw.role === "make" || c.kind === "wrong")) ||
         // Only a fully excluded small family may consume an attempt without a validated row.
         (group
-          ? group[0].input !== draw.output
-          : draw.role !== "quality-small-make" || draw.ordinal !== 7 || !seen.has(draw.output))
+          ? group[0].input !== draw.output || seen.has(draw.output)
+          : draw.role !== "quality-small-make" || draw.ordinal !== 7)
       )
         throw invalid();
+      if (group) seen.add(draw.output);
+      if (!quality.searchBatches) continue;
+      const target = challenges[targetIndex];
+      if (!target || (target.kind === "slow" && draw.role !== "make")) throw invalid();
+      if (!group) continue;
+      // Even a discarded draw consumed this target's search budget. A
+      // successful launch alone is not a verdict against the reference.
+      const runs = group.filter(c => c.role === target.role && !c.basis);
+      const comparisons = group.filter(c => c.role === target.role && c.basis);
+      if (runs.length !== 1) throw invalid();
+      const [run] = runs;
+      if (run.outcome === "pass") {
+        const [comparison] = comparisons;
+        if (
+          comparisons.length !== 1 ||
+          comparison.basis !== "reference_output" ||
+          (comparison.outcome !== "pass" && (comparison.outcome !== "WA" || target.kind === "slow")) ||
+          (strict && request.checkerCode && comparison.outcome === "WA" && comparison.score !== 0)
+        )
+          throw invalid();
+      } else {
+        if (
+          comparisons.length ||
+          run.origin ||
+          (strict && target.kind === "wrong") ||
+          (!["TLE", "MLE"].includes(run.outcome) && !(target.kind === "wrong" && run.outcome === "RE"))
+        )
+          throw invalid();
+        confirmResource(run);
+      }
     }
   }
+  if (outputs.size) throw invalid();
   if (strict) selectionRows(report as Selection, challenges as Target[], request.cases, true);
   const replaced = new Map(report.replacements?.map(r => [r.case, r]));
   const enumeratedPasses = new Set<string>();
@@ -722,6 +872,7 @@ function validateCoverage(
       )
         throw invalid();
       if (matrix?.killed.includes(id)) {
+        if (quality.searchBatches && final.generator === "quality-small-make" && kind === "slow") throw invalid();
         const killed = group.find(
           c =>
             c.role === role &&
@@ -732,15 +883,7 @@ function validateCoverage(
           throw invalid();
         if (strict && request.checkerCode && kind === "wrong" && killed?.score !== 0) throw invalid();
         if (!killed || (witness.killedBy === index + 1 && witness.verdict !== killed.outcome)) throw invalid();
-        if (["TLE", "MLE"].includes(killed.outcome)) {
-          const repeats = groups.get(`confirmation:${final.input.sha256}`)?.filter(c => c.role === role) || [];
-          if (
-            killed.origin ||
-            (strict ? repeats.length !== 2 || repeats.some((r, i) => r.trial !== i + 1) : !repeats.length) ||
-            repeats.some(c => c.origin || c.outcome !== killed.outcome || c.size !== killed.size)
-          )
-            throw invalid();
-        }
+        confirmResource(killed);
       }
     }
   }
@@ -785,7 +928,8 @@ export function checkEvidence(
   request: Request,
   execution: AiExecutionRecord,
   result: VerificationResult,
-  incomplete: boolean
+  incomplete: boolean,
+  cached?: RestoredDraws
 ) {
   const discovery = execution.verification?.discovery;
   const checks = execution.verification?.checks;
@@ -808,6 +952,7 @@ export function checkEvidence(
   const groups = new Map<string, AiCheck[]>();
   const confirmedDraws = new Set(request.confirmedDraws);
   const freshDraws = new Set<string>();
+  const transientDraws = new Set<string>();
   const searches = new Map<string, SearchDraw>();
   let restored = 0;
   const drawId = (role: string, phase: string, args: string[], output: string) =>
@@ -823,6 +968,31 @@ export function checkEvidence(
     confirmations: 0
   };
   const replay = request.operation === "replay";
+  const closing = discovery && request.dataset ? exhaustedSequence(request, checks) : undefined;
+  const recovered = new Map<string, string[]>();
+  if (request.dataset && !replay)
+    for (const { item, ordinal, accepted } of drawGaps(
+      checks,
+      Math.min(execution.reuse.inputs, cached?.size || 0),
+      closing
+    )) {
+      const key = [item.phase, ...item.args].join(":");
+      const program = builds.get(item.role);
+      if (!program?.binary || request.holdoutExclusion?.retired.length) throw invalid();
+      const binary = executable(program);
+      if (!recovered.has(key)) recovered.set(key, []);
+      for (let i = ordinal; ; i++) {
+        const output = cached?.get(`${key}:${i}`)?.get(binary);
+        if (
+          !output ||
+          !confirmedDraws.has(drawId(item.role, item.phase, item.args, output)) ||
+          ++restored > execution.reuse.inputs
+        )
+          throw invalid();
+        recovered.get(key)[i] = output;
+        if (!accepted || output === accepted) break;
+      }
+    }
   const preflight = request.operation === "qualify";
   const ordinaryPhases = preflight
     ? ["sample", "independent", "differential", "confirmation"]
@@ -874,20 +1044,41 @@ export function checkEvidence(
       }
       expect(step.value, "RE");
     }
-    const draws = domainDraws(checks, subtask);
+    const draws: Pick<AiCheck, "phase" | "role" | "args" | "draw" | "output">[] = domainDraws(checks, subtask);
+    const fresh = draws.length;
+    if (closing)
+      for (let ordinal = 0; ordinal < 8; ordinal++) {
+        const output = recovered.get([closing.phase, ...closing.args].join(":"))?.[ordinal];
+        if (output) draws.push({ phase: closing.phase, role: closing.role, args: closing.args, output });
+      }
+    // Other members of the same search wave may have drawn after the
+    // exhausted scenario. All their outputs still count toward closure.
+    const exhausted = request.dataset
+      ? draws.filter(item => item.phase === (closing?.phase ?? "search") && item.args[1] === index)
+      : draws.slice(-8);
     const hashes = new Set(members.map(sha));
     if (
       cursor !== probes.length ||
       proof.neighbours + members.length !== cursor ||
       previous.some((member, i) => member.input !== members[i]) ||
       proof.draws < previous.length + draws.length ||
-      proof.draws > previous.length + draws.length + execution.reuse.inputs ||
+      proof.draws > previous.length + fresh + execution.reuse.inputs ||
       draws.some(item => !hashes.has(item.output)) ||
       new Set(draws.map(item => item.output)).size + proof.draws - draws.length < members.length ||
-      draws.length < 8 ||
-      draws.slice(-8).some(item => item.args[1] !== index || item.role !== draws[draws.length - 1].role)
+      exhausted.length !== 8 ||
+      exhausted.some(item => item.args[1] !== index || item.role !== exhausted[0].role) ||
+      (request.dataset &&
+        exhausted[0].phase === "search" &&
+        exhausted.some((item, i) => item.role !== "make" || item.draw?.ordinal !== i))
     )
       throw invalid();
+    // A closure proof covers the entire domain, including later siblings.
+    // Only earlier inputs can explain the eight collisions that triggered it.
+    if (request.dataset) {
+      const { phase } = exhausted[0];
+      const seen = exclusionsBefore(request, checks, phase, `${subtask}:${index}`);
+      if (phase === "boundary" || exhausted.some(item => !seen.has(item.output))) throw invalid();
+    }
   }
   const phases = replay ? [request.verification.repair ? "repair" : "diagnostic"] : ordinaryPhases;
   for (const [ordinal, item] of checks.entries()) {
@@ -972,7 +1163,9 @@ export function checkEvidence(
         !request.dataset ||
         (pair && (!pair.draw?.repeat || (pair.output === item.output && pair.outcome === "pass")))
       )
-        freshDraws.add(drawId(role, phase, item.args, item.output));
+        (request.quality?.searchBatches && phase === "search" ? transientDraws : freshDraws).add(
+          drawId(role, phase, item.args, item.output)
+        );
     }
     if (
       !replay &&
@@ -989,8 +1182,16 @@ export function checkEvidence(
           : "make";
       if (!source) throw invalid();
       const digest = drawId(source, phase, item.args, input);
-      if (!freshDraws.has(digest)) {
-        if (search || !confirmedDraws.has(digest) || ++restored > execution.reuse.inputs) throw invalid();
+      if (!freshDraws.has(digest) && !transientDraws.has(digest)) {
+        const cachedOutputs = recovered.get([phase, ...item.args].join(":"));
+        if (
+          search ||
+          !confirmedDraws.has(digest) ||
+          (request.dataset
+            ? !cachedOutputs || cachedOutputs[cachedOutputs.length - 1] !== input
+            : ++restored > execution.reuse.inputs)
+        )
+          throw invalid();
       }
     }
     const key = `${phase}:${input}`;
@@ -1041,7 +1242,8 @@ export function checkEvidence(
     rows.push({ subjectDigest, id, item, observation, credit, profileHash });
   }
   if (!incomplete && counters.generatedWitnesses !== execution.work.freshSeeds) throw invalid();
-  const rejection = !incomplete && !replay ? validateCoverage(request, result, groups, searches) : undefined;
+  const rejection =
+    !incomplete && !replay ? validateCoverage(request, result, checks, groups, searches, recovered) : undefined;
   if (rejection) for (const row of rows) row.credit = null;
   if (!incomplete && replay && request.replay.check !== "compile" && checks.length < request.replay.repeat)
     throw invalid();
@@ -1065,9 +1267,32 @@ export function checkEvidence(
       throw invalid();
     if (runs[0].outcome !== "passed") for (const row of rows) row.credit = null;
   }
+  // Unselected draws cannot grant credit or be reused. Bind the validated
+  // observations in one operation receipt, keeping exported witnesses individual.
+  const unused: AiCheck[] = [];
+  const witnesses = new Map<string, string>();
+  if (!incomplete && request.quality?.searchBatches)
+    for (const c of result.corpus)
+      if (c.origin === "adversarial") witnesses.set(`${c.subtask}:${c.scenarioIndex}`, c.input.sha256);
+  const retained = request.quality?.searchBatches
+    ? rows.filter(({ item }) => {
+        if (item.phase !== "search") return true;
+        if (item.draw ? item.output && witnesses.get(item.args.join(":")) === item.output : exported.has(item.input))
+          return true;
+        unused.push(item);
+        return false;
+      })
+    : rows;
   return {
     rejection,
-    rows,
+    rows: retained,
+    ...(unused.length && {
+      unusedSearch: {
+        count: unused.length,
+        digest: aiContractDigest(unused),
+        cpuMs: unused.reduce((sum, item) => sum + (item.timeMs ?? 0), 0)
+      }
+    }),
     counters,
     ...(freshDraws.size && { draws: [...freshDraws].slice(0, 12000) }),
     ...(development && { development: { source: developmentSource(request), inputs: development } }),

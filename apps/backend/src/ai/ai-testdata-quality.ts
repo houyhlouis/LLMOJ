@@ -25,6 +25,7 @@ export interface AiQualityPlan {
 export interface AiQualityRequest {
   version: 1;
   smallGeneratorSearch?: 1;
+  searchBatches?: 1;
   oracleDomain?: { maxBytes: number; method: string; description: string };
   fuzzCases: { subtask: number; seed: number }[];
   smallMakeCode: string;
