@@ -8,6 +8,7 @@ import type { AiEstimate } from "./AiEstimate";
 import type { AiStartOptionValues } from "./AiStartOptions";
 import { startOptionFields } from "./AiStartOptions";
 import { estimateAuthoring, startAuthoring } from "./jobClient";
+import { type AiUrlReviewData, type UrlProblem, urlProblemText } from "./urlImport";
 
 /*
  * Creating a problem from a statement, and completing one: what is asked for, what the server says that means, and one
@@ -36,7 +37,9 @@ export interface AuthoringOptions {
 export interface AuthoringPlan {
   engine: string;
   phases: { action: string; purpose: string; model?: string; optional: boolean }[];
-  sources?: { kind: "photo" | "markdown" | "text" | "package"; attachment: boolean };
+  sources?: { kind: "photo" | "markdown" | "text" | "package" | "url"; attachment: boolean };
+  /** The statement that was read from a problem link, exactly as the draft would get it */
+  urlReview?: AiUrlReviewData;
   /** Whether the statement could be read without a model */
   extraction?: "structured" | "model";
   searchPolicy: "off" | "optional" | "required";
@@ -97,6 +100,10 @@ const CHANGED: Text = ["范围或设置已变化，请重新确认。", "Work or
 const STALE: Text = ["题面已更新，请刷新后重试。", "The statement changed. Refresh and retry."];
 const RELEASE: Text = ["附件已变化，请重新检查公开范围。", "The ZIP changed. Review file releases again."];
 const EXPIRED: Text = ["上传已过期，请重新上传。", "Upload expired. Upload again."];
+const PAGE_EXPIRED: Text = [
+  "预览已过期，请重新获取页面并再次核对。",
+  "The preview expired. Fetch the page again and review it once more."
+];
 const RESOURCE: Text = ["请检查时间和内存限制及其单位。", "Check the time and memory limits and their units."];
 const FILE_IO: Text = [
   "请注明标准输入输出或准确的输入输出文件名。",
@@ -191,9 +198,11 @@ export function useAuthoring(
   const [plan, setPlan] = useState<{ of: string; view: AuthoringPlan }>(null),
     [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set()),
     [phase, setPhase] = useState<"" | "checking" | "starting" | "lost">(""),
-    [error, setError] = useState<{ text: string; code?: string }>(null);
+    [error, setError] = useState<{ text: string; code?: string; retryAt?: number }>(null);
   // Where the material is, for as long as the server keeps it
   const material = useRef<Record<string, unknown>>(null);
+  // It came from a problem link: there is nothing to upload again
+  const fromUrl = useRef(false);
   const [expiresAt, setExpiresAt] = useState<string>(null);
   const reading = useRef<AbortController>(null);
   const attempt = useRef<Record<string, unknown>>(null);
@@ -219,8 +228,15 @@ export function useAuthoring(
     setSelected(new Set());
     setPhase("");
   }
-  const tell = (e: { code?: string; message: string }) =>
-    setError({ text: (e.code && conditionText(e.code)) || e.message, code: e.code });
+  const tell = (e: { code?: string; message: string; problem?: UrlProblem }) =>
+    setError({
+      text:
+        (e.code === "INVALID_IMPORT_MATERIAL" && fromUrl.current && aiText(...PAGE_EXPIRED)) ||
+        (e.code && (urlProblemText(e.code, e.problem) || conditionText(e.code))) ||
+        e.message,
+      code: e.code,
+      ...(e.problem?.retryAfter ? { retryAt: Date.now() + e.problem.retryAfter * 1000 } : {})
+    });
 
   async function estimate(source: Record<string, unknown>, of: string, choice: object = selection) {
     stop();
@@ -269,8 +285,13 @@ export function useAuthoring(
   const source = ready ? (material.current ?? subject) : null;
   const isCurrent = ready && !!plan && plan.of === asked;
   useEffect(() => {
-    if (!source || isCurrent || phase === "starting" || phase === "lost") return undefined;
+    if (!source || phase === "starting" || phase === "lost") return undefined;
+    // Whatever is still being estimated was for another choice, also when this one goes back to what is shown
     stop();
+    if (isCurrent) {
+      setPhase("");
+      return undefined;
+    }
     const timer = setTimeout(() => {
       setError(null);
       void estimate(source, asked);
@@ -283,7 +304,7 @@ export function useAuthoring(
     const timer = setTimeout(
       () => {
         discard();
-        setError({ text: aiText(...EXPIRED), code: "INVALID_IMPORT_MATERIAL" });
+        tell({ message: aiText(...EXPIRED), code: "INVALID_IMPORT_MATERIAL" });
       },
       Math.max(0, Date.parse(expiresAt) - Date.now())
     );
@@ -323,6 +344,8 @@ export function useAuthoring(
         setPlan(null);
         void estimate(subject, asked);
       } else if (CONFIRM_AGAIN.includes(e.code)) void estimate(source, asked);
+      // The judge isn't enabled any more: this preview can't be confirmed again
+      else if (e.code?.startsWith("URL_")) discard();
     }
     return undefined;
   }
@@ -342,6 +365,7 @@ export function useAuthoring(
     async preview(first: Record<string, unknown>) {
       discard();
       setError(null);
+      fromUrl.current = !!first.problemUrl;
       return !!(await estimate(first, JSON.stringify(fields), {}));
     },
     confirm: () =>

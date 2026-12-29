@@ -36,6 +36,9 @@ import { SolutionAdmission } from "./agent/admission";
 import { AiController } from "./ai.controller";
 import { AiModelSettingsController } from "./ai-model-settings.controller";
 
+import { UrlTransport } from "./url-import/transport";
+import { UrlImportService } from "./url-import/url-import.service";
+
 import { AuthModule } from "../auth/auth.module";
 import { AuditModule } from "../audit/audit.module";
 import { ProblemModule } from "../problem/problem.module";
@@ -97,7 +100,9 @@ import { RedisModule } from "../redis/redis.module";
     AiEvidenceService,
     AiReplayService,
     AiTestdataManifestService,
-    AiCandidateScoreService
+    AiCandidateScoreService,
+    UrlTransport,
+    UrlImportService
   ],
   controllers: [AiController, AiJobsController, AiModelSettingsController, AiStartController, VerificationReview],
   exports: [AiService]

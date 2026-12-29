@@ -115,6 +115,8 @@ export async function prepareProtocolGoal(
     info.subtasks?.some(t => t.timeLimit || t.memoryLimit || t.testcases?.some(c => c.timeLimit || c.memoryLimit))
   )
     refuse("Save the public statement and use standard streams with uniform time and memory limits.");
+  if (type === "Communication" && info.communicationMode === "grader" && !info.grader)
+    refuse("Install the communication grader and its public headers before checking this interface.");
   const helper = type === "Interaction" ? ("interactor" as const) : ("manager" as const);
   const { extract, value } = template(type, Object.keys(info.extraSourceFiles?.cpp ?? {}), declared);
   let contract: ProtocolSnapshot["contract"];

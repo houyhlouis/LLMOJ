@@ -115,7 +115,8 @@ export function dataPlan(
     version: 1,
     markdown: input.markdown,
     image: input.image,
-    nativeStatement: input.nativeStatement
+    nativeStatement: input.nativeStatement,
+    urlMaterial: input.urlMaterial
   };
   const kind = protocolSolution ?? workflowTask(action, definition.testdata);
   const limits = input.settings?.workflowBudget?.limits ?? siteLimits(kind, policy, config.workflowLimits?.[kind]);

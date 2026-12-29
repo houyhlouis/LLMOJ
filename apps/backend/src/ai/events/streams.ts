@@ -73,7 +73,7 @@ export class AiJobStreams implements OnModuleDestroy {
     return await requestContext.run({}, async () => {
       const user = await this.sessions.accessSessionById(ownerId, sessionId);
       if (!user || user.id !== ownerId) throw new AiError("PERMISSION_DENIED");
-      return await this.reader.head(user, id);
+      return await this.reader.head(user, id, "progress");
     });
   }
 
@@ -106,6 +106,7 @@ export class AiJobStreams implements OnModuleDestroy {
       await renew();
       const scope = jobScope(head);
       let revision = 0;
+      let { progressOnly } = head;
       let heartbeat = 0;
       let checkedPublication = 0;
       let connecting = true;
@@ -115,7 +116,7 @@ export class AiJobStreams implements OnModuleDestroy {
         if (!connecting) head = await authorize();
         const now = performance.now();
         let block = "";
-        const changed = revision !== head.revision;
+        const changed = revision !== head.revision || progressOnly !== head.progressOnly;
         const periodic = head.status === "completed" && now - checkedPublication >= 30000;
         if (connecting || changed || periodic) {
           const valid = cursor === "0" ? !connecting : await this.reader.log.retained(scope, cursor);
@@ -137,13 +138,18 @@ export class AiJobStreams implements OnModuleDestroy {
           block += `id: ${snapshot.cursor}\nevent: ${gap ? "reset" : "snapshot"}\ndata: ${JSON.stringify(snapshot)}\n\n`;
           cursor = snapshot.cursor;
           revision = snapshot.revision;
+          progressOnly = head.progressOnly;
           checkedPublication = now;
         }
         if (!block && now - heartbeat >= 12000) block = ": heartbeat\n\n";
         if (block) {
           const fresh = await authorize();
           if (signal.aborted || res.destroyed) return;
-          if (fresh.problemId !== head.problemId || performance.now() - renewed >= leaseMs)
+          if (
+            fresh.problemId !== head.problemId ||
+            fresh.progressOnly !== head.progressOnly ||
+            performance.now() - renewed >= leaseMs
+          )
             throw new AiError("STALE_REVISION");
           if (!started) {
             res.status(200).set({

@@ -7,7 +7,9 @@ import { aiText, stepText } from "./api";
 import { AiAttachmentReviewList } from "./AiAttachmentReview";
 import { stepNames } from "./AiAuthoringFields";
 import { AiEstimateView } from "./AiEstimate";
+import AiUrlReview from "./AiUrlReview";
 import { Authoring, AuthoringGoal, AuthoringPlan, conditionText, METADATA_STEPS, permissionNames } from "./authoring";
+import { offersManualEntry } from "./urlImport";
 import style from "./Ai.module.less";
 
 const confirmText = (goal: AuthoringGoal) =>
@@ -83,7 +85,8 @@ export default function AiAuthoringReview({
   goal,
   authoring,
   held,
-  onChangeScope
+  onChangeScope,
+  onManualEntry
 }: {
   goal: AuthoringGoal;
   authoring: Authoring;
@@ -91,6 +94,8 @@ export default function AiAuthoringReview({
   held?: boolean;
   /** Leads back to the choices */
   onChangeScope: () => void;
+  /** Leads to the fields for text and images, after a link that can't be read */
+  onManualEntry?: () => void;
 }) {
   const { view, isCurrent, phase, error, selected, expiresAt } = authoring;
   const heading = useRef<HTMLHeadingElement>(null);
@@ -117,6 +122,13 @@ export default function AiAuthoringReview({
           <Link href="/ai/configuration">{aiText("配置模型与搜索", "Configure model and search")}</Link>
         </>
       )}
+      {onManualEntry && offersManualEntry(error.code) && (
+        <p>
+          <Button type="button" size="small" basic onClick={onManualEntry}>
+            {aiText("改用文本或图片", "Use text or image")}
+          </Button>
+        </p>
+      )}
     </Message>
   );
   if (!view)
@@ -126,7 +138,7 @@ export default function AiAuthoringReview({
         {lost}
       </>
     );
-  const { scope, sources, extraction, searchPolicy, attachmentReview, limits, estimatedGenerations } = view;
+  const { scope, sources, extraction, searchPolicy, attachmentReview, limits, estimatedGenerations, urlReview } = view;
   const missing = permissionNames(scope.unavailable);
   const blocked = scope.unavailable.length > 0 || scope.gaps.length > 0 || !!limits?.paused;
   const busy = phase === "starting" || phase === "lost";
@@ -138,7 +150,8 @@ export default function AiAuthoringReview({
       <p role="status" className={style.notes}>
         {(!isCurrent || phase === "checking") && aiText("正在检查…", "Checking…")}
       </p>
-      {extraction && (
+      {urlReview && <AiUrlReview review={urlReview} />}
+      {extraction && !urlReview && (
         <p>
           {extraction === "structured"
             ? aiText("已识别题面，无需模型提取", "Statement recognized. No extraction call needed.")
@@ -150,9 +163,14 @@ export default function AiAuthoringReview({
           {aiText("草稿保持私有", "Draft stays private")}
           {expiresAt &&
             ` · ${aiText(
-              `上传有效至 ${new Date(expiresAt).toLocaleTimeString("zh-CN", { timeStyle: "short" })}`,
-              `Upload valid until ${new Date(expiresAt).toLocaleTimeString("en-US", { timeStyle: "short" })}`
+              `${urlReview ? "预览" : "上传"}有效至 ${new Date(expiresAt).toLocaleTimeString("zh-CN", { timeStyle: "short" })}`,
+              `${urlReview ? "Preview" : "Upload"} valid until ${new Date(expiresAt).toLocaleTimeString("en-US", { timeStyle: "short" })}`
             )}`}
+        </p>
+      )}
+      {urlReview && searchPolicy === "off" && (
+        <p className={style.notes}>
+          {aiText("只读取了此页面，没有进行网络搜索。", "Only this page was read. No web search was made.")}
         </p>
       )}
       <ol className={style.runList}>

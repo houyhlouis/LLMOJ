@@ -22,14 +22,17 @@ import { needsReview } from "./ai-candidate-comparisons";
 import { checkedSelection, withAttachment, sealAttachment } from "./ai-attachment-review";
 import { compileAiTask } from "./ai-task-definition";
 import { validateImage } from "./ai-import-fields";
-import { scopeDigest } from "./ai-import-goals";
+import { checkUrlSource, scopeDigest, type AuthoringInput } from "./ai-import-goals";
 import { authoringBudget, checkWorkflowBudget } from "./configuration/budget";
 import { jobRoute } from "./configuration/job";
 import { aiSite } from "./configuration/site";
 import { planAttempt } from "./ai-task-plan";
 import { aiJobFeatures } from "./ai-job-options";
 import { stageMaterial, openMaterial } from "./ai-import-material";
-import { packageStatement, deterministicStatement, type ImportedStatement } from "./ai-import-extraction";
+import { packageStatement, deterministicStatement, type StructuredImport } from "./ai-import-extraction";
+import { checkedSnapshot, enabledUrlJudge, requireEnabledJudge, urlReview } from "./ai-url-material";
+import { UrlImportService } from "./url-import/url-import.service";
+import { UrlImportError } from "./url-import/types";
 
 import { aiImportPreflight } from "./ai-import-preflight";
 import { resolveAiImportType } from "./ai-import-type";
@@ -87,6 +90,8 @@ async function boundedDiagnosticCall<T>(userId: number, work: () => Promise<T>):
  */
 @Injectable()
 export class AiService {
+  @Inject(UrlImportService) private readonly urlImports: UrlImportService;
+
   @Inject(ProblemTypeFactoryService) private readonly types: ProblemTypeFactoryService;
 
   @Inject(AiUsageService) private readonly usage: AiUsageService;
@@ -381,16 +386,19 @@ export class AiService {
     const { paused } = await this.coordinator.policy();
     // The history itself remains the owner's. Check current access once per distinct
     // problem and permission set before returning any of its detailed panels.
-    const access = new Map<string, Promise<boolean>>();
+    const access = new Map<string, Promise<boolean | "progressOnly">>();
     const eligible = await Promise.all(
       jobs.map(job => {
         const generation = compileAiTask(job.action, job.input).requiresGenerationRight;
-        const key = `${job.problemId}/${generation}/${!job.problemId && job.action === "import"}`;
+        const key =
+          job.action === "import" && job.input?.workflow === "draft_only"
+            ? job.id
+            : `${job.problemId}/${generation}/${!job.problemId && job.action === "import"}`;
         if (!access.has(key))
           access.set(
             key,
-            this.coordinator.assertJobAccess(user, job).then(
-              () => true,
+            this.coordinator.assertJobAccess(user, job, undefined, undefined, "progress").then(
+              permission => (permission === "progressOnly" ? permission : true),
               error => {
                 if (error instanceof AiError && ["PERMISSION_DENIED", "NO_SUCH_PROBLEM"].includes(error.code))
                   return false;
@@ -403,14 +411,24 @@ export class AiService {
     );
     const canRead = jobs.length && (await this.coordinator.canReadEvidence(user));
     return {
-      jobs: panels.map((panel, index) => (eligible[index] && canRead ? panel : withholdJobData(panel))),
+      jobs: panels.map((panel, index) => {
+        if (!eligible[index] || !canRead) return withholdJobData(panel);
+        return eligible[index] === "progressOnly" ? { ...panel, retryOptions: [], repairRoles: [] } : panel;
+      }),
       paused
     };
   }
 
-  private async resolveMaterial(user: UserEntity, input: StartAiJobDto, hold?: (uuid: string) => Promise<void>) {
-    const result: StartAiJobDto & { nativeStatement?: ImportedStatement } = { ...input };
+  private async resolveMaterial(
+    user: UserEntity,
+    input: AuthoringInput,
+    authoring: boolean,
+    hold?: (uuid: string) => Promise<void>
+  ) {
+    const result: AuthoringInput & StructuredImport = { ...input };
     delete result.nativeStatement;
+    delete result.urlMaterial;
+    delete result.problemUrl;
     let digest: string;
     let expires = Infinity;
     if (input.materialHandle) {
@@ -424,6 +442,13 @@ export class AiService {
         user.id,
         input.materialHandle
       );
+      if (material.urlMaterial) {
+        if (!authoring) throw new AiError("AI_SCOPE_CONFIRMATION_REQUIRED");
+        checkUrlSource(input, true);
+        requireEnabledJudge(material.urlMaterial.judge);
+        result.problemType = material.urlMaterial.statement.problemType;
+        result.communicationMode = material.urlMaterial.statement.communicationMode;
+      }
       Object.assign(result, material);
       digest = review;
       // openMaterial authenticated the handle, including its original deadline.
@@ -458,9 +483,10 @@ export class AiService {
 
   private async validateStart(
     user: UserEntity,
-    input: StartAiJobDto & { nativeStatement?: ImportedStatement },
+    input: StartAiJobDto & StructuredImport,
     preview = false,
-    policy?: AiPolicy
+    policy?: AiPolicy,
+    pendingUrl = false
   ) {
     let problem: Awaited<ReturnType<AiJobCoordinator["editable"]>>;
     await this.coordinator.requirePrivilege(user, UserPrivilegeType.UseAi);
@@ -477,7 +503,7 @@ export class AiService {
       if (input.problemId != null) throw new AiError("INVALID_IMPORT_TARGET");
       await this.coordinator.requirePrivilege(user, UserPrivilegeType.ImportProblem);
       if (!(await this.problemAccess.userHasCreateProblemPermission(user))) throw new AiError("PERMISSION_DENIED");
-      if (!input.markdown?.trim() && !input.image && !input.nativeStatement)
+      if (!input.markdown?.trim() && !input.image && !input.nativeStatement && !input.urlMaterial && !pendingUrl)
         throw new AiError("IMPORT_CONTENT_REQUIRED");
       resolveAiImportType(input.markdown || "", undefined, input.problemType);
       if (input.communicationMode && input.problemType && input.problemType !== "Communication")
@@ -496,7 +522,7 @@ export class AiService {
       task.checkConfiguration(
         input.action !== "import"
           ? input.action !== "difficulty"
-          : task.actions.length > 1 || !deterministicStatement(input)
+          : task.actions.length > 1 || (!pendingUrl && !deterministicStatement(input))
       );
     const route = await jobRoute(
       this.jobs?.manager,
@@ -508,20 +534,25 @@ export class AiService {
     const snapshot = problem && (await this.workflow.problemSnapshot(problem));
     const plan = planAttempt({
       action: input.action,
+      pendingUrl,
       config,
       snapshot,
       input: { ...input, engine: route.engine, authoring: 1, features: aiJobFeatures() }
     });
-    const run = authoringBudget(input.action, plan.task, plan.estimate);
+    // The reader resolves the protocol. Until then only the lower bound is unavoidable.
+    const run = authoringBudget(input.action, plan.task, plan.estimate, pendingUrl);
     const limits = policy ?? (await this.coordinator.policy());
     run(() => checkWorkflowBudget(input.action, task.testdata, limits, config.workflowLimits));
     return { config, route, snapshot, plan, run };
   }
 
-  async estimateAuthoring(user: UserEntity, input: StartAiJobDto) {
+  async estimateAuthoring(user: UserEntity, input: AuthoringInput, signal?: AbortSignal) {
+    if (!user || (input.expectedOwnerId !== undefined && input.expectedOwnerId !== user.id))
+      throw new AiError("PERMISSION_DENIED");
+    if (input.problemUrl !== undefined && input.action !== "import") throw new AiError("INVALID_IMPORT_TARGET");
     const limits = await this.coordinator.policy();
     if (input.action === "import") {
-      const { view: result, config, route, run } = await this.importPlan(user, input, limits);
+      const { view: result, config, route, run } = await this.importPlan(user, input, limits, signal);
       const { engine } = route;
       const materialHandle = result.materialHandle || input.materialHandle;
       if (input.attachmentSelection) {
@@ -533,7 +564,9 @@ export class AiService {
         engine,
         limits,
         materialHandle,
-        scopeDigest: run(() => scopeDigest(user.id, { ...input, materialHandle }, config, limits, route))
+        scopeDigest: run(() =>
+          scopeDigest(user.id, { ...input, materialHandle }, config, limits, route, result.urlReview?.statement)
+        )
       };
     }
     const { config, route, snapshot, plan } = await this.validateStart(user, input, true, limits);
@@ -576,9 +609,31 @@ export class AiService {
     return (await this.importPlan(user, input)).view;
   }
 
-  private async importPlan(user: UserEntity, input: StartAiJobDto, limits?: AiPolicy) {
+  private async importPlan(user: UserEntity, input: AuthoringInput, limits?: AiPolicy, signal?: AbortSignal) {
     if (input.action !== "import") throw new AiError("INVALID_IMPORT_TARGET");
-    const { result, digest, expires } = await this.resolveMaterial(user, input);
+    const { problemUrl } = input;
+    if (problemUrl !== undefined) {
+      if (!limits || !input.stageMaterial) throw new AiError("INVALID_IMPORT_MATERIAL");
+      checkUrlSource(input, false);
+    }
+    const { result, digest, expires } = await this.resolveMaterial(user, input, !!limits);
+    if (problemUrl !== undefined) {
+      // previewScope reads the owner and grants in a transaction that ends before any network activity.
+      const permissions = await this.coordinator.previewScope(user, result);
+      if (permissions.unavailable.length) throw new AiError("PERMISSION_DENIED");
+      if (limits.paused) throw new AiError("AI_PAUSED");
+      const pending = await this.validateStart(user, result, false, limits, true);
+      await this.coordinator.checkNewJobCapacity(user.id, pending.plan.task.testdata);
+      const judge = enabledUrlJudge(problemUrl);
+      if (signal?.aborted) throw new UrlImportError("URL_TIMEOUT", "timeout");
+      const page = await this.urlImports.read(user.id, problemUrl, signal);
+      if (signal?.aborted) throw new UrlImportError("URL_TIMEOUT", "timeout");
+      // Validate the exact JSON representation the handle and the job will retain.
+      result.urlMaterial = checkedSnapshot(JSON.parse(JSON.stringify(page ?? null)));
+      if (result.urlMaterial.judge !== judge) throw new UrlImportError("URL_ID_MISMATCH", "identity");
+      result.problemType = result.urlMaterial.statement.problemType;
+      result.communicationMode = result.urlMaterial.statement.communicationMode;
+    }
     const { config, route, plan, run } = await this.validateStart(user, result, false, limits);
     const preview = aiImportPreflight(result, config, route.engine);
     const scope =
@@ -611,6 +666,7 @@ export class AiService {
     const view = {
       ...preview,
       ...stage,
+      ...(result.urlMaterial && { urlReview: urlReview(result.urlMaterial) }),
       ...(Number.isFinite(deadline) && { materialExpiresAt: new Date(deadline).toISOString() }),
       attachmentReview,
       scope: scope && {
@@ -629,7 +685,8 @@ export class AiService {
     return await withAttachment(this.files, attachment, type, async ({ review }) => review);
   }
 
-  async start(user: UserEntity, input: StartAiJobDto) {
+  async start(user: UserEntity, input: StartAiJobDto, confirmation?: "v2") {
+    if ("problemUrl" in input) throw new AiError("INVALID_IMPORT_MATERIAL");
     // Old browser tabs must not re-enable the removed automatic-on-save workflow.
     if (input.automatic) return { skipped: true };
     const retry = input.action === "import" && input.operationId;
@@ -638,12 +695,15 @@ export class AiService {
       await this.coordinator.requirePrivilege(user, UserPrivilegeType.ImportProblem);
     }
     let job = retry && (await this.coordinator.existingImport(user, input));
+    if (job?.state?.importOrigin && !confirmation) throw new AiError("AI_SCOPE_CONFIRMATION_REQUIRED");
     if (!job) {
       let hold: Awaited<ReturnType<FileService["holdAiUpload"]>>;
       try {
-        const { result, digest } = await this.resolveMaterial(user, input, async uuid => {
+        const { result, digest } = await this.resolveMaterial(user, input, confirmation === "v2", async uuid => {
           hold = await this.files.holdAiUpload(uuid);
         });
+        if (result.urlMaterial && (!input.scopeDigest || !input.operationId || input.expectedOwnerId !== user.id))
+          throw new AiError("AI_SCOPE_CONFIRMATION_REQUIRED");
         const { run } = await this.validateStart(user, result);
         const attachment = result.action === "import" && result.attachmentToken && !result.nativeStatement;
         if (attachment) {

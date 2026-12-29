@@ -3,6 +3,7 @@ import { noteSessionEnded, sessionHeaders } from "@/utils/session";
 import { describeFailure, errorCode, send } from "@/utils/transport";
 import { aiError } from "./api";
 import type { AuthoringPlan } from "./authoring";
+import type { UrlProblem } from "./urlImport";
 
 /*
  * One AI job for its author (`api/ai/v2/jobs/{id}`): its current state, what happens to it while it runs, and the two
@@ -106,7 +107,9 @@ export class AiJobError extends Error {
     message: string,
     readonly code?: string,
     /** The change may have been made all the same: read the job before sending the same confirmation again */
-    readonly unconfirmed = false
+    readonly unconfirmed = false,
+    /** More about a problem link that brought nothing */
+    readonly problem?: UrlProblem
   ) {
     super(message);
   }
@@ -126,6 +129,17 @@ interface JobRequest {
   signal?: AbortSignal;
 }
 
+/** Only a name and two numbers: the texts are the page's own */
+function urlProblem(data: { reason?: unknown; sample?: unknown; retryAfter?: unknown }): UrlProblem {
+  const count = (value: unknown) =>
+    Number.isSafeInteger(value) && (value as number) > 0 ? (value as number) : undefined;
+  return {
+    reason: typeof data.reason === "string" ? data.reason : undefined,
+    sample: count(data.sample),
+    retryAfter: count(data.retryAfter)
+  };
+}
+
 async function request<T>(path: string, options: JobRequest): Promise<T> {
   const reply = await send({ path, ...options });
   if (reply.lost === "cancelled") throw new DOMException("Cancelled.", "AbortError");
@@ -137,7 +151,8 @@ async function request<T>(path: string, options: JobRequest): Promise<T> {
       code ?? { 403: "PERMISSION_DENIED", 404: "NO_SUCH_JOB" }[reply.status],
       options.method === "post" &&
         reply.lost !== "outdated" &&
-        (reply.unconfirmed || !!reply.lost || reply.status >= 500)
+        (reply.unconfirmed || !!reply.lost || reply.status >= 500),
+      code?.startsWith("URL_") ? urlProblem(reply.data) : undefined
     );
   return reply.data;
 }

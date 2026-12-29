@@ -2,6 +2,8 @@ import { ProblemJudgeInfoInteraction } from "../interaction/problem-judge-info.i
 
 /** Two fresh contestant processes, connected only through the trusted manager. */
 export interface ProblemJudgeInfoCommunication extends Omit<ProblemJudgeInfoInteraction, "interactor"> {
+  /** The declared contestant interface of an imported draft, before its files are installed. */
+  communicationMode?: "run-twice" | "grader";
   manager: Omit<ProblemJudgeInfoInteraction["interactor"], "interface" | "sharedMemorySize"> & {
     interface: "run-twice";
   };

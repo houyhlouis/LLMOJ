@@ -12,6 +12,7 @@ import AiAuthoringReview from "./AiAuthoringReview";
 import AiJobs from "./AiJobs";
 import { defaultStartOptions, labelledBy } from "./AiStartOptions";
 import { authoringFields, AuthoringOptions, METADATA_STEPS, useAuthoring } from "./authoring";
+import { judgeNames, urlExample, urlJudges } from "./urlImport";
 import style from "./Ai.module.less";
 
 interface ImportPhoto {
@@ -112,7 +113,9 @@ const MAX_IMAGE = 10 * 1024 * 1024;
 
 export const AiImportPage = observer(function AiImportPage() {
   const navigation = useNavigationChecked();
-  const [mode, setMode] = useState<"text" | "package">("text");
+  const [mode, setMode] = useState<"text" | "url" | "package">("text");
+  // Written or pasted, a link does nothing. The server reads it once when somebody asks for the preview.
+  const [url, setUrl] = useState("");
   // The sources of the import, each shown and removable on its own. `text` is the statement or the notes; when it came
   // from a file, `textFile` remembers the file and what it held, so edited text is told apart from the file's text.
   const [text, setText] = useState(""),
@@ -130,8 +133,8 @@ export const AiImportPage = observer(function AiImportPage() {
     ...{ goal: "import", steps: METADATA_STEPS, tutorial: true, count: 20, data: defaultStartOptions },
     ...{ problemType: "auto", communicationMode: "auto" }
   });
-  // A package says itself what it is
-  const fields = authoringFields(mode === "package" ? { ...options, problemType: "auto" } : options);
+  // A package and a problem's page say themselves what they are
+  const fields = authoringFields(mode === "text" ? options : { ...options, problemType: "auto" });
   const authoring = useAuthoring(fields, {
     onStarted: id => navigation.navigate(`/ai/jobs/${id}`),
     onSendAgain: () => uploads.current.clear()
@@ -157,8 +160,24 @@ export const AiImportPage = observer(function AiImportPage() {
       window.removeEventListener("pagehide", cancel);
     };
   }, []);
-  // What was looked at isn't what would be imported any more
-  useEffect(() => authoring.discard(), [mode, text, photo, attachment, packageFile]);
+  // What was looked at isn't what would be imported any more, nor is what is still being read
+  useEffect(() => {
+    checking.current?.abort();
+    authoring.discard();
+  }, [mode, text, photo, attachment, packageFile, url]);
+  const toText = useRef(false);
+  useEffect(() => {
+    if (toText.current) document.getElementById("ai-import-markdown")?.focus();
+    toText.current = false;
+  }, [mode]);
+  // A judge that asked to wait gets no request before that
+  const retryAt = mode === "url" ? (authoring.error?.retryAt ?? 0) : 0;
+  const [, setNow] = useState(0);
+  useEffect(() => {
+    if (retryAt <= Date.now()) return undefined;
+    const timer = setTimeout(() => setNow(Date.now()), retryAt - Date.now());
+    return () => clearTimeout(timer);
+  }, [retryAt]);
 
   const readFile = async (input: HTMLInputElement, kind: FileKind) => {
     const file = input.files?.[0];
@@ -241,6 +260,10 @@ export const AiImportPage = observer(function AiImportPage() {
     setPending(true);
     setError("");
     try {
+      if (mode === "url") {
+        await authoring.preview({ problemUrl: url.trim() });
+        return;
+      }
       const file = mode === "package" ? packageFile : attachment;
       if (file && !uploads.current.has(file)) {
         const token = await uploadAiAttachment(
@@ -274,11 +297,19 @@ export const AiImportPage = observer(function AiImportPage() {
     }
   };
 
-  const busy = pending || ["starting", "lost"].includes(authoring.phase);
+  const locked = ["starting", "lost"].includes(authoring.phase);
+  const busy = pending || locked;
+  const judges = urlJudges();
+  const waiting = retryAt > Date.now();
   const isReading = Object.values(reading).some(Boolean);
   const { goal, steps, count } = options;
+  const provided = {
+    text: !!text.trim() || !!photo,
+    url: /^https:\/\/\S+$/i.test(url.trim()),
+    package: !!packageFile
+  }[mode];
   const usable =
-    (mode === "package" ? !!packageFile : !!text.trim() || !!photo) &&
+    provided &&
     (goal !== "metadata" || steps.length > 0) &&
     (goal !== "complete" || (Number.isInteger(count) && count >= 5 && count <= 1000));
   const zipInput = (id: string, label: string, kind: FileKind) => (
@@ -306,11 +337,12 @@ export const AiImportPage = observer(function AiImportPage() {
           <Header as="h2" size="small">
             {aiText("1. 题面", "1. Statement")}
           </Header>
-          <fieldset className={style.choices} disabled={busy}>
+          <fieldset className={style.choices} disabled={mode === "url" ? locked : busy}>
             <legend>{aiText("来源", "Source")}</legend>
             {(
               [
                 ["text", aiText("文本或图片", "Text or image")],
+                ...(judges.length ? [["url", aiText("题目链接", "Problem URL")] as const] : []),
                 ["package", aiText("本站题目包", "Site problem package")]
               ] as const
             ).map(([value, name]) => (
@@ -322,7 +354,38 @@ export const AiImportPage = observer(function AiImportPage() {
           </fieldset>
           {error && <Message negative visible role="alert" content={error} />}
           {isReading && <p role="status">{aiText("正在读取…", "Reading…")}</p>}
-          {mode === "package" ? (
+          {mode === "url" ? (
+            <>
+              <Form.Input
+                type="url"
+                inputMode="url"
+                autoComplete="off"
+                spellCheck={false}
+                maxLength={2048}
+                {...labelledBy("ai-import-url", aiText("题目链接（https）", "Problem link (https)"))}
+                aria-describedby="ai-import-url-help"
+                placeholder={urlExample()}
+                disabled={locked}
+                value={url}
+                onChange={(_e, { value }) => setUrl(value)}
+                onKeyDown={(event: React.KeyboardEvent) => {
+                  if (event.key === "Enter" && usable && !busy && !waiting && !authoring.view) void check();
+                }}
+              />
+              <div id="ai-import-url-help" className={`${style.notes} ${style.urlHelp}`}>
+                <p>
+                  {aiText(`支持：${judgeNames()}。例如：`, `Supported: ${judgeNames()}. Example: `)}
+                  <code>{urlExample()}</code>
+                </p>
+                <p>
+                  {aiText(
+                    "检查时，服务器会向该网站请求一次此页面。请确保你有权使用该题面。",
+                    "Checking requests this page once from the judge. Make sure that you may reuse the statement."
+                  )}
+                </p>
+              </div>
+            </>
+          ) : mode === "package" ? (
             <>
               {zipInput(
                 "ai-import-package",
@@ -377,19 +440,21 @@ export const AiImportPage = observer(function AiImportPage() {
               </p>
             </>
           )}
-          <InputList
-            text={mode === "text" ? text : ""}
-            textFile={textFile}
-            photo={mode === "text" ? photo : null}
-            attachment={mode === "text" ? attachment : packageFile}
-            disabled={busy || isReading}
-            onRemoveText={() => {
-              setText("");
-              setTextFile(null);
-            }}
-            onRemovePhoto={() => setPhoto(null)}
-            onRemoveAttachment={() => (mode === "text" ? setAttachment : setPackageFile)(null)}
-          />
+          {mode !== "url" && (
+            <InputList
+              text={mode === "text" ? text : ""}
+              textFile={textFile}
+              photo={mode === "text" ? photo : null}
+              attachment={mode === "text" ? attachment : packageFile}
+              disabled={busy || isReading}
+              onRemoveText={() => {
+                setText("");
+                setTextFile(null);
+              }}
+              onRemovePhoto={() => setPhoto(null)}
+              onRemoveAttachment={() => (mode === "text" ? setAttachment : setPackageFile)(null)}
+            />
+          )}
 
           <div ref={goals} tabIndex={-1} className={style.importGoals}>
             <Header as="h2" size="small">
@@ -457,6 +522,21 @@ export const AiImportPage = observer(function AiImportPage() {
               </Button>
             </>
           )}
+          {pending && mode === "url" && !authoring.view && (
+            <div className={style.urlReading}>
+              <span role="status">{aiText("正在获取并检查题目…", "Retrieving and checking the problem…")}</span>
+              <Button
+                type="button"
+                size="small"
+                onClick={() => {
+                  checking.current?.abort();
+                  authoring.discard();
+                }}
+              >
+                {aiText("取消", "Cancel")}
+              </Button>
+            </div>
+          )}
           {!authoring.view && authoring.phase !== "lost" && (
             <>
               <Button
@@ -464,15 +544,24 @@ export const AiImportPage = observer(function AiImportPage() {
                 primary
                 fluid
                 loading={pending && !upload}
-                disabled={busy || isReading || !usable}
+                disabled={busy || isReading || !usable || waiting}
                 onClick={() => void check()}
               >
-                {aiText("检查并预览", "Check and preview")}
+                {mode === "url" && authoring.error?.code === "INVALID_IMPORT_MATERIAL"
+                  ? aiText("重新获取", "Fetch again")
+                  : aiText("检查并预览", "Check and preview")}
               </Button>
               <p className={style.notes}>
                 {usable
                   ? aiText("这一步不调用模型，也不产生费用。", "This step calls no model and costs nothing.")
-                  : aiText("请先提供题面。", "Provide a statement first.")}
+                  : provided
+                    ? aiText("请先选择要做的事。", "Choose the work first.")
+                    : mode === "url"
+                      ? aiText(
+                          "请先填写以 https:// 开头的题目链接。",
+                          "Enter a problem link that starts with https:// first."
+                        )
+                      : aiText("请先提供题面。", "Provide a statement first.")}
               </p>
             </>
           )}
@@ -481,6 +570,10 @@ export const AiImportPage = observer(function AiImportPage() {
             authoring={authoring}
             held={isReading}
             onChangeScope={() => goals.current?.focus()}
+            onManualEntry={() => {
+              toText.current = true;
+              setMode("text");
+            }}
           />
         </div>
       </Form>

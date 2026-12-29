@@ -21,11 +21,11 @@ import type { AiPolicy } from "../../settings/ai-policy.service";
 // transaction. The saved limits alone suffice once the job owns the plan.
 const planned = new AsyncLocalStorage<{ metadata: boolean; turns: number; searches: number }>();
 
-export function authoringBudget(action: AiAction, task: AiTask, estimate: GenerationEstimate) {
+export function authoringBudget(action: AiAction, task: AiTask, estimate: GenerationEstimate, pendingUrl = false) {
   const reviews = estimate.contingencies.find(item => item.step === "source.review")?.max ?? 0;
   const plan = {
     metadata: action === "import" && !task.testdata && task.actions.length > 1,
-    turns: estimate.ordinary.max + reviews,
+    turns: (pendingUrl ? estimate.ordinary.min : estimate.ordinary.max) + reviews,
     searches: reviews ? 8 : 0
   };
   return <T>(work: () => T) => planned.run(plan, work);

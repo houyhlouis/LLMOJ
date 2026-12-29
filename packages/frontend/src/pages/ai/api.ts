@@ -544,6 +544,10 @@ const errors: Record<string, [string, string]> = {
     "A file's content doesn't match what was recorded at upload. Upload it again, then retry."
   ],
   INVALID_AI_ACTION: ["无法用所选步骤开始任务，请重新选择。", "A job can't start with these steps. Choose them again."],
+  INVALID_IMPORT_MATERIAL: [
+    "导入的内容已失效或发生变化，请重新导入。",
+    "The imported content has expired or changed. Import it again."
+  ],
   AI_SCORING_REVIEW_REQUIRED: [
     "生成的数据无法按题目现有的计分设置发布。请查看下方的差异：确认后可按新的设置继续，或先在评测设置中修改子任务后重试。",
     "The generated data can't be published with the problem's current scoring settings. Review the difference below: approve it to continue with the new settings, or change the subtasks in the judging settings first and retry."
@@ -1580,6 +1584,8 @@ export interface AiJobDetail {
   publication?: AiPublication;
   /** Of a translation, for those who may edit the statement */
   translationReview?: AiTranslationReview;
+  /** Where the statement was read, if it was imported by its link */
+  importOrigin?: { judge: string; problemKey: string; canonicalUrl: string; retrievedAt: string };
   /** What the job used (models, requests, phases); null for jobs from before usage was recorded */
   metrics?: import("./AiJobMetrics").AiJobMetricsData | null;
   /** Timing, milestones and accounting; null for jobs without these records or on older servers */

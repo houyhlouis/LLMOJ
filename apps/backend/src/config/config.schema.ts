@@ -23,6 +23,7 @@ import { Type } from "class-transformer";
 import { ConfigRelation, ConfigRelationType } from "./config-relation.decorator";
 
 import { If, isEmoji, IsEmoji, IsPortNumber } from "../common/validators";
+import { URL_JUDGES, type UrlJudge } from "../ai/url-import/types";
 
 class ServerConfig {
   @IsIP()
@@ -401,6 +402,9 @@ class PreferenceConfigPagination {
 class PreferenceConfigMisc {
   @ApiProperty({ readOnly: true })
   readonly aiSolutions: boolean;
+
+  @ApiProperty({ enum: [...URL_JUDGES], isArray: true, readOnly: true })
+  readonly aiUrlImportJudges: UrlJudge[];
 
   @IsString()
   @ApiProperty()

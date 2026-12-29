@@ -36,6 +36,8 @@ import { lockLease } from "./operation/lease";
 import { AiOperationEntity } from "./operation/operation.entity";
 import type { Task } from "./v2/contracts";
 import { scopeDigest } from "./ai-import-goals";
+import { importOrigin, requireEnabledJudge } from "./ai-url-material";
+import type { StructuredImport } from "./ai-import-extraction";
 import { aiJobFeatures } from "./ai-job-options";
 import { checkLiveBinding } from "./ai-source-safety";
 import { searchSessions } from "./ai-search-session";
@@ -190,19 +192,52 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     this.work().catch(e => this.workerFailed("worker", e));
   }
 
+  // Finishing the creation receipt and reading progress do not edit the new problem.
+  // Attachments, packages and all follow-up actions still require Modify.
+  private async checkImportProgress(
+    owner: UserEntity,
+    job: Pick<AiJobEntity, "id" | "ownerId" | "problemId"> & Partial<Pick<AiJobEntity, "input" | "state">>,
+    manager?: EntityManager
+  ) {
+    const draft = manager
+      ? await manager.findOneBy(ProblemEntity, { id: job.problemId })
+      : await this.problems.findProblemById(job.problemId);
+    if (!draft) throw new AiError("NO_SUCH_PROBLEM");
+    if (await this.problemAccess.userHasPermission(owner, draft, ProblemPermissionType.Modify, undefined, manager))
+      return "authorized" as const;
+    if (owner.id !== job.ownerId || draft.ownerId !== owner.id) throw new AiError("PERMISSION_DENIED");
+    const { input } = job;
+    // Conditional reads have only the job head. Do not hydrate the private input for them.
+    const ordinary = input
+      ? input.authoring === 1 &&
+        input.workflow === "draft_only" &&
+        !input.packageImport &&
+        !input.nativeStatement &&
+        !input.attachmentToken &&
+        !input.attachmentArchive &&
+        !job.state?.attachmentInstalled
+      : await this.db.manager
+          .createQueryBuilder(AiJobEntity, "j")
+          .where({ id: job.id, ownerId: owner.id, problemId: draft.id, action: "import" })
+          .andWhere("JSON_VALUE(j.input,'$.authoring') = 1 AND JSON_VALUE(j.input,'$.workflow') = 'draft_only'")
+          .andWhere("COALESCE(CAST(JSON_VALUE(j.input,'$.packageImport') AS CHAR),'false') IN ('false','0')")
+          .andWhere("JSON_VALUE(j.input,'$.nativeStatement.problemType') IS NULL")
+          .andWhere(
+            "JSON_VALUE(j.input,'$.attachmentToken') IS NULL AND JSON_VALUE(j.input,'$.attachmentArchive') IS NULL"
+          )
+          .andWhere("JSON_VALUE(j.state,'$.attachmentInstalled') IS NULL")
+          .getExists();
+    if (!ordinary) throw new AiError("PERMISSION_DENIED");
+    await this.scope(owner, "import", { workflow: "draft_only" }, manager);
+    return "progressOnly" as const;
+  }
+
   private async originalJob(manager: EntityManager, owner: UserEntity, id: string, input: StartAiJobDto) {
     const job = await manager.getRepository(AiJobEntity).findOneBy({ id, ownerId: owner.id });
     if (!job) throw new AiError("NO_SUCH_JOB");
     if (input.action === "import" && !input.problemId && job.action === "import") {
       // The workflow can have attached the draft since the original response was lost.
-      if (job.problemId) {
-        const draft = await manager.findOneBy(ProblemEntity, { id: job.problemId });
-        if (!draft) throw new AiError("NO_SUCH_PROBLEM");
-        if (
-          !(await this.problemAccess.userHasPermission(owner, draft, ProblemPermissionType.Modify, undefined, manager))
-        )
-          throw new AiError("PERMISSION_DENIED");
-      }
+      if (job.problemId) await this.checkImportProgress(owner, job, manager);
     } else if (job.problemId !== (input.problemId || null)) throw new AiError("NO_SUCH_JOB");
     return job;
   }
@@ -216,15 +251,21 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  async checkNewJobCapacity(ownerId: number, testdata: boolean, manifest = aiSite().manifest, repository = this.jobs) {
+    if ((await repository.countBy({ ownerId, status: In(["queued", "running"]) })) >= 100)
+      throw new AiError("TOO_MANY_ACTIVE_JOBS");
+    if (!manifest && testdata) throw new AiError("AI_MANIFEST_DISABLED");
+  }
+
   /**
    * Queues a job for the user. A problem has at most one active job: the user's own job with the same action is
    * returned instead of a new one. A user has at most 100 active jobs.
    */
   async enqueue(
     user: UserEntity,
-    input: StartAiJobDto,
+    input: StartAiJobDto & StructuredImport,
     selection = input.attachmentSelection,
-    request = input,
+    request: StartAiJobDto = input,
     archive?: Awaited<ReturnType<typeof import("./ai-attachment-review").sealAttachment>>,
     hold?: Awaited<ReturnType<import("../file/file.service").FileService["holdAiUpload"]>>
   ): Promise<AiJobEntity> {
@@ -275,6 +316,10 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
         const config = await this.configuration.config(owner.id, manager, true);
         const confirmedSettings = workflowSettingsDigest(config);
         const limits = await this.policy(manager);
+        if (input.urlMaterial) {
+          requireEnabledJudge(input.urlMaterial.judge);
+          if (limits.paused) throw new AiError("AI_PAUSED");
+        }
         settings ??= await newJobSettings(
           manager,
           owner,
@@ -292,7 +337,10 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
         )
           throw new AiError("AI_SCOPE_CHANGED");
         if (request.scopeDigest) {
-          if (request.scopeDigest !== scopeDigest(owner.id, request, config, limits, settings))
+          if (
+            request.scopeDigest !==
+            scopeDigest(owner.id, request, config, limits, settings, input.urlMaterial?.statement)
+          )
             throw new AiError("AI_SCOPE_CHANGED");
         }
         if (
@@ -333,11 +381,9 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
             throw new AiError("PROBLEM_AI_BUSY");
           }
         }
-        if ((await repository.countBy({ ownerId: user.id, status: In(["queued", "running"]) })) >= 100)
-          throw new AiError("TOO_MANY_ACTIVE_JOBS");
+        await this.checkNewJobCapacity(owner.id, task.testdata, settings.manifest, repository);
         const features = aiJobFeatures();
         const { count } = task;
-        if (!settings.manifest && task.testdata) throw new AiError("AI_MANIFEST_DISABLED");
         const captured: AiJobEntity["input"] = {
           features,
           authoring: 1,
@@ -353,13 +399,14 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           workflow: input.workflow || "default",
           corpusPolicy: input.corpusPolicy || "private",
           allocationMode: input.allocationMode || "coverage",
-          nativeStatement: (input as AiJobEntity["input"]).nativeStatement,
-          packageImport: !!(input as AiJobEntity["input"]).nativeStatement,
+          nativeStatement: input.nativeStatement,
+          packageImport: !!input.nativeStatement,
+          ...(input.urlMaterial && { urlMaterial: input.urlMaterial }),
           metadataSteps: input.metadataSteps,
           skipTutorial: input.skipTutorial,
           markdown: input.markdown,
           image: input.image,
-          attachmentToken: (input as AiJobEntity["input"]).nativeStatement ? undefined : input.attachmentToken,
+          attachmentToken: input.nativeStatement ? undefined : input.attachmentToken,
           attachmentSelection: selection,
           problemType: input.problemType,
           communicationMode: input.communicationMode
@@ -387,6 +434,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           delete captured.markdown;
           delete captured.image;
           delete captured.nativeStatement;
+          delete captured.urlMaterial;
           if (input.action !== "import") {
             delete captured.attachmentToken;
             delete captured.attachmentSelection;
@@ -418,7 +466,9 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
             ...(engine === "graph"
               ? { graphBase: EMPTY_HEAD, sharedQualificationOffset: randomInt(4096, 1073741824) }
               : {}),
-            sourceHints: importSourceCandidates(input.markdown || "")
+            ...(input.urlMaterial
+              ? { importOrigin: importOrigin(input.urlMaterial), sourceHints: [input.urlMaterial.canonicalUrl] }
+              : { sourceHints: importSourceCandidates(input.markdown || "") })
           },
           error: null
         });
@@ -1166,7 +1216,9 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           !(await this.problemAccess.userHasPermission(user, problem, ProblemPermissionType.Modify, undefined, manager))
         )
           throw new AiError("PERMISSION_DENIED");
-      } else await this.editable(user, current.problemId);
+      } else if (current.action === "import" && input?.workflow === "draft_only")
+        await this.checkImportProgress(user, current);
+      else await this.editable(user, current.problemId);
     }
     await this.assertControls(current, user, manager);
     return user;
@@ -1209,7 +1261,8 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     user: UserEntity,
     job: Pick<AiJobEntity, "id" | "ownerId" | "action" | "problemId">,
     manager?: EntityManager,
-    problem?: ProblemEntity
+    problem?: ProblemEntity,
+    purpose?: "progress"
   ) {
     if (!user || !job || job.ownerId !== user.id) throw new AiError("NO_SUCH_JOB");
     await this.requirePrivilege(user, UserPrivilegeType.UseAi, manager);
@@ -1225,7 +1278,9 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
         : job.action === "testdata";
     if (testdata) await this.requirePrivilege(user, UserPrivilegeType.GenerateTestdata, manager);
     if (job.problemId) {
-      if (!manager) await this.editable(user, job.problemId);
+      if (!manager && purpose === "progress" && job.action === "import" && !testdata)
+        return await this.checkImportProgress(user, job);
+      else if (!manager) await this.editable(user, job.problemId);
       else if (
         !problem ||
         problem.id !== job.problemId ||
@@ -1235,6 +1290,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     } else if (job.action === "import") await this.requirePrivilege(user, UserPrivilegeType.ImportProblem, manager);
     if (testdata && !(await this.privileges.permissionDecision(user, UserPrivilegeType.EditProblemData, true, manager)))
       throw new AiError("PERMISSION_DENIED");
+    return "authorized" as const;
   }
 
   async assertEvidenceAccess(user: UserEntity, job: AiJobEntity) {

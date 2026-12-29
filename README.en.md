@@ -30,7 +30,7 @@
 
 ### AI-assisted problem setting
 
-- **Statements and solutions:** start with a private draft and choose source lookup, translation (fill missing or review suggestions), tags, difficulty and bilingual tutorials; statements in the site's Markdown format need no model call.
+- **Statements and solutions:** start with a private draft and choose source lookup, translation (fill missing or review suggestions), tags, difficulty and bilingual tutorials; statements in the site's Markdown format need no model call. When enabled by administrators, statements can also be read and previewed from AtCoder, Codeforces, Luogu, QOJ or UOJ links without a model call.
 - **Finding sources:** combine search results with semantic comparison to help find a problem's original source (a similar problem does not prove origin).
 - **Test data:** for traditional problems, at least 64 small cases are first checked against an independent reference algorithm, then all the data is cross-checked with a second correct solution, and prepared wrong or too-slow programs must actually fail on it. Validated data is staged atomically and can be held for [owner review](wiki/AI.md#reviewing-generated-test-data) with private shadow score comparisons before activation. Interactive and communication problems are checked by simulating their protocol.
 - **Job management:** preview permissions, scope, released files and expected generations before confirming an import or authoring job, preview retries, inspect per-role usage metrics, follow progress, cancel or retry; before writing to a problem, AI jobs check the permissions again and whether the problem has changed.

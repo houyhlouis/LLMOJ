@@ -32,6 +32,7 @@ import AiTranslationSuggestions from "./AiTranslationSuggestions";
 import AiTutorialBinding from "./AiTutorialBinding";
 import AiWorkflow from "./AiWorkflow";
 import { AiJobStatus, readJobVerification, readVerificationReport } from "./jobClient";
+import { judgeName } from "./urlImport";
 import { useJobFeed } from "./jobFeed";
 import { useAiPoll } from "./useAiPoll";
 import style from "./Ai.module.less";
@@ -298,6 +299,16 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
           {actionName(summary.action)}
           {summary.problem && <Header.Subheader>{problemLabel(summary.problem)}</Header.Subheader>}
         </Header>
+      )}
+      {detail?.importOrigin && !feed.denied && (
+        <p className={style.notes}>
+          {aiText("题面读取自 ", "Statement read from ")}
+          <a href={detail.importOrigin.canonicalUrl} target="_blank" rel="noopener noreferrer">
+            {judgeName(detail.importOrigin.judge)} {detail.importOrigin.problemKey}
+          </a>
+          {aiText("，", ", ")}
+          {formatDateTime(detail.importOrigin.retrievedAt)}
+        </p>
       )}
       {/* A problem that the job creates is there before the rest of the work, and stays when that fails */}
       {summary?.action === "import" && summary.problem && summary.problem.displayId == null && !feed.denied && (

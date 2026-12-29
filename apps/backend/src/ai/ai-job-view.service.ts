@@ -11,8 +11,9 @@ import { AiUsageEntity } from "./ai-usage.entity";
 import { jobMeasurements } from "./observability/measurements";
 import { diagnosticMetrics } from "./ai-job-metrics";
 import { mergeStageUsage, type AiStageAttempt } from "./ai-workflow-state";
-import { unchangedLegacy } from "./v2/access";
+import { hasJobActions, unchangedLegacy } from "./v2/access";
 import { AiJobEntity } from "./ai.entity";
+import { originView } from "./ai-url-material";
 import { tutorialBindingsOf } from "./ai-tutorial-binding";
 import { serializeAiJobs, withholdJobData } from "./ai-job-serialization";
 import { unverifiedPublication } from "./ai-publication";
@@ -55,7 +56,7 @@ export class AiJobViewService {
     private readonly evidence: AiEvidenceService
   ) {}
 
-  private async problemRows(jobs: AiJobEntity[], user: UserEntity) {
+  private async problemRows(jobs: AiJobEntity[], user: UserEntity, checkActions?: Set<number>) {
     const ids = [...new Set(jobs.map(job => job.problemId).filter(Boolean))];
     if (!ids.length) return new Map<number, { id: number; displayId: number; title: string }>();
     const problems = await this.db.getRepository(ProblemEntity).find({ where: { id: In(ids) } });
@@ -63,6 +64,16 @@ export class AiJobViewService {
       problems.map(problem => this.access.userHasPermission(user, problem, ProblemPermissionType.View))
     );
     const readable = problems.filter((_, index) => permissions[index]);
+    if (checkActions?.size)
+      await Promise.all(
+        readable.map(async problem => {
+          if (
+            checkActions.has(problem.id) &&
+            (await this.access.userHasPermission(user, problem, ProblemPermissionType.Modify))
+          )
+            checkActions.delete(problem.id);
+        })
+      );
     const titles = readable.length
       ? await this.problems.getProblemLocalizedTitles(
           readable,
@@ -158,7 +169,10 @@ export class AiJobViewService {
       .getRawAndEntities();
     const hasMore = jobs.length > limit;
     const page = jobs.slice(0, limit);
-    const problems = await this.problemRows(page, user);
+    const progressOnly = new Set(
+      page.filter(job => job.action === "import" && job.problemId && hasJobActions(job)).map(job => job.problemId)
+    );
+    const problems = await this.problemRows(page, user, progressOnly);
     const attempts = page.map(({ id, problemId, status }, index) => {
       const { manifestId, generatedCount } = raw[index];
       const testdataManifestId =
@@ -174,7 +188,7 @@ export class AiJobViewService {
     const { paused } = await this.coordinator.policy();
     const version = digest({
       ...scope,
-      page: page.map(job => [job.id, job.revision]),
+      page: page.map(job => [job.id, job.revision, progressOnly.has(job.problemId)]),
       publication,
       cursor: query.cursor || null,
       limit: query.limit || 50,
@@ -190,7 +204,7 @@ export class AiJobViewService {
       section,
       total: Number(marker.count),
       jobs: page.map((job, index) => ({
-        ...jobSummary(job, problems.get(job.problemId) || null),
+        ...jobSummary(job, problems.get(job.problemId) || null, progressOnly.has(job.problemId)),
         publication: publication[index],
         // The driver returns Date at millisecond precision; retain the last three database digits.
         createdAt: `${job.createdAt.toISOString().slice(0, -1)}${raw[index].cursorCreatedAt.slice(-3)}Z`
@@ -205,11 +219,11 @@ export class AiJobViewService {
     };
   }
 
-  async authorizedJob(user: UserEntity, id: string) {
+  async authorizedJob(user: UserEntity, id: string, purpose?: "progress") {
     if (!user) throw new AiError("PERMISSION_DENIED");
     const job = await this.db.getRepository(AiJobEntity).findOneBy({ id, ownerId: user.id });
     if (!job) throw new AiError("NO_SUCH_JOB");
-    await this.coordinator.assertJobAccess(user, job);
+    await this.coordinator.assertJobAccess(user, job, undefined, undefined, purpose);
     return job;
   }
 
@@ -386,7 +400,7 @@ export class AiJobViewService {
         (await unchangedLegacy(this.db, this.coordinator, user, query.id, query.ifRevision))
       )
         return { unchanged: true, id: query.id, revision: query.ifRevision };
-      job = await this.authorizedJob(user, query.id);
+      job = await this.authorizedJob(user, query.id, exportProvenance ? undefined : "progress");
     } catch (error) {
       if (!user?.isAdmin || !(error instanceof AiError) || error.code !== "NO_SUCH_JOB") throw error;
       await this.administrator(user);
@@ -407,6 +421,7 @@ export class AiJobViewService {
     const mayRead = await this.coordinator.canReadEvidence(user);
     if (
       mayRead &&
+      !(job.action === "import" && job.problemId && hasJobActions(job)) &&
       !job.state?.testdataManifestId &&
       !tutorialBindingsOf(job.state).length &&
       query.ifRevision === job.revision
@@ -511,9 +526,22 @@ export class AiJobViewService {
       exportProvenance && entries.some(entry => isDigest(entry.deployment?.backendBinding))
         ? await readBackendBindings(this.db)
         : [];
-    await this.coordinator.assertJobAccess(user, job);
+    const access = await this.coordinator.assertJobAccess(
+      user,
+      job,
+      undefined,
+      undefined,
+      exportProvenance ? undefined : "progress"
+    );
+    const progressOnly = access === "progressOnly";
     const withheld = !mayRead || !(await this.coordinator.canReadEvidence(user));
     if (exportProvenance && withheld) throw new AiError("PERMISSION_DENIED");
+    if (withheld) blockingReason = attention({ ...job, projection });
+    if (progressOnly && blockingReason) blockingReason.retryable = false;
+    if (progressOnly) {
+      legacyJob.retryOptions = [];
+      legacyJob.repairRoles = [];
+    }
     return {
       unchanged: false,
       id: job.id,
@@ -521,14 +549,23 @@ export class AiJobViewService {
       ...(withheld && { testDataWithheld: true }),
       job: withheld ? withholdJobData(legacyJob) : legacyJob,
       publication,
+      ...(!exportProvenance &&
+        job.action === "import" &&
+        job.ownerId === user.id &&
+        job.state?.importOrigin && {
+          importOrigin: originView(job.state.importOrigin)
+        }),
       translationReview: !exportProvenance && job.ownerId === user.id ? job.state?.translationReview : undefined,
-      blockingReason: withheld ? attention({ ...job, projection }) : blockingReason,
+      blockingReason,
       metrics: withheld ? null : (workflowProjection.metrics ?? null),
       measurements: withheld ? null : measurements,
       errorCode: jobErrorCode(job.error),
       requestFailures: withheld ? [] : requestFailures,
       warnings: withheld ? [] : state.warnings || [],
-      summary: { ...jobSummary({ ...job, projection }, problems.get(job.problemId) || null), publication },
+      summary: {
+        ...jobSummary({ ...job, projection }, problems.get(job.problemId) || null, progressOnly),
+        publication
+      },
       technical: withheld
         ? { compiled: flow?.compiled || null, provenance: { status: projection.provenance }, searchDiagnostics: [] }
         : {
@@ -620,8 +657,8 @@ export class AiJobViewService {
         complete: false
       },
       retry: {
-        options: withheld ? [] : this.workflow.retryOptions(job),
-        roles: withheld ? [] : this.workflow.repairRoles(job),
+        options: withheld || progressOnly ? [] : this.workflow.retryOptions(job),
+        roles: withheld || progressOnly ? [] : this.workflow.repairRoles(job),
         reuses: [
           "accepted statement and completed metadata",
           "unchanged source/build/input caches under exact hashes",

@@ -413,9 +413,11 @@ export function queueStage(job: Pick<AiJobEntity, "attempt" | "timeline">) {
 
 export function jobSummary(
   job: AiJobEntity,
-  problem: { id: number; displayId: number | null; title: string | null } | null
+  problem: { id: number; displayId: number | null; title: string | null } | null,
+  progressOnly = false
 ) {
   const blocking = attention(job);
+  if (progressOnly && blocking) blocking.retryable = false;
   const active = ["queued", "running"].includes(job.status);
   return {
     id: job.id,
@@ -434,7 +436,10 @@ export function jobSummary(
         : null
     },
     attention: blocking,
-    relevantAction: { kind: active ? "cancel" : blocking?.retryable ? "retry" : "details", jobId: job.id },
+    relevantAction: {
+      kind: active && !progressOnly ? "cancel" : blocking?.retryable ? "retry" : "details",
+      jobId: job.id
+    },
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
     revision: job.revision || 1

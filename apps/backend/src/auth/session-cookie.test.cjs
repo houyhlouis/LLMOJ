@@ -246,12 +246,35 @@ test("session preferences expose only the effective solution switch, even with s
     process.env.LLMOJ_AI_AGENT_ENABLED = enabled;
     preference.misc = { appLogo: "logo", aiSolutions: enabled !== "1" };
     const info = await service.getSessionInfo({}, {});
-    assert.deepEqual(info.serverPreference.misc, { appLogo: "logo", aiSolutions: enabled === "1" });
+    assert.deepEqual(info.serverPreference.misc, {
+      appLogo: "logo",
+      aiSolutions: enabled === "1",
+      aiUrlImportJudges: []
+    });
     assert.equal(preference.misc.aiSolutions, enabled !== "1");
   }
   // The server doesn't even start with any other value
   process.env.LLMOJ_AI_AGENT_ENABLED = "true";
   await assert.rejects(service.getSessionInfo({}, {}), /Invalid LLMOJ_AI_AGENT_ENABLED\. Expected 0 or 1\./);
+});
+
+test("only signed-in importers see the site's enabled problem readers", async t => {
+  const service = auth(sessions());
+  const before = process.env.LLMOJ_AI_URL_IMPORT_JUDGES;
+  t.after(() => {
+    if (before === undefined) delete process.env.LLMOJ_AI_URL_IMPORT_JUDGES;
+    else process.env.LLMOJ_AI_URL_IMPORT_JUDGES = before;
+  });
+  process.env.LLMOJ_AI_URL_IMPORT_JUDGES = "uoj,atcoder";
+  service.configService.preferenceConfigToBeSentToUser.misc = { aiUrlImportJudges: ["luogu"] };
+  const judges = async user => (await service.getSessionInfo({}, {}, user)).serverPreference.misc.aiUrlImportJudges;
+  assert.deepEqual(await judges(), []);
+  for (const grants of [[], ["UseAi"], ["ImportProblem"], ["UseAi", "ImportProblem"]]) {
+    service.userPrivilegeService.getUserPrivileges = async () => grants;
+    assert.deepEqual(await judges(member), grants.length === 2 ? ["atcoder", "uoj"] : []);
+  }
+  process.env.LLMOJ_AI_URL_IMPORT_JUDGES = "";
+  assert.deepEqual(await judges(member), []);
 });
 
 test("page loads learn which C and C++ architectures the site's judge machines build", async () => {

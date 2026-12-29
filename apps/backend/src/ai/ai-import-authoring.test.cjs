@@ -15,7 +15,490 @@ const { explainReference } = require("./ai-tutorial-reference.ts");
 const { tutorialAssurance } = require("./ai-tutorial-binding.ts");
 const { ProblemTagService } = require("../problem/problem-tag.service.ts");
 const { aiImportPreflight } = require("./ai-import-preflight.ts");
+const { urlAuthoring, problemUrl, snapshot: urlSnapshot, install } = require("./ai-url-authoring.fixture.cjs");
+const { statementDigest } = require("./url-import/statement.ts");
+const { UrlImportError } = require("./url-import/types.ts");
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function refusal(promise, code) {
+  return assert.rejects(promise, error => {
+    assert.equal(error.getResponse?.().error ?? error.code, code, error.stack);
+    return true;
+  });
+}
+
+test("a URL is exclusive to new v2 estimates, checked before reading and never accepted as an internal field", async t => {
+  const { user, state, estimate, api, start, controller } = urlAuthoring(t);
+  const extras = {
+    problemId: 4,
+    expectedRevision: "rev",
+    markdown,
+    image: "picture",
+    attachmentToken: "token",
+    attachmentSelection: { digest: "a".repeat(64), publicFileIds: [] },
+    materialHandle: "handle",
+    problemType: "Traditional",
+    communicationMode: "grader"
+  };
+  for (const goal of ["import", "metadata", "complete"]) {
+    for (const [key, value] of Object.entries(extras))
+      await assert.rejects(estimate({ problemUrl, [key]: value }, goal), e => e.getStatus() === 400);
+    for (const value of ["", null, "x".repeat(2049), []])
+      await refusal(estimate({ problemUrl: value }, goal), "INVALID_AI_CONTRACT");
+    await refusal(estimate({ urlMaterial: state.page }, goal), "INVALID_AI_CONTRACT");
+    await refusal(
+      start({
+        goal,
+        problemUrl,
+        materialHandle: "handle",
+        expectedOwnerId: 1,
+        clientOperationId: randomUUID(),
+        scopeDigest: "a".repeat(64)
+      }),
+      "INVALID_AI_CONTRACT"
+    );
+  }
+  await refusal(controller.estimate(null, { goal: "import", problemUrl }), "PERMISSION_DENIED");
+  await refusal(estimate({ problemUrl, expectedOwnerId: 3 }), "PERMISSION_DENIED");
+  for (const method of ["importPreflight", "start"]) {
+    await refusal(api[method](user, { action: "import", problemUrl, stageMaterial: true }), "INVALID_IMPORT_MATERIAL");
+    await refusal(
+      api[method](user, { action: "import", urlMaterial: state.page, nativeStatement: state.page.statement }),
+      "IMPORT_CONTENT_REQUIRED"
+    );
+  }
+  for (const permission of ["ViewSite", "UseAi", "ImportProblem", "CreateProblem"]) {
+    state.denied.add(permission);
+    await refusal(estimate(), "PERMISSION_DENIED");
+    state.denied.clear();
+  }
+  await refusal(estimate({ problemUrl }, "complete"), "LLM_NOT_CONFIGURED");
+  state.config.llm = { ...state.config.llm, apiKey: randomUUID(), model: "model" };
+  for (const permission of [
+    "ViewProblem",
+    "EditOwnProblem",
+    "GenerateTestdata",
+    "EditProblemData",
+    "ManageProblemTags",
+    "CreateDiscussion",
+    "ReadProblemData"
+  ]) {
+    state.denied.add(permission);
+    await refusal(estimate({ problemUrl }, "complete"), "PERMISSION_DENIED");
+    state.denied.clear();
+  }
+  state.policy.jobRequests = 1;
+  await refusal(estimate({ problemUrl }, "complete"), "AI_BUDGET_EXCEEDED");
+  state.policy.jobRequests = 500;
+  state.config.sourcePolicy = "required";
+  await refusal(estimate({ problemUrl, metadataSteps: ["translate"] }, "metadata"), "SEARCH_NOT_CONFIGURED");
+  state.policy.paused = true;
+  await refusal(estimate(), "AI_PAUSED");
+  state.policy.paused = false;
+  process.env.LLMOJ_AI_URL_IMPORT_JUDGES = "luogu";
+  await refusal(estimate(), "URL_UNSUPPORTED");
+  assert.deepEqual([state.reads, state.bytes.size, state.jobs.length], [0, 0, 0]);
+});
+
+test("an interrupted or refused URL read never stages material or leaves a disconnect listener", async t => {
+  const { EventEmitter } = require("node:events");
+  const { state, estimate } = urlAuthoring(t);
+  const res = new EventEmitter();
+  state.read = async signal => {
+    assert(!signal.aborted);
+    res.emit("close");
+    assert(signal.aborted);
+    return state.page;
+  };
+  await refusal(estimate({ problemUrl }, "import", res), "URL_TIMEOUT");
+  state.read = async () => {
+    throw new UrlImportError("URL_INCOMPLETE", "sample_pairing", 3);
+  };
+  await refusal(estimate({ problemUrl }, "import", res), "URL_INCOMPLETE");
+  assert.equal(res.listenerCount("close"), 0);
+  assert.deepEqual([state.reads, state.bytes.size, state.jobs.length], [2, 0, 0]);
+});
+
+test("a signed URL review keeps its deadline and ownership across goals and refuses overrides, tampering and legacy routes", async t => {
+  const { user, controller, api, state, estimate, confirm, start } = urlAuthoring(t);
+  const review = await estimate();
+  const { materialHandle, urlReview } = review;
+  const initial = confirm(review);
+  assert.deepEqual(review.sources, { kind: "url", attachment: false });
+  assert.equal(review.extraction, "structured");
+  assert.equal(review.estimatedGenerations.maximum, 0);
+  assert.deepEqual(review.scope.requirements, ["ViewSite", "UseAi", "ImportProblem", "CreateProblem"]);
+  assert(!("version" in urlReview || "parserVersion" in urlReview));
+  assert.equal(urlReview.statementDigest, statementDigest(urlReview.statement));
+  const reopen = extra => estimate({ materialHandle, ...extra });
+  const wrongOwner = { id: 2 };
+  await refusal(controller.estimate(wrongOwner, { goal: "import", materialHandle }), "INVALID_IMPORT_MATERIAL");
+  await refusal(
+    controller.start(wrongOwner, { ...initial, expectedOwnerId: wrongOwner.id }),
+    "INVALID_IMPORT_MATERIAL"
+  );
+  await refusal(reopen({ materialHandle: materialHandle + "x" }), "INVALID_IMPORT_MATERIAL");
+  for (const extra of [
+    { problemType: "Traditional" },
+    { communicationMode: "grader" },
+    { attachmentSelection: { digest: "a".repeat(64), publicFileIds: [] } }
+  ]) {
+    await refusal(reopen(extra), "INVALID_IMPORT_MATERIAL");
+    await refusal(start({ ...initial, ...extra }), "INVALID_IMPORT_MATERIAL");
+  }
+  const legacy = require("./ai-import-goals.ts").authoringRequest(initial, true);
+  await refusal(api.importPreflight(user, legacy), "AI_SCOPE_CONFIRMATION_REQUIRED");
+  await refusal(api.start(user, legacy), "AI_SCOPE_CONFIRMATION_REQUIRED");
+  state.config.llm = { ...state.config.llm, model: "another", apiKey: randomUUID() };
+  await refusal(start(initial), "AI_SCOPE_CHANGED");
+  for (const goal of ["import", "metadata", "complete"]) {
+    const plan = await estimate({ materialHandle }, goal);
+    assert.deepEqual(plan.urlReview, urlReview);
+    assert.equal(plan.materialExpiresAt, review.materialExpiresAt);
+    assert.equal(plan.materialHandle, materialHandle);
+    assert.equal(plan.extraction, "structured");
+    assert(!plan.phases.some(p => p.action === "import.extract" && p.model));
+    if (goal === "complete") await refusal(start({ ...confirm(plan), count: 12 }), "AI_SCOPE_CHANGED");
+  }
+  const changed = await estimate({ materialHandle, metadataSteps: ["translate"] }, "metadata");
+  assert.deepEqual(changed.scope.actions, ["import", "translate"]);
+  state.denied.add("EditOwnProblem");
+  await refusal(start({ ...confirm(changed), metadataSteps: ["translate"] }), "PERMISSION_DENIED");
+  state.denied.clear();
+  const [stored] = state.bytes.values();
+  stored[0] ^= 1;
+  await refusal(start(initial), "INVALID_IMPORT_MATERIAL");
+  stored[0] ^= 1;
+  const now = Date.now;
+  Date.now = () => Date.parse(review.materialExpiresAt) + 1;
+  try {
+    await refusal(reopen({}), "INVALID_IMPORT_MATERIAL");
+    await refusal(start(initial), "INVALID_IMPORT_MATERIAL");
+  } finally {
+    Date.now = now;
+  }
+  assert.deepEqual([state.reads, state.bytes.size, state.jobs.length], [1, 1, 0]);
+});
+
+for (const engine of ["legacy", "graph"]) {
+  test(
+    engine + " confirms once and restores the exact URL draft across expiry, disablement and two restarts",
+    async t => {
+      const fixture = urlAuthoring(t, engine);
+      const { state, estimate, confirm, start } = fixture;
+      state.config.sourcePolicy = "required";
+      state.page.sourceTags.push("", "a".repeat(81));
+      state.denied = new Set(["EditProblemData", "EditOwnProblem", "GenerateTestdata"]);
+      const review = await estimate();
+      assert.equal(review.engine, engine);
+      const request = confirm(review);
+      state.page.statement.samples[0].inputData = "the remote page changed";
+      process.env.LLMOJ_AI_URL_IMPORT_JUDGES = "";
+      await refusal(start(request), "URL_UNSUPPORTED");
+      process.env.LLMOJ_AI_URL_IMPORT_JUDGES = "atcoder";
+      const receipt = await start(request);
+      assert.deepEqual(await start(request), receipt);
+      const legacy = require("./ai-import-goals.ts").authoringRequest(request, true);
+      await refusal(fixture.api.start(fixture.user, legacy), "AI_SCOPE_CONFIRMATION_REQUIRED");
+      assert.equal(state.jobs.length, 1);
+      const [saved] = state.jobs;
+      assert.equal(saved.input.packageImport, false);
+      assert.equal(saved.input.materialHandle, undefined);
+      assert.equal(saved.input.problemType, "Traditional");
+      assert.equal(!!saved.input.urlMaterial, engine === "legacy");
+      assert.equal(
+        require("./ai-task-plan.ts").planAttempt({
+          action: "import",
+          input: saved.input,
+          job: saved,
+          config: state.config
+        }).estimate.maximum,
+        0
+      );
+      assert.deepEqual(saved.state.sourceHints, [problemUrl]);
+      assert.equal(saved.state.importOrigin.statementDigest, review.urlReview.statementDigest);
+      assert.equal(saved.state.importOrigin.parserVersion, "atcoder/1");
+      assert(!JSON.stringify(saved.state).includes("Addition"));
+      if (engine === "graph") assert(!JSON.stringify(saved.input).includes("Addition"));
+      for (const id of state.bytes.keys())
+        if (!state.artifacts.some(row => row.objectUuid === id)) state.bytes.delete(id);
+      process.env.LLMOJ_AI_URL_IMPORT_JUDGES = "";
+      const now = Date.now;
+      Date.now = () => Date.parse(review.materialExpiresAt) + 1000;
+      t.after(() => {
+        Date.now = now;
+      });
+      const draft = await install(t, fixture);
+      assert.equal(draft.isPublic, false);
+      assert.equal(draft.type, "Traditional");
+      const { problemTagIds, ...statement } = draft.statement;
+      assert.deepEqual(problemTagIds, []);
+      assert.deepEqual(statement.samples, [{ inputData: "1  2  \n\n", outputData: "3\n" }]);
+      assert.deepEqual(statement, review.urlReview.statement);
+      assert.equal(statementDigest({ ...statement, judgeInfo: draft.judgeInfo }), review.urlReview.statementDigest);
+      assert.deepEqual(await start(request), receipt);
+      const { coordinator, user } = fixture;
+      await coordinator.assertJobAccess(user, saved, undefined, undefined, "progress");
+      await assert.rejects(coordinator.editable(user, draft.id), /PERMISSION_DENIED/);
+      await assert.rejects(coordinator.assertEvidenceAccess(user, saved), /PERMISSION_DENIED/);
+      await assert.rejects(
+        coordinator.assertJobAccess({ id: 2 }, saved, undefined, undefined, "progress"),
+        /NO_SUCH_JOB/
+      );
+      for (const fields of [{ workflow: "metadata_only" }, { packageImport: true }, { attachmentToken: "zip" }]) {
+        const guarded = { ...saved, input: { ...saved.input, ...fields } };
+        state.createPurpose = fields.packageImport ? "package" : "ordinary";
+        await assert.rejects(
+          coordinator.assertJobAccess(user, guarded, undefined, undefined, "progress"),
+          /PERMISSION_DENIED/
+        );
+        await assert.rejects(coordinator.assertJob(guarded), /PERMISSION_DENIED/);
+      }
+      state.createPurpose = "ordinary";
+      state.denied.add("CreateProblem");
+      await refusal(start(request), "PERMISSION_DENIED");
+      state.denied.delete("CreateProblem");
+      draft.ownerId = 2;
+      await refusal(start(request), "PERMISSION_DENIED");
+      await assert.rejects(coordinator.assertJob(saved), /PERMISSION_DENIED/);
+      await refusal(start({ ...request, materialHandle: "another" }), "AI_OPERATION_CONFLICT");
+      assert.deepEqual([state.reads, state.jobs.length, state.drafts.length], [1, 1, 1]);
+    }
+  );
+
+  test(engine + " refuses a changed extraction checkpoint before any draft write", async t => {
+    const fixture = urlAuthoring(t, engine);
+    await fixture.start(fixture.confirm(await fixture.estimate()));
+    await assert.rejects(install(t, fixture, { corrupt: true }), /INVALID_IMPORT_MATERIAL/);
+    assert.equal(fixture.state.drafts.length, 0);
+    assert.equal(fixture.state.reads, 1);
+  });
+}
+
+test("URL snapshots reject mixed, unknown or stale variants without a model fallback", async t => {
+  const { state, estimate } = urlAuthoring(t);
+  const { deterministicStatement } = require("./ai-import-extraction.ts");
+  for (const extra of [
+    { version: 2 },
+    { parserVersion: "atcoder/2" },
+    { judge: "custom" },
+    { canonicalUrl: "https://example.invalid/problems/different" },
+    { html: "raw" },
+    { statementDigest: "0".repeat(64) },
+    { statement: undefined }
+  ]) {
+    state.page = { ...urlSnapshot(), ...extra };
+    await refusal(estimate(), "INVALID_IMPORT_MATERIAL");
+    assert.throws(() => deterministicStatement({ urlMaterial: state.page }), /INVALID_IMPORT_MATERIAL/);
+  }
+  const urlMaterial = urlSnapshot();
+  for (const extra of [
+    { markdown },
+    { image: "photo" },
+    { nativeStatement: urlMaterial.statement },
+    { attachmentToken: "zip" }
+  ])
+    assert.throws(() => deterministicStatement({ urlMaterial, ...extra }), /INVALID_IMPORT_MATERIAL/);
+  assert.equal(state.bytes.size, 0);
+});
+
+function graderPage(state) {
+  state.page.statement.problemType = "Communication";
+  state.page.statement.communicationMode = "grader";
+  state.page.statementDigest = statementDigest(state.page.statement);
+}
+
+test("a URL draft carries its grader mode into a separate data plan without inventing a grader file", async t => {
+  const { planAttempt } = require("./ai-task-plan.ts");
+  const fixture = urlAuthoring(t, "graph");
+  graderPage(fixture.state);
+  await fixture.start(fixture.confirm(await fixture.estimate()));
+  const draft = await install(t, fixture);
+  assert(!draft.judgeInfo.grader);
+  const grader = judgeInfo =>
+    planAttempt({
+      action: "testdata",
+      input: { authoring: 1 },
+      snapshot: { type: draft.type, judgeInfo, statements: [], samples: [] }
+    }).phases.some(p => p.action === "testdata.grader");
+  assert(grader(draft.judgeInfo));
+  assert(!grader({}));
+  assert(!grader({ grader: { filename: "old.cpp" } }));
+});
+
+test("a protocol goal cannot treat a reviewed grader problem as standard streams while its files are absent", async () => {
+  const { prepareProtocolGoal } = require("./protocol/admission.ts");
+  const snapshot = {
+    type: "Communication",
+    statements: urlSnapshot().statement.localizedContents,
+    judgeInfo: { timeLimit: 1000, memoryLimit: 256, communicationMode: "grader" }
+  };
+  await assert.rejects(
+    prepareProtocolGoal({ findBy: async () => [] }, { goal: "data", problemId: 12 }, snapshot),
+    e => e.code === "INVALID_AI_PROTOCOL" && /grader/i.test(e.reason)
+  );
+});
+
+test("URL previews enforce queue capacity and manifest availability before reading and again on confirmation", async t => {
+  const { state, estimate, start, confirm } = urlAuthoring(t);
+  const previous = process.env.LLMOJ_AI_TESTDATA_MANIFEST;
+  t.after(() => {
+    if (previous === undefined) delete process.env.LLMOJ_AI_TESTDATA_MANIFEST;
+    else process.env.LLMOJ_AI_TESTDATA_MANIFEST = previous;
+  });
+  state.config.llm = { ...state.config.llm, model: "model", apiKey: randomUUID() };
+  state.active = 100;
+  await refusal(estimate(), "TOO_MANY_ACTIVE_JOBS");
+  state.active = 99;
+  process.env.LLMOJ_AI_TESTDATA_MANIFEST = "0";
+  await refusal(estimate({ problemUrl }, "complete"), "AI_MANIFEST_DISABLED");
+  assert.equal(state.reads, 0);
+  const draft = await estimate();
+  state.active = 100;
+  await refusal(start(confirm(draft)), "TOO_MANY_ACTIVE_JOBS");
+  state.active = 0;
+  process.env.LLMOJ_AI_TESTDATA_MANIFEST = "1";
+  const data = await estimate({ materialHandle: draft.materialHandle }, "complete");
+  process.env.LLMOJ_AI_TESTDATA_MANIFEST = "0";
+  await refusal(start(confirm(data)), "AI_MANIFEST_DISABLED");
+  assert.deepEqual([state.reads, state.jobs.length], [1, 0]);
+});
+
+test("URL budget checks the unavoidable work before the read and the detected protocol after it", async t => {
+  const { state, estimate, confirm, start } = urlAuthoring(t);
+  state.config.llm = { ...state.config.llm, model: "model", apiKey: randomUUID() };
+  const options = { metadataSteps: [], skipTutorial: true };
+  const read = () => estimate({ problemUrl, ...options }, "complete");
+  state.policy.jobRequests = 1;
+  await refusal(read(), "AI_BUDGET_EXCEEDED");
+  assert.equal(state.reads, 0);
+  state.policy.jobRequests = 8;
+  await refusal(read(), "AI_BUDGET_EXCEEDED");
+  assert.deepEqual([state.reads, state.bytes.size], [1, 0]);
+  graderPage(state);
+  const plan = await read();
+  assert(plan.estimatedGenerations.ordinary.max <= 8);
+  await start({ ...confirm(plan), ...options });
+  assert.deepEqual([state.reads, state.jobs.length], [2, 1]);
+});
+
+test("a detected communication mode selects the same protocol plan at preview and admission", async t => {
+  const { state, start, estimate, confirm } = urlAuthoring(t, "graph");
+  const { statement } = state.page;
+  statement.problemType = "Communication";
+  statement.communicationMode = "grader";
+  state.page.statementDigest = statementDigest(statement);
+  state.config.llm = { ...state.config.llm, model: "model", apiKey: randomUUID() };
+  const view = await estimate({ problemUrl }, "complete");
+  assert.equal(view.engine, "legacy");
+  assert.equal(view.urlReview.statement.communicationMode, "grader");
+  assert(view.phases.some(p => p.action === "testdata.grader"));
+  const again = await estimate({ materialHandle: view.materialHandle }, "complete");
+  assert.equal(again.scopeDigest, view.scopeDigest);
+  await start(confirm(again));
+  const { input } = state.jobs[0];
+  assert.equal(input.problemType, "Communication");
+  assert.equal(input.communicationMode, "grader");
+  assert.equal(input.settings.work, "protocol");
+  assert.equal(state.reads, 1);
+});
+
+test("text including a link, images and explicit Markdown keep their original handle payloads and extraction plans", async t => {
+  const { state, start, estimate, confirm } = urlAuthoring(t);
+  state.config.llm = { ...state.config.llm, model: "model", apiKey: randomUUID() };
+  const image = "data:image/png;base64," + Buffer.from("89504e470d0a1a0a", "hex").toString("base64");
+  for (const [source, kind] of [
+    [{ markdown: problemUrl }, "text"],
+    [{ image }, "photo"],
+    [{ markdown, image }, "photo"],
+    [{ markdown }, "markdown"]
+  ]) {
+    const view = await estimate(source);
+    assert.equal(view.sources.kind, kind);
+    assert(!("urlReview" in view));
+    assert.deepEqual(JSON.parse([...state.bytes.values()].at(-1)), source);
+    assert.equal(view.extraction, kind === "markdown" ? "structured" : "model");
+    await start(confirm(view));
+    const saved = state.jobs.at(-1);
+    assert.equal(saved.input.markdown, source.markdown);
+    assert.equal(saved.input.image, source.image);
+    assert(!saved.input.urlMaterial && !saved.state.importOrigin);
+  }
+  assert.equal(state.reads, 0);
+});
+
+test("staged archives and packages retain their original payload and cannot be combined with a URL", async () => {
+  const key = randomBytes(32);
+  const files = new Map();
+  const storage = { uploadFile: async (id, bytes) => files.set(id, bytes), readObject: async id => files.get(id) };
+  const attachmentToken = randomUUID();
+  const review = "a".repeat(64);
+  for (const material of [{ attachmentToken }, { markdown, attachmentToken }]) {
+    const { materialHandle } = await stageMaterial(storage, key, 1, material, review);
+    assert.deepEqual(await openMaterial(storage, key, 1, materialHandle), { ...material, review });
+    await assert.rejects(
+      stageMaterial(storage, key, 1, { ...material, urlMaterial: urlSnapshot() }),
+      /INVALID_IMPORT_MATERIAL/
+    );
+  }
+  assert.equal(files.size, 2);
+});
+
+for (const engine of ["legacy", "graph"]) {
+  test(engine + " keeps retrieval separate from optional and mandatory source verification", async t => {
+    const input = { markdown: undefined, urlMaterial: urlSnapshot() };
+    const search = { type: "mcp", baseUrl: "https://example.invalid", apiKey: randomUUID() };
+    for (const sourcePolicy of ["off", "optional", "required"]) {
+      await t.test(sourcePolicy, async t => {
+        const checkSource = ({ searches, source, calls, job }) => {
+          assert(!calls.some(c => c.role.startsWith("import.")));
+          assert.equal(job.state.importOrigin.canonicalUrl, problemUrl);
+          if (sourcePolicy === "off") {
+            assert.deepEqual(searches, []);
+            assert(!source.originalProblem);
+          } else {
+            assert(searches[0].startsWith(problemUrl));
+            assert.equal(source.originalProblem, "https://example.org/problems/456");
+            assert.equal(job.state.workflow.provenance.status, "verified");
+          }
+          assert.deepEqual(source.samples, input.urlMaterial.statement.samples);
+        };
+        await authoring(t, "T8", engine, { input, config: { search, sourcePolicy }, checkSource });
+      });
+    }
+    const config = { search, sourcePolicy: "required" };
+    await t.test("conflict", async t =>
+      assert.rejects(authoring(t, "T8", engine, { input, config, conflict: true }), /AI_PROVENANCE_POLICY/)
+    );
+    await t.test("author edit", async t =>
+      assert.rejects(authoring(t, "T8", engine, { input, config, editAfterSource: true }), /PROBLEM_CHANGED_DURING_AI/)
+    );
+  });
+}
+
+test("source labels embedded in a URL statement are not extra provenance candidates", async () => {
+  const { sourceStep } = require("./ai-task-steps.ts");
+  const { importOrigin } = require("./ai-url-material.ts");
+  const page = urlSnapshot();
+  const prose = "https://example.org/problems/injected";
+  page.statement.localizedContents[0].contentSections[0].text += "\nSource: " + prose;
+  const snapshot = { statements: page.statement.localizedContents, samples: page.statement.samples };
+  for (const origin of [undefined, importOrigin(page)]) {
+    const { options } = sourceStep({}, { importOrigin: origin }, snapshot);
+    const trace = await discoverProblemSource(
+      snapshot,
+      {
+        model: async () => ({ candidates: [], queries: [] }),
+        search: async () => '{"results":[]}'
+      },
+      options
+    );
+    const urls = trace.trace.searches
+      .filter(item => item.strategy === "candidate_verification")
+      .map(item => item.query.split(" ")[0]);
+    assert.deepEqual(urls, [origin ? problemUrl : prose]);
+  }
+});
 
 test("both engines execute structured drafts without a generation, full edits publish once", async t => {
   for (const engine of ["graph", "legacy"])

@@ -36,6 +36,11 @@ async function authoring(t, track = "T8", engine = "graph", change = {}) {
   });
   config.sourcePolicy = "off";
   Object.assign(config, change.config);
+  if (job.input.urlMaterial) {
+    const { importOrigin } = require("./ai-url-material.ts");
+    job.state.importOrigin = importOrigin(job.input.urlMaterial);
+    job.state.sourceHints = [job.state.importOrigin.canonicalUrl];
+  }
   const { store, stored } = admission();
   if (!change.protocolType) {
     job.input.task = captureTask(
@@ -124,6 +129,10 @@ async function authoring(t, track = "T8", engine = "graph", change = {}) {
       await before(manager);
       assert.equal(actor, owner);
       assert.equal(type, problem.type);
+      if (job.input.urlMaterial) {
+        assert(!value.originalProblem);
+        assert.deepEqual(value.samples, job.input.urlMaterial.statement.samples);
+      }
       statements.push(value);
       Object.assign(source, {
         statements: value.localizedContents,
@@ -256,6 +265,7 @@ async function authoring(t, track = "T8", engine = "graph", change = {}) {
     }
   }
   const elapsedMs = performance.now() - start;
+  if (change.checkSource) change.checkSource({ job, searches, calls, source, edits });
   assert.equal(statements.length, 1);
   assert.deepEqual(source.samples, [{ inputData: "1 2\n", outputData: "3\n" }]);
   const total = f.calls.length + calls.length;
@@ -286,7 +296,9 @@ async function authoring(t, track = "T8", engine = "graph", change = {}) {
     assert.deepEqual(f.counts(), [1, 1]);
     assert(documents.every(d => tutorialCodeSha(d.content, false) === hash(job.state.stdCode.trim())));
     if (engine === "graph") {
-      assert.equal(edits.length, change.config?.sourcePolicy === "required" ? 2 : 1);
+      const sourceEdit = change.config?.sourcePolicy === "required" || change.config?.sourcePolicy === "optional";
+      assert.equal(edits.length, sourceEdit ? 2 : 1);
+      if (sourceEdit) assert.deepEqual(edits[0], ["originalProblem"]);
       if (change.config?.sourcePolicy === "required") {
         assert.equal(source.originalProblem, url);
         const plan = [...f.ops.values()].find(op => op.operation.node === "turn.plan");

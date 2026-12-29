@@ -78,6 +78,7 @@ const serverPreference = {
     legacyContestsEntryUrl: false,
     homepageUserListOnMainView: true,
     aiSolutions: true,
+    aiUrlImportJudges: ["atcoder", "luogu"],
     sortUserByRating: false,
     renderMarkdownInUserBio: false,
     discussionReactionEmojis: [],

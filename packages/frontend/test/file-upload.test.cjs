@@ -497,9 +497,10 @@ test("every error that an AI job can end with has a text of its own in both lang
     "@/appState": { appState }
   });
   const server = fs.readFileSync(path.join(__dirname, "../../../apps/backend/src/ai/ai-error-code.ts"), "utf8");
-  // Shown by the pages for test data files and problem packages, by the assistant (authoring.ts), or no longer used
+  // Shown by the pages for test data files and problem packages, before a job exists (authoring.ts, urlImport.ts), or no
+  // longer used
   const elsewhere =
-    /ZIP|^(?:INVALID_PACKAGE|INVALID_HIDDEN_SAMPLES|INVALID_IMPORT_MATERIAL|AI_SCOPE_CONFIRMATION_REQUIRED|SAMPLE_MISMATCH|UNCLASSIFIED_ERROR)$/;
+    /ZIP|^URL_|^(?:INVALID_PACKAGE|INVALID_HIDDEN_SAMPLES|AI_SCOPE_CONFIRMATION_REQUIRED|SAMPLE_MISMATCH|UNCLASSIFIED_ERROR)$/;
   const codes = [...server.matchAll(/"([A-Z][A-Z0-9_]+)"/g)].map(([, code]) => code).filter(c => !elsewhere.test(c));
   assert.ok(codes.length > 140);
   for (const locale of ["en_US", "zh_CN"]) {

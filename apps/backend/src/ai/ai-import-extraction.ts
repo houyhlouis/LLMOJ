@@ -8,6 +8,8 @@ import { detectImportFileIoEvidence } from "./ai-import-metadata";
 import { needsProtocolReview, resolveAiImportType, type AiImportProblemType } from "./ai-import-type";
 import { AiError } from "./ai.types";
 import { resolveAiFileIo } from "./ai-file-io";
+import { checkedSnapshot } from "./ai-url-material";
+import type { UrlMaterial } from "./url-import/types";
 
 import { Locale } from "../common/locale.type";
 import { ProblemContentSectionType as Kind } from "../problem/problem-content.interface";
@@ -227,13 +229,33 @@ export function extractMarkdown(
   return result;
 }
 
-export function deterministicStatement(input: {
-  markdown?: string;
-  image?: string;
-  problemType?: AiImportProblemType;
-  communicationMode?: ImportedStatement["communicationMode"];
-  nativeStatement?: ImportedStatement;
-}) {
+export type StructuredImport = { nativeStatement?: ImportedStatement; urlMaterial?: UrlMaterial };
+
+export function deterministicStatement(
+  input: StructuredImport & {
+    markdown?: string;
+    image?: string;
+    attachmentToken?: string;
+    attachmentSelection?: unknown;
+    problemType?: AiImportProblemType;
+    communicationMode?: ImportedStatement["communicationMode"];
+  }
+) {
+  if (input.urlMaterial !== undefined) {
+    if (
+      [input.nativeStatement, input.markdown, input.image, input.attachmentToken, input.attachmentSelection].some(
+        v => v !== undefined
+      )
+    )
+      throw new AiError("INVALID_IMPORT_MATERIAL");
+    const { statement } = checkedSnapshot(input.urlMaterial);
+    if (
+      (input.problemType && input.problemType !== statement.problemType) ||
+      (input.communicationMode && input.communicationMode !== statement.communicationMode)
+    )
+      throw new AiError("INVALID_IMPORT_MATERIAL");
+    return statement;
+  }
   return (
     input.nativeStatement ??
     (!input.image ? extractMarkdown(input.markdown || "", input.problemType, input.communicationMode) : undefined)

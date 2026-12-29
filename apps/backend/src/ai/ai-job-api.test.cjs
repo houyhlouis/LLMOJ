@@ -159,6 +159,24 @@ test("the registered v2 routes describe their request, conditional response and 
       if (route === "estimate") {
         assert.equal(created.oneOf.length, 2);
         assert.deepEqual(created.oneOf.flatMap(ref => component(ref.$ref).properties.goal.enum).sort(), goals);
+        const review = component(components.schemas.AiAuthoringEstimateV2Dto.properties.urlReview.$ref);
+        assert(review.required.includes("statementDigest"));
+        assert(review.properties.statement.required.includes("samples"));
+        assert(!("parserVersion" in review.properties));
+        for (const goal of ["import", "metadata", "complete"]) {
+          const url = component(mapping[goal]).properties.problemUrl;
+          assert.equal(url.minLength, 1);
+          assert.equal(url.maxLength, 2048);
+        }
+        assert.equal(
+          post.responses[504].content["application/json"].schema.$ref,
+          "#/components/schemas/AiStartErrorV2Dto"
+        );
+        assert(post.responses[429].headers["Retry-After"]);
+        const { properties } = components.schemas.AiStartErrorV2Dto;
+        assert(properties.reason.enum.includes("sample_output"));
+        assert.equal(properties.sample.maximum, 100);
+        assert.equal(properties.retryAfter.type, "integer");
       } else assert.deepEqual(created, admission.admittedView.spec);
     }
     assert.ok(paths[root + "/solution"].get.responses[200].content["application/octet-stream"]);
@@ -181,6 +199,58 @@ test("the registered v2 routes describe their request, conditional response and 
   } finally {
     await app.close();
   }
+});
+
+test("URL refusals retain only typed details and the cooldown through the HTTP filter", async () => {
+  const { UrlImportError } = require("../../dist/ai/url-import/types");
+  const { respond } = require("../../dist/ai/v2/jobs.controller");
+  const { ErrorFilter } = require("../../dist/error.filter");
+  const filter = new ErrorFilter({}, { counter: () => ({}) });
+  const send = async (failure, expectedStatus) => {
+    const headers = {};
+    let sent;
+    const response = {
+      setHeader: (name, value) => (headers[name] = value),
+      status: status => {
+        assert.equal(status, expectedStatus);
+        return response;
+      },
+      send: body => (sent = body)
+    };
+    const context = { getRequest: () => ({ requestId: id }), getResponse: () => response };
+    await assert.rejects(
+      respond(null, async () => {
+        failure.message = "private content";
+        throw failure;
+      }),
+      e => {
+        filter.catch(e, { getType: () => "http", switchToHttp: () => context });
+        assert.deepEqual(sent, { requestId: id, statusCode: expectedStatus, ...e.getResponse() });
+        return true;
+      }
+    );
+    assert(!JSON.stringify(sent).includes("private content"));
+    assert.equal(headers["Retry-After"], sent.retryAfter?.toString());
+    return sent;
+  };
+  for (const [code, reason, status] of [
+    ["URL_INCOMPLETE", "sample_output", 400],
+    ["URL_NOT_FOUND", "missing", 400],
+    ["URL_ACCESS_DENIED", "robots", 400],
+    ["URL_ID_MISMATCH", "identity", 400],
+    ["URL_FORMAT_UNSUPPORTED", "formula", 400],
+    ["URL_UNSUPPORTED", "host", 400],
+    ["URL_RATE_LIMITED", "upstream", 429],
+    ["URL_TIMEOUT", "unreachable", 504]
+  ]) {
+    const sent = await send(new UrlImportError(code, reason, status === 400 ? 2 : 101, 23), status);
+    assert.equal(sent.message, code);
+    assert.equal(sent.error, code);
+    assert.equal(sent.reason, reason);
+    assert.equal(sent.sample, status === 400 ? 2 : undefined);
+    assert.equal(sent.retryAfter, status === 429 ? 23 : undefined);
+  }
+  assert.equal((await send(new UrlImportError("URL_INCOMPLETE", "private content"), 400)).reason, undefined);
 });
 
 test("authoring uses the shared start route without pilot consent or access to solution inputs", async () => {
@@ -306,6 +376,132 @@ async function stopFixture(t, extra) {
   const seed = async () => fixture.jobRow(db, await fixture.seed(db, dir, ownerId, null));
   return { ...fixture, dir, seed, audit, db, lifecycle, coordinator, reader, controller };
 }
+
+test("conditional progress for an ordinary draft needs no edit grant and grants no access to other work", async t => {
+  const { seed, db, coordinator, reader, Job } = await stopFixture(t);
+  const job = await seed();
+  delete coordinator.assertJobAccess;
+  const draft = { id: 17, ownerId };
+  coordinator.problems = { findProblemById: async () => draft };
+  coordinator.problemAccess = {
+    userHasPermission: async () => false,
+    userHasCreateProblemPermission: async () => true
+  };
+  const input = { authoring: 1, workflow: "draft_only", packageImport: false };
+  const update = async (extra, state = {}) => {
+    await db.manager.update(Job, job.id, {
+      action: "import",
+      problemId: draft.id,
+      input: { ...input, ...extra },
+      state
+    });
+    const saved = await db.manager.findOneBy(Job, { id: job.id });
+    return reader.read(user, job.id, saved.revision);
+  };
+  const running = await update({});
+  assert.equal(running.unchanged, false);
+  assert.equal(running.canCancel, false);
+  await db.manager.update(Job, job.id, { status: "completed" });
+  assert.equal((await update({})).unchanged, true);
+  await assert.rejects(reader.artifacts(user, job.id), /PERMISSION_DENIED/);
+  for (const extra of [{ workflow: "metadata_only" }, { packageImport: true }, { attachmentToken: "zip" }])
+    await assert.rejects(update(extra), /PERMISSION_DENIED/);
+  await assert.rejects(update({}, { attachmentInstalled: true }), /PERMISSION_DENIED/);
+  draft.ownerId++;
+  await assert.rejects(update({}), /PERMISSION_DENIED/);
+});
+
+test("a draft owner sees only available actions before and after creation in status, detail and summaries", async t => {
+  const { seed, db, coordinator, reader, Job, controller } = await stopFixture(t);
+  const job = await seed();
+  delete coordinator.assertJobAccess;
+  let editable = false;
+  const problem = { id: 17, ownerId, locales: ["en_US"] };
+  coordinator.problems = { findProblemById: async () => problem, getProblemLocalizedTitles: async () => ["Draft"] };
+  coordinator.problemAccess = {
+    userHasPermission: async (_, __, permission) => permission === "View" || editable,
+    userHasCreateProblemPermission: async () => true
+  };
+  coordinator.canReadEvidence = async () => true;
+  reader.workflow = { retryOptions: () => ["regenerate"], repairRoles: () => [] };
+  const runner = db.createQueryRunner();
+  const sql = await runner.connect();
+  sql.function?.("DATE_FORMAT", (value, _format) => value);
+  sql.function?.("JSON_LENGTH", (value, path) => {
+    const field = JSON.parse(value)?.[path.slice(2)];
+    return field == null ? null : Object.keys(field).length;
+  });
+  await runner.release();
+  const view = new AiJobViewService(
+    {
+      hasMetadata: () => false,
+      createQueryBuilder: db.createQueryBuilder.bind(db),
+      getRepository: entity =>
+        entity === Job
+          ? db.getRepository(Job)
+          : { find: async () => (entity.name === "ProblemEntity" ? [problem] : []) }
+    },
+    coordinator,
+    reader.workflow,
+    {
+      jobTotals: async () => new Map(),
+      generations: async () => [],
+      generationCounts: async () => ({}),
+      recentFailures: async () => [],
+      stageTotals: async () => new Map()
+    },
+    coordinator.problems,
+    null,
+    coordinator.problemAccess
+  );
+  await db.manager.update(Job, job.id, {
+    action: "import",
+    step: "import",
+    input: { authoring: 1, workflow: "draft_only", count: 20 },
+    state: {}
+  });
+  const status = revision => controller.status(user, job.id, revision?.toString());
+  const summary = (section, ifVersion) => view.summaries(user, { section, ifVersion });
+  assert.equal((await status()).canCancel, true);
+  assert.equal((await summary("active")).jobs[0].relevantAction.kind, "cancel");
+  await db.manager.update(Job, job.id, { problemId: problem.id });
+  editable = true;
+  const before = await status();
+  const active = await summary("active");
+  const detail = () => view.detail(user, { id: job.id, ifRevision: before.revision });
+  assert.equal(before.canCancel, true);
+  assert.equal((await status(before.revision)).unchanged, true);
+  assert.equal((await detail()).unchanged, true);
+  assert.equal(active.jobs[0].relevantAction.kind, "cancel");
+  assert.equal((await summary("active", active.version)).unchanged, true);
+  editable = false;
+  const revoked = await status(before.revision);
+  assert.equal(revoked.revision, before.revision);
+  assert.equal(revoked.unchanged, false);
+  assert.equal(revoked.canCancel, false);
+  const refreshed = await detail();
+  assert.equal(refreshed.revision, before.revision);
+  assert.equal(refreshed.summary.relevantAction.kind, "details");
+  assert.equal((await summary("active", active.version)).jobs[0].relevantAction.kind, "details");
+  assert.equal((await status()).canCancel, false);
+  assert.equal((await summary("active")).jobs[0].relevantAction.kind, "details");
+  await db.manager.update(Job, job.id, { status: "failed", error: "INTERNAL_ERROR" });
+  const failed = await status();
+  assert.equal(failed.canCancel, false);
+  assert.deepEqual(failed.resume, []);
+  const details = await view.detail(user, { id: job.id });
+  assert.deepEqual(details.job.retryOptions, []);
+  assert.deepEqual(details.retry.options, []);
+  assert.equal(details.summary.relevantAction.kind, "details");
+  assert.equal(details.blockingReason.retryable, false);
+  const list = await summary("attention");
+  assert.equal(list.jobs[0].relevantAction.kind, "details");
+  assert.equal(list.jobs[0].attention.retryable, false);
+  editable = true;
+  assert.equal((await status()).canCancel, true);
+  assert((await status()).resume.some(option => option.mode === "continue"));
+  assert.equal((await summary("attention", list.version)).jobs[0].relevantAction.kind, "retry");
+});
 
 test("attempt cancellation fences once under progress and survives further accounting before the receipt", async t => {
   const { seed, controller, reader, db, coordinator, lifecycle, Job, Event, audit } = await stopFixture(t);
@@ -759,6 +955,26 @@ test("a wrong owner, a revoked session or a scope revoked during hydration emits
     assert.equal(f.output.data, "");
     assert.equal(f.slots.size, 0);
   }
+});
+
+test("the stream replaces a running draft's actions on edit revocation at the same revision and cursor", async () => {
+  const received = [];
+  const f = streamFixture({
+    allowed: n => n <= 4,
+    snapshotWork: async current => ({ ...snapshot, action: "import", goal: "import", canCancel: !current.progressOnly })
+  });
+  f.streams.reader.head = async () => ({ ...head, action: "import", progressOnly: received.length > 0 });
+  f.streams.reader.log.after = async () => [];
+  f.output.write = block => {
+    const data = JSON.parse(block.match(/event: snapshot\ndata: (.+)/)[1]);
+    received.push([data.revision, data.cursor, data.canCancel]);
+    return received.length < 2;
+  };
+  await f.open();
+  assert.deepEqual(received, [
+    [snapshot.revision, snapshot.cursor, true],
+    [snapshot.revision, snapshot.cursor, false]
+  ]);
 });
 
 test("the stream closes without a further event when access is withdrawn after the first frame", async () => {

@@ -9,6 +9,8 @@ import { RequestWithId } from "./common/request-id.middleware";
 import { EventReportService, EventReportType } from "./event-report/event-report.service";
 import { MetricsService } from "./metrics/metrics.service";
 import { isAiRequest, AI_ERROR_REPORT_MESSAGE } from "./ai/ai-security";
+import { urlErrorBody } from "./ai/ai-error-code";
+import { UrlImportError } from "./ai/url-import/types";
 import { localErrorDiagnostics, reportErrorClass, reportErrorMessage } from "./event-report/report-redaction";
 
 import { unexpectedErrors } from "./event-report/unexpected-errors";
@@ -32,6 +34,7 @@ const statusCodes: Record<number, string> = {
 
 function publicError(exception: HttpException, requestId: string) {
   const statusCode = exception.getStatus();
+  if (exception.cause instanceof UrlImportError) return { statusCode, requestId, ...urlErrorBody(exception.cause) };
   const response = exception.getResponse();
   const data = typeof response === "object" && response ? (response as Record<string, unknown>) : {};
   const code = data.error;
@@ -70,8 +73,12 @@ export class ErrorFilter implements ExceptionFilter {
       const response = host.switchToHttp().getResponse<Response>();
       if (!response.headersSent) {
         response.setHeader?.("X-Request-Id", requestId);
-        if (error instanceof HttpException) response.status(error.getStatus()).send(publicError(error, requestId));
-        else if (error instanceof LockLeaseLostError) response.status(500).send({ error: error.code, requestId });
+        if (error instanceof HttpException) {
+          const body = publicError(error, requestId);
+          if ("retryAfter" in body && body.retryAfter !== undefined)
+            response.setHeader("Retry-After", String(body.retryAfter));
+          response.status(error.getStatus()).send(body);
+        } else if (error instanceof LockLeaseLostError) response.status(500).send({ error: error.code, requestId });
         else response.status(500).send({ error: "INTERNAL_ERROR", requestId });
       } else if (!response.writableEnded) response.end();
     }

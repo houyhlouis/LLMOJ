@@ -83,6 +83,7 @@ export class AiJobEntity {
     metadataSteps?: import("./ai.dto").StartAiJobDto["metadataSteps"];
     skipTutorial?: boolean;
     nativeStatement?: import("./ai-import-extraction").ImportedStatement;
+    urlMaterial?: import("./url-import/types").UrlMaterial;
     markdown?: string;
     image?: string;
     attachmentToken?: string;
@@ -93,7 +94,10 @@ export class AiJobEntity {
   };
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Persisted AI checkpoints contain versioned model and runner payloads; keep backward compatibility.
-  @JsonColumn() state: Record<string, any> & { translationReview?: import("./ai-translation").TranslationReview };
+  @JsonColumn() state: Record<string, any> & {
+    translationReview?: import("./ai-translation").TranslationReview;
+    importOrigin?: import("./ai-url-material").ImportOrigin;
+  };
 
   @Column({ type: "text", nullable: true }) error: string;
 

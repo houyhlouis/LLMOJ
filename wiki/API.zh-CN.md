@@ -311,19 +311,24 @@ curl -s https://oj.example.com/api/problem/queryProblemSet \
 | `tutorial` | `problemId` | 基于已启用的已验证参考程序创建中英文两篇题解 |
 | `complete` | 上传材料或 `problemId` | 按需建草稿、执行所选题目信息、生成传统题测试数据及可选题解 |
 
-- **材料输入：** 提供 `markdown`（1–500,000 字符）、`image`（PNG/JPEG/WebP/GIF data URL，最多 15,000,000 字符；客户端建议限制 10 MiB）或两者兼有；单独传 `attachmentToken` 表示本站原生 v1/v2 题目包（仅提取题面、样例、类型、具名文件与限制，不安装本地标签、标识、私有资源、评测程序或生效数据；完整迁移请使用专用题目包导入接口）。随文本/图片附带的 `.zip` 仍使用 `POST /api/ai/prepareAttachment`（22–67,108,864 字节）单次上传至 `signedUploadRequest`。
-- **材料句柄与文件选择：** 首次上传预估返回 `materialHandle` 与 `materialExpiresAt`（**9 分钟**；重复预估保留原到期时间，且不会延长 ZIP 上传令牌的 24 小时有效期）。后续预估改传 `materialHandle` **替代** `markdown`、`image` 和 `attachmentToken`（混传原材料与句柄无效）。确认后，已审核的 ZIP 副本会随任务保存，因此长时间排队或重启无需重新上传（在安装完成或最终取消后清理）。包含压缩包时，`attachmentReview`（`{digest, entries, skippedFiles, originalPrivate: true}`）列出条目；变更公开勾选时在重新预估和启动中传入 `attachmentSelection: {digest, publicFileIds}`（传 `[]` 或省略均保持全部私有；切勿为 `private_helper`、`validation_pair`、`unknown` 或跳过文件显示勾选框）。
+- **材料输入：** 提供 `markdown`（1–500,000 字符）、`image`（PNG/JPEG/WebP/GIF data URL，最多 15,000,000 字符；客户端建议限制 10 MiB）或两者兼有；单独传 `attachmentToken` 表示本站原生 v1/v2 题目包（仅提取题面、样例、类型、具名文件与限制，不安装本地标签、标识、私有资源、评测程序或生效数据；完整迁移请使用专用题目包导入接口）；或传 `problemUrl`（最多 2,048 字符，指向已启用网站的题目直接 HTTPS 链接：`atcoder`、`codeforces`、`luogu`、`qoj`、`uoj`）。随文本/图片附带的 `.zip` 仍使用 `POST /api/ai/prepareAttachment`（22–67,108,864 字节）单次上传至 `signedUploadRequest`。通过 `GET /api/auth/getSessionInfo` 读取 `serverPreference.misc.aiUrlImportJudges`（当前账号同时拥有 `UseAi` 和 `ImportProblem` 时返回已启用网站列表，否则为 `[]`）。
+- **题目链接规则：** `problemUrl` 仅在 `POST /api/ai/v2/estimate` 且 `goal` 为 `import`、`metadata` 或 `complete` 时接受，且不得与 `problemId`、`expectedRevision`、`markdown`、`image`、`attachmentToken`、`attachmentSelection`、`problemType`、`communicationMode` 或 `materialHandle` 同时传入。切勿在 `POST /api/ai/v2/jobs` 中传 `problemUrl`（会返回 `INVALID_IMPORT_MATERIAL`）；重新预估或确认启动时请复用返回的 `materialHandle`。
+- **材料句柄与文件选择：** 首次上传预估返回 `materialHandle` 与 `materialExpiresAt`（**9 分钟**；重复预估保留原到期时间，且不会延长 ZIP 上传令牌的 24 小时有效期）。后续预估改传 `materialHandle` **替代** `markdown`、`image`、`attachmentToken` 和 `problemUrl`（混传原材料与句柄无效）。确认后，已审核的 ZIP 副本会随任务保存，因此长时间排队或重启无需重新上传（在安装完成或最终取消后清理）。包含压缩包时，`attachmentReview`（`{digest, entries, skippedFiles, originalPrivate: true}`）列出条目；变更公开勾选时在重新预估和启动中传入 `attachmentSelection: {digest, publicFileIds}`（传 `[]` 或省略均保持全部私有；切勿为 `private_helper`、`validation_pair`、`unknown` 或跳过文件显示勾选框）。
 - **可选参数：** `problemType`（`"Traditional"`、`"Interaction"`、`"Communication"`，省略则自动识别）、`communicationMode`（`"run-twice"` 或 `"grader"`）、`metadataSteps`（`["source","translate","tags","difficulty"]` 的无重复子集，省略则四项全选）、`complete` 下的 `skipTutorial: true`、`workflow`（`"default"` 或 `"qualify_first"`）、`count`（`5`–`1000`，默认 `20`）、`corpusPolicy`（`"private"`、`"summaries"`、`"model_visible"`）、`allocationMode`（`"coverage"`、`"score_ratio"`）、`candidatePreview` / `candidateSubmissionIds`（最多 10 个不重复正整数；传入即强制审核）、`translationTarget`（`"zh_CN"`、`"en_US"`）、`translationMode`（`"fill_missing"`、`"review"`），已有题目传 `problemId` 与可选的 `expectedRevision`。
-- **预估响应：** 返回 `engine`、上传时的 `materialHandle` / `materialExpiresAt`（已有题目返回 `expectedRevision`）、`scopeDigest`（64 位小写十六进制）、`scope`（`actions`、`requirements`、`unavailable`、`optionalUnavailable`、`gaps` 如 `UNSUPPORTED_AI_TASK_CONTRACT`、`TUTORIAL_CORRECTION_UNAVAILABLE`、`UNVERIFIED_AI_FILE_IO`）、`sources`（`{kind: "photo" | "markdown" | "text" | "package", attachment}`）、`extraction`（`"structured"` 或 `"model"`）、`searchPolicy`（`"off" | "optional" | "required"`）、`expectedCases`、`estimatedGenerations`、`phases`（`[{action, purpose, model?, optional}]`）及 `limits`（`paused`、`jobRequests`、`userDailyRequests`、`userDailyTokens`、`concurrentRequests`；`0` 表示不限制）。`extraction: "structured"` 要求各栏目非空、样例成对紧邻、限制带明确单位（如 `1000 ms`、`256 MiB`）且具名文件提示清晰（写在样例之后也可）；任何不明确之处（含通信题类型）都会交给模型或作者。对于 `tutorial`，预览已会对照当前评测设置检查启用参考程序的具名文件。`unavailable` 和 `gaps` 非空前应禁用开始按钮。
+- **预估响应：** 返回 `engine`、上传时的 `materialHandle` / `materialExpiresAt`（已有题目返回 `expectedRevision`）、`scopeDigest`（64 位小写十六进制）、`scope`（`actions`、`requirements`、`unavailable`、`optionalUnavailable`、`gaps` 如 `UNSUPPORTED_AI_TASK_CONTRACT`、`TUTORIAL_CORRECTION_UNAVAILABLE`、`UNVERIFIED_AI_FILE_IO`）、`sources`（`{kind: "photo" | "markdown" | "text" | "package" | "url", attachment}`）、`extraction`（`"structured"` 或 `"model"`）、`problemUrl` 预览时可选的 `urlReview`（`{judge, problemKey, canonicalUrl, retrievedAt, resourceLabels, statementDigest, sourceTags, statement}`）、`searchPolicy`（`"off" | "optional" | "required"`）、`expectedCases`、`estimatedGenerations`、`phases`（`[{action, purpose, model?, optional}]`）及 `limits`（`paused`、`jobRequests`、`userDailyRequests`、`userDailyTokens`、`concurrentRequests`；`0` 表示不限制）。`extraction: "structured"` 要求各栏目非空、样例成对紧邻、限制带明确单位（如 `1000 ms`、`256 MiB`）且具名文件提示清晰（写在样例之后也可）；任何不明确之处（含通信题类型）都会交给模型或作者。对于 `tutorial`，预览已会对照当前评测设置检查启用参考程序的具名文件。`unavailable` 和 `gaps` 非空前应禁用开始按钮。在 `POST /api/ai/jobDetail` 中，所有者读取链接 `import` 任务时会包含 `importOrigin`（`{judge, problemKey, canonicalUrl, retrievedAt}`）。
 
 ```json
 // POST /api/ai/v2/estimate（首次上传）
 {"goal":"import","markdown":"# Sum\n## Description\nAdd a and b.\n## Input\nTwo integers.\n## Output\nTheir sum.\n## Sample Input\n```\n1 2\n```\n## Sample Output\n```\n3\n```"}
 
+// POST /api/ai/v2/estimate（题目链接）
+{"goal":"import","problemUrl":"https://uoj.ac/problem/1"}
+// -> {"engine":"graph","extraction":"structured","sources":{"kind":"url","attachment":false},"searchPolicy":"optional","materialHandle":"<opaque>","materialExpiresAt":"...","scopeDigest":"<64 lowercase hex>","urlReview":{"judge":"uoj","problemKey":"1","canonicalUrl":"https://uoj.ac/problem/1","retrievedAt":"...","resourceLabels":{"time":"1 s","memory":"256 MiB"},"statementDigest":"<64 lowercase hex>","sourceTags":[],"statement":{...}}}
+
 // 使用句柄重新预估并缩小题目信息范围
 {"goal":"metadata","materialHandle":"<opaque>","metadataSteps":["translate","difficulty"]}
 
-// POST /api/ai/v2/jobs（确认当前范围；切勿再发送原材料）
+// POST /api/ai/v2/jobs（确认当前范围；切勿再发送原材料或 problemUrl）
 {"goal":"import","materialHandle":"<opaque>","scopeDigest":"<64 lowercase hex>","expectedOwnerId":7,"clientOperationId":"970c37ab-f17c-41d7-9b1d-939c095b123e"}
 // -> {"id":"880fd264-3d60-46b9-9ca5-9bde7c5545dc","revision":1}
 ```
@@ -342,6 +347,9 @@ curl -s https://oj.example.com/api/problem/queryProblemSet \
 | `PERMISSION_DENIED`、`LLM_NOT_CONFIGURED`、`SEARCH_NOT_CONFIGURED`、`AI_PAUSED`、`AI_BUDGET_EXCEEDED`、`AI_JOB_REQUEST_LIMIT` | 显示缺少的权限、设置或上限；提供更小的范围 |
 | `AI_PROVENANCE_POLICY`、`TUTORIAL_CORRECTION_UNAVAILABLE` | 保留草稿；先核实来源或启用兼容的已验证参考程序 |
 | `PROVIDER_DATA_BLOCKED`、`RESPONSE_PROVIDER_BINDING_CHANGED` | 停止并检查服务商设置；不要展示服务商返回内容 |
+| `URL_UNSUPPORTED`、`URL_ACCESS_DENIED`、`URL_NOT_FOUND`、`URL_ID_MISMATCH`、`URL_INCOMPLETE`、`URL_FORMAT_UNSUPPORTED`（`400`） | 响应体包含 `reason`（与样例相关时附带从 1 开始的 `sample`）；修正链接，或对访问/不完整/格式拒绝改用手动录入 |
+| `URL_TIMEOUT`（`504`） | 响应体包含 `reason`（`timeout` 或 `unreachable`）；稍后重试 |
+| `URL_RATE_LIMITED`（`429`） | 响应体包含 `reason`（`account`、`judge`、`upstream`）和 `retryAfter`（秒）；等待后再试 |
 
 ### “求解并验证”目标（`solve`、`verify`、`data`）
 

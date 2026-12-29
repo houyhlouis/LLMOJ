@@ -99,6 +99,7 @@ export class AiArtifactPublisher {
       judgeInfo: judgeInfo as Partial<ProblemJudgeInfoTraditional> & {
         interactor?: ProblemJudgeInfoInteraction["interactor"];
         manager?: ProblemJudgeInfoCommunication["manager"];
+        communicationMode?: ProblemJudgeInfoCommunication["communicationMode"];
         grader?: ProblemJudgeInfoCommunication["grader"];
       },
       submittable,

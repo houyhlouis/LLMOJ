@@ -56,6 +56,7 @@ import {
 } from "./dto";
 
 import { offersSolution } from "../ai/rollout/policy";
+import { siteDefaults } from "../ai/configuration/site";
 
 import { ProofOfWork } from "../proof-of-work/proof-of-work.decorator";
 import { ProofOfWorkAction } from "../proof-of-work/proof-of-work-action.enum";
@@ -116,13 +117,18 @@ export class AuthController {
     @Req() req?: RequestWithSession
   ): Promise<GetSessionInfoResponseDto> {
     const user = request.token ? (await this.authSessionService.accessSession(request.token))[1] : currentUser;
+    const grants = user && (await this.userPrivilegeService.getUserPrivileges(user.id));
 
     const result: GetSessionInfoResponseDto = {
       serverPreference: {
         ...this.configService.preferenceConfigToBeSentToUser,
         misc: {
           ...this.configService.preferenceConfigToBeSentToUser.misc,
-          aiSolutions: await offersSolution(this.rolloutDatabase?.manager, user)
+          aiSolutions: await offersSolution(this.rolloutDatabase?.manager, user),
+          aiUrlImportJudges:
+            grants?.includes(UserPrivilegeType.UseAi) && grants.includes(UserPrivilegeType.ImportProblem)
+              ? [...siteDefaults().urlJudges]
+              : []
         },
         security: {
           ...this.configService.preferenceConfigToBeSentToUser.security,
@@ -141,7 +147,7 @@ export class AuthController {
     if (user) {
       result.userMeta = await this.userService.getUserMeta(user, user);
       result.joinedGroupsCount = await this.groupService.getUserJoinedGroupsCount(user);
-      result.userPrivileges = await this.userPrivilegeService.getUserPrivileges(user.id);
+      result.userPrivileges = grants;
       result.userPreference = await this.userService.getUserPreference(user);
       if (!request.token && req?.session?.viaCookie) result.sessionMarker = sessionMarker(req.session.sessionId);
     }

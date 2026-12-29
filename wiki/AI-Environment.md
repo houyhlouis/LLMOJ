@@ -30,10 +30,20 @@ The installer sets these in the services' systemd units, using your installation
 | `LLMOJ_AI_AGENT_MAX_CONTEXT` | backend | class default | Optional extra context ceiling (`32768` default, `49152` standalone); omitted leaves class defaults. The server lowers output allowance or omits optional tools in fixed order when fitting. |
 | `LLMOJ_AI_AGENT_ENABLED` | backend | `0` (off) | Set `1` to enable **Solve and verify** and **Verify existing solution** on `/api/ai/v2/estimate` and `/api/ai/v2/jobs`. Exposed read-only via `getSessionInfo` as `serverPreference.misc.aiSolutions`. |
 | `LLMOJ_AI_VERIFICATION_POLICY` | backend | `default` | `default` allows independent or sample-only `solve`; `independent` requires the independent verification session. |
+| `LLMOJ_AI_URL_IMPORT_JUDGES` | backend | empty (none) | Comma-separated list of judges allowed for [problem URL imports](AI.md#permissions-and-jobs): `atcoder`, `codeforces`, `luogu`, `qoj`, `uoj`. Empty hides the source. Unknown or duplicate names stop startup with the variable's name. See [Problem URL imports](#problem-url-imports). |
 
 These are absolute file system paths, not URLs. Setting one doesn't move existing data or change the other service's configuration, and `HYHOJ_ROOT` doesn't change them at runtime.
 
-Model and search requests are made by the backend; the local judge compiles and runs generated programs. Only the `all` role has the local AI worker: remote judges have it turned off, and a `web` site has none and sends its AI runs to remote judges instead. See [Distributed judging](Distributed-Judging.md).
+Model and search requests are made by the backend; when `LLMOJ_AI_URL_IMPORT_JUDGES` is set, the backend also makes direct HTTPS requests to the enabled judges and their `robots.txt` during URL import previews (see [Problem URL imports](#problem-url-imports)). The local judge compiles and runs generated programs. Only the `all` role has the local AI worker: remote judges have it turned off, and a `web` site has none and sends its AI runs to remote judges instead. See [Distributed judging](Distributed-Judging.md).
+
+### Problem URL imports
+
+`LLMOJ_AI_URL_IMPORT_JUDGES` accepts a comma-separated subset of `atcoder`, `codeforces`, `luogu`, `qoj` and `uoj` (empty by default, so **Problem URL** isn't offered). Unknown or duplicate names stop backend startup with a message naming `LLMOJ_AI_URL_IMPORT_JUDGES`. Changes require restarting `libreoj-backend`. Read each judge's terms of use before enabling it, and enable one judge at a time identically across every backend replica.
+
+- **Turning a judge off:** removing a judge and restarting stops new previews and confirmations for it (`URL_UNSUPPORTED` / `judge_disabled`); already-admitted jobs keep their stored snapshot and go on.
+- **Outgoing connections:** only direct HTTPS (`443`) to the enabled judge hosts (`atcoder.jp`, `codeforces.com`, `www.luogu.com.cn`, `qoj.ac`, `uoj.ac`) and their `/robots.txt`, using `User-Agent: LLMOJ-Import/1.0`, no proxy (`agent: false`), fresh sockets, strict TLS certificate validation, and no redirects. Both A and AAAA DNS records are resolved and pinned; any non-public address is refused with no private-address exceptions.
+- **Limits and caching:** **10 seconds** total deadline per preview (including an uncached `robots.txt` fetch), **2 MiB** maximum wire and decoded response size (`text/html` UTF-8 for pages, `text/plain` for `robots.txt`, `gzip` or `identity`), **1** active and **10/min** per account (`ai:url:account:<userId>`), **2** active and **30/min** per judge host (`ai:url:host:<host>`), and upstream `429`/`503` `Retry-After` cooldowns defaulting to **60 seconds** (clamped `1` to `3600` seconds, `ai:url:host:<host>:cooldown`). `robots.txt` is cached in process memory for **3 minutes** when any `disallow` rule exists or fetching fails, and **24 hours** when all rules allow.
+- **Bot checks:** a judge may answer automated requests with a bot check or challenge page at any time. The import then stops with "The judge blocks automated retrieval of this page." (`URL_ACCESS_DENIED` / `blocked`). LLMOJ doesn't work around bot checks.
 
 ## Workflow switches
 

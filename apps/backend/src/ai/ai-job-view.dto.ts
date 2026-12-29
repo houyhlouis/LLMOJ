@@ -2,6 +2,8 @@ import { ApiExtraModels, ApiProperty, ApiSchema, getSchemaPath } from "@nestjs/s
 
 import type { Entry, Review } from "./ai-attachment-review";
 import type { TranslationReview } from "./ai-translation";
+import { urlOriginView } from "./ai-url-material";
+import { dto } from "./v2/schema";
 
 import { AiMeasurementsDto } from "./observability/measurement.dto";
 
@@ -342,6 +344,8 @@ class AiTranslationReviewDto implements TranslationReview {
   @ApiProperty({ type: [AiTranslationChangeDto] }) changes: AiTranslationChangeDto[];
 }
 
+const AiImportOriginDto = dto("AiImportOriginDto", urlOriginView);
+
 // Retain the common envelope's fields for clients generated from the object schema.
 const detailVariants = {
   description: "Job detail, administrator metrics, an unchanged revision or an expected error.",
@@ -371,6 +375,7 @@ export class AiJobDetailResponseDto extends AiViewResponseDto {
   @ApiProperty({ required: false }) testDataWithheld?: boolean;
   @ApiProperty({ type: AiPublicationDto, required: false }) publication?: AiPublicationDto;
   @ApiProperty({ type: AiTranslationReviewDto, required: false }) translationReview?: AiTranslationReviewDto;
+  @ApiProperty({ type: AiImportOriginDto, required: false }) importOrigin?: InstanceType<typeof AiImportOriginDto>;
 
   @ApiProperty({ nullable: true, required: false, type: AiMeasurementsDto }) measurements?: AiMeasurementsDto;
 
@@ -529,7 +534,7 @@ class AiImportPhaseDto {
 }
 
 class AiImportSourcesDto {
-  @ApiProperty({ enum: ["photo", "markdown", "text", "package"] }) kind: string;
+  @ApiProperty({ enum: ["photo", "markdown", "text", "package", "url"] }) kind: string;
   attachment: boolean;
 }
 

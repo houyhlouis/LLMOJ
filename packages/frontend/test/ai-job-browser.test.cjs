@@ -367,3 +367,23 @@ for (const [locale, texts] of [
     if (locale === "zh_CN") assert.doesNotMatch(shown, /\b(Checks|Saved files|Usage and|Revision|Review)\b/);
     assert.deepEqual(await tab.evaluate("pageErrors"), []);
   });
+
+test("a job that began with a link says where the statement was read", options, async t => {
+  const link = "https://atcoder.jp/contests/abc300/tasks/abc300_a";
+  const importOrigin = {
+    ...{ judge: "atcoder", problemKey: "abc300/abc300_a", canonicalUrl: link },
+    retrievedAt: "2026-12-29T16:00:00.000Z"
+  };
+  const status = working();
+  const { tab } = await open(t, status, {
+    answers: { "ai/jobDetail": () => ({ ...recordOf(status), importOrigin }) }
+  });
+  await tab.until(`document.body.innerText.includes("Statement read from AtCoder abc300/abc300_a")`, true);
+  assert.deepEqual(
+    await tab.evaluate(
+      `[...document.links].filter(a => a.href === ${JSON.stringify(link)}).map(a => [a.target, a.rel])`
+    ),
+    [["_blank", "noopener noreferrer"]]
+  );
+  fits(await tab.settled(), "with its origin");
+});

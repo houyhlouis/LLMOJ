@@ -380,6 +380,227 @@ test("work on an existing problem is about the statement that was shown", option
   assert.equal(sent("ai/start").length, 0);
 });
 
+for (const outcome of ["an answer", "a refusal"])
+  test(
+    `going back to what was shown keeps it, whatever ${outcome} to the other choice brings later`,
+    options,
+    async t => {
+      const waiting = [];
+      const { tab, sent } = await open(t, {
+        answers: {
+          "ai/v2/estimate": async (_state, body) => {
+            if (body.goal !== "metadata") return planOf(body);
+            await new Promise(resolve => waiting.push(resolve));
+            return outcome === "an answer" ? planOf(body) : refused(400, { error: "LLM_NOT_CONFIGURED" });
+          }
+        }
+      });
+      await tab.write("Add two numbers.");
+      await tab.click("Check and preview");
+      await tab.sees("No model generation needed");
+      await tab.pick("Complete metadata");
+      for (let i = 0; i < 80 && !waiting.length; i++) await new Promise(resolve => setTimeout(resolve, 50));
+      await tab.pick("Private draft only");
+      waiting.forEach(resolve => resolve());
+      await new Promise(resolve => setTimeout(resolve, 700));
+      assert.equal(await tab.isOff("Create private draft"), false);
+      assert.equal(await tab.evaluate(`document.body.innerText.includes("Configure an LLM")`), false);
+      await tab.click("Create private draft");
+      await tab.until("location.pathname", STARTED);
+      assert.equal(sent("ai/v2/estimate").filter(body => body.markdown).length, 1, "sent once");
+    }
+  );
+
+const LINK = "https://atcoder.jp/contests/abc300/tasks/abc300_a";
+/** A statement that was read from a link, with everything that is easy to lose in a preview */
+const urlReview = (changes = {}) => ({
+  ...{ judge: "atcoder", problemKey: "abc300/abc300_a", canonicalUrl: LINK, retrievedAt: "2026-12-29T16:00:00.000Z" },
+  ...{ resourceLabels: { time: "2 sec", memory: "1024 MiB" }, statementDigest: "a".repeat(64), sourceTags: [] },
+  statement: {
+    problemType: "Traditional",
+    localizedContents: [
+      {
+        ...{ locale: "en_US", title: "Choice of numbers" },
+        contentSections: [
+          { type: "Text", sectionTitle: "Description", text: "Find $A+B$. ![far away](https://images.example/1.png)" },
+          { type: "Text", sectionTitle: "Input", text: "```\nN A B\n```" },
+          { type: "Text", sectionTitle: "Output", text: "Print the index." },
+          { type: "Sample", sectionTitle: "Sample 1", sampleId: 0, text: "The second choice is right." },
+          { type: "Sample", sectionTitle: "Sample 2", sampleId: 1, text: "" },
+          { type: "Text", sectionTitle: "Constraints", text: `- $1 \\le N$ ${"x".repeat(90)}` }
+        ]
+      }
+    ],
+    samples: [
+      { inputData: "3 125 175\n200 300 400\n", outputData: "2\n" },
+      { inputData: "0  \n\n1", outputData: "" }
+    ],
+    judgeInfo: { timeLimit: 2000, memoryLimit: 1024, fileIo: null }
+  },
+  ...changes
+});
+const urlPlan = (body, changes) =>
+  planOf(body, { sources: { kind: "url", attachment: false }, urlReview: urlReview(), ...changes });
+async function openLink(t, { answers, words = ["Problem URL"], ...settings } = {}) {
+  const page = await open(t, {
+    ...settings,
+    answers: { "ai/v2/estimate": (_state, body) => urlPlan(body), ...answers }
+  });
+  const { tab } = page;
+  await tab.pick(words[0]);
+  await tab.until(`!!document.getElementById("ai-import-url")`, true);
+  tab.link = value =>
+    tab.evaluate(`{
+      const field = document.getElementById("ai-import-url");
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, ${JSON.stringify(value)});
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    }`);
+  return page;
+}
+
+test("a problem link is read once, shown completely, and becomes exactly that draft", options, async t => {
+  const { tab, sent } = await openLink(t);
+  await tab.sees("Supported: AtCoder, Luogu.");
+  // Neither the fields of the other sources nor a type to choose
+  assert.equal(await tab.evaluate(`!!document.getElementById("ai-import-type")`), false);
+  await tab.link(LINK);
+  await new Promise(resolve => setTimeout(resolve, 500));
+  assert.equal(sent("ai/v2/estimate").length, 0, "writing a link asks for nothing");
+  await tab.click("Check and preview");
+  for (const text of ["Choice of numbers", "AtCoder abc300/abc300_a", "2,000 ms (2 sec)", "1,024 MiB (1024 MiB)"])
+    await tab.sees(text);
+  for (const text of [
+    "Standard input and output",
+    "Only this page was read. No web search was made.",
+    "Preview valid until"
+  ])
+    await tab.sees(text);
+  await tab.evaluate(`document.querySelectorAll("details").forEach(section => (section.open = true))`);
+  await tab.sees("The second choice is right.");
+  const shown = await tab.evaluate(`({
+    samples: [...document.querySelectorAll("pre[role=region]")].map(e => e.textContent),
+    notes: [...document.querySelectorAll("h5")].map(e => e.innerText.trim()),
+    images: [...document.images].filter(e => e.src.includes("images.example")).length,
+    source: [...document.links].filter(e => e.href === ${JSON.stringify(LINK)}).map(e => [e.target, e.rel])
+  })`);
+  assert.deepEqual(shown.samples, ["3 125 175\n200 300 400\n", "2\n", "0  \n\n1"]);
+  assert.deepEqual(shown.notes, [
+    ...["Input 1", "Output 1", "Input 2 (no line break at the end; spaces at the end of a line)", "Output 2 (empty)"]
+  ]);
+  assert.equal(shown.images, 0, "nothing is loaded from elsewhere");
+  assert.deepEqual(shown.source, [["_blank", "noopener noreferrer"]]);
+  // Other work keeps what was read, and doesn't read it again
+  await tab.pick("Complete metadata");
+  await tab.click("Start metadata work");
+  await tab.until("location.pathname", STARTED);
+  const [first, ...later] = sent("ai/v2/estimate");
+  assert.deepEqual(first, { goal: "import", problemUrl: LINK });
+  assert.ok(later.length > 0);
+  for (const body of [...later, ...sent("ai/v2/jobs")])
+    assert.deepEqual([body.problemUrl, body.materialHandle, body.goal], [undefined, HANDLE, "metadata"]);
+  assert.deepEqual(await tab.evaluate("pageErrors"), []);
+});
+
+test("a changed or cancelled link leaves nothing behind, however late its answer comes", options, async t => {
+  const waiting = [];
+  const { tab, site, sent } = await openLink(t, {
+    answers: {
+      "ai/v2/estimate": async (_state, body) => {
+        if (body.problemUrl !== LINK) await new Promise(resolve => waiting.push(resolve));
+        return urlPlan(body, body.problemUrl === LINK ? {} : { urlReview: urlReview({ problemKey: "too/late" }) });
+      }
+    }
+  });
+  const arrived = async count => {
+    for (let i = 0; i < 80 && waiting.length < count; i++) await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(waiting.length, count);
+  };
+  await tab.link(`${LINK}?slow=1`);
+  await tab.click("Check and preview");
+  await tab.sees("Retrieving and checking the problem…");
+  await arrived(1);
+  await tab.click("Cancel");
+  await tab.until(`!document.body.innerText.includes("Retrieving and checking")`, true);
+  for (let i = 0; i < 40 && !site.requests.some(request => request.givenUp); i++)
+    await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(site.requests.filter(({ name, givenUp }) => name === "ai/v2/estimate" && givenUp).length, 1);
+  assert.equal(await tab.isOff("Check and preview"), false, "it can be asked for again");
+  await tab.click("Check and preview");
+  await arrived(2);
+  // Writing another link while the first is still being read ends that as well
+  await tab.link(LINK);
+  await tab.until(`!document.body.innerText.includes("Retrieving and checking")`, true);
+  waiting.forEach(resolve => resolve());
+  await tab.click("Check and preview");
+  await tab.sees("AtCoder abc300/abc300_a");
+  assert.equal(await tab.evaluate(`document.body.innerText.includes("too/late")`), false);
+  // The other source: the preview is gone, and the link is still there on return
+  await tab.pick("Text or image");
+  await tab.until(tab.off("Create private draft"), true);
+  await tab.pick("Problem URL");
+  assert.equal(await tab.evaluate(`document.getElementById("ai-import-url").value`), LINK);
+  assert.equal(await tab.isOff("Create private draft"), true, "it has to be looked at again");
+  assert.equal(sent("ai/v2/jobs").length, 0);
+});
+
+test("a refused link says why, and what can be done instead", options, async t => {
+  let answer = refused(400, { error: "URL_INCOMPLETE", message: "URL_INCOMPLETE", reason: "sample_output", sample: 2 });
+  const { tab, sent } = await openLink(t, { answers: { "ai/v2/estimate": () => answer } });
+  await tab.link(LINK);
+  await tab.click("Check and preview");
+  await tab.sees("Sample 2 has no matching output.");
+  assert.equal(await tab.isOff("Create private draft"), true);
+  await tab.click("Use text or image");
+  await tab.until(`document.activeElement.id`, "ai-import-markdown");
+  await tab.pick("Problem URL");
+  answer = refused(429, { error: "URL_RATE_LIMITED", message: "URL_RATE_LIMITED", reason: "upstream", retryAfter: 2 });
+  await tab.click("Check and preview");
+  await tab.sees("Try again in 2 seconds.");
+  assert.equal(await tab.isOff("Check and preview"), true, "not before the time is over");
+  answer = refused(400, { error: "URL_ACCESS_DENIED", message: "URL_ACCESS_DENIED", reason: "blocked" });
+  await tab.click("Check and preview");
+  await tab.sees("The judge blocks automated retrieval of this page.");
+  assert.equal(await tab.evaluate(`document.getElementById("ai-import-url").value`), LINK);
+  assert.equal(sent("ai/v2/estimate").length, 3, "nothing is repeated by itself");
+});
+
+test("an expired preview is fetched again only when somebody asks for it", options, async t => {
+  let kept = 2500;
+  const { tab, sent } = await openLink(t, {
+    answers: {
+      "ai/v2/estimate": (_state, body) =>
+        urlPlan(body, { materialExpiresAt: new Date(Date.now() + kept).toISOString() })
+    }
+  });
+  await tab.link(LINK);
+  await tab.click("Check and preview");
+  await tab.sees("Choice of numbers");
+  await tab.sees("The preview expired. Fetch the page again and review it once more.");
+  assert.equal(await tab.isOff("Create private draft"), true);
+  await new Promise(resolve => setTimeout(resolve, 600));
+  assert.equal(sent("ai/v2/estimate").length, 1);
+  kept = 60000;
+  await tab.click("Fetch again");
+  await tab.click("Create private draft");
+  await tab.until("location.pathname", STARTED);
+});
+
+for (const [locale, words] of [
+  ["en_US", { link: "Problem URL", check: "Check and preview", start: "Create private draft" }],
+  ["zh_CN", { link: "题目链接", check: "检查并预览", start: "创建私有草稿" }]
+])
+  test(`a problem read from its link fits a phone, in ${locale}`, options, async t => {
+    const { tab } = await openLink(t, { locale, words: [words.link], size: [360, 740], touch: true });
+    fits(await tab.settled(), `${locale}: empty`);
+    await tab.link(LINK);
+    await tab.click(words.check);
+    await tab.sees("Choice of numbers");
+    await tab.evaluate(`document.querySelectorAll("details").forEach(section => (section.open = true))`);
+    fits(await tab.settled(), `${locale}: review`);
+    assert.equal(await tab.isOff(words.start), false);
+    assert.deepEqual(await tab.evaluate("pageErrors"), []);
+  });
+
 for (const [locale, words] of [
   ["en_US", { check: "Check and preview", complete: "Complete authoring", start: "Start authoring" }],
   ["zh_CN", { check: "检查并预览", complete: "完成出题", start: "开始出题" }]

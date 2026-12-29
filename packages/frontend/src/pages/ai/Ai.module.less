@@ -1186,6 +1186,65 @@
   }
 }
 
+// A problem that was read from its link: facts first, the whole of it on demand
+.urlReview {
+  margin: 8px 0 14px;
+  overflow-wrap: anywhere;
+
+  > details {
+    margin: 8px 0;
+
+    > summary {
+      padding: 6px 0;
+      cursor: pointer;
+      font-weight: bold;
+    }
+  }
+
+  h4 {
+    margin: 12px 0 4px;
+  }
+}
+
+// Links have no place to break by themselves
+.urlHelp {
+  overflow-wrap: anywhere;
+
+  p {
+    margin: 0 0 6px;
+  }
+}
+
+.urlSample {
+  margin-bottom: 14px;
+
+  h5 {
+    margin: 8px 0 4px;
+
+    small {
+      font-weight: normal;
+    }
+  }
+
+  pre {
+    margin: 0;
+    padding: 8px;
+    max-height: 240px;
+    overflow: auto;
+    font-size: 12px;
+    white-space: pre;
+    border: 1px solid var(--theme-border-light);
+  }
+}
+
+.urlReading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
 .authoringConfirm {
   margin: 14px 0;
 

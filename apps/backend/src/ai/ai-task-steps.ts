@@ -91,12 +91,13 @@ export function sourceStep(
   snapshot?: AiProblemSnapshot,
   original = snapshot?.originalProblem
 ) {
-  const sourceHints = [
-    ...(state.sourceHints || importSourceCandidates(input.markdown || "")),
-    ...(original?.trim() ? [original] : [])
-  ];
+  const origin = state.importOrigin || input.urlMaterial;
+  const sourceHints = origin
+    ? [origin.canonicalUrl]
+    : [...(state.sourceHints || importSourceCandidates(input.markdown || "")), ...(original?.trim() ? [original] : [])];
   const options = {
     sourceHints,
+    ...(origin && { onlySourceHints: true }),
     initialTrace: state.sourceSearchTrace,
     boundedReviews: input.features?.sourceReviews === 1,
     reviewBytes: input.features?.sourceReviewBytes
@@ -144,7 +145,12 @@ export function tutorialStep(state: TaskState, snapshotHash?: string, factsDiges
 export const tagStep = generation("tags");
 
 export function protocolMode(input: TaskInput, state: TaskState, snapshot?: AiProblemSnapshot) {
-  return state.communicationMode || input.communicationMode || (snapshot?.judgeInfo?.grader ? "grader" : "run-twice");
+  const info = snapshot?.judgeInfo;
+  return (
+    state.communicationMode ||
+    input.communicationMode ||
+    (info?.grader || info?.communicationMode === "grader" ? "grader" : "run-twice")
+  );
 }
 
 export function checkerStep(state: TaskState, configured: boolean, snapshot?: AiProblemSnapshot) {

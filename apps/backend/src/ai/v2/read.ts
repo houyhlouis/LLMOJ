@@ -3,7 +3,7 @@ import { InjectDataSource } from "@nestjs/typeorm";
 
 import { DataSource, In } from "typeorm";
 
-import { authorizedHead, type Head } from "./access";
+import { authorizedHead, hasJobActions, unchangedProgress, type Head } from "./access";
 import { statusView, unchangedView, artifactView, verificationView, type RetryChoice, type JobView } from "./views";
 import { ref, eventPayload, obligation, type EventPayload, type JobScope } from "./contracts";
 
@@ -110,16 +110,17 @@ export class AiJobReader {
     this.log = new AiEventLog(db);
   }
 
-  head(user: UserEntity, id: string) {
-    return authorizedHead(this.db, this.coordinator, user, id);
+  head(user: UserEntity, id: string, purpose?: "progress") {
+    return authorizedHead(this.db, this.coordinator, user, id, false, purpose);
   }
 
   async read(user: UserEntity, id: string, revision?: number) {
     const readOnce = async () => {
-      const head = await this.head(user, id);
-      if (revision === head.revision) return unchangedView.parse({ ...identity(head), unchanged: true });
+      const head = await this.head(user, id, "progress");
+      if (unchangedProgress(head, revision)) return unchangedView.parse({ ...identity(head), unchanged: true });
       const snapshot = await this.snapshot(head);
-      await this.head(user, id);
+      const fresh = await this.head(user, id, "progress");
+      if (fresh.progressOnly !== head.progressOnly) throw new AiError("STALE_REVISION");
       return snapshot;
     };
     for (let retry = 0; ; retry++) {
@@ -231,7 +232,8 @@ export class AiJobReader {
     const { paused } = await this.coordinator.policy();
     const totals = (await this.usage.jobTotals(head.ownerId, [head.id])).get(head.id);
     const held = await reservations(this.db, scope);
-    const resume = head.status === "failed" ? optionsFor(await this.job(head), this.workflow) : [];
+    const resume =
+      !head.progressOnly && head.status === "failed" ? optionsFor(await this.job(head), this.workflow) : [];
     const ops =
       row.engine === "graph" && head.status === "running"
         ? await this.db.manager.find(AiOperationEntity, {
@@ -302,7 +304,7 @@ export class AiJobReader {
         maxWallMs: count(row.wall)
       },
       cancellation: summarizeStop(stop?.payload.result ?? savedStop, head),
-      canCancel: ["queued", "running", "failed"].includes(head.status),
+      canCancel: !head.progressOnly && hasJobActions(head),
       resume,
       createdAt: new Date(row.createdAt).toISOString(),
       updatedAt: new Date(row.updatedAt).toISOString()

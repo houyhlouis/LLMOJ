@@ -30,10 +30,20 @@
 | `LLMOJ_AI_AGENT_MAX_CONTEXT` | 后端 | 类别默认值 | 可选的额外上下文长度上限（默认 `32768`，独立任务 `49152`）；省略时沿用类别默认值 |
 | `LLMOJ_AI_AGENT_ENABLED` | 后端 | `0`（关闭） | 设为 `1` 后在 `/api/ai/v2/estimate` 和 `/api/ai/v2/jobs` 开启**求解并验证**与**验证已有解法**。`getSessionInfo` 仅以只读字段 `serverPreference.misc.aiSolutions` 返回 |
 | `LLMOJ_AI_VERIFICATION_POLICY` | 后端 | `default` | `default` 允许独立核对或仅检查样例；`independent` 强制要求独立核对会话 |
+| `LLMOJ_AI_URL_IMPORT_JUDGES` | 后端 | 空（未启用） | 允许[通过链接导入题目](AI.zh-CN.md#权限与任务)的网站列表，逗号分隔：`atcoder`、`codeforces`、`luogu`、`qoj`、`uoj`。为空时不显示该来源。未知或重复名称会报错并阻止启动（指出变量名）。见[题目链接导入](#题目链接导入) |
 
 这些都是绝对的文件系统路径，不是 URL。设置它们不会移动已有数据，也不会修改另一个服务的配置；`HYHOJ_ROOT` 在运行时不会改变它们。
 
-模型和搜索请求由后端发出；本机评测机负责编译和运行生成的程序。只有 `all` 模式有本机 AI 任务：远程评测机会关闭它，`web` 站点则没有，而是把 AI 运行任务交给远程评测机。见[分布式评测](Distributed-Judging.zh-CN.md)。
+模型和搜索请求由后端发出；设置了 `LLMOJ_AI_URL_IMPORT_JUDGES` 时，后端在链接导入预览期间还会直接向已启用网站及其 `robots.txt` 发起 HTTPS 请求（见[题目链接导入](#题目链接导入)）。本机评测机负责编译和运行生成的程序。只有 `all` 模式有本机 AI 任务：远程评测机会关闭它，`web` 站点则没有，而是把 AI 运行任务交给远程评测机。见[分布式评测](Distributed-Judging.zh-CN.md)。
+
+### 题目链接导入
+
+`LLMOJ_AI_URL_IMPORT_JUDGES` 接受 `atcoder`、`codeforces`、`luogu`、`qoj`、`uoj` 中以逗号分隔的子集（默认为空，因此不提供 **题目链接** 来源）。未知或重复名称会阻止后端启动并指出 `LLMOJ_AI_URL_IMPORT_JUDGES`。修改后需重启 `libreoj-backend`。启用前请先阅读目标网站的使用条款，并在所有后端副本上按相同配置逐个启用。
+
+- **关闭网站：** 移除某个网站并重启后，将停止该网站的新预览和确认（`URL_UNSUPPORTED` / `judge_disabled`）；已受理的任务保留其快照并继续执行。
+- **出站连接：** 仅直连已启用网站主机（`atcoder.jp`、`codeforces.com`、`www.luogu.com.cn`、`qoj.ac`、`uoj.ac`）的 HTTPS（`443`）及其 `/robots.txt`，使用 `User-Agent: LLMOJ-Import/1.0`，不使用代理（`agent: false`），每次使用独立套接字并严格校验证书，不跟随重定向。同时解析并固定 A 与 AAAA 记录；只要包含任何非公网地址即拒绝，且没有私网例外。
+- **限制与缓存：** 每次预览总时限 **10 秒**（含未缓存的 `robots.txt` 请求），传输和解压后响应体均不超过 **2 MiB**（页面须为 UTF-8 `text/html`，`robots.txt` 须为 `text/plain`，支持 `gzip` 或 `identity`）；每个账号 **1** 个并发、**10 次/分钟**（`ai:url:account:<userId>`）；每个网站 **2** 个并发、**30 次/分钟**（`ai:url:host:<host>`）；上游返回 `429`/`503`（带 `Retry-After`）时冷却，默认 **60 秒**（限制在 `1`～`3600` 秒，`ai:url:host:<host>:cooldown`）。`robots.txt` 在进程内存中缓存：含 `disallow` 或获取失败时 **3 分钟**，全部允许时 **24 小时**。
+- **人机验证：** 网站随时可能对自动请求返回人机验证或拦截页。此时导入会以“该网站不允许自动读取此页面。”（`URL_ACCESS_DENIED` / `blocked`）停止，LLMOJ 不会绕过这类检查。
 
 ## 工作流开关
 

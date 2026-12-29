@@ -1,5 +1,24 @@
+import { URL_PROBLEMS, type UrlImportError } from "./url-import/types";
+
+// Expose only the adapter's enumerated reason and bounded numbers, never a provider's text.
+export function urlErrorBody(error: UrlImportError) {
+  const { code, reason, sample, retryAfterSeconds } = error;
+  if (!Object.prototype.hasOwnProperty.call(URL_PROBLEMS, code) || !URL_PROBLEMS[code].includes(reason))
+    return { error: "INVALID_IMPORT_MATERIAL", message: "INVALID_IMPORT_MATERIAL" };
+  return {
+    error: code,
+    message: code,
+    reason,
+    ...(Number.isSafeInteger(sample) && sample >= 1 && sample <= 100 && { sample }),
+    ...(code === "URL_RATE_LIMITED" && {
+      retryAfter: Number.isSafeInteger(retryAfterSeconds) && retryAfterSeconds >= 0 ? retryAfterSeconds : 1
+    })
+  };
+}
+
 // Stored error text may contain arbitrary private values. Only these backend error codes may be exported.
 const JOB_ERROR_CODES = new Set([
+  ...Object.keys(URL_PROBLEMS),
   "AI_SOLUTION_DISABLED",
   "AI_SCOPE_CONFIRMATION_REQUIRED",
   "AI_GRAPH_STOPPED",

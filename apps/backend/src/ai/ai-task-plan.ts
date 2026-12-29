@@ -28,6 +28,7 @@ import type { AiStageAttempt } from "./ai-workflow-state";
 
 type Attempt = {
   action: AiJobEntity["action"];
+  pendingUrl?: boolean;
   input: TaskInput;
   config?: AiConfiguration;
   job?: AiJobEntity;
@@ -152,7 +153,9 @@ function compileBranch(task: AiTask, attempt: Attempt, state: TaskState, type: s
     }
     switch (name) {
       case "import": {
-        const { extract, fileIo } = draftSteps(input, state, !!job?.problemId, traditional);
+        // A URL preview has no extraction turn, including before the read and before graph hydration on retry.
+        const local = !!job?.problemId || !!attempt.pendingUrl || !!state.importOrigin;
+        const { extract, fileIo } = draftSteps(input, state, local, traditional);
         branch.add(extract);
         if (input.authoring === 1 && extract.generate && !input.image && input.markdown)
           branch.add(generation("import.field-repair", 0, 1, true), "optional");

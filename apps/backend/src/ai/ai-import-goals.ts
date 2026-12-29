@@ -41,6 +41,7 @@ const material = {
 };
 const upload = {
   ...material,
+  problemUrl: optional(string(2048)),
   markdown: optional(string(500000)),
   image: optional(string(15000000)),
   attachmentToken: optional(string(4096))
@@ -70,12 +71,44 @@ const confirm = {
 };
 const saved = { problemId: positive, expectedRevision: string(128) };
 
+export type AuthoringInput = StartAiJobDto & { problemUrl?: string };
+
+const otherSources = [
+  "problemId",
+  "expectedRevision",
+  "markdown",
+  "image",
+  "attachmentToken",
+  "attachmentSelection",
+  "problemType",
+  "communicationMode"
+] as const;
+export function checkUrlSource(input: Partial<AuthoringInput>, reopening: boolean) {
+  if (
+    otherSources.some(key => input[key] !== undefined) ||
+    (reopening ? input.problemUrl !== undefined : input.materialHandle !== undefined)
+  )
+    throw new AiError("INVALID_IMPORT_MATERIAL");
+}
+
+function uploadEstimate<T extends Partial<AuthoringInput>>(schema: Schema<T>): Schema<T> {
+  const conflicts = [...otherSources, "materialHandle"].filter(key => schema.spec.properties[key]);
+  return {
+    spec: { ...schema.spec, not: { required: ["problemUrl"], anyOf: conflicts.map(key => ({ required: [key] })) } },
+    parse(value) {
+      const input = schema.parse(value);
+      if (input.problemUrl !== undefined) checkUrlSource(input, false);
+      return input;
+    }
+  };
+}
+
 export const authoringEstimates = {
-  import: object({ goal: choice("import"), ...preview, ...upload }),
-  metadata: object({ goal: choice("metadata"), ...preview, ...target, ...upload, ...metadata }),
+  import: uploadEstimate(object({ goal: choice("import"), ...preview, ...upload })),
+  metadata: uploadEstimate(object({ goal: choice("metadata"), ...preview, ...target, ...upload, ...metadata })),
   translate: object({ goal: choice("translate"), ...preview, ...problem, ...translate }),
   tutorial: object({ goal: choice("tutorial"), ...preview, ...problem }),
-  complete: object({ goal: choice("complete"), ...preview, ...target, ...upload, ...complete })
+  complete: uploadEstimate(object({ goal: choice("complete"), ...preview, ...target, ...upload, ...complete }))
 };
 export const authoringStarts = {
   import: object({ goal: choice("import"), ...confirm, ...material, materialHandle: string(1024) }),
@@ -85,13 +118,17 @@ export const authoringStarts = {
   complete: object({ goal: choice("complete"), ...confirm, ...target, ...material, ...complete })
 };
 
-type AuthoringBody = Omit<StartAiJobDto, "action" | "automatic" | "stageMaterial"> & {
+type AuthoringBody = Omit<AuthoringInput, "action" | "automatic" | "stageMaterial"> & {
   goal: keyof typeof authoringEstimates;
   clientOperationId?: string;
 };
 
-export function authoringRequest(body: AuthoringBody, start: boolean): StartAiJobDto {
+export function authoringRequest(body: AuthoringBody, start: boolean): AuthoringInput {
   const { goal, clientOperationId, ...input } = body;
+  if (input.problemUrl !== undefined) {
+    if (start) throw new AiError("INVALID_IMPORT_MATERIAL");
+    checkUrlSource(input, false);
+  }
   const fromUpload = !input.problemId;
   if (fromUpload ? input.expectedRevision || ["translate", "tutorial"].includes(goal) : goal === "import")
     throw new AiError("INVALID_IMPORT_TARGET");
@@ -136,7 +173,8 @@ export function scopeDigest(
   input: StartAiJobDto,
   config: AiConfiguration,
   policy: AiPolicy,
-  route?: Pick<AdmittedSettings, "engine" | "revision" | "review">
+  route?: Pick<AdmittedSettings, "engine" | "revision" | "review">,
+  detected?: Pick<StartAiJobDto, "problemType" | "communicationMode">
 ) {
   const engine = route?.engine ?? engineAtAdmission(input.action);
   const task = compileAiTask(input.action, { ...input, engine, authoring: 1 }, config);
@@ -157,8 +195,8 @@ export function scopeDigest(
     material: input.materialHandle,
     release: input.attachmentSelection,
     workflow: input.workflow,
-    problemType: input.problemType,
-    mode: input.communicationMode,
+    problemType: detected?.problemType ?? input.problemType,
+    mode: detected?.communicationMode ?? input.communicationMode,
     count: task.count,
     corpus: input.corpusPolicy,
     allocation: input.allocationMode,

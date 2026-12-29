@@ -68,6 +68,7 @@ export interface SourceSearchDependencies {
 }
 export interface SourceSearchOptions {
   sourceHints?: string[];
+  onlySourceHints?: boolean;
   concurrent?: boolean;
   maxSearches?: number;
   maxModelCalls?: number;
@@ -368,7 +369,7 @@ const boundedCount = (value: unknown, fallback: number, min: number, max: number
   typeof value === "number" && Number.isFinite(value) ? Math.max(min, Math.min(max, Math.trunc(value))) : fallback;
 
 function searchContext(snapshot: SourceSearchSnapshot, options: SourceSearchOptions) {
-  const statementHints = (snapshot.statements || []).flatMap(content =>
+  const statementHints = (options.onlySourceHints ? [] : snapshot.statements || []).flatMap(content =>
     importSourceCandidates(
       (content.contentSections || [])
         .filter(section => section.type === "Text")

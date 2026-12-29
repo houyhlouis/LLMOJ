@@ -53,7 +53,8 @@ import {
 import { AiJobStreams, cursorFor } from "../events/streams";
 import { AiError } from "../ai.types";
 import { ProtocolProblem } from "../ai-protocol-execution";
-import { jobErrorCode } from "../ai-error-code";
+import { jobErrorCode, urlErrorBody } from "../ai-error-code";
+import { UrlImportError } from "../url-import/types";
 import type { UserEntity } from "../../user/user.entity";
 import { CurrentUser } from "../../common/user.decorator";
 import type { RequestWithSession } from "../../auth/auth.middleware";
@@ -75,6 +76,11 @@ export async function respond<T>(id: string | null, work: () => Promise<T>) {
     return await work();
   } catch (error) {
     if (!(error instanceof AiError)) throw error;
+    if (!id && error instanceof UrlImportError) {
+      const body = urlErrorBody(error);
+      const status = body.error === "URL_RATE_LIMITED" ? 429 : body.error === "URL_TIMEOUT" ? 504 : 400;
+      throw new HttpException(body, status, { cause: error });
+    }
     if (!id && error instanceof ProtocolProblem)
       throw new HttpException({ error: error.code, message: error.reason }, 400);
     const known = Object.prototype.hasOwnProperty.call(errors, error.code);

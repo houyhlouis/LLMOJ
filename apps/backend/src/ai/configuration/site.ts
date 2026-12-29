@@ -3,6 +3,7 @@ import { statSync } from "fs";
 
 import { parseBudgets, type BudgetOverrides } from "../model/limits";
 import { validDate } from "../observability/accounting";
+import { URL_JUDGES, type UrlJudge } from "../url-import/types";
 import type { AiPolicy } from "../../settings/ai-policy.service";
 
 type Environment = Record<string, string | undefined>;
@@ -111,6 +112,18 @@ export function parseAiEnvironment(env: Environment) {
     preview: flag("CANDIDATE_PREVIEW", false),
     manifest: flag("TESTDATA_MANIFEST", true),
     provenance: flag("REQUIRE_VERIFIED_PROVENANCE", false),
+    // Judges whose problem pages may be read, for example "atcoder,uoj". None until an administrator names them.
+    urlJudges: read<readonly UrlJudge[]>(
+      "URL_IMPORT_JUDGES",
+      [],
+      raw => {
+        const listed = raw.split(",").filter(Boolean);
+        if (new Set(listed).size !== listed.length || listed.some(name => !URL_JUDGES.some(judge => judge === name)))
+          throw new Error();
+        return URL_JUDGES.filter(judge => listed.includes(judge));
+      },
+      `a comma-separated list of ${URL_JUDGES.join(", ")}`
+    ),
     promotion: flag("REMOTE_PROMOTION", true),
     forcePromotion: env.LLMOJ_AI_REMOTE_PROMOTION === "1",
     resultBundle: flag("RESULT_BUNDLE", true),

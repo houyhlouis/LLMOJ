@@ -73,6 +73,7 @@ export const SUITE_EXCLUSIONS = {
   'apps/backend/src/ai/ai-runner-contract.fixture.cjs': 'Runner with isolated native adapters for contract and physical invocation tests.',
   'apps/backend/src/ai/ai-solution.fixture.cjs': 'Solution workflow, scripted turns and isolated stores shared by the solution and T2 tests.',
   'apps/backend/src/ai/ai-goals.fixture.cjs': 'Shared admission, session and execution fixtures for verification and protocol goals.',
+  'apps/backend/src/ai/ai-url-authoring.fixture.cjs': 'Shared server, reader and problem stand-ins for importing a problem by its link.',
   'apps/backend/src/ai/ai-protocol-native.fixture.cjs': 'Isolated compiler and process adapters used by the protocol suites.',
   'apps/backend/src/ai/ai-prompt-replay.fixture.cjs': 'Versioned offline workflow recorder shared by the prompt and retry suites.',
   'apps/backend/src/ai/ai-attachment.fixture.cjs': 'Signed upload and storage fixture for attachment review and registration tests.',

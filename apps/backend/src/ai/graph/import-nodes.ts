@@ -22,6 +22,7 @@ import { initialJudging } from "../ai-test-plan";
 import type { AiJobEntity } from "../ai.entity";
 import { AiError, type AiConfiguration } from "../ai.types";
 import { milestone } from "../observability/trace";
+import { statementDigest } from "../url-import/statement";
 
 import { Locale } from "../../common/locale.type";
 import { ProblemContentSectionType } from "../../problem/problem-content.interface";
@@ -291,6 +292,8 @@ export abstract class ImportNodes extends TestdataNodes {
       return;
     }
     user = await this.coordinator.assertImportAuthorization(job);
+    const { urlMaterial } = job.input;
+    if (job.state.importOrigin && !urlMaterial) throw new AiError("INVALID_IMPORT_MATERIAL");
     resolveAiImportType(job.input.markdown || "", undefined, job.input.problemType);
     if (job.input.authoring === 1 && job.input.attachmentToken && job.input.attachmentSelection) {
       const attachment = this.configuration.validateAttachmentToken(user, job.input.attachmentToken, job.createdAt);
@@ -348,7 +351,7 @@ export abstract class ImportNodes extends TestdataNodes {
           ? (structured.judgeInfo.fileIo ?? null)
           : await this.resolveImportedFileIo(job, config, statement, result)
         : null;
-    const indices = result?.protocolSampleIndices || [];
+    const indices = urlMaterial ? [] : result?.protocolSampleIndices || [];
     if (
       !Array.isArray(indices) ||
       indices.length > 100 ||
@@ -360,8 +363,9 @@ export abstract class ImportNodes extends TestdataNodes {
         ? []
         : [...new Set<number>(indices)].map(index => ({ input: statement.samples[index].inputData }));
     if (importedType === "Communication") job.state.communicationMode = communicationMode;
-    if (Array.isArray(result.sourceTags))
-      job.state.importSourceTags = result.sourceTags
+    const tags = urlMaterial ? urlMaterial.sourceTags : result.sourceTags;
+    if (Array.isArray(tags))
+      job.state.importSourceTags = tags
         .filter(tag => typeof tag === "string" && tag.trim() && tag.length <= 80)
         .slice(0, 30);
     job.state.importStatement = {
@@ -380,16 +384,28 @@ export abstract class ImportNodes extends TestdataNodes {
     }
     await this.coordinator.checkpoint(job, "import", job.progress);
     user = await this.coordinator.assertImportAuthorization(job);
-    const problem = await publishAuthoring("create.draft", ["extraction"], finish =>
-      this.problems.createProblem(
+    const problem = await publishAuthoring("create.draft", ["extraction"], finish => {
+      const explicit = structured?.judgeInfo ?? parseAiImportHints(job.input.markdown || "");
+      const settings = urlMaterial ? explicit : { ...result.judgeInfo, ...explicit };
+      const reviewed = urlMaterial && {
+        localizedContents: statement.localizedContents,
+        samples: statement.samples,
+        problemType: importedType,
+        ...(importedType === "Communication" && { communicationMode }),
+        judgeInfo: settings
+      };
+      if (
+        reviewed &&
+        (statementDigest(reviewed) !== urlMaterial.statementDigest ||
+          job.state.importOrigin?.statementDigest !== urlMaterial.statementDigest)
+      )
+        throw new AiError("INVALID_IMPORT_MATERIAL");
+      return this.problems.createProblem(
         user,
         importedType as ProblemType,
-        { ...statement, problemTagIds: [] },
+        { ...(reviewed || statement), problemTagIds: [] },
         [],
         async (created, manager, saved, afterCommit) => {
-          const explicit = structured?.judgeInfo ?? parseAiImportHints(job.input.markdown || "");
-          const suggested = result.judgeInfo || {};
-          const settings = { ...suggested, ...explicit };
           const row = await manager.findOneBy(ProblemJudgeInfoEntity, { problemId: created.id });
           const current = row.judgeInfo as ProblemJudgeInfoTraditional;
           const timeLimit = settings.timeLimit ?? current.timeLimit;
@@ -408,6 +424,11 @@ export abstract class ImportNodes extends TestdataNodes {
             ...current,
             timeLimit,
             memoryLimit,
+            // A communication draft can precede its first grader and public headers by an entire job.
+            ...(importedType === "Communication" &&
+              job.input.authoring === 1 &&
+              !job.input.packageImport &&
+              !job.input.nativeStatement && { communicationMode }),
             ...(importedType === "Traditional" ? { fileIo } : {})
           };
           await manager.update(ProblemJudgeInfoEntity, created.id, { judgeInfo });
@@ -429,8 +450,8 @@ export abstract class ImportNodes extends TestdataNodes {
         async manager => {
           await this.coordinator.assertImportAuthorization(job, manager);
         }
-      )
-    );
+      );
+    });
     if (!problem) throw new AiError("CREATE_PROBLEM_FAILED");
     milestone("privateDraft");
     job.problemId = problem.id;

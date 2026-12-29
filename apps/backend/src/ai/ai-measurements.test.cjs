@@ -770,6 +770,21 @@ test("job detail validates opt-in, retains counts on summaries and exports only 
       assert.deepEqual(surface.publication,publication);
     assert(!JSON.stringify(view).includes("private-digest"));
   }
+  const origin = {
+    judge: "uoj",
+    problemKey: "123",
+    canonicalUrl: "https://uoj.ac/problem/123",
+    retrievedAt: new Date().toISOString()
+  };
+  job.state = { importOrigin: { ...origin, parserVersion: "uoj/1", statementDigest: "a".repeat(64) } };
+  assert(!("importOrigin" in (await service.detail(user, { id }))));
+  job.action = "import";
+  assert.deepEqual((await service.detail(user, { id })).importOrigin, origin);
+  assert(!("importOrigin" in (await service.detail(user, { id }, true))));
+  assert(!JSON.stringify(await service.exportDiagnostic(user, id)).includes(origin.canonicalUrl));
+  await assert.rejects(service.detail({ id: 4 }, { id }), /NO_SUCH_JOB/);
+  delete job.state.importOrigin;
+  assert(!("importOrigin" in (await service.detail(user, { id }))));
 });
 
 test("one bounded writer sheds excess batches with omission counts and stops promptly under backpressure", async () => {
@@ -1422,6 +1437,13 @@ test("jobDetail declares a closed metrics-only administrator variant in its actu
   assert.equal(detail.properties.publication.$ref, "#/components/schemas/AiPublicationDto");
   assert(schemas.AiPublicationDto.properties.state.enum.includes("superseded"));
   assert.equal(schemas.AiPublicationDto.properties.activated.nullable, true);
+  assert.equal(detail.properties.importOrigin.$ref, "#/components/schemas/AiImportOriginDto");
+  assert.deepEqual(Object.keys(schemas.AiImportOriginDto.properties).sort(), [
+    "canonicalUrl",
+    "judge",
+    "problemKey",
+    "retrievedAt"
+  ]);
   assert.equal(detail.properties.translationReview.$ref, "#/components/schemas/AiTranslationReviewDto");
   assert.equal(detail.properties.testDataWithheld.type,"boolean");
   assert(!detail.required?.includes("testDataWithheld"));

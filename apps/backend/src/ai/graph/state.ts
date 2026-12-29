@@ -9,6 +9,7 @@ import { jobProgram } from "../ai-replay";
 import { setJobProgram } from "../ai-repair";
 import type { AiJobEntity } from "../ai.entity";
 import { AiError } from "../ai.types";
+import { checkedSnapshot, importOrigin } from "../ai-url-material";
 import { AiArtifactStore, artifactRows } from "../artifact/artifact-store";
 import type { FileService } from "../../file/file.service";
 import type { Artifact, Ref } from "../v2/contracts";
@@ -102,7 +103,24 @@ export async function hydrateGraph(job: AiJobEntity, db: DataSource, files: File
   };
   if (job.action === "import" && !job.state.completed?.includes("import")) {
     const material = JSON.parse(await read(job.input.task.source, "statement"));
-    check(material.version === 1);
+    check(material?.version === 1);
+    if (
+      Object.keys(material).some(
+        name => !["version", "markdown", "image", "nativeStatement", "urlMaterial"].includes(name)
+      )
+    )
+      throw new AiError("INVALID_IMPORT_MATERIAL");
+    if (job.state.importOrigin || material.urlMaterial !== undefined) {
+      const stored = checkedSnapshot(material.urlMaterial);
+      if (
+        !job.state.importOrigin ||
+        Object.keys(material).length !== 2 ||
+        aiContractDigest(material) !== job.input.task.snapshot ||
+        aiContractDigest(importOrigin(stored)) !== aiContractDigest(job.state.importOrigin)
+      )
+        throw new AiError("INVALID_IMPORT_MATERIAL");
+      job.input.urlMaterial = stored;
+    }
     Object.assign(job.input, {
       markdown: material.markdown,
       image: material.image,

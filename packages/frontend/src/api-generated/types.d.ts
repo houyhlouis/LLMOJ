@@ -168,6 +168,7 @@ declare namespace ApiTypes {
     extraction?: "structured" | "model";
     searchPolicy?: "required" | "optional" | "off";
     goal: "import" | "metadata" | "translate" | "tutorial" | "complete";
+    urlReview?: ApiTypes.AiUrlReviewDto;
     scopeDigest?: string;
     expectedRevision?: string;
     materialHandle?: string;
@@ -254,6 +255,7 @@ declare namespace ApiTypes {
     };
     problemType?: "Traditional" | "Interaction" | "Communication";
     communicationMode?: "run-twice" | "grader";
+    problemUrl?: string;
     markdown?: string;
     image?: string;
     attachmentToken?: string;
@@ -599,9 +601,16 @@ declare namespace ApiTypes {
     };
     problemType?: "Traditional" | "Interaction" | "Communication";
     communicationMode?: "run-twice" | "grader";
+    problemUrl?: string;
     markdown?: string;
     image?: string;
     attachmentToken?: string;
+  }
+  export interface AiImportOriginDto {
+    judge: "atcoder" | "codeforces" | "luogu" | "qoj" | "uoj";
+    problemKey: string;
+    canonicalUrl: string;
+    retrievedAt: string; // date-time
   }
   export interface AiImportPhaseDto {
     action: string;
@@ -636,7 +645,7 @@ declare namespace ApiTypes {
     optionalUnavailable: string[];
   }
   export interface AiImportSourcesDto {
-    kind: "photo" | "markdown" | "text" | "package";
+    kind: "photo" | "markdown" | "text" | "package" | "url";
     attachment: boolean;
   }
   export interface AiImportStartV2Dto {
@@ -1215,6 +1224,7 @@ declare namespace ApiTypes {
     };
     problemType?: "Traditional" | "Interaction" | "Communication";
     communicationMode?: "run-twice" | "grader";
+    problemUrl?: string;
     markdown?: string;
     image?: string;
     attachmentToken?: string;
@@ -2491,6 +2501,60 @@ declare namespace ApiTypes {
     statusCode: number;
     error: string;
     requestId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    message?:
+      | "URL_UNSUPPORTED"
+      | "URL_ACCESS_DENIED"
+      | "URL_NOT_FOUND"
+      | "URL_ID_MISMATCH"
+      | "URL_INCOMPLETE"
+      | "URL_FORMAT_UNSUPPORTED"
+      | "URL_TIMEOUT"
+      | "URL_RATE_LIMITED";
+    reason?:
+      | "link"
+      | "host"
+      | "path"
+      | "judge_disabled"
+      | "blocked"
+      | "sign_in"
+      | "robots"
+      | "policy_unavailable"
+      | "restricted"
+      | "missing"
+      | "identity"
+      | "redirect"
+      | "title"
+      | "description"
+      | "input_format"
+      | "output_format"
+      | "samples"
+      | "sample_input"
+      | "sample_output"
+      | "sample_pairing"
+      | "time_limit"
+      | "memory_limit"
+      | "truncated"
+      | "unknown_content"
+      | "layout"
+      | "language"
+      | "translated"
+      | "pdf"
+      | "image"
+      | "attachment"
+      | "type"
+      | "answer_only"
+      | "limits"
+      | "file_io"
+      | "formula"
+      | "table"
+      | "size"
+      | "timeout"
+      | "unreachable"
+      | "account"
+      | "judge"
+      | "upstream";
+    sample?: number;
+    retryAfter?: number;
   }
   export type AiStartV2Dto =
     | ApiTypes.AiSolveStartChoiceV2Dto
@@ -2575,6 +2639,44 @@ declare namespace ApiTypes {
     id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
     revision: number;
     unchanged: "true";
+  }
+  export interface AiUrlReviewDto {
+    judge: "atcoder" | "codeforces" | "luogu" | "qoj" | "uoj";
+    problemKey: string;
+    canonicalUrl: string;
+    retrievedAt: string; // date-time
+    resourceLabels: {
+      time: string;
+      memory: string;
+    };
+    statementDigest: string; // ^[a-f0-9]{64}$
+    sourceTags?: string[];
+    statement: {
+      localizedContents: {
+        locale: "en_US" | "zh_CN";
+        title: string;
+        contentSections: {
+          type: "Text" | "Sample";
+          sectionTitle: string;
+          text: string;
+          sampleId?: number;
+        }[];
+      }[];
+      samples: {
+        inputData: string;
+        outputData: string;
+      }[];
+      problemType: "Traditional" | "Interaction" | "Communication";
+      communicationMode?: "run-twice" | "grader";
+      judgeInfo: {
+        timeLimit: number;
+        memoryLimit: number;
+        fileIo?: {
+          inputFilename: string;
+          outputFilename: string;
+        } | null;
+      };
+    };
   }
   export interface AiUsageQueryDto {
     days?: number;
@@ -5098,6 +5200,7 @@ declare namespace ApiTypes {
   }
   export interface PreferenceConfigMisc {
     readonly aiSolutions: boolean;
+    readonly aiUrlImportJudges: ("atcoder" | "codeforces" | "luogu" | "qoj" | "uoj")[];
     appLogo: string;
     appLogoForTheme: {};
     googleAnalyticsId: string;
@@ -5652,6 +5755,7 @@ declare namespace ApiTypes {
     export type $404 = ApiTypes.AiStartErrorV2Dto;
     export type $409 = ApiTypes.AiStartErrorV2Dto;
     export type $429 = ApiTypes.AiStartErrorV2Dto;
+    export type $504 = ApiTypes.AiStartErrorV2Dto;
   }
   export interface ReviewRegistrationRequestDto {
     applicationId: number;
