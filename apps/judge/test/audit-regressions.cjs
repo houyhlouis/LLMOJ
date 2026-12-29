@@ -258,6 +258,7 @@ for (const outcome of ["success", "initialization fails", "cancelled before cont
         isCanceled: () => false
       },
       "./error": { CanceledError },
+      "./waitForAll": load("waitForAll.ts", {}),
       "./fsNative": { ensureDir: async () => {} }
     });
     const fd = { fd: 123 };
