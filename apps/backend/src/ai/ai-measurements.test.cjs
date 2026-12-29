@@ -1173,7 +1173,7 @@ test("two delivered leases count late work without accepting stale results or du
     getRepository: () => ({ findOneBy: async () => execution }),
     query: async sql => {
       if (sql.includes(" AS remainingUs")) return [{ remainingUs: 60000000 }];
-      if (sql.includes("WHERE state = ?")) assert.match(sql, /^SELECT .*\bavailableAt\b FROM judge_job/);
+      if (sql.includes("WHERE state = ?")) assert.match(sql, /^SELECT .*\bavailableAt\b.* FROM judge_job/);
       return [{ ...record }];
     },
     transaction: async (_, fn) =>
