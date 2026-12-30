@@ -18,7 +18,12 @@ function loadModule(file) {
     ts.transpileModule(fs.readFileSync(path.join(src, file), "utf8"), {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
     }).outputText,
-    { module, exports: module.exports }
+    {
+      module,
+      exports: module.exports,
+      // The scoring rules shared with the judge
+      require: name => loadModule(name.replace("@judge-protocol/", "../../judge-protocol/src/") + ".ts")
+    }
   );
   return module.exports;
 }
@@ -45,6 +50,77 @@ test("groups whose members all have a weight must add up to 100", () => {
   assert.deepEqual(error(subtasks(100, null)), null);
   assert.deepEqual(error(testcases(null, 30, 20)), null);
   assert.deepEqual(error({}), null);
+
+  // Decimal weights add up exactly, although their binary sums don't
+  assert.notEqual(33.4 + 33.3 + 33.3, 100);
+  assert.deepEqual(error(subtasks(33.4, 33.3, 33.3)), null);
+});
+
+test("a member without a weight shows the share the judge gives it", () => {
+  const { defaultWeight } = loadModule("pages/problem/judge-settings/common/allocation.ts");
+  const share = (...weights) => defaultWeight(weights.map(points => ({ points })));
+  assert.equal(share(undefined, undefined, undefined), 33.33);
+  assert.equal(share(40, null, null, null), 20);
+  assert.equal(share(99, null, null), 0.5);
+  assert.equal(share(100, null), 0);
+  assert.equal(share(70, 60, null), 0, "nothing is left");
+  assert.equal(share(30, 70), 0);
+});
+
+test("opening and saving the settings keeps decimal weights", () => {
+  const common = "pages/problem/judge-settings/common";
+  const { exports } = componentHarness(`${common}/SubtasksEditor.tsx`, {
+    props: { options: {}, judgeInfo: { subtasks: null }, testData: [] },
+    deps: {
+      uuid: { v4: () => "uuid" },
+      "immutability-helper": {},
+      "./TestDataFileSelector": { __esModule: true, default: { name: "TestDataFileSelector" } }
+    }
+  });
+  const options = { enableInputFile: true, enableOutputFile: true };
+  const saved = (...weights) => {
+    const testcases = weights.map(points => ({ inputFile: "1.in", outputFile: "1.out", points }));
+    const judgeInfo = exports.default.parseJudgeInfo(
+      { subtasks: weights.map(points => ({ scoringType: "Sum", points, testcases })) },
+      [],
+      options
+    );
+    exports.default.normalizeJudgeInfo(judgeInfo, options);
+    const points = plain(judgeInfo.subtasks.map(subtask => subtask.points ?? null));
+    assert.deepEqual(plain(judgeInfo.subtasks[0].testcases.map(testcase => testcase.points ?? null)), points);
+    return points;
+  };
+  assert.deepEqual(saved(12.5, 87.5), [12.5, 87.5]);
+  assert.deepEqual(saved(33.4, 33.3, 33.3), [33.4, 33.3, 33.3]);
+  assert.deepEqual(saved(30, null), [30, null]);
+  assert.deepEqual(saved(0, 100), [0, 100]);
+  // What isn't a weight is left out, as before
+  assert.deepEqual(saved("50", -5, NaN), [null, null, null]);
+  assert.deepEqual(saved(30), [null], "the only one has the whole score");
+});
+
+test("a decimal weight can be typed digit by digit", async () => {
+  const props = { value: null, placeholder: 50, onChange: points => (props.value = points) };
+  const h = componentHarness("pages/problem/judge-settings/common/WeightInput.tsx", { props });
+  const type = async value => {
+    h.find("Input").props.onChange(null, { value });
+    h.render();
+    await h.settle();
+    return [h.find("Input").props.value, props.value];
+  };
+  assert.deepEqual(await type("1"), ["1", 1]);
+  assert.deepEqual(await type("12"), ["12", 12]);
+  assert.deepEqual(await type("12."), ["12.", 12]);
+  assert.deepEqual(await type("12.5"), ["12.5", 12.5]);
+  // Neither letters, signs, exponents nor more than the whole score
+  for (const wrong of ["12.5a", "-1", "1e1", "100.5", "1.2.3"])
+    assert.deepEqual(await type(wrong), ["12.5", 12.5], wrong);
+  assert.deepEqual(await type(""), ["", null]);
+  // A weight that changes elsewhere, e.g. in the settings' source, is shown as it is now
+  await type("50.0");
+  props.value = 20;
+  h.render();
+  assert.equal(h.find("Input").props.value, 20);
 });
 
 test("the only member of a group has the whole score", () => {

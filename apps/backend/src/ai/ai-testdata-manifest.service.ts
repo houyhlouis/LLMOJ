@@ -5,10 +5,23 @@ import { InjectDataSource } from "@nestjs/typeorm";
 
 import { DataSource, EntityManager, In, LessThanOrEqual } from "typeorm";
 
+import { aiSite } from "./configuration/site";
+import { manifestEnabled } from "./configuration/job";
+import { checkActivation, guardPublication } from "./rollout/publication";
+
 import { AiArtifactPublisher, AiProblemSnapshot } from "./ai-artifact-publisher.service";
 import { AiJobCoordinator } from "./ai-job-coordinator.service";
+import { DevelopmentPurpose, developmentCase, loadExclusions, retireHoldout } from "./ai-holdout";
+import { rememberProtectedFiles } from "./ai-sample-provenance";
+import { AiObservationEntity } from "./ai-observation.entity";
+import { evidenceObject } from "./ai-evidence.service";
+import { projectJob } from "./ai-job-view";
+import { compactState } from "./graph/state";
+import { currentGraph, currentNode } from "./graph/context";
 import { AiJobEntity } from "./ai.entity";
 import { AiError } from "./ai.types";
+import { measure, milestone } from "./observability/trace";
+import { withJobEvents } from "./observability/events";
 import { recordObjectBytes } from "./ai-job-metrics";
 import { authorizePromotions, isPromotion } from "./ai-promotion";
 import {
@@ -19,19 +32,35 @@ import {
   ManifestFile
 } from "./ai-testdata-manifest.entity";
 import {
+  compatibleLegacyJudging,
   manifestLayout,
+  matchesPublicationBase,
   caseChanges,
   currentTestcases,
   publicHeaderSources,
   publicationBase,
+  publicationMetadata,
   publicationDigest,
   PublicationSource,
   validatePublicationFiles
 } from "./ai-testdata-plan";
+import { verifyPackage } from "./verification/package-proof";
 import { AiCandidateScoreService } from "./ai-candidate-score.service";
+import { decideComparisons, needsReview } from "./ai-candidate-comparisons";
+import type { AiComparisonWaiverDto } from "./ai.dto";
+import { preservesAuthoredContent } from "./ai-translation";
+import {
+  installationProof,
+  judgingIdentity,
+  manifestPublication,
+  PublicationJob,
+  readPublications,
+  unverifiedPublication
+} from "./ai-publication";
+
+import { afterPrimary } from "../database/primary-key";
 
 import { registerSealedProblemFiles } from "../problem/problem-file.service";
-import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-access.service";
 import { ProblemEntity } from "../problem/problem.entity";
 import { ProblemFileEntity, ProblemFileType } from "../problem/problem-file.entity";
 import { ProblemJudgeInfoEntity } from "../problem/problem-judge-info.entity";
@@ -39,6 +68,7 @@ import { invalidatePreprocessedJudgeInfo } from "../problem/problem-judge-info-c
 import { ProblemTypeFactoryService } from "../problem-type/problem-type-factory.service";
 import { UserEntity } from "../user/user.entity";
 import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
+import { retryTransaction, transactionWithRetry } from "../database/transaction-retry";
 import { aiManifestObjectUuid } from "../file/ai-manifest-object";
 import { FileService } from "../file/file.service";
 import { ConfigService } from "../config/config.service";
@@ -49,7 +79,7 @@ const DAY = 86400000;
 const LIMIT = 4;
 const TEST = ProblemFileType.TestData;
 const HEADER = ProblemFileType.AdditionalFile;
-const enabled = () => process.env.LLMOJ_AI_TESTDATA_MANIFEST !== "0";
+const enabled = () => aiSite().manifest;
 const lock = { mode: "pessimistic_write" as const };
 
 type Settings = AiTestdataManifestEntity["judgeInfo"];
@@ -63,7 +93,6 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     private readonly publisher: AiArtifactPublisher,
     private readonly coordinator: AiJobCoordinator,
     private readonly privileges: UserPrivilegeService,
-    private readonly access: ProblemAccessService,
     private readonly types: ProblemTypeFactoryService,
     private readonly redis: RedisService,
     private readonly config: ConfigService,
@@ -71,16 +100,76 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
   ) {}
 
   onModuleInit() {
-    if (!enabled()) return;
-    this.timer = setInterval(() => this.sweep().catch(e => logger.error(`AI manifest cleanup failed: ${e}`)), 600000);
+    this.timer = setInterval(() => this.sweep().catch(() => logger.error("AI manifest cleanup failed")), 600000);
     this.timer.unref();
   }
   onModuleDestroy() {
     clearInterval(this.timer);
   }
 
-  async baseline(problem: ProblemEntity, snapshot: AiProblemSnapshot) {
+  async publications(
+    jobs: PublicationJob[],
+    manager?: EntityManager
+  ): Promise<Map<string, import("./ai-publication").PublicationEvidence>> {
+    if (!jobs.some(job => job.state?.testdataManifestId))
+      return new Map(jobs.map(job => [job.id, unverifiedPublication(job.state)]));
+    const read = (tx: EntityManager) =>
+      readPublications(tx, jobs, this.types, this.config.config.resourceLimit.problemSamplesToRun, this.publisher);
+    return manager ? await read(manager) : await this.db.transaction("REPEATABLE READ", read);
+  }
+
+  /** Internal only. A separate committed retirement and a new verified generation must precede the read. */
+  async independentCase(
+    actor: UserEntity,
+    problemId: number,
+    jobId: string,
+    observationId: string,
+    purpose: DevelopmentPurpose,
+    action: "retire" | "develop"
+  ) {
+    const access = async (manager: EntityManager) => {
+      const problem = await manager.findOne(ProblemEntity, { where: { id: problemId }, lock });
+      const job = await manager.findOne(AiJobEntity, {
+        where: { id: jobId, ...afterPrimary(manager, { problemId }) },
+        lock
+      });
+      const user = await this.owner(manager, actor, job, problem);
+      await this.coordinator.requirePrivilege(user, UserPrivilegeType.ManageProblem, manager);
+      await this.coordinator.assertEvidenceRead(user, manager);
+      const row = await manager.findOne(AiObservationEntity, {
+        where: { id: observationId, ...afterPrimary(manager, { jobId }) },
+        lock
+      });
+      if (!row) throw new AiError("EVIDENCE_UNAVAILABLE");
+      return { user, job, row };
+    };
+    const request = await this.locked(async manager => {
+      const { user, job, row } = await access(manager);
+      if (action === "retire") {
+        if (await retireHoldout(manager, job, row, user.id, purpose)) {
+          await manager.update(AiJobEntity, job.id, { state: job.state, projection: projectJob(job) });
+          await this.coordinator.recordAiAudit(user, "holdout.retire", job, { observationId, purpose }, manager);
+        }
+        return undefined;
+      }
+      if (action !== "develop") throw new AiError("EVIDENCE_UNAVAILABLE");
+      return await developmentCase(manager, job, row, user.id, purpose);
+    });
+    if (!request) return undefined;
+    const bytes = await this.files.readObjectRange(evidenceObject(observationId, "input"), 0, request.size);
+    return await this.locked(async manager => {
+      const { user, job, row } = await access(manager);
+      const current = await developmentCase(manager, job, row, user.id, purpose);
+      if (current.identity !== request.identity) throw new AiError("EVIDENCE_UNAVAILABLE");
+      const result = current.verify(bytes);
+      await this.coordinator.recordAiAudit(user, "holdout.develop", job, { observationId, purpose }, manager);
+      return result;
+    });
+  }
+
+  async baseline(problem: ProblemEntity, snapshot: AiProblemSnapshot, job?: AiJobEntity) {
     if (!enabled()) throw new AiError("AI_MANIFEST_DISABLED");
+    if (job) await loadExclusions(this.db.manager, job);
     return publicationBase(
       snapshot,
       await this.db.manager.findBy(ProblemFileEntity, { problemId: problem.id }),
@@ -88,15 +177,42 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     );
   }
 
+  /** Called only by the fenced translation writer, in the same transaction as the statement and job checkpoint. */
+  async recordTranslation(
+    manager: EntityManager,
+    job: AiJobEntity,
+    problem: ProblemEntity,
+    snapshot: AiProblemSnapshot,
+    content: AiProblemSnapshot["statements"][number]
+  ) {
+    const id = job.state.testdataManifestId;
+    if (!id || job.problemId !== problem.id || snapshot.id !== problem.id) return;
+    const row = await manager.findOne(AiTestdataManifestEntity, {
+      where: { id, ...afterPrimary(manager, { jobId: job.id, problemId: problem.id }), state: "pending" },
+      lock
+    });
+    if (row?.evidence.baseVersion !== 2 || row.evidence.translation) return;
+    const statements = [...snapshot.statements];
+    const index = statements.findIndex(entry => entry.locale === content.locale);
+    if (!preservesAuthoredContent(statements[index], content)) return;
+    const rows = await manager.findBy(ProblemFileEntity, { problemId: problem.id });
+    const locales = statements.map(entry => entry.locale);
+    const before = publicationBase(snapshot, rows, { ...problem, locales });
+    if (before !== row.base) return;
+    statements[index < 0 ? statements.length : index] = content;
+    const after = publicationBase({ ...snapshot, statements }, rows, problem);
+    const translation = { jobId: job.id, problemId: problem.id, manifestId: row.id, before, after };
+    await manager.update(AiTestdataManifestEntity, row.id, { evidence: { ...row.evidence, translation } });
+  }
+
   private async locked<T>(work: (manager: EntityManager) => Promise<T>) {
-    for (let attempt = 0; ; attempt++) {
-      try {
-        // eslint-disable-next-line no-await-in-loop -- A serialization conflict must restart all checks.
-        return await this.db.transaction("SERIALIZABLE", work);
-      } catch (e) {
-        if (attempt >= 3 || !["ER_CHECKREAD", "ER_LOCK_DEADLOCK"].includes(e?.driverError?.code)) throw e;
-      }
-    }
+    return await guardPublication(this.db, () =>
+      retryTransaction(attempt =>
+        measure("transaction", { cause: "database", attempt: attempt + 1 }, () =>
+          this.db.transaction("SERIALIZABLE", work)
+        )
+      )
+    );
   }
 
   private async current(manager: EntityManager, problemId: number) {
@@ -105,19 +221,13 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     await manager.findOne(ProblemJudgeInfoEntity, { where: { problemId }, lock });
     const rows = await manager.findBy(ProblemFileEntity, { problemId });
     const snapshot = await this.publisher.snapshot(problem, manager);
-    return { problem, snapshot, rows, base: publicationBase(snapshot, rows, problem) };
+    return { problem, snapshot, rows };
   }
 
   private async owner(manager: EntityManager, actor: UserEntity, job: AiJobEntity, problem: ProblemEntity) {
-    if (!actor || !job || job.ownerId !== actor.id) throw new AiError("NO_SUCH_JOB");
+    if (!actor || !job || job.ownerId !== actor.id || job.problemId !== problem.id) throw new AiError("NO_SUCH_JOB");
     const current = await manager.findOne(UserEntity, { where: { id: actor.id }, lock: { mode: "pessimistic_read" } });
-    await this.coordinator.requirePrivilege(current, UserPrivilegeType.UseAi, manager);
-    await this.coordinator.requirePrivilege(current, UserPrivilegeType.GenerateTestdata, manager);
-    if (
-      !(await this.access.userHasPermission(current, problem, ProblemPermissionType.Modify, undefined, manager)) ||
-      !(await this.privileges.permissionDecision(current, UserPrivilegeType.EditProblemData, true, manager))
-    )
-      throw new AiError("PERMISSION_DENIED");
+    await this.coordinator.assertCandidateAccess(current, job, problem, manager);
     return current;
   }
 
@@ -170,9 +280,13 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     info: Settings,
     sources: PublicationSource[],
     evidence: Omit<ManifestEvidence, "cases">,
-    progress?: (done: number, total: number) => Promise<void>
+    progress?: (done: number, total: number) => Promise<void>,
+    describe?: (id: string) => void
   ) {
     if (!enabled()) throw new AiError("AI_MANIFEST_DISABLED");
+    const sealing = currentNode();
+    if (job.input?.engine === "graph" && (sealing?.operation.kind !== "seal" || !describe))
+      throw new AiError("OPERATION_LEASE_LOST");
     const manifestId = randomUUID();
     const previous = await this.db.manager.findBy(ProblemFileEntity, { problemId: problem.id });
     const headers = previous.filter(f => f.type === HEADER);
@@ -193,6 +307,12 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
       }
     }
     validatePublicationFiles(sources);
+    if (
+      job.state.pinnedReference &&
+      (!needsReview(job.input) ||
+        sources.find(f => f.type === TEST && f.filename === "std.cpp")?.sha256 !== job.state.pinnedReference.digest)
+    )
+      throw new AiError("SOLUTION_UNAVAILABLE");
     const entries = sources.map(({ type, filename, size, sha256 }) => ({
       manifestId,
       uuid: aiManifestObjectUuid(),
@@ -203,7 +323,7 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     }));
     const oldTest = previous.filter(f => f.type === TEST);
     let changes = { added: 0, removed: 0, kept: 0 };
-    if (job.input.candidatePreview) {
+    if (needsReview(job.input)) {
       const names = new Set(currentTestcases(snapshot, oldTest).flatMap(c => [c.inputFile, c.outputFile]));
       for (const group of info.subtasks || [])
         for (const file of group.testcases || []) {
@@ -220,11 +340,20 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
       changes = caseChanges(snapshot, oldTest, hashes, info, entries);
     }
     const createdAt = new Date();
-    const superseded = await this.locked(async manager => {
+    const { superseded, filtered } = await this.locked(async manager => {
       const current = await this.current(manager, problem.id);
-      if (current.base !== base) throw new AiError("PROBLEM_CHANGED_DURING_AI");
+      if (publicationBase(current.snapshot, current.rows, current.problem) !== base)
+        throw new AiError("PROBLEM_CHANGED_DURING_AI");
       const user = await this.coordinator.assertJob(job, manager, current.problem);
-      const { keep, proposed, remove } = await manifestLayout(manager, current.problem, current.rows, entries, info);
+      await verifyPackage(manager, job, base);
+      const { keep, proposed, remove } = await manifestLayout(
+        manager,
+        current.problem,
+        current.rows,
+        entries,
+        info,
+        !!job.input.verification
+      );
       const unfinished = await manager.findBy(AiTestdataManifestEntity, {
         jobId: job.id,
         state: In(["staging", "sealed"])
@@ -241,7 +370,8 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
         ? await manager.findBy(AiManifestFileEntity, { manifestId: In(waiting.map(row => row.id)) })
         : [];
       const unlimited = await this.checkQuota(manager, user, keep, [...reserved, ...entries]);
-      this.validate(current.problem, info, proposed, unlimited);
+      const settings = structuredClone(info);
+      this.validate(current.problem, settings, proposed, unlimited);
       await authorizePromotions(
         manager,
         job,
@@ -255,19 +385,27 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
         jobId: job.id,
         problemId: problem.id,
         base,
-        digest: publicationDigest(base, problem.type, info, entries),
-        review: job.input.candidatePreview === true,
+        digest: publicationDigest(base, problem.type, settings, entries),
+        review: needsReview(job.input),
         installed: false,
         invalidate: false,
         state: "staging",
-        judgeInfo: info,
-        evidence: { ...evidence, cases: changes },
+        judgeInfo: settings,
+        evidence: { ...evidence, caseOrigin: "protected_holdout", cases: changes, baseVersion: 2 },
         createdAt,
         expiresAt: new Date(+createdAt + DAY)
       });
       await manager.insert(AiManifestFileEntity, entries);
-      return unfinished.map(r => r.id);
+      await rememberProtectedFiles(
+        manager,
+        problem.id,
+        entries.filter(entry => entry.type === TEST).map(entry => entry.sha256)
+      );
+      return { superseded: unfinished.map(r => r.id), filtered: settings };
     });
+    // The subsequent workflow checkpoint fingerprints the settings accepted by the committed validator.
+    for (const key of Object.keys(info)) if (!Object.prototype.hasOwnProperty.call(filtered, key)) delete info[key];
+    Object.assign(info, filtered);
     for (const earlier of superseded) {
       // eslint-disable-next-line no-await-in-loop -- Never collect another job's owned UUIDs.
       await this.cleanupPrivateFiles(earlier);
@@ -302,7 +440,7 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
         // eslint-disable-next-line no-await-in-loop -- Keep progress monotonic at the old ten-file cadence.
         if (Math.floor(completed / 10) > Math.floor(i / 10)) await progress?.(completed, entries.length);
       }
-      await this.db.transaction("READ COMMITTED", async manager => {
+      await transactionWithRetry(this.db, "READ COMMITTED", async manager => {
         await this.coordinator.assertJob(job, manager, problem);
         const result = await manager.update(
           AiTestdataManifestEntity,
@@ -310,13 +448,37 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
           { state: "sealed" }
         );
         if (result.affected !== 1) throw new AiError("CANDIDATE_EXPIRED");
+        job.state.testdataManifestDigest = publicationDigest(base, problem.type, filtered, entries);
+        if (sealing) {
+          job.state.graphSealed = {
+            id: manifestId,
+            base,
+            digest: job.state.testdataManifestDigest,
+            operationId: sealing.operation.id
+          };
+          describe(manifestId);
+          // A restarted worker can commit the head and publish this exact manifest even after scratch is gone.
+          await this.coordinator.saveInTransaction(manager, job, { state: compactState(job) });
+        }
       });
     } catch (e) {
+      if (sealing && job.state.graphSealed?.id === manifestId) {
+        const sealed = await this.db.manager.existsBy(AiTestdataManifestEntity, {
+          id: manifestId,
+          jobId: job.id,
+          state: "sealed"
+        });
+        if (sealed) throw e;
+        delete job.state.testdataManifestId;
+        delete job.state.graphSealed;
+        delete job.state.generated;
+      }
       await this.abandon(manifestId);
       throw e;
     }
     job.state.ioProfile.publicationMs = Date.now() - start;
     job.state.ioProfile.complete = true;
+    milestone("sealed");
     return manifestId;
   }
 
@@ -325,7 +487,15 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     row: AiTestdataManifestEntity,
     state: "discarded" | "expired" | "stale"
   ) {
-    await manager.update(AiCandidateScoreEntity, { manifestId: row.id, active: true }, { active: false });
+    const active = await manager.find(AiCandidateScoreEntity, {
+      where: { manifestId: row.id, active: true },
+      select: ["taskId"],
+      order: { taskId: "ASC" }
+    });
+    for (const { taskId } of active) {
+      // eslint-disable-next-line no-await-in-loop -- Retire jobs in a consistent order before removing the manifest.
+      await this.scores.cancel(manager, taskId);
+    }
     await manager.update(AiTestdataManifestEntity, row.id, {
       state,
       review: row.review && row.state === "pending",
@@ -354,7 +524,10 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
       // eslint-disable-next-line no-await-in-loop -- The ledger survives a lost object-store response.
       await this.files.discardUnregisteredObjects(ids);
       // eslint-disable-next-line no-await-in-loop -- Remove only this terminal attempt's acknowledged UUIDs.
-      await this.db.manager.delete(AiManifestFileEntity, { manifestId: id, uuid: In(ids) });
+      await this.db.manager.delete(AiManifestFileEntity, {
+        ...afterPrimary(this.db, { manifestId: id }),
+        uuid: In(ids)
+      });
     }
   }
 
@@ -375,11 +548,19 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     });
   }
 
+  private async compatible(manager: EntityManager, row: AiTestdataManifestEntity, snapshot: AiProblemSnapshot) {
+    return (
+      row.evidence.baseVersion !== undefined ||
+      compatibleLegacyJudging(row, snapshot, await manager.findBy(AiManifestFileEntity, { manifestId: row.id }))
+    );
+  }
+
   private async install(
     manager: EntityManager,
     row: AiTestdataManifestEntity,
     problem: ProblemEntity,
     existing: ProblemFileEntity[],
+    samples: AiProblemSnapshot["samples"],
     user: UserEntity
   ) {
     const entries = await manager.findBy(AiManifestFileEntity, { manifestId: row.id });
@@ -405,6 +586,7 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
       { problemId: problem.id },
       { judgeInfo: row.judgeInfo, submittable: true }
     );
+    await manager.update(ProblemEntity, problem.id, { privateTestData: true });
     if (installed.length) {
       await manager.update(
         AiTestdataManifestEntity,
@@ -420,22 +602,49 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
         await manager.update(AiManifestFileEntity, { uuid: In(keptOwned.map(f => f.uuid)) }, { manifestId: row.id });
       await manager.delete(AiManifestFileEntity, { manifestId: In(installed.map(m => m.id)) });
     }
+    const identity = judgingIdentity(
+      this.types,
+      this.config.config.resourceLimit.problemSamplesToRun,
+      problem,
+      row.judgeInfo,
+      proposed,
+      samples
+    );
+    row.evidence.installation = installationProof(row, entries, identity);
     await manager.update(AiTestdataManifestEntity, row.id, {
       state: "approved",
       installed: true,
+      evidence: row.evidence,
       invalidate: true,
       expiresAt: new Date(Date.now() + 30 * DAY)
     });
     row.state = "approved";
+    row.installed = true;
+    await checkActivation(manager, row, async () => {
+      const actual = await this.current(manager, problem.id);
+      if (!actual.snapshot.submittable) throw new AiError("CANDIDATE_DIGEST_MISMATCH");
+      return judgingIdentity(
+        this.types,
+        this.config.config.resourceLimit.problemSamplesToRun,
+        actual.problem,
+        actual.snapshot.judgeInfo,
+        actual.rows,
+        actual.snapshot.samples
+      );
+    });
+    return identity;
   }
 
   /** A persisted checkpoint names this sealed attempt before the settings transaction. A lost commit reply reuses it. */
   async finish(job: AiJobEntity, id: string, snapshot: AiProblemSnapshot) {
-    if (!enabled()) throw new AiError("AI_MANIFEST_DISABLED");
+    if (!manifestEnabled(job)) throw new AiError("AI_MANIFEST_DISABLED");
     const reviewed = await this.locked(async manager => {
       const current = await this.current(manager, job.problemId);
       const user = await this.coordinator.assertJob(job, manager, current.problem);
-      const row = await manager.findOne(AiTestdataManifestEntity, { where: { id, jobId: job.id }, lock });
+      const row = await manager.findOne(AiTestdataManifestEntity, {
+        where: { id, ...afterPrimary(manager, { jobId: job.id, problemId: current.problem.id }) },
+        lock
+      });
       if (!row) throw new AiError("CANDIDATE_EXPIRED");
       if (
         row.state === "approved" ||
@@ -443,35 +652,58 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
         (row.review && ["stale", "discarded"].includes(row.state))
       )
         return false;
-      if (row.state !== "sealed" || +row.expiresAt <= Date.now()) throw new AiError("CANDIDATE_EXPIRED");
-      if (row.base !== current.base) throw new AiError("PROBLEM_CHANGED_DURING_AI");
-      await this.publisher.authorizeTestdataCommit(job, snapshot, manager, current.problem);
-      if (row.review) {
-        await manager.update(AiTestdataManifestEntity, id, {
-          state: "pending",
-          expiresAt: new Date(+row.createdAt + 7 * DAY)
-        });
-        await this.scores.enqueue(manager, job, user, current.problem, id);
-        return true;
-      }
-      await this.install(manager, row, current.problem, current.rows, user);
-      return false;
+      const activate = async () => {
+        if (row.state !== "sealed" || +row.expiresAt <= Date.now()) throw new AiError("CANDIDATE_EXPIRED");
+        if (!matchesPublicationBase(row, current.snapshot, current.rows, current.problem))
+          throw new AiError("PROBLEM_CHANGED_DURING_AI");
+        if (!(await this.compatible(manager, row, current.snapshot)))
+          throw new AiError("CANDIDATE_REGENERATION_REQUIRED");
+        // The locked base already verified every judging input. Carry forward concurrent metadata without writing it.
+        const expected =
+          row.evidence.baseVersion === 2 ? { ...snapshot, ...publicationMetadata(current.snapshot) } : snapshot;
+        await this.publisher.authorizeTestdataCommit(job, expected, manager, current.problem);
+        await verifyPackage(manager, job, row.base);
+        if (row.review || needsReview(job.input)) {
+          const requests = await this.scores.enqueue(manager, job, user, current.problem, id);
+          await manager.update(AiTestdataManifestEntity, id, {
+            review: true,
+            state: "pending",
+            evidence: { ...row.evidence, comparisons: { version: 1, requests } },
+            expiresAt: new Date(+row.createdAt + 7 * DAY)
+          });
+          return true;
+        }
+        await this.install(manager, row, current.problem, current.rows, current.snapshot.samples, user);
+        return "installed";
+      };
+      if (job.input?.engine !== "graph") return await activate();
+      const graph = currentGraph();
+      if (!graph || row.digest !== job.state.graphSealed?.digest || id !== job.state.graphSealed.id)
+        throw new AiError("WORKSPACE_CONFLICT");
+      return await graph.install(manager, activate);
     });
-    if (reviewed) this.scores.wake();
+    if (reviewed === "installed") milestone("active");
+    else if (reviewed) {
+      milestone("review");
+      this.scores.wake();
+    }
     await this.flushInvalidation(id);
   }
 
-  async candidate(actor: UserEntity, jobId: string, action: "get" | "approve" | "discard" = "get", digest?: string) {
+  async candidate(
+    actor: UserEntity,
+    jobId: string,
+    action: "get" | "approve" | "discard" = "get",
+    digest?: string,
+    waiver?: AiComparisonWaiverDto
+  ) {
     if (!actor) throw new AiError("PERMISSION_DENIED");
-    if (!enabled()) {
-      if (action === "get") return { candidate: null };
-      throw new AiError("NO_CANDIDATE");
-    }
+
     const job = await this.db.manager.findOne(AiJobEntity, {
       where: { id: jobId, ownerId: actor.id },
-      select: ["id", "ownerId", "problemId"]
+      select: ["id", "ownerId", "problemId", "input"]
     });
-    if (!job) throw new AiError("NO_SUCH_JOB");
+    if (!job) throw new AiError(action === "get" ? "NO_SUCH_JOB" : "PERMISSION_DENIED");
     const displayed = {
       jobId,
       review: true,
@@ -482,28 +714,47 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
       throw new AiError("NO_CANDIDATE");
     }
     const outcome = await this.locked(async manager => {
+      let installed = false;
       const current = await this.current(manager, job.problemId);
       const locked = await manager.findOne(AiJobEntity, {
         where: { id: jobId },
         lock,
-        ...(action === "approve"
-          ? {}
-          : { select: ["id", "ownerId", "problemId", "status", "action", "projection"] as (keyof AiJobEntity)[] })
+        select: ["id", "ownerId", "problemId", "status", "action", "projection", "state", "input"]
       });
       const user = await this.owner(manager, actor, locked, current.problem);
+      const attempt = locked.state.testdataManifestId;
       const row = await manager.findOne(AiTestdataManifestEntity, {
-        where: displayed,
+        where: attempt
+          ? { id: attempt, ...afterPrimary(manager, { ...displayed, problemId: current.problem.id }) }
+          : { ...displayed, problemId: current.problem.id },
         order: { createdAt: "DESC", id: "DESC" },
         lock
       });
-      if (!row) return { error: action === "get" ? null : "NO_CANDIDATE", candidate: null, id: null };
+      if (
+        !row ||
+        (!attempt &&
+          (row.evidence.baseVersion !== undefined ||
+            (await manager.countBy(AiTestdataManifestEntity, { jobId })) !== 1))
+      )
+        return { error: action === "get" ? null : "NO_CANDIDATE", candidate: null, id: null };
+      const wasPending = row.state === "pending";
       const expiresAt = new Date(+row.createdAt + 7 * DAY);
       if (row.state === "pending" && +row.expiresAt <= Date.now()) await this.retire(manager, row, "expired");
-      if (row.state === "pending" && (current.base !== row.base || locked.status === "cancelled"))
+      if (
+        row.state === "pending" &&
+        (!matchesPublicationBase(row, current.snapshot, current.rows, current.problem) || locked.status === "cancelled")
+      )
         await this.retire(manager, row, "stale");
+      if (row.state === "pending" && !(await this.compatible(manager, row, current.snapshot))) {
+        row.evidence.regenerationRequired = true;
+        await manager.update(AiTestdataManifestEntity, row.id, { evidence: row.evidence });
+        await this.retire(manager, row, "stale");
+      }
       let error: string = null;
+      let identity: ReturnType<typeof judgingIdentity>;
       if (action !== "get") {
-        if (
+        if (row.evidence.regenerationRequired) error = "CANDIDATE_REGENERATION_REQUIRED";
+        else if (
           row.state === "stale" ||
           (row.state === "discarded" && action === "approve") ||
           (row.state === "approved" && action === "discard")
@@ -511,38 +762,76 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
           error = "CANDIDATE_STALE";
         else if (row.state === "expired") error = "CANDIDATE_EXPIRED";
         else if (action === "approve" && row.digest !== digest) error = "CANDIDATE_DIGEST_MISMATCH";
-        else if (row.state === "pending" && action === "approve") {
-          if (
-            (locked.state.provenanceRequired || process.env.LLMOJ_AI_REQUIRE_VERIFIED_PROVENANCE === "1") &&
-            locked.state.workflow?.provenance?.status !== "verified"
-          )
-            throw new AiError("AI_PROVENANCE_POLICY");
-          if (await manager.existsBy(AiCandidateScoreEntity, { manifestId: row.id, active: true }))
-            error = "CANDIDATE_INCOMPLETE";
-          else {
-            await this.install(manager, row, current.problem, current.rows, user);
-            await this.coordinator.recordAiAudit(user, "candidate.approve", locked, { digest: row.digest }, manager);
-          }
-        } else if (row.state === "pending" && action === "discard") {
+        else if (row.state === "pending" && action === "discard") {
           await this.retire(manager, row, "discarded");
           await this.coordinator.recordAiAudit(user, "candidate.discard", locked, { digest: row.digest }, manager);
         }
       }
-      const scoreChanges = await this.scores.visible(manager, row.id, user, current.problem);
+      const manage = await this.privileges.userHasPrivilege(user, UserPrivilegeType.ManageProblem, manager);
+      const review = await this.scores.review(manager, row, locked, user, current.problem, manage);
+      if (!error && action === "approve") {
+        const decision = decideComparisons(row, review, user.id, manage, waiver);
+        if (decision.error) error = decision.error;
+        else if (row.state === "pending") {
+          if (
+            (locked.state.provenanceRequired || (locked.input?.settings ?? aiSite()).provenance) &&
+            locked.state.workflow?.provenance?.status !== "verified"
+          )
+            throw new AiError("AI_PROVENANCE_POLICY");
+          await verifyPackage(manager, locked, row.base);
+          if (decision.receipt) {
+            row.evidence.waiver = decision.receipt;
+            review.comparisons.status = "waived";
+            review.comparisons.canWaive = false;
+          }
+          await this.coordinator.assertControls?.(locked, user, manager);
+          identity = await this.install(manager, row, current.problem, current.rows, current.snapshot.samples, user);
+          installed = true;
+          await this.coordinator.recordAiAudit(
+            user,
+            "candidate.approve",
+            locked,
+            {
+              digest: row.digest,
+              manifestId: row.id,
+              comparisons: review.comparisons,
+              ...(decision.receipt ? { waiver: decision.receipt } : {})
+            },
+            manager
+          );
+        }
+      }
+      if (wasPending && row.state !== "pending") await this.coordinator.reviewDecision?.(manager, locked, installed);
+      if (!installed && row.installed && current.snapshot.submittable)
+        identity = judgingIdentity(
+          this.types,
+          this.config.config.resourceLimit.problemSamplesToRun,
+          current.problem,
+          current.snapshot.judgeInfo,
+          current.rows,
+          current.snapshot.samples
+        );
       return {
         id: row.id,
+        installed,
         error,
         candidate: {
           state: row.state,
+          publication: manifestPublication(row, identity).publication,
           digest: row.digest,
           createdAt: row.createdAt,
           expiresAt,
-          ...row.evidence,
+          cases: row.evidence.cases,
+          referenceAgreement: row.evidence.referenceAgreement,
+          rejectedPrograms: row.evidence.rejectedPrograms,
           cost: locked.projection?.metrics ?? null,
-          scoreChanges
+          scoreChanges: review.scoreChanges,
+          comparisons: review.comparisons
         }
       };
     });
+    if (outcome.installed)
+      withJobEvents(this.db, job, async () => milestone("active"), "external").catch(() => undefined);
     if (outcome.id && ["discarded", "stale", "expired"].includes(outcome.candidate?.state))
       await this.cleanupPrivateFiles(outcome.id);
     if (outcome.error) throw new AiError(outcome.error);
@@ -551,7 +840,6 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
   }
 
   async sweep(now = new Date()) {
-    if (!enabled()) return;
     const repository = this.db.getRepository(AiTestdataManifestEntity);
     const invalidations = await repository.find({ where: { invalidate: true }, select: ["id"], take: 20 });
     for (const row of invalidations) {
@@ -586,8 +874,37 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
           return;
         }
         if (row.installed && (await manager.existsBy(ProblemEntity, { id: row.problemId }))) {
-          await manager.update(AiTestdataManifestEntity, id, { expiresAt: new Date(+now + 30 * DAY) });
+          // Reconcile installations edited by older writers before renewing ownership.
+          const files = await manager.findBy(AiManifestFileEntity, { manifestId: id });
+          const actual = await manager.findBy(ProblemFileEntity, { problemId: row.problemId });
+          const live = new Map(actual.map(file => [file.uuid, file]));
+          const gone = files.filter(file => {
+            const current = live.get(file.uuid);
+            return !current || current.filename !== file.filename || current.type !== file.type;
+          });
+          if (gone.length)
+            await manager.delete(AiManifestFileEntity, { manifestId: id, uuid: In(gone.map(f => f.uuid)) });
+          await manager.update(AiTestdataManifestEntity, id, {
+            installed: gone.length < files.length,
+            expiresAt: new Date(+now + 30 * DAY)
+          });
           return;
+        }
+        // Distinguish deliberate retirement from a missing live reference in
+        // restored backups. Never attach the marker to a newer attempt.
+        const owner = await manager.findOne(AiJobEntity, { where: { id: row.jobId }, lock });
+        if (owner?.state.testdataManifestId === id) {
+          if (["queued", "running"].includes(owner.status)) {
+            await manager.update(AiTestdataManifestEntity, id, { expiresAt: new Date(+now + DAY) });
+            return;
+          }
+          const state: AiJobEntity["state"] = {
+            ...owner.state,
+            testdataManifestDigest: row.digest,
+            retiredManifest: { id, digest: row.digest }
+          };
+          if (state.graphSealed?.id === id) delete state.graphSealed;
+          await manager.update(AiJobEntity, owner.id, { state });
         }
         await manager.delete(AiCandidateScoreEntity, { manifestId: id });
         await manager.delete(AiManifestFileEntity, { manifestId: id });

@@ -64,6 +64,7 @@ test(
       ProblemJudgeInfoEntity,
       ProblemFileEntity,
       ProblemDataVersionEntity,
+      require("./problem-active-data.entity.ts").ProblemActiveDataEntity,
       SubmissionEntity,
       SubmissionDetailEntity
     ];
@@ -122,6 +123,7 @@ test(
       Object.assign(Object.create(FileService.prototype), { fileRepository: repo(FileEntity) }),
       config
     );
+    await versions.onModuleInit();
     const owner = await repo(UserEntity).save({
       username: "cache-owner",
       email: "cache-owner@example.test",
@@ -151,6 +153,7 @@ test(
         await repo(FileEntity).insert({ uuid, size: 1, uploadTime: new Date() });
         await repo(ProblemFileEntity).insert({ problemId: p.id, type: ProblemFileType.TestData, filename, uuid });
       }
+      await db.transaction("READ COMMITTED", tx => versions.publish(tx, p.id));
       return p;
     }
     // A second read must be an actual Redis hit.
@@ -170,6 +173,9 @@ test(
       const ttl = await redis.ttl(preprocessedJudgeInfoCacheKey(p.id));
       assert.ok(ttl > 0 && ttl <= JUDGE_INFO_CACHE_SECONDS);
       const version = await versions.current(current);
+      const active = await repo(require("./problem-active-data.entity.ts").ProblemActiveDataEntity).findOneByOrFail({problemId:p.id});
+      assert.equal(active.versionId,version.id);
+      assert.equal(active.digest,version.digest);
       const stored = await versions.findById(version.id);
       assert.equal(stored.problemType, type);
       assert.deepEqual(stored.judgeInfo, prepared);

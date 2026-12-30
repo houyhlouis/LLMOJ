@@ -76,6 +76,22 @@ test('manual make/std publication is immutable, preserves the official SPJ and d
   }
   assert.equal(f.events.at(-1),'activate');await f.service.configureProfile(f.user,manual);assert.equal(f.files.length,2);
 });
+test('saving unchanged generator bytes keeps their stdin contract and execution limits', async () => {
+  const f = fixture();
+  const limits = { generator: { timeLimit: 3000, memoryLimit: 256 }, validator: { timeLimit: 1500, memoryLimit: 128 } };
+  f.judgeInfo.selfEval = { validatorFile: 'validator.cpp', validatorSha256: 'a'.repeat(64),
+    generatorSha256: crypto.createHash('sha256').update(manual.generatorCode).digest('hex'),
+    caseValueVersion: 1, limits };
+  const { selfEvalRequirements } = require('../judge/ai-requirements.ts');
+  await f.service.configureProfile(f.user, { ...manual, standardCode: manual.standardCode + ' ' });
+  assert.equal(f.judgeInfo.selfEval.caseValueVersion, 1);
+  assert.deepEqual(f.judgeInfo.selfEval.limits, limits);
+  assert.deepEqual(selfEvalRequirements(f), ['ai:datasetSeeds:1']);
+  await f.service.configureProfile(f.user, { ...manual, generatorCode: manual.generatorCode + ' ' });
+  assert.equal(f.judgeInfo.selfEval.caseValueVersion, undefined);
+  assert.deepEqual(f.judgeInfo.selfEval.limits, { validator: limits.validator });
+  assert.deepEqual(selfEvalRequirements(f), []);
+});
 test('formal input validation is retained automatically when an AI profile already exists', async()=>{
   const f=fixture();f.judgeInfo.selfEval={validatorFile:'formal-validator.cpp',validatorSha256:'a'.repeat(64)};
   await f.service.configureProfile(f.user,manual);assert.equal(f.judgeInfo.selfEval.validatorFile,'formal-validator.cpp');assert.equal(f.judgeInfo.selfEval.validatorSha256,'a'.repeat(64));
@@ -87,4 +103,40 @@ test('source attestation and bounded C++ sources are validated before any public
   for(const bad of [{attestSameGenerator:false},{generatorCode:''},{standardCode:'a'.repeat(1048577)},{subtaskIds:[2]}]) {
     const f=fixture();await assert.rejects(f.service.configureProfile(f.user,{...manual,...bad}),BadRequestException);assert.equal(f.events.length,0);
   }
+});
+
+
+test("Self Eval checks access to a contest slot before inspecting private problem IDs", async () => {
+  const { service, user } = fixture();
+  let reads = 0;
+  service.problems.findProblemById = async id => { reads++; return id === 1 ? {id, type:"Traditional"} : null; };
+  service.db.getRepository = () => ({ findOneBy: async () => null });
+  for (const problemId of [1,2])
+    await assert.rejects(service.create(user, { ...manual, problemId }), e => e.getStatus() === 403);
+  assert.equal(reads,0);
+});
+
+test('preparation receives the formal programs and an evaluation receives only its compiler inputs and checker', async () => {
+  const {service,contest} = fixture();
+  const snapshot={
+    judgeInfo:{selfEval:{generatorFile:'gen', standardFile:'std', validatorFile:'valid'},
+      extraSourceFiles:{cpp:{'lib.h':'library'},java:{'util.java':'unused'}}, checker:{type:'custom',filename:'checker'}},
+    testData:{gen:'a',std:'b',valid:'c',checker:'d',library:'e',unused:'f',input:'g'},scope:'s'
+  };
+  const set={contestId:1,snapshot,status:'Ready',cases:[{inputData:'generated'}]};
+  const original=structuredClone(snapshot);
+  const record={snapshot,content:{language:'cpp'},scope:'s',submitterId:7};
+  service.db.getRepository = type => ({findOneBy: async ({taskId})=>{
+    if(type.name==='SelfEvalSetEntity')return taskId==='evaluate'?null:set;
+    if(type.name==='ContestEntity')return contest;
+    if(type.name==='SelfEvalEntity')return record;
+    return {id:7};
+  }});
+  service.context=async()=>({});
+  const prepare=await service.getTaskToBeSentToJudgeByTaskId('prepare',2);
+  assert.deepEqual(prepare.extraInfo.testData,{gen:'a',std:'b',valid:'c'});
+  const evaluate=await service.getTaskToBeSentToJudgeByTaskId('evaluate',3);
+  assert.deepEqual(evaluate.extraInfo.testData,{checker:'d',library:'e'});
+  assert.deepEqual(evaluate.extraInfo.cases,set.cases);
+  assert.deepEqual(snapshot,original);
 });

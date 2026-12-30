@@ -7,6 +7,7 @@ import { JsonColumn } from "../database/json-column";
 @Entity("ai_usage")
 @Index(["ownerId", "createdAt"])
 @Index(["ownerId", "responseHash"])
+@Index("IDX_ai_usage_owner_job_created", ["ownerId", "jobId", "createdAt", "id"])
 export class AiUsageEntity {
   @PrimaryColumn({ type: "varchar", length: 36 }) id: string;
 
@@ -54,6 +55,8 @@ export class AiUsageEntity {
 
   @Column({ type: "int", nullable: true }) requestAttempt: number;
 
+  @JsonColumn({ nullable: true }) accounting: import("./observability/accounting").Accounting;
+
   @JsonColumn({ nullable: true }) diagnostics: AiError["providerDiagnostics"];
 
   @CreateDateColumn() createdAt: Date;
@@ -79,6 +82,8 @@ export class AiResponseCheckpointEntity {
   @Column({ default: 0 }) requestAttempts: number;
 
   @Column({ type: "varchar", length: 64, nullable: true }) bindingHash: string;
+
+  @JsonColumn({ nullable: true }) pricing: import("./ai-runtime").AiResponseCheckpoint["pricing"];
 
   @Column({ type: "varchar", length: 20, default: "legacy" }) lifecycle:
     "prepared" | "dispatching" | "pending" | "terminal" | "legacy";

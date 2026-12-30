@@ -465,9 +465,20 @@ class Doctor:
         version, maximum, connected, size = fields
         r.add(OK, 'database', say(f'MariaDB {version.split("-")[0]}; the site\'s data uses {size_text(int(size))}',
                                   f'MariaDB {version.split("-")[0]}；网站数据占用 {size_text(int(size))}'))
+        self.storage_inventory(socket, name)
         share = int(connected) / max(1, int(maximum))
         if share >= 0.8:
             r.add(WARN, 'connections', say(f'MariaDB has {connected} of {maximum} connections in use', f'MariaDB 已使用 {connected}/{maximum} 个连接'))
+        zones = self.host.run(['mariadb', '--protocol=socket', f'--socket={socket}', '--user=root', '--batch',
+                               '--skip-column-names', '-e', "SELECT CONVERT_TZ('2025-01-01 00:00:00','UTC','Asia/Shanghai')"])
+        if not zones.returncode and zones.stdout.strip() == '2025-01-01 08:00:00':
+            r.add(OK, 'time zones', say('MariaDB named time zones are available', 'MariaDB 支持命名时区'))
+        elif not zones.returncode and zones.stdout.strip() == 'NULL':
+            r.add(INFO, 'time zones', say('MariaDB named time zones are unavailable. Profile activity uses application time zones',
+                                          'MariaDB 不支持命名时区。个人主页的提交统计使用应用内时区'))
+        else:
+            r.add(INFO, 'time zones', say('Could not check MariaDB named time zones. Profile activity uses application time zones',
+                                          '无法检查 MariaDB 的命名时区。个人主页的提交统计使用应用内时区'))
         # Judges check test data against these hashes; files from before them are hashed in the background
         result = self.host.run(['mariadb', '--protocol=socket', f'--socket={socket}', '--user=root', '--batch',
                                 '--skip-column-names', '-e', f'SELECT COUNT(*), COALESCE(SUM(sha256 IS NULL), 0) FROM `{name}`.`file`'])
@@ -480,6 +491,63 @@ class Doctor:
                                                   f'{total} 个已存文件中有 {missing} 个尚无内容哈希；后端在后台计算，每分钟最多 1 GiB'))
             elif total:
                 r.add(OK, 'content hashes', say(f'All {total} stored files have a content hash', f'全部 {total} 个已存文件都有内容哈希'))
+
+    def storage_inventory(self, socket, name):
+        r = self.report
+        command = ['mariadb', '--protocol=socket', f'--socket={socket}', '--user=root', '--batch',
+                   '--skip-column-names', f'--database={name}', '-e']
+        result = self.host.run([*command, 'SHOW TABLES'])
+        if result.returncode:
+            r.add(WARN, 'recovery', say('Could not inspect recovery tables', '无法检查恢复所需的数据表'))
+            return
+        tables = set(result.stdout.splitlines())
+        if (self.root/'deploy/backup-inventory.json').is_file():
+            inventory = json.loads(Path(__file__).with_name('backup-inventory.json').read_text())
+            expected = {table for group in inventory['tables'].values() for table in group}
+            missing = sorted(expected - tables)
+            if missing:
+                names = ', '.join(missing)
+                r.add(FAIL, 'recovery', say(f'Missing recovery tables: {names}', f'缺少恢复所需的数据表：{names}'))
+        if 'object_deletion' in tables:
+            result = self.host.run([*command, 'SELECT COUNT(*),COUNT(completedAt),'
+                                    'COUNT(IF(completedAt IS NULL AND errorCode IS NOT NULL,1,NULL)) FROM object_deletion'])
+            if not result.returncode and re.fullmatch(r'\d+\s+\d+\s+\d+', result.stdout.strip()):
+                total, done, delayed = map(int, result.stdout.split())
+                r.add(WARN if delayed else INFO, 'cleanup', say(
+                    f'Storage removal records: {total} requested, {done} confirmed, {total-done} outstanding, {delayed} delayed',
+                    f'存储清理记录：已请求 {total}，已确认 {done}，未完成 {total-done}，延迟重试 {delayed}'))
+            else:
+                r.add(WARN, 'cleanup', say('Cannot inspect storage cleanup', '无法检查存储清理'))
+        for table, condition in [('ai_operation', "status IN ('ready','claimed','running','blocked') OR outcome='uncertain'"),
+                                 ('ai_session',"status='active'"), ('file_pin','1'),
+                                 ('ai_response_checkpoint',"lifecycle IN ('dispatching','pending')"),
+                                 ('ai_execution',"state IN ('Queued','Running')")]:
+            if table not in tables:
+                continue
+            result = self.host.run([*command, f'SELECT COUNT(*) FROM `{table}` WHERE {condition}'])
+            total = result.stdout.strip()
+            if result.returncode or not total.isdigit():
+                r.add(WARN, 'recovery', say(f'Could not count open work in {table}', f'无法统计 {table} 中未完结的工作'))
+            elif int(total):
+                r.add(INFO, 'recovery', say(f'{table} has {total} open records to preserve', f'{table} 有 {total} 条未完结记录需要保留'))
+        checks = [('ai_configuration','encrypted IS NOT NULL','master.key'),
+                  ('user_two_factor','totpSecret IS NOT NULL','two-factor.key'),
+                  ('ai_dataset_seed','retiredAt IS NULL','dataset-v1.key'),
+                  ('ai_session','continuationArtifactId IS NOT NULL','master.key')]
+        for table, where, filename in checks:
+            if table not in tables:
+                continue
+            result = self.host.run([*command, f'SELECT EXISTS(SELECT 1 FROM `{table}` WHERE {where})'])
+            if result.returncode or result.stdout.strip() not in ('0','1'):
+                r.add(WARN, 'recovery', say(f'Could not check {table} key dependencies', f'无法检查 {table} 的密钥依赖'))
+            elif result.stdout.strip() == '1':
+                try:
+                    info = self.host.lstat(self.root/'data/ai'/filename)
+                    valid = stat.S_ISREG(info.st_mode) and info.st_size == 32 and info.st_nlink == 1 and info.st_mode & 0o400
+                except OSError:
+                    valid = False
+                if not valid:
+                    r.add(FAIL, 'recovery', say(f'Missing or unreadable data/ai/{filename}', f'data/ai/{filename} 缺失或不可读'))
 
     def storage(self):
         r = self.report
@@ -779,6 +847,7 @@ class Doctor:
             ('config/install-complete.json', 'root', 'root', 0o600), ('config/admin-credentials.json', 'root', 'root', 0o600),
             ('config/mariadb.cnf', 'root', 'mysql', 0o640), ('config/redis.conf', 'root', 'redis', 0o640),
             ('data/ai', 'libreoj', 'libreoj', 0o700), ('data/ai/master.key', 'libreoj', 'libreoj', 0o600),
+            ('data/ai/dataset-v1.key', 'libreoj', 'libreoj', 0o600),
             ('data/ai/two-factor.key', 'libreoj', 'libreoj', 0o600), ('data/mariadb', 'mysql', 'mysql', 0o750),
             ('data/minio', 'libreoj', 'libreoj', 0o750), ('data/redis', 'redis', 'redis', 0o750),
             *([('config/judge.yaml', 'root', 'root', 0o600)] if self.role == 'all' else []),

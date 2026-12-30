@@ -11,6 +11,7 @@ import { canonicalJson } from "./canonical-json";
 import { ProblemStatementDto } from "./dto/problem-statement.dto";
 import { ProblemFileEntity, ProblemFileType } from "./problem-file.entity";
 import { judgeDataDigest, JudgeDataFile } from "./problem-judge-data-report";
+import { privateDataForCopy } from "./problem-test-data-privacy";
 import { ProblemType } from "./problem.entity";
 
 import { ArchiveError, extractSafeZip, ZIP_LIMITS } from "../archive/safe-zip";
@@ -19,7 +20,7 @@ import type { ProblemTypeFactoryService } from "../problem-type/problem-type-fac
 
 const MiB = 1024 ** 2;
 const MANIFEST_BYTES = 16 * MiB;
-const VERSION = 1;
+const VERSION = 2;
 const units = { time: "ms", memory: "bytes", size: "bytes", points: "percent" };
 const run = promisify(execFile);
 
@@ -32,6 +33,8 @@ type JsonObject = Record<string, unknown>;
 export interface PackageData {
   type: ProblemType;
   submittable: boolean;
+  privateTestData: boolean;
+  protectedFileHashes: string[];
   statement: Pick<ProblemStatementDto, "difficulty" | "localizedContents" | "samples">;
   judgeInfo: JsonObject;
   files: PackageAsset[];
@@ -47,9 +50,9 @@ export const standardOmissions: PackageOmission[] = [
   { path: "history", reason: "Submissions, statistics, AI jobs and audit records are private site history." }
 ];
 
-export function packageInfo(data: PackageData, createdWith: string, omissions: PackageOmission[]) {
+export function packageInfo(data: PackageData, createdWith: string, omissions: PackageOmission[], version = VERSION) {
   return {
-    version: VERSION,
+    version,
     createdWith,
     title: data.statement.localizedContents.find(content => content.title.trim())?.title ?? "",
     type: data.type,
@@ -129,6 +132,8 @@ export function packageDigest(data: PackageData) {
       canonicalJson({
         version: VERSION,
         judgeDigest,
+        privateTestData: data.privateTestData,
+        protectedFileHashes: data.protectedFileHashes,
         submittable: data.submittable,
         statement: data.statement,
         attachments
@@ -146,6 +151,7 @@ export function validatePackageData(
   if (
     !Object.values(ProblemType).includes(data.type) ||
     typeof data.submittable !== "boolean" ||
+    typeof data.privateTestData !== "boolean" ||
     !onlyKeys(data.statement, ["difficulty", "localizedContents", "samples"]) ||
     !Array.isArray(data.statement.localizedContents) ||
     !data.statement.localizedContents.every(
@@ -204,6 +210,14 @@ export function validatePackageData(
   }
   if (data.files.length + 1 > ZIP_LIMITS.files) throw new ArchiveError("ZIP_FILE_COUNT_LIMIT");
   if (bytes > ZIP_LIMITS.totalBytes) throw new ArchiveError("ZIP_TOTAL_SIZE_LIMIT");
+  const available = new Set(data.files.map(file => file.sha256));
+  const protectedHashes = data.protectedFileHashes;
+  if (
+    !Array.isArray(protectedHashes) ||
+    protectedHashes.length > available.size ||
+    protectedHashes.some((hash, index) => !available.has(hash) || (index > 0 && hash <= protectedHashes[index - 1]))
+  )
+    invalid();
   const testData = data.files.filter(file => file.type === ProblemFileType.TestData);
   const settings = structuredClone(data.judgeInfo);
   try {
@@ -235,6 +249,8 @@ export function packageManifest(data: PackageData, omissions: PackageOmission[])
     units,
     type: data.type,
     submittable: data.submittable,
+    privateTestData: data.privateTestData,
+    protectedFileHashes: data.protectedFileHashes,
     statement: data.statement,
     judgeInfo: memoryUnits(data.judgeInfo, MiB),
     files: data.files,
@@ -285,7 +301,7 @@ export async function readPackageZip(
     invalid();
   }
   if (!isObject(manifest) || !Number.isSafeInteger(manifest.version)) invalid();
-  if (manifest.version !== VERSION) throw new ArchiveError("PACKAGE_VERSION_UNSUPPORTED");
+  if (manifest.version !== VERSION && manifest.version !== 1) throw new ArchiveError("PACKAGE_VERSION_UNSUPPORTED");
   checkTree(manifest);
   if (
     !onlyKeys(manifest, [
@@ -294,11 +310,14 @@ export async function readPackageZip(
       "units",
       "type",
       "submittable",
+      "privateTestData",
+      ...(manifest.version === VERSION ? ["protectedFileHashes"] : []),
       "statement",
       "judgeInfo",
       "files",
       "omissions"
     ]) ||
+    ("privateTestData" in manifest && typeof manifest.privateTestData !== "boolean") ||
     canonicalJson(manifest.units) !== canonicalJson(units) ||
     typeof manifest.createdWith !== "string" ||
     !manifest.createdWith.length ||
@@ -324,11 +343,19 @@ export async function readPackageZip(
   const data: PackageData = {
     type: manifest.type as ProblemType,
     submittable: manifest.submittable as boolean,
+    privateTestData: manifest.privateTestData !== false,
+    protectedFileHashes: manifest.version === 1 ? [] : (manifest.protectedFileHashes as string[]),
     statement: manifest.statement as PackageData["statement"],
     judgeInfo: memoryUnits(manifest.judgeInfo, 1 / MiB),
     files: manifest.files as PackageAsset[]
   };
   validatePackageData(data, types, unlimited, true);
+  // Version 1 had no provenance. Its test files may still be used for judging.
+  if (manifest.version === 1)
+    data.protectedFileHashes = [
+      ...new Set(data.files.filter(file => file.type === ProblemFileType.TestData).map(file => file.sha256))
+    ].sort();
+  data.privateTestData = privateDataForCopy(data.privateTestData, data.files);
   const paths: string[] = [];
   for (const [index, file] of data.files.entries()) {
     const entry = entries.get(`assets/${index}`);
@@ -336,5 +363,5 @@ export async function readPackageZip(
     if (!entry || entry.size !== file.size || (await hashLocalFile(entry.path)) !== file.sha256) invalid();
     paths.push(entry.path);
   }
-  return { data, paths, info: packageInfo(data, manifest.createdWith, omissions) };
+  return { data, paths, info: packageInfo(data, manifest.createdWith, omissions, manifest.version) };
 }

@@ -1,6 +1,8 @@
 import { AuditLogObjectType } from "./audit-log.entity";
 
 export interface AuditLogQueryResult {
+  id: number;
+  canViewDetails: boolean;
   userId: number;
   ip: string;
   time: Date;

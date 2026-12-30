@@ -1,9 +1,38 @@
 import { callApiWithFileUpload, FileUploadApiProgress } from "@/utils/callApiWithFileUpload";
-import axios from "axios";
 import { appState } from "@/appState";
-import { noteSessionEnded, responseRequestId, sessionHeaders } from "@/utils/session";
+import { OperationKeys } from "@/utils/operationKey";
+import { describeFailure, send } from "@/utils/transport";
+import type { AiPublication } from "./AiPublication";
 export const aiText = (zh: string, en: string) => (appState.locale === "zh_CN" ? zh : en);
 const errors: Record<string, [string, string]> = {
+  // Work on a solution
+  AI_SOLUTION_DISABLED: ["本站尚未启用此功能。", "This feature is off on this site."],
+  AI_GRAPH_STOPPED: [
+    "本站暂停接收此类新任务。请稍后再试，或联系站点管理员。",
+    "This site isn't accepting new jobs of this kind right now. Try again later or ask the site administrator."
+  ],
+  AI_AGENT_STOPPED: [
+    "本站暂停接收此类新任务。请稍后再试，或联系站点管理员。",
+    "This site isn't accepting new jobs of this kind right now. Try again later or ask the site administrator."
+  ],
+  AI_INDEPENDENT_REQUIRED: ["本站要求独立核对答案。", "This site requires an independent check."],
+  UNSUPPORTED_AI_TASK_CONTRACT: [
+    "请使用统一限制和内置比较器的传统题。仅检查样例时需有公开样例。",
+    "Use a batch problem with uniform limits and a built-in comparator. Sample-only checks need a public sample."
+  ],
+  AI_SCOPE_CHANGED: [
+    "题目、解法或设置在确认后发生了变化。请恢复原状后继续，或重新确认。",
+    "The problem, solution or settings changed after they were confirmed. Restore them to go on, or review again."
+  ],
+  AI_OPERATION_CONFLICT: [
+    "本次操作已有其他内容，请先查看任务列表。",
+    "This action already has different details. Check My AI jobs."
+  ],
+  SOLUTION_UNAVAILABLE: ["此版本不可用，请刷新任务。", "This version is unavailable. Refresh the job."],
+  AI_NO_PROGRESS: ["未取得进展，已停止。", "Stopped because no progress was made."],
+  AI_UNCHANGED_PATCH: ["未取得进展，已停止。", "Stopped because no progress was made."],
+  AI_PROPOSAL_REQUIRED: ["模型未提交可用的解法。", "The model did not submit a usable solution."],
+  AI_REVIEW_REQUIRED: ["需要你核对结果。", "The result needs your review."],
   // Review Part V (R1–R5)
   INVALID_AI_TASK_CONTRACT: [
     "无法从题面中提取有效的执行方式（接口、进程生命周期与计分方式）。",
@@ -57,6 +86,66 @@ const errors: Record<string, [string, string]> = {
   ATTACHMENT_SIZE_MISMATCH: [
     "附加文件上传大小不匹配，请重新上传。",
     "The uploaded attachment size does not match. Upload it again."
+  ],
+  ATTACHMENT_REVIEW_CHANGED: [
+    "压缩包的内容已变更。请重新检查并选择可公开的文件。",
+    "The archive has changed. Review its files and select the public ones again."
+  ],
+  INVALID_ATTACHMENT_SELECTION: [
+    "所选文件不能公开。请重新检查并选择。",
+    "The selected files can't be made public. Review and select them again."
+  ],
+  INVALID_ZIP: [
+    "压缩包无法读取，或包含不安全的文件名。请重新制作 ZIP 后上传。",
+    "The archive can't be read, or has unsafe file names. Make the ZIP again and upload it."
+  ],
+  DUPLICATE_ZIP_PATH: [
+    "压缩包中有重复的文件路径。请重新制作 ZIP 后上传。",
+    "The archive has the same path twice. Make the ZIP again and upload it."
+  ],
+  ZIP_FILENAME_CONFLICT: [
+    "压缩包中有文件会重名，或文件名过长。请重命名后重新上传。",
+    "Two files of the archive would get the same name, or a name is too long. Rename them and upload it again."
+  ],
+  ZIP_FILE_COUNT_LIMIT: ["压缩包为空，或文件数量过多。", "The archive is empty or has too many files."],
+  ZIP_FILE_SIZE_LIMIT: ["压缩包中有文件过大。", "A file in the archive is too large."],
+  ZIP_TOTAL_SIZE_LIMIT: ["压缩包解压后过大。", "The unpacked archive is too large."],
+  ZIP_INSUFFICIENT_STORAGE: [
+    "服务器的可用空间不足，无法检查压缩包。请联系站点管理员。",
+    "The server has too little free space to check the archive. Ask the site administrator."
+  ],
+  TOO_MANY_FILES: ["题目的文件数量已达上限。", "The problem has reached its limit of files."],
+  TOTAL_SIZE_TOO_LARGE: ["题目的文件总大小已达上限。", "The problem has reached its limit for the size of its files."],
+  FILE_ALREADY_EXISTS: ["题目中已有同名文件。", "The problem already has a file with this name."],
+  AI_MANIFEST_DISABLED: [
+    "站点已停用测试数据的审核与启用功能。请联系站点管理员。",
+    "Reviewing and activating generated test data is turned off on this site. Ask the site administrator."
+  ],
+  NO_CANDIDATE: ["没有等待处理的测试数据。", "There is no generated test data to decide on."],
+  CANDIDATE_EXPIRED: [
+    "这组数据等待确认超时，已删除。请重新生成。",
+    "This data wasn't approved in time and was deleted. Generate it again."
+  ],
+  CANDIDATE_REGENERATION_REQUIRED: [
+    "这组数据是用另一种检查器、文件或限制生成的，不能用于当前的评测设置。请重新生成。",
+    "This data was made with another checker, other files or other limits than the problem has now. Generate it again."
+  ],
+  DISCUSSION_CHANGED_DURING_AI: [
+    "题解在改写期间被修改过，因此保留了现有内容。如仍需要，请再试一次。",
+    "The tutorial was edited while it was being rewritten, so it was left as it is. Try again if you still want it."
+  ],
+  CANDIDATE_INCOMPLETE: [
+    "必需的提交对比尚未全部完成，暂时不能启用这组数据。",
+    "Required comparisons of submissions aren't complete, so this data can't be activated yet."
+  ],
+  CANDIDATE_COMPARISONS_CHANGED: [
+    "对比结果已变更，请重新查看。",
+    "The comparison results have changed. Review them again."
+  ],
+  CANDIDATE_DIGEST_MISMATCH: ["这组数据已变更，请重新查看。", "This data set has changed. Review it again."],
+  INVALID_COMPARISON_WAIVER: [
+    "豁免无效。请填写具体原因，并确认仍有未完成的对比。",
+    "The waiver isn't valid. Give a specific reason, and check that comparisons are still incomplete."
   ],
   HIDDEN_SAMPLE_FILE_MISSING: [
     "附加大样例的输入或输出文件缺失，请检查压缩包。",
@@ -118,6 +207,16 @@ const errors: Record<string, [string, string]> = {
   ],
   NO_SUCH_PROBLEM: ["题目不存在。", "The problem does not exist."],
   NO_SUCH_JOB: ["任务不存在。", "The job does not exist."],
+  STALE_REVISION: ["任务已更新，请重新确认。", "The job changed. Review again."],
+  STALE_ATTEMPT: ["任务已重新开始，请重新确认。", "The job was started again. Review again."],
+  JOB_FINISHED: ["任务已经结束，无需取消。", "The job has already ended. There is nothing to cancel."],
+  RETRY_PREVIEW_CHANGED: ["任务已更新，请重新确认。", "The job changed. Review again."],
+  ARTIFACT_UNAVAILABLE: [
+    "需要的文件已不可用，请刷新后重新选择。",
+    "A file it needs is no longer available. Refresh and choose again."
+  ],
+  WORKSPACE_QUOTA: ["此任务保留的文件已达到上限。", "This job has reached its limit for saved files."],
+  INVALID_AI_CONTRACT: ["请求无效，请刷新页面后重试。", "Invalid request. Refresh the page and try again."],
   NO_SUCH_OBSERVATION: ["该失败记录不存在。", "This failure record doesn't exist."],
   EVIDENCE_UNAVAILABLE: [
     "该失败证据未保存或已过期删除。",
@@ -174,6 +273,14 @@ const errors: Record<string, [string, string]> = {
   TEST_COUNT_ADJUSTED: [
     "已增加测试点数量，使每个测试点分值相同并符合子任务分值比例。",
     "The test count was increased to preserve equal points per test and the subtask score ratios."
+  ],
+  TUTORIAL_REFERENCE_UNAVAILABLE: [
+    "没有可供讲解的参考程序，已跳过题解。其他步骤不受影响。",
+    "The tutorial was left out: there's no reference solution to explain. The other steps aren't affected."
+  ],
+  AI_TARGET_REJECTED: [
+    "用于检验数据的错误解法不合适，未启用新数据。",
+    "A wrong solution meant to test the data wasn't suitable. The new data was not activated."
   ],
   CASE_CAPACITY_ADJUSTED: [
     "部分子任务的测试点数量已增加，以便为其中的错误或低效算法构造反例；这些子任务的分值不变，由其测试点平分。",
@@ -259,6 +366,116 @@ const errors: Record<string, [string, string]> = {
     "单次请求可能使用的 token 超过了站点的 24 小时上限，请调低输出 token 上限。",
     "One request could use more tokens than the site's 24-hour limit. Lower the maximum output tokens."
   ],
+  MODEL_SETTINGS_CHANGED: ["设置已更改。请重新加载并核对修改。", "Settings changed. Reload and review your edits."],
+  INVALID_MODEL_SETTINGS: ["请检查模型名称、上限和币种。", "Check the model names, limits and currency."],
+  INVALID_SITE_MODEL_POLICY: [
+    "站点 AI 设置有误，请联系管理员。",
+    "The site's AI settings need administrator attention."
+  ],
+  AI_CAPABILITY_REQUIRED: ["尚未验证任务所需的能力。", "A required capability has not been verified."],
+  PROVIDER_RETENTION_DENIED: ["保留设置不允许此操作。", "Retention settings prevent this operation."],
+  AI_PRICE_UNKNOWN: [
+    "要应用费用上限，需要所选币种的完整价格。",
+    "The spending limit requires complete prices in the selected currency."
+  ],
+  AI_TOOL_LIMIT: ["已达到上限。已完成的工作已保留。", "Limit reached. Finished work is saved."],
+  PROVIDER_MODEL_CHANGED: [
+    "服务商已更换此名称对应的模型，请重新检查兼容性。",
+    "The provider changed the model behind this name. Check compatibility again."
+  ],
+  PROVIDER_OUTPUT_LIMIT_EXCEEDED: [
+    "服务商返回的内容超出输出上限，未执行该回复中的工具调用。",
+    "The provider exceeded the output limit. No tool ran from this reply."
+  ],
+  PROVIDER_DATA_BLOCKED: [
+    "已拦截敏感数据，请检查服务商设置。",
+    "Sensitive data was blocked. Review the provider settings."
+  ],
+  PROVIDER_RATE_LIMITED: [
+    "服务商正在限流。请先核对用量，再决定是否重试。",
+    "The provider is limiting requests. Review usage before trying again."
+  ],
+  PROVIDER_ACKNOWLEDGEMENT_UNKNOWN: [
+    "服务商可能已对此请求计费。请先核对用量，再决定是否授权新请求。",
+    "The provider may have charged for this request. Check usage before authorizing another one."
+  ],
+  DATABASE_CONFLICT: [
+    "数据库繁忙，此步骤未能保存，请重试。",
+    "The database was busy and couldn't save this step. Please retry."
+  ],
+  DATABASE_CONFLICT_UNCERTAIN: [
+    "数据库繁忙，服务商的回复可能未保存，但可能已计费。请先核对用量，再决定是否重试。",
+    "The database was busy, so the provider's reply may not have been saved, but it may have been charged. Check usage before you retry."
+  ],
+  PROVIDER_RESULT_UNRECOVERABLE: [
+    "无法恢复回复。再次请求可能产生额外费用。",
+    "The reply could not be recovered. A new request may cost extra."
+  ],
+  PROVIDER_CANCEL_UNSUPPORTED: ["服务商无法确认取消。", "The provider cannot confirm cancellation."],
+  PROVIDER_REPORTED_ERROR: [
+    "服务商请求失败。请先核对用量，再发送新请求。",
+    "The provider request failed. Review usage before sending another request."
+  ],
+  INVALID_MODEL_ACTION: [
+    "回复未通过校验，未执行其中的工具调用。",
+    "The reply could not be validated. No tool ran from it."
+  ],
+  INVALID_TOOL_CALL: [
+    "回复未通过校验，未执行其中的工具调用。",
+    "The reply could not be validated. No tool ran from it."
+  ],
+  CONTINUATION_UNAVAILABLE: [
+    "无法使用已保存的上下文继续此会话。",
+    "This session cannot continue with the saved context."
+  ],
+  CONTINUATION_TOO_LARGE: [
+    "无法使用已保存的上下文继续此会话。",
+    "This session cannot continue with the saved context."
+  ],
+  SESSION_UNAVAILABLE: ["无法使用已保存的上下文继续此会话。", "This session cannot continue with the saved context."],
+  AI_TOOL_RESULT_LIMIT: ["工具结果超出大小上限。", "The tool result exceeds the allowed size."],
+  WORKSPACE_CONFLICT: [
+    "草稿已更改，请先重新加载当前版本再编辑。",
+    "The draft changed. Reload the current revision before editing."
+  ],
+  AI_CAPABILITY_UNSUPPORTED: ["暂无支持此操作的评测机。", "No compatible judge is available for this operation."],
+  OPERATION_DEADLINE: ["操作已超时。", "The operation reached its time limit."],
+  JOB_LEASE_LOST: [
+    "当前工作进程已停止，请刷新查看最新状态。",
+    "This worker stopped. Refresh to see the current status."
+  ],
+  OPERATION_LEASE_LOST: [
+    "当前工作进程已停止，请刷新查看最新状态。",
+    "This worker stopped. Refresh to see the current status."
+  ],
+  TURN_IDENTITY_CONFLICT: [
+    "已保存的调用与结果不匹配，任务已停止，等待核对。",
+    "The saved call and result do not match. Work stopped for review."
+  ],
+  TOOL_RESULT_MISMATCH: [
+    "已保存的调用与结果不匹配，任务已停止，等待核对。",
+    "The saved call and result do not match. Work stopped for review."
+  ],
+  OPERATION_DEPENDENCY_CONFLICT: [
+    "已保存的调用与结果不匹配，任务已停止，等待核对。",
+    "The saved call and result do not match. Work stopped for review."
+  ],
+  INVALID_MODEL_TURN: [
+    "本轮未能完成。请先核对已保存的成果和用量，再继续。",
+    "The turn could not finish. Check saved work and usage before continuing."
+  ],
+  TURN_STORAGE_UNAVAILABLE: [
+    "本轮未能完成。请先核对已保存的成果和用量，再继续。",
+    "The turn could not finish. Check saved work and usage before continuing."
+  ],
+  MODEL_TURN_FAILED: [
+    "本轮未能完成。请先核对已保存的成果和用量，再继续。",
+    "The turn could not finish. Check saved work and usage before continuing."
+  ],
+  RESPONSE_PROVIDER_BINDING_CHANGED: [
+    "服务商配置已更改，请核对后再继续。",
+    "The provider configuration changed. Review it before continuing."
+  ],
   AI_JOB_REQUEST_LIMIT: [
     "此任务的模型和搜索请求已达到站点允许的数量。",
     "This job has made as many model and search requests as the site allows."
@@ -305,6 +522,31 @@ const errors: Record<string, [string, string]> = {
   AI_HELPER_SETTINGS_UNSUPPORTED: [
     "题目自带的评测辅助程序使用了 AI 无法按原设置检验的编译选项或限制（时限至多 60 秒、内存至多 4096 MiB）。请调整其设置后重试。",
     "The problem's own judging helper has compile options or limits that AI generation can't check it with (at most 60 seconds and 4096 MiB). Change its settings and retry."
+  ],
+  AI_ALLOCATION_REVIEW_REQUIRED: [
+    "测试点数量的变化需要你确认，任务会在确认后继续。",
+    "The test case counts would change. The job continues once you approve them."
+  ],
+  ALLOCATION_REVIEW_CHANGED: [
+    "建议的测试点数量已经变化，请刷新后重新核对。",
+    "The proposed test case counts have changed. Reload the page and check them again."
+  ],
+  TEST_COUNT_COVERAGE_EXCEEDED: [
+    "覆盖全部要求需要超过 1000 个测试点，请减少子任务或要求。",
+    "Covering every requirement would take more than 1000 test cases. Use fewer subtasks or requirements."
+  ],
+  AI_SOURCE_BUDGET_EXHAUSTED: [
+    "查找原题已用完允许的模型请求次数。请自行填写来源，或重试。",
+    "The search for the original problem used all its model requests. Enter the source yourself or retry."
+  ],
+  FILE_HASH_MISMATCH: [
+    "文件内容与上传时的记录不一致，请重新上传后再试。",
+    "A file's content doesn't match what was recorded at upload. Upload it again, then retry."
+  ],
+  INVALID_AI_ACTION: ["无法用所选步骤开始任务，请重新选择。", "A job can't start with these steps. Choose them again."],
+  INVALID_IMPORT_MATERIAL: [
+    "导入的内容已失效或发生变化，请重新导入。",
+    "The imported content has expired or changed. Import it again."
   ],
   AI_SCORING_REVIEW_REQUIRED: [
     "生成的数据无法按题目现有的计分设置发布。请查看下方的差异：确认后可按新的设置继续，或先在评测设置中修改子任务后重试。",
@@ -512,37 +754,24 @@ export async function aiCall<T = any>(
   body: any = {},
   options: { signal?: AbortSignal; timeout?: number } = {}
 ): Promise<T> {
-  if (options.signal?.aborted) throw new DOMException("AI request cancelled.", "AbortError");
-  let response;
-  const { token } = appState;
-  try {
-    response = await axios.post(window.apiEndpoint + `api/ai/${method}`, body, {
-      headers: sessionHeaders(token),
-      validateStatus: () => true,
-      signal: options.signal,
-      timeout: options.timeout
-    });
-  } catch (error) {
-    if (options.signal?.aborted || axios.isCancel(error)) throw new DOMException("AI request cancelled.", "AbortError");
-    if (["ECONNABORTED", "ETIMEDOUT"].includes(error?.code))
-      throw new Error(
-        method === "start"
-          ? aiText(
-              "创建任务的请求超时，请先检查任务列表，避免重复导入。",
-              "The job request timed out. Check the job list before importing again."
-            )
-          : aiText("OJ 请求超时，请稍后重试。", "The OJ request timed out. Please retry later.")
-      );
+  const reply = await send({
+    path: `ai/${method}`,
+    method: "post",
+    body,
+    signal: options.signal,
+    timeoutMs: options.timeout
+  });
+  if (reply.lost === "cancelled") throw new DOMException("AI request cancelled.", "AbortError");
+  // An import may have been taken over all the same. The job list knows.
+  if (method === "start" && (reply.lost || reply.unconfirmed))
     throw new Error(
       aiText(
-        "无法连接到 OJ 服务器，请检查网络后重试。",
-        "Unable to connect to the OJ server. Check your connection and retry."
+        "没有收到服务器的确认，任务可能已经创建。请先检查任务列表，避免重复导入。",
+        "The server's confirmation didn't arrive, so the job may already exist. Check the job list before importing again."
       )
     );
-  }
-  if (options.signal?.aborted) throw new DOMException("AI request cancelled.", "AbortError");
-  const { status, data } = response;
-  if (response.headers?.["x-session-ended"]) noteSessionEnded(token);
+  if (reply.lost || reply.unconfirmed) throw new Error(describeFailure(reply));
+  const { status, data, requestId } = reply;
   if (status === 400) throw new Error(validationError(data) + " (HTTP 400)");
   const httpErrors: Record<number, [string, string]> = {
     401: ["登录已失效，请重新登录后重试。", "Your session has expired. Sign in again and retry."],
@@ -560,24 +789,34 @@ export async function aiCall<T = any>(
       "The OJ timed out waiting for the provider. Configuration may already be saved; refresh to confirm before testing again."
     ]
   };
-  if (status < 200 || status >= 300) {
+  if (![200, 201].includes(status)) {
     // The server's log quotes the same ID for the failure.
-    const requestId = status >= 500 ? responseRequestId(response.headers, data) : undefined;
+    const errorId = status >= 500 ? requestId : undefined;
     throw new Error(
       aiText(
         ...(httpErrors[status] || [
           "OJ 服务器处理请求失败，请稍后重试。",
           "The OJ server could not process the request. Please retry later."
         ])
-      ) + (requestId ? ` (HTTP ${status}, ${aiText("错误编号", "error ID")} ${requestId})` : ` (HTTP ${status})`)
+      ) + (errorId ? ` (HTTP ${status}, ${aiText("错误编号", "error ID")} ${errorId})` : ` (HTTP ${status})`)
     );
   }
   if (!data || typeof data !== "object")
     throw new Error(
       aiText("OJ 服务器返回了无效响应，请稍后重试。", "The OJ server returned an invalid response. Please retry later.")
     );
-  if (data.error) throw new Error(aiError(data.message || data.error));
+  if (data.error) throw Object.assign(new Error(aiError(data.message || data.error)), { code: String(data.error) });
   return data;
+}
+const jobKeys = new OperationKeys();
+/** Starts a job somebody asked for. Sent again after a lost answer, it's the same job. */
+export async function startAiJob(
+  fields: Record<string, unknown>,
+  options?: { signal?: AbortSignal; timeout?: number }
+) {
+  const result = await aiCall("start", { ...fields, ...jobKeys.of(fields) }, options);
+  jobKeys.done();
+  return result;
 }
 export async function uploadAiAttachment(
   file: File,
@@ -637,6 +876,8 @@ export interface AiArtifact {
 /** A failed AI run, as kept with its evidence (ai/failures). */
 export interface AiObservation {
   id: string;
+  /** About a validation case that must stay unknown to whoever writes the programs: only its status is told */
+  protected?: true;
   createdAt: string;
   expiresAt: string;
   evidence: "stored" | "partial" | "none" | "unavailable" | "expired";
@@ -732,8 +973,10 @@ export interface AiRepairRevision {
   by: "automatic" | "owner";
   observationId: string;
   failure: { kind: string; phase: string; subject?: string };
-  from: string;
-  to: string;
+  /** Made for a protected validation case: what was changed isn't told */
+  protected?: true;
+  from?: string;
+  to?: string;
   at: string;
   rejected?: "IDENTICAL" | "INVALID";
   test?: "passed" | "failed" | "unstable" | "untested";
@@ -864,8 +1107,14 @@ export type AiScoringReason =
   | { code: "SUBTASK_ORDER" }
   | { code: "SUBTASK_LIMITS" | "CASE_LIMITS" | "CASE_POINTS"; subtask: number };
 
+/** How far the code of an AI tutorial is tested, up to being the reference program of the data in use */
+export type AiTutorialAssurance =
+  "untested" | "sample-tested" | "data-tested" | "independently-verified" | "active" | "superseded" | "rejected";
+
 /** An AI tutorial the job published, and what its code passed (review Part III, H08). */
 export interface AiTutorialView {
+  // Jobs from before it was kept have only the status
+  assurance?: AiTutorialAssurance;
   discussionId: number;
   locale: "zh_CN" | "en_US";
   status: "no-code" | "unchecked" | "passed-samples" | "rejected" | "qualified" | "superseded";
@@ -1120,6 +1369,8 @@ export const actionName = (name: string) =>
     searching: aiText("检索题目特征", "Search problem features"),
     evaluating: aiText("分析搜索结果", "Review search results"),
     verifying: aiText("核对原题内容", "Verify candidate statement"),
+    solve: aiText("求解并验证", "Solve and verify"),
+    verify: aiText("验证已有解法", "Verify existing solution"),
     difficulty: aiText("难度", "Difficulty"),
     translate: aiText("翻译", "Translate"),
     tutorial: aiText("题解-AI", "Tutorial-AI"),
@@ -1185,7 +1436,10 @@ export const actionName = (name: string) =>
     "compiler-fix": aiText("按编译报错修复", "Fix from compiler output"),
     "repair-preflight": aiText("预检修复后的程序", "Pre-check the repaired program"),
     regression: aiText("重放已保留的失败", "Replay kept failures"),
-    unverified: aiText("原题未核实", "Source unverified")
+    unverified: aiText("原题未核实", "Source unverified"),
+    qualify: aiText("验证程序与数据", "Verify programs and data"),
+    "validate-reference": aiText("验证参考解答", "Validate the reference solution"),
+    replay: aiText("重放失败", "Replay a failure")
   })[name] ||
   (/^compile-quality-/.test(name)
     ? aiText("编译对拍与对抗测试程序", "Compile differential and adversarial programs")
@@ -1226,6 +1480,8 @@ export interface AiJobSummary {
   createdAt: string;
   updatedAt: string;
   revision: number;
+  /** Absent on older servers */
+  publication?: AiPublication;
 }
 export type AiJobSection = "active" | "attention" | "history";
 export type AiJobSummaryResponse =
@@ -1307,9 +1563,33 @@ export interface AiProviderGeneration {
   createdAt: string;
   identityStatus: "linked" | "legacy_unlinked";
 }
+/** Another wording for text that the statement has in this language. It changes nothing until someone takes it over. */
+export interface AiTranslationReview {
+  /** The statement that the changes were written for. Sections are counted as they are there. */
+  revision: string;
+  locale: "zh_CN" | "en_US";
+  state: "absent" | "untouched" | "partial" | "complete";
+  changes: {
+    field: "title" | "sectionTitle" | "text";
+    sectionIndex?: number;
+    current: string;
+    proposed: string;
+  }[];
+}
+
 export interface AiJobDetail {
+  /** The person may not read the problem's test data: what could show some of it is left out, or empty */
+  testDataWithheld?: boolean;
+  /** Absent on older servers */
+  publication?: AiPublication;
+  /** Of a translation, for those who may edit the statement */
+  translationReview?: AiTranslationReview;
+  /** Where the statement was read, if it was imported by its link */
+  importOrigin?: { judge: string; problemKey: string; canonicalUrl: string; retrievedAt: string };
   /** What the job used (models, requests, phases); null for jobs from before usage was recorded */
   metrics?: import("./AiJobMetrics").AiJobMetricsData | null;
+  /** Timing, milestones and accounting; null for jobs without these records or on older servers */
+  measurements?: ApiTypes.AiMeasurementsDto | null;
   unchanged: false;
   id: string;
   revision: number;
@@ -1436,6 +1716,22 @@ export interface AiJobDetail {
   job?: AiJob;
 }
 
+// Steps that the names of their parts don't explain
+const steps: Record<string, [string, string]> = {
+  "import.extract": ["读取题面", "Read the statement"],
+  "import.file-io": ["再次核对图片中的输入输出文件名", "Check the input and output file names in the picture again"],
+  "source.review": ["核对检索到的题目", "Check the problems that the search found"],
+  "tutorial.correct": ["在题解中改用标程的代码", "Put the reference solution's code into the tutorials"],
+  "testdata.repair": ["修复未通过检查的程序", "Repair a program that failed a check"],
+  "testdata.generate-data": ["生成测试数据", "Generate the test data"],
+  "testdata.publish": ["发布测试数据", "Publish the test data"]
+};
+export function stepText(step: string) {
+  if (steps[step]) return aiText(...steps[step]);
+  if (step.startsWith("compile.")) return actionName(step.replace(".", "-"));
+  return step.split(".").map(actionName).join(" · ");
+}
+
 export const stageKindName = (kind: string) =>
   ({
     queued: aiText("排队中", "Queued"),
@@ -1455,7 +1751,10 @@ export const stageKindName = (kind: string) =>
 /** A short, translated reason a job needs its owner; unknown codes keep the server's message. */
 export const attentionText = (attention: AiAttention) =>
   ({
-    needs_configuration: aiText("评测机不支持此题的执行方式", "Judges don't support this task's execution model"),
+    needs_configuration:
+      attention.message === "This task needs a newer judge."
+        ? aiText("评测机需要更新", "The judges need an update")
+        : aiText("评测机不支持此题的执行方式", "Judges don't support this task's execution model"),
     plan_repair: aiText("测试方案的字段需要修复", "Testing plan fields need repair"),
     baseline_challenge: aiText("待拦截算法已被现有样例拦截", "A challenge is already caught by existing samples"),
     alternative_timeout: aiText("另一种正解超时", "The alternative solution timed out"),
@@ -1464,10 +1763,15 @@ export const attentionText = (attention: AiAttention) =>
     allocation_review: aiText("需要确认测试点数量的变化", "Test case counts need your approval"),
     provider_request_failed: aiText("模型或搜索服务请求失败", "A model or search request failed"),
     provider_recovery: aiText("正在恢复模型服务的回答", "Recovering the model's answer"),
-    provider_accounting_unknown: aiText(
-      "与模型服务的确认丢失，用量与结果未知",
-      "The provider's acknowledgement was lost; usage and outcome are unknown"
-    ),
+    provider_accounting_unknown: attention.message?.startsWith("A database conflict")
+      ? aiText(
+          "数据库冲突中断了记录，用量与结果未知",
+          "A database conflict interrupted recording; usage and outcome are unknown"
+        )
+      : aiText(
+          "与模型服务的确认丢失，用量与结果未知",
+          "The provider's acknowledgement was lost; usage and outcome are unknown"
+        ),
     qualification_failed: aiText("程序验证失败", "A program failed qualification"),
     permission_changed: aiText("权限已变化", "Permissions changed"),
     job_failed: aiText("任务失败", "The job failed")

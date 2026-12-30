@@ -10,8 +10,13 @@ class ConfirmNavigationState {
     makeObservable(this);
   }
 
+  /** Pages with unsaved changes */
   @observable
   count = 0;
+
+  /** Those of them that would lose the changes when the page is shown anew */
+  @observable
+  lostOnReload = 0;
 }
 
 const confirmNavigationState = new ConfirmNavigationState();
@@ -27,8 +32,8 @@ window.addEventListener("beforeunload", e => {
 function useNavigationConfirm() {
   const _ = useLocalizer("common");
 
-  return function confirmNavigation() {
-    if (confirmNavigationState.count > 0) {
+  return function confirmNavigation(reloadOnly = false) {
+    if ((reloadOnly ? confirmNavigationState.lostOnReload : confirmNavigationState.count) > 0) {
       return confirm(_(".confirm_navigation"));
     }
 
@@ -51,6 +56,12 @@ export function useNavigationChecked() {
     goBack: wrap("goBack"),
     navigate: wrap("navigate"),
     refresh: wrap("refresh"),
+    /** Shows the same page anew after `change`, e.g. of the site's language. Changes that the page keeps aren't asked about. */
+    reload(change: () => void) {
+      if (!confirmNavigation(true)) return;
+      change();
+      navigation.refresh();
+    },
     subscribe: navigation.subscribe.bind(navigation),
     unconfirmed: {
       goBack: navigation.goBack.bind(navigation),
@@ -60,13 +71,19 @@ export function useNavigationChecked() {
   };
 }
 
-export function useConfirmNavigation(): [boolean, (confirm: boolean) => void] {
+/** `keptOnReload`: the page finds its unsaved changes again when it is shown anew */
+export function useConfirmNavigation(keptOnReload = false): [boolean, (confirm: boolean) => void] {
   const refConfirm = useRef<boolean>(false);
   const [stateConfirm, setStateConfirm] = useState(false);
 
+  function count(change: 1 | -1) {
+    confirmNavigationState.count += change;
+    if (!keptOnReload) confirmNavigationState.lostOnReload += change;
+  }
+
   useEffect(
     () => () => {
-      if (refConfirm.current) confirmNavigationState.count--;
+      if (refConfirm.current) count(-1);
     },
     []
   );
@@ -78,7 +95,7 @@ export function useConfirmNavigation(): [boolean, (confirm: boolean) => void] {
         refConfirm.current = confirm;
         setStateConfirm(confirm);
 
-        confirmNavigationState.count += confirm ? 1 : -1;
+        count(confirm ? 1 : -1);
       }
     }
   ];

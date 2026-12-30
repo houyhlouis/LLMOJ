@@ -6,6 +6,7 @@ import { AI_JOB_ACTION_TTL } from "./ai-job-action.entity";
 import { AiJobEntity } from "./ai.entity";
 import { AiError } from "./ai.types";
 import { AiEvidenceService, AiObservationView, evidenceObject } from "./ai-evidence.service";
+import { evidenceOrigin, protectedOrigin } from "./ai-evidence-policy";
 import { AiExecutionService, AiReplayTransfer } from "./ai-execution.service";
 import { AiJobCoordinator } from "./ai-job-coordinator.service";
 import { projectJob } from "./ai-job-view";
@@ -52,6 +53,7 @@ export class AiReplayService {
     observation: AiObservationView | AiObservationEntity["observation"]
   ) {
     return replayPlan(observation, {
+      seeded: !!job.state.dataset || !!job.state.datasetRevision,
       customChecker: !!job.state.plan?.needsSpj,
       protocol: problemType === ProblemType.Interaction || problemType === ProblemType.Communication
     });
@@ -61,6 +63,7 @@ export class AiReplayService {
   annotate(job: AiJobEntity, problemType: string | null, failures: AiObservationView[]) {
     const now = Date.now();
     return failures.map(failure => {
+      if (failure.protected) return { ...failure, replay: { available: false, reason: "EVIDENCE_MISSING" } as const };
       let replay: AiReplayAvailability;
       const planned = problemType ? this.plan(job, problemType, failure) : null;
       if (!planned) replay = { available: false, reason: "NO_PROBLEM" };
@@ -96,6 +99,7 @@ export class AiReplayService {
       async (manager, current, currentProblem, token) => {
         if (!currentProblem) throw new AiError("AI_REPLAY_UNSUPPORTED", "NO_PROBLEM");
         const row = await this.evidence.observation(current, id, manager);
+        if (protectedOrigin(evidenceOrigin(row.observation))) throw new AiError("EVIDENCE_UNAVAILABLE");
         const planned = this.plan(current, currentProblem.type, row.observation);
         if ("unsupported" in planned) throw new AiError("AI_REPLAY_UNSUPPORTED", planned.unsupported);
         const { plan } = planned;
@@ -110,6 +114,7 @@ export class AiReplayService {
         );
         const record: AiReplayRecord = {
           id: token,
+          caseOrigin: evidenceOrigin(row.observation),
           status: "running",
           startedAt: new Date().toISOString(),
           userId: user.id,
@@ -133,8 +138,8 @@ export class AiReplayService {
       }
     );
     const { row, plan, request, record, admittedJob } = admitted;
-    this.run(admittedJob, row, plan, request, record.id).catch(error =>
-      logger.error(`AI replay ${record.id} of job ${job.id} couldn't be recorded: ${error}`)
+    this.run(admittedJob, row, plan, request, record.id).catch(() =>
+      logger.error(`AI replay ${record.id} of job ${job.id} couldn't be recorded`)
     );
     return record;
   }
@@ -163,7 +168,13 @@ export class AiReplayService {
       });
       const message = await this.execution.replay(job, request, transfers);
       const execution = currentExecution(message);
-      const runs = parseAiReplayRuns(message?.replay?.runs, plan.repeat);
+      const runs = parseAiReplayRuns(
+        message?.replay?.runs,
+        plan.repeat,
+        plan.check === "compile"
+          ? { ...request, privateProgram: job.state.problemHelpers?.includes(plan.role) }
+          : undefined
+      );
       if (message?.validation?.profiles !== aiContractDigest(request.profiles) || !execution || !runs)
         throw new AiError("INVALID_SANDBOX_RESPONSE");
       measured = execution;
@@ -174,8 +185,8 @@ export class AiReplayService {
         runtime: execution.runtime
       };
     } catch (error) {
-      logger.error(`AI replay ${replayId} of job ${job.id} failed: ${error}`);
-      changes = { status: "failed", error: error instanceof AiError ? error.message.slice(0, 2000) : "INTERNAL_ERROR" };
+      logger.error(`AI replay ${replayId} of job ${job.id} failed`);
+      changes = { status: "failed", error: error instanceof AiError ? error.code : "INTERNAL_ERROR" };
     }
     await this.coordinator.finishReplay(job.id, replayId, async (manager, current) => {
       await this.evidence.updateReplay(row.id, replayId, { ...changes, finishedAt: new Date().toISOString() }, manager);

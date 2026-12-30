@@ -1,9 +1,17 @@
-import { ApiPropertyOptional } from "@nestjs/swagger";
+import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
 
-import { IsInt, IsObject, IsOptional, IsString, Max, MaxLength, Min } from "class-validator";
+import { IsInt, IsUUID, IsObject, IsOptional, IsString, Max, MaxLength, Min } from "class-validator";
 import { Type } from "class-transformer";
 
+export class GetHackRequestDto {
+  @ApiProperty() @Type(() => Number) @IsInt() @Min(1) id: number;
+}
+
 export class HackRequestDto {
+  @ApiPropertyOptional() @IsOptional() @IsUUID() operationId?: string;
+
+  @ApiPropertyOptional() @IsOptional() @IsInt() @Min(1) expectedOwnerId?: number;
+
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) id?: number;
 
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) problemId?: number;

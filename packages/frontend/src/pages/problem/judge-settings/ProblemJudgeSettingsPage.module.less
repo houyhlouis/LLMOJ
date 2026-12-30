@@ -7,10 +7,12 @@
 
 .header {
   display: flex;
+  flex-wrap: wrap; // a second line of buttons rather than a heading and names in two lines
   align-items: center;
+  row-gap: 8px;
 
   :global(.ui.header) {
-    margin: 0 !important;
+    margin: 0 10px 0 0 !important;
   }
 }
 
@@ -93,11 +95,6 @@
 // On a phone the two columns stack (the grid is stackable), and the title and its buttons wrap. From there to the
 // desktop width, the type selector takes the width it needs instead of forcing one row.
 @media only screen and (max-width: 767px) {
-  .header {
-    flex-wrap: wrap;
-    row-gap: 8px;
-  }
-
   .backButton {
     margin-left: 0 !important;
   }

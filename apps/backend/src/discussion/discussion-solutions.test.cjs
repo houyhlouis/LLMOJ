@@ -69,6 +69,33 @@ test("conversion cannot expose a hidden target problem or leave a solution unlin
   f.discussion.type = "Solution"; f.discussion.problemId = 20;
   assert.deepEqual(await f.update({ problemId: null }), { error: "SOLUTION_REQUIRES_PROBLEM" });
 });
+test("a rolled-back edit cannot change the discussion seen by the next authorization", async () => {
+  const { DiscussionService } = require("./discussion.service.ts");
+  const { discussion } = fixture();
+  const initial = structuredClone(discussion);
+  const edits = [];
+  const service = Object.assign(Object.create(DiscussionService.prototype), {
+    connection: {
+      transaction: async (_isolation, work) => {
+        const result = await work({
+          update: async (_entity, _id, patch) => edits.push(patch),
+          findOneBy: async () => ({ content: "Original" }),
+          save: async () => {}
+        });
+        assert.deepEqual(discussion, initial);
+        if (edits.length === 1) throw { errno: 1020 };
+        return result;
+      }
+    },
+    authorizeTeamDiscussionWrite: async () => {},
+    updateSortTime: async () => {}
+  });
+  await service.updateDiscussionTitleAndContent(discussion, "Edited", "Body",
+    { type: DiscussionType.Solution, problemId: 20 }, { id: 1 }, async () => assert.deepEqual(discussion, initial));
+  assert.equal(edits.length, 2);
+  assert.deepEqual(discussion, { ...initial, title: "Edited", editTime: edits[1].editTime, type: "Solution", problemId: 20 });
+});
+
 test("classification DTOs reject arbitrary type strings", async () => {
   const create = Object.assign(new CreateDiscussionRequestDto(), { title: "Proof", content: "x", type: "arbitrary" });
   const update = Object.assign(new UpdateDiscussionRequestDto(), { discussionId: 12, title: "Proof", content: "x", type: "arbitrary" });

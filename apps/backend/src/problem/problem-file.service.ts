@@ -1,6 +1,6 @@
 import fs from "fs";
 
-import { Injectable } from "@nestjs/common";
+import { ConflictException, Injectable } from "@nestjs/common";
 import { InjectDataSource, InjectRepository } from "@nestjs/typeorm";
 
 import { v4 as archiveUuid } from "uuid";
@@ -8,11 +8,14 @@ import { v4 as archiveUuid } from "uuid";
 import { DataSource, Repository, EntityManager, In, FindOptionsWhere } from "typeorm";
 
 import { ProblemFileType, ProblemFileEntity } from "./problem-file.entity";
+import { managedTestDataName } from "./problem-test-data-privacy";
 import { ProblemJudgeInfoEntity } from "./problem-judge-info.entity";
 import { ProblemEntity, ProblemType } from "./problem.entity";
+import { detachManifestFiles } from "./manifest-ownership";
 import { deferTestDataDeletion } from "./deferred-file-deletion";
 import { ProblemAccessService } from "./problem-access.service";
 import { ProblemLockService } from "./problem-lock.service";
+import { publishJudgingData } from "./problem-publication";
 import { invalidatePreprocessedJudgeInfo } from "./problem-judge-info-cache";
 
 import { ProblemFileDto } from "./dto";
@@ -23,6 +26,7 @@ import { isValidFilename } from "../common/validators";
 import { ArchiveError, ArchivePair, ExtractedArchiveFile, ZIP_LIMITS } from "../archive/safe-zip";
 
 import { UserEntity } from "../user/user.entity";
+import { type AfterCommit, isTransactionConflict, transactionWithRetry } from "../database/transaction-retry";
 import { FileService } from "../file/file.service";
 import { ConfigService } from "../config/config.service";
 import { RedisService } from "../redis/redis.service";
@@ -32,6 +36,12 @@ import { ProblemTypeFactoryService } from "../problem-type/problem-type-factory.
 import { FileEntity } from "../file/file.entity";
 import { FileUploadInfoDto, SignedFileUploadRequestDto } from "../file/dto";
 
+/** Legacy transfers resume by deterministic UUID after the object upload has completed. */
+export async function registerMigratedProblemFile(manager: EntityManager, file: FileEntity, record: ProblemFileEntity) {
+  await manager.save(FileEntity, { ...file });
+  await manager.save(ProblemFileEntity, { ...record });
+}
+
 /** Install already verified, server-owned objects inside the caller's locked publication transaction. */
 export async function registerSealedProblemFiles(
   manager: EntityManager,
@@ -39,6 +49,7 @@ export async function registerSealedProblemFiles(
   files: (Pick<ProblemFileEntity, "filename" | "uuid" | "type"> & Pick<FileEntity, "size" | "sha256">)[],
   retiredTestData: Pick<ProblemFileEntity, "uuid" | "filename">[] = []
 ) {
+  publishJudgingData(manager, problemId);
   if (retiredTestData.length) {
     await manager.delete(ProblemFileEntity, {
       problemId,
@@ -82,6 +93,11 @@ export class ProblemFileService {
     private readonly problemLocks: ProblemLockService
   ) {}
 
+  async detachAll(manager: EntityManager, problemId: number): Promise<void> {
+    await detachManifestFiles(manager, problemId);
+    await manager.delete(ProblemFileEntity, { problemId });
+  }
+
   // Upload immutable objects first, then register the whole batch in one transaction.
   // No existing object is removed until registration commits successfully.
   async addProblemFilesFromDisk(
@@ -93,8 +109,12 @@ export class ProblemFileService {
       replaceExisting?: boolean;
       noLimit?: boolean | ((manager?: EntityManager) => Promise<boolean>);
       hiddenSamples?: ArchivePair[];
-      onRegistered?: (manager: EntityManager, registered: ProblemFileDto[]) => Promise<void>;
-      authorizeCommit?: (manager: EntityManager, currentProblem: ProblemEntity) => Promise<void>;
+      onRegistered?: (manager: EntityManager, registered: ProblemFileDto[], afterCommit: AfterCommit) => Promise<void>;
+      authorizeCommit?: (
+        manager: EntityManager,
+        currentProblem: ProblemEntity,
+        afterCommit: AfterCommit
+      ) => Promise<void | { noLimit: boolean }>;
     }
   ): Promise<ProblemFileDto[]> {
     if (!files.length || files.length > ZIP_LIMITS.files) throw new ArchiveError("ZIP_FILE_COUNT_LIMIT");
@@ -148,14 +168,17 @@ export class ProblemFileService {
           await input.close();
         }
       }
-      const removeObjects: (() => Promise<void>)[] = [];
       await this.lockManageProblemFile(problem.id, type, async current => {
         if (!current) throw new ArchiveError("NO_SUCH_PROBLEM");
         await options.authorize();
-        await this.connection.transaction(
+        const removeObjects = await transactionWithRetry(
+          this.connection,
           options.authorizeCommit ? "SERIALIZABLE" : "READ COMMITTED",
-          async manager => {
-            if (options.authorizeCommit) {
+          async (manager, afterCommit) => {
+            const removals: (() => Promise<void>)[] = [];
+            let problemType = problem.type;
+            let { noLimit } = options;
+            if (options.authorizeCommit || type === ProblemFileType.TestData) {
               const currentProblem = await manager.findOne(ProblemEntity, {
                 where: { id: problem.id },
                 lock: { mode: "pessimistic_write" }
@@ -164,8 +187,9 @@ export class ProblemFileService {
                 where: { problemId: problem.id },
                 lock: { mode: "pessimistic_write" }
               });
-              await options.authorizeCommit(manager, currentProblem);
-              problem = currentProblem;
+              const permission = await options.authorizeCommit?.(manager, currentProblem, afterCommit);
+              if (permission) noLimit = permission.noLimit;
+              problemType = currentProblem.type;
             }
             const previous = await manager.findBy(ProblemFileEntity, { problemId: problem.id, type });
             const replaced = previous.filter(file => names.has(file.filename.toLowerCase()));
@@ -175,8 +199,7 @@ export class ProblemFileService {
               retained.map(file => file.uuid),
               manager
             );
-            const unlimited =
-              typeof options.noLimit === "function" ? await options.noLimit(manager) : !!options.noLimit;
+            const unlimited = typeof noLimit === "function" ? await noLimit(manager) : !!noLimit;
             const resource = this.configService.config.resourceLimit;
             const [maximumFiles, maximumBytes] =
               type === ProblemFileType.TestData
@@ -189,6 +212,13 @@ export class ProblemFileService {
               sizes.reduce((a, b) => a + b, 0) + prepared.reduce((a, b) => a + b.size, 0) > maximumBytes
             )
               throw new ArchiveError("TOTAL_SIZE_TOO_LARGE");
+            if (type === ProblemFileType.TestData && prepared.some(file => managedTestDataName(file.filename)))
+              await manager.update(ProblemEntity, problem.id, { privateTestData: true });
+            await detachManifestFiles(
+              manager,
+              problem.id,
+              replaced.map(f => f.uuid)
+            );
             for (const old of replaced) {
               // eslint-disable-next-line no-await-in-loop -- Keep file handles, imports, and transaction operations ordered.
               await manager.delete(ProblemFileEntity, { problemId: problem.id, type, filename: old.filename });
@@ -198,7 +228,7 @@ export class ProblemFileService {
                 await deferTestDataDeletion([old.uuid], manager);
               } else {
                 // eslint-disable-next-line no-await-in-loop -- Keep file handles, imports, and transaction operations ordered.
-                removeObjects.push(await this.fileService.deleteFile(old.uuid, manager));
+                removals.push(await this.fileService.deleteFile(old.uuid, manager));
               }
             }
             for (const file of prepared) {
@@ -218,16 +248,16 @@ export class ProblemFileService {
               });
             }
             if (options.hiddenSamples) {
-              if (problem.type !== ProblemType.Traditional || type !== ProblemFileType.TestData)
+              if (problemType !== ProblemType.Traditional || type !== ProblemFileType.TestData)
                 throw new ArchiveError("INVALID_HIDDEN_SAMPLES");
               const info = await manager.findOne(ProblemJudgeInfoEntity, {
                 where: { problemId: problem.id },
                 lock: { mode: "pessimistic_write" }
               });
               const judgeInfo = { ...(info.judgeInfo as ProblemJudgeInfoTraditional) };
-              judgeInfo.hiddenSamples = [...(judgeInfo.hiddenSamples || []), ...options.hiddenSamples];
+              judgeInfo.hiddenSamples = [...(judgeInfo.hiddenSamples || []), ...structuredClone(options.hiddenSamples)];
               this.problemTypeFactoryService
-                .type(problem.type)
+                .type(problemType)
                 .validateAndFilterJudgeInfo(
                   judgeInfo,
                   await manager.findBy(ProblemFileEntity, { problemId: problem.id, type }),
@@ -239,8 +269,11 @@ export class ProblemFileService {
             if (options.onRegistered)
               await options.onRegistered(
                 manager,
-                prepared.map(({ uuid, filename, size }) => ({ uuid, filename, size }))
+                prepared.map(({ uuid, filename, size }) => ({ uuid, filename, size })),
+                afterCommit
               );
+            if (type === ProblemFileType.TestData) publishJudgingData(manager, problem.id);
+            return removals;
           }
         );
         committed = true;
@@ -378,12 +411,17 @@ export class ProblemFileService {
       if (!problem) return "NO_SUCH_PROBLEM";
 
       let deleteOldFileActually: () => Promise<void> = null;
-      const ret = await this.connection.transaction("REPEATABLE READ", async transactionalEntityManager => {
-        await this.problemAccess.authorizeProblemMutation(transactionalEntityManager, problem, actingUser);
+      const register = async (transactionalEntityManager: EntityManager) => {
+        const unlimited = await this.problemAccess.authorizeProblemMutation(
+          transactionalEntityManager,
+          problem,
+          actingUser,
+          "pessimistic_write"
+        );
         const result = await this.fileService.processUploadRequest(
           uploadInfo,
           async size =>
-            noLimit
+            noLimit && (!actingUser || unlimited)
               ? null
               : await this.checkAddProblemFileLimit(problem, type, size, filename, transactionalEntityManager),
           transactionalEntityManager,
@@ -400,6 +438,7 @@ export class ProblemFileService {
           filename
         });
         // Test data may still be needed by submissions pinned to an earlier data version
+        if (oldProblemFile) await detachManifestFiles(transactionalEntityManager, problem.id, [oldProblemFile.uuid]);
         if (oldProblemFile && type === ProblemFileType.TestData)
           await deferTestDataDeletion([oldProblemFile.uuid], transactionalEntityManager);
         else if (oldProblemFile)
@@ -412,9 +451,17 @@ export class ProblemFileService {
         // The sealed copy, not the upload
         problemFile.uuid = result.uuid;
 
+        if (type === ProblemFileType.TestData && managedTestDataName(filename))
+          await transactionalEntityManager.update(ProblemEntity, problem.id, { privateTestData: true });
         await transactionalEntityManager.save(ProblemFileEntity, problemFile);
+        if (type === ProblemFileType.TestData) publishJudgingData(transactionalEntityManager, problem.id);
 
         return null;
+      };
+      // Sealing a client upload can consume its single-use handle. Never replay it automatically.
+      const ret = await this.connection.transaction("READ COMMITTED", register).catch(error => {
+        if (isTransactionConflict(error)) throw new ConflictException("Problem files changed. Reload and retry.");
+        throw error;
       });
 
       if (deleteOldFileActually) await deleteOldFileActually();
@@ -435,33 +482,38 @@ export class ProblemFileService {
     return await this.lockManageProblemFile(problem.id, type, async problem => {
       if (!problem) return;
 
-      let deleteFilesActually: () => Promise<void> = null;
-      await this.connection.transaction("READ COMMITTED", async transactionalEntityManager => {
-        await this.problemAccess.authorizeProblemMutation(transactionalEntityManager, problem, actingUser);
-        const problemFiles = await transactionalEntityManager.findBy(ProblemFileEntity, {
-          problemId: problem.id,
-          type,
-          filename: In(filenames)
-        });
-
-        await transactionalEntityManager.delete(ProblemFileEntity, {
-          problemId: problem.id,
-          type,
-          filename: In(filenames)
-        });
-
-        // Test data may still be needed by submissions pinned to an earlier data version
-        if (type === ProblemFileType.TestData)
-          await deferTestDataDeletion(
-            problemFiles.map(problemFile => problemFile.uuid),
-            transactionalEntityManager
+      const deleteFilesActually = await transactionWithRetry(
+        this.connection,
+        "READ COMMITTED",
+        async transactionalEntityManager => {
+          await this.problemAccess.authorizeProblemMutation(
+            transactionalEntityManager,
+            problem,
+            actingUser,
+            "pessimistic_write"
           );
-        else
-          deleteFilesActually = await this.fileService.deleteFile(
-            problemFiles.map(problemFile => problemFile.uuid),
-            transactionalEntityManager
-          );
-      });
+          const problemFiles = await transactionalEntityManager.findBy(ProblemFileEntity, {
+            problemId: problem.id,
+            type,
+            filename: In(filenames)
+          });
+
+          await transactionalEntityManager.delete(ProblemFileEntity, {
+            problemId: problem.id,
+            type,
+            filename: In(filenames)
+          });
+
+          const uuids = problemFiles.map(problemFile => problemFile.uuid);
+          await detachManifestFiles(transactionalEntityManager, problem.id, uuids);
+          if (type !== ProblemFileType.TestData)
+            return await this.fileService.deleteFile(uuids, transactionalEntityManager);
+          // Submissions pinned to an earlier data version may still need the test data.
+          await deferTestDataDeletion(uuids, transactionalEntityManager);
+          publishJudgingData(transactionalEntityManager, problem.id);
+          return null;
+        }
+      );
 
       if (deleteFilesActually) await deleteFilesActually();
       if (type === ProblemFileType.TestData)
@@ -517,8 +569,8 @@ export class ProblemFileService {
     return await this.lockManageProblemFile(problem.id, type, async problem => {
       if (!problem) return false;
 
-      const renamed = await this.connection.transaction("READ COMMITTED", async manager => {
-        await this.problemAccess.authorizeProblemMutation(manager, problem, actingUser);
+      const renamed = await transactionWithRetry(this.connection, "READ COMMITTED", async manager => {
+        await this.problemAccess.authorizeProblemMutation(manager, problem, actingUser, "pessimistic_write");
         const repository = manager.getRepository(ProblemFileEntity);
         const findOptions: FindOptionsWhere<ProblemFileEntity> = {
           problemId: problem.id,
@@ -538,12 +590,16 @@ export class ProblemFileService {
           // Updating the primary key preserves the object and never replaces a file.
           const result = await repository.update(findOptions, { filename: newFilename });
           if (!result.affected) return false;
+          await detachManifestFiles(manager, problem.id, [problemFile.uuid]);
         } catch (e) {
           // Also handle writers outside this lock without exposing a SQL exception.
           if (e?.driverError?.code === "ER_DUP_ENTRY" || e?.driverError?.errno === 1062) return "FILE_ALREADY_EXISTS";
           throw e;
         }
 
+        if (type === ProblemFileType.TestData && (managedTestDataName(filename) || managedTestDataName(newFilename)))
+          await manager.update(ProblemEntity, problem.id, { privateTestData: true });
+        if (type === ProblemFileType.TestData) publishJudgingData(manager, problem.id);
         return true;
       });
       if (renamed === true && type === ProblemFileType.TestData)

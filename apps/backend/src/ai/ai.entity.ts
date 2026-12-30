@@ -24,13 +24,16 @@ export const AI_ACTIONS = [
   "all",
   "import"
 ] as const;
-export type AiAction = (typeof AI_ACTIONS)[number];
+// The legacy request and estimator still enumerate only their original actions.
+export const AI_JOB_ACTIONS = [...AI_ACTIONS, "solve", "verify"] as const;
+export type AiAction = (typeof AI_JOB_ACTIONS)[number];
 export const AI_JOB_STATUSES = ["queued", "running", "completed", "failed", "cancelled"] as const;
 export type AiJobStatus = (typeof AI_JOB_STATUSES)[number];
 
 @Entity("ai_job")
 @Index(["ownerId", "createdAt"])
 @Index(["problemId", "status"])
+@Index("UQ_ai_job_owner_operation", ["ownerId", "clientOperationId"], { unique: true })
 @Index("IDX_ai_job_owner_status_created", ["ownerId", "status", "createdAt", "id"])
 export class AiJobEntity {
   @PrimaryColumn({ type: "varchar", length: 36 }) id: string;
@@ -50,22 +53,51 @@ export class AiJobEntity {
   @Column({ type: "varchar", length: 80, default: "queued" }) step: string;
 
   @JsonColumn() input: {
+    authoring?: 1;
+    confirmedSettings?: string;
+    confirmedRevision?: string;
+    packageImport?: boolean;
+    engine?: "legacy" | "graph";
+    settings?: import("./configuration/site").AdmittedSettings;
+    protocol?: { version: 1; baseline: string; helper: boolean; extract?: true };
+    verification?: {
+      targetMeanings?: 1;
+      goal: import("./verification/goals-schema").Goal | "helper";
+      active: import("./verification/goals-plan").GoalSettings["active"];
+      helper: import("./verification/goals-plan").GoalSettings["helper"] & { interactor?: string; manager?: string };
+      baseline: string;
+      controlDigest: string;
+      repairedFrom?: import("./verification/goals-schema").GoalChoice["repair"];
+    };
+    task?: import("./v2/contracts").Task;
+    policy?: import("./v2/contracts").Task["policy"];
     candidatePreview?: boolean;
     candidateSubmissionIds?: number[];
+    translationTarget?: import("../common/locale.type").Locale;
+    translationMode?: "fill_missing" | "review";
     features?: ReturnType<typeof import("./ai-job-options").aiJobFeatures>;
     count: number;
     workflow?: import("./ai-workflow-state").AiWorkflowOption;
     corpusPolicy?: import("./ai-workflow-state").AiCorpusPolicy;
     allocationMode?: "coverage" | "score_ratio";
+    metadataSteps?: import("./ai.dto").StartAiJobDto["metadataSteps"];
+    skipTutorial?: boolean;
+    nativeStatement?: import("./ai-import-extraction").ImportedStatement;
+    urlMaterial?: import("./url-import/types").UrlMaterial;
     markdown?: string;
     image?: string;
     attachmentToken?: string;
+    attachmentArchive?: string;
+    attachmentSelection?: import("./ai-attachment-review").AttachmentSelection;
     problemType?: "Traditional" | "Interaction" | "Communication";
     communicationMode?: "run-twice" | "grader";
   };
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Persisted AI checkpoints contain versioned model and runner payloads; keep backward compatibility.
-  @JsonColumn() state: Record<string, any>;
+  @JsonColumn() state: Record<string, any> & {
+    translationReview?: import("./ai-translation").TranslationReview;
+    importOrigin?: import("./ai-url-material").ImportOrigin;
+  };
 
   @Column({ type: "text", nullable: true }) error: string;
 
@@ -84,6 +116,10 @@ export class AiJobEntity {
     omitted: number;
     legacyHistoryUnavailable?: boolean;
   };
+
+  @Column({ type: "varchar", length: 36, nullable: true }) clientOperationId: string;
+
+  @Column({ type: "char", length: 64, nullable: true }) requestDigest: string;
 
   @CreateDateColumn() createdAt: Date;
 

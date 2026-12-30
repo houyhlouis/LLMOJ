@@ -18,6 +18,12 @@ body {
   overflow-x: visible !important;
 }
 
+// The code editor measures its fonts in a box of this width. While it is part of the page, a phone zooms out to show the
+// whole width and loses the reader's place. A fixed box adds nothing to the page's size.
+body > div[style*="width: 50000px"] {
+  position: fixed !important;
+}
+
 .ui.button:last-child {
   margin-right: 0;
 }
@@ -402,13 +408,23 @@ body {
     box-shadow: 0 0 0 1px var(--theme-message-border) inset, 0 0 0 0 rgba(0, 0, 0, 0) !important;
   }
 
-  .ui.message.error, .noty_type__error {
+  // In a form, the framework hides info, success, warning and error messages until the form itself has that state. Here
+  // a message is rendered only when it has something to say.
+  .ui.form .ui.message:not(.hidden) {
+    display: block !important;
+
+    &.icon {
+      display: flex !important;
+    }
+  }
+
+  .ui.message.error, .ui.message.negative, .noty_type__error {
     background-color: var(--theme-message-error-background) !important;
     color: var(--theme-message-error-foreground) !important;
     box-shadow: 0 0 0 1px var(--theme-message-error-border) inset, 0 0 0 0 rgba(0, 0, 0, 0) !important;
   }
 
-  .ui.message.success, .noty_type__success {
+  .ui.message.success, .ui.message.positive, .noty_type__success {
     background-color: var(--theme-message-success-background) !important;
     color: var(--theme-message-success-foreground) !important;
     box-shadow: 0 0 0 1px var(--theme-message-success-border) inset, 0 0 0 0 rgba(0, 0, 0, 0) !important;

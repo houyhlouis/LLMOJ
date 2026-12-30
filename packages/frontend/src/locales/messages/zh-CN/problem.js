@@ -2,7 +2,47 @@ return {
   title: "题目",
   meta_labels: {
     non_public: "未公开",
-    no_display_id: "未设置 ID"
+    no_display_id: "未设置 ID",
+    archived: "已归档"
+  },
+  archived_notice: "此题已归档，无法提交新答案。已有记录仍可查看。",
+  lifecycle: {
+    title: "归档或删除",
+    title_archived: "恢复或删除",
+    loading: "正在检查关联记录…",
+    load_failed: "无法检查关联记录。",
+    retry: "重试",
+    cancel: "取消",
+    linked: {
+      contests: "关联比赛",
+      retainedGrades: "保留的比赛提交",
+      keptVersions: "明确保留的数据版本",
+      pendingWork: "等待中或运行中的任务",
+      practiceSubmissions: "练习提交",
+      hacks: "Hack 记录",
+      selfEvals: "自测记录",
+      selfEvalSets: "固定自测集",
+      aiJobs: "AI 任务",
+      teams: "团队",
+      studyLists: "题单",
+      discussions: "讨论",
+      files: "关联文件"
+    },
+    nothing_linked: "没有关联记录。",
+    changed: "关联记录已变化，请重新查看。",
+    archive: "归档题目",
+    archive_effect: "归档后，题目将从题库和题单中隐藏，并停止接收练习和比赛提交。已有记录、排名和重测不受影响。",
+    restore: "恢复题目",
+    restore_effect: "恢复后，题目将按原有可见性和提交规则重新开放。",
+    delete: "永久删除",
+    delete_blocked: "仍有关联比赛、比赛提交、明确保留的数据版本或未完成的任务，无法永久删除。",
+    delete_effect: "永久删除将移除此题、练习提交和讨论，且无法撤销。请输入题目编号 {id} 确认。",
+    delete_confirmation: "题目编号",
+    done: {
+      archive: "已归档。",
+      restore: "已恢复。",
+      delete: "已删除。"
+    }
   },
   fileio: {
     fileio: "文件 IO",
@@ -23,7 +63,6 @@ return {
   },
   action: {
     solutions: "题解",
-    reply_unknown: "没有收到服务器的回应，你的提交可能已经收到：请先查看你的提交记录，再决定是否重新提交。",
     submit: "提交",
     login_to_submit: "请登录后提交",
     submission: "提交记录",
@@ -43,16 +82,14 @@ return {
     set_non_public: "取消公开",
     set_public_confirm: "确认公开",
     set_non_public_confirm: "确认取消公开",
-    delete: "删除",
-    delete_confirm_title: "删除题目",
-    delete_confirm_content: "确定删除该题目吗？题目的提交记录、讨论、文件也将一并删除。这可能需要花费一些时间。",
-    delete_confirm: "确认删除",
-    delete_cancel: "取消",
-    delete_success: "删除成功。"
+    archive_or_delete: "归档或删除",
+    restore_or_delete: "恢复或删除"
   },
   error: {
     PERMISSION_DENIED: "权限不足。",
     NO_SUCH_PROBLEM: "无此题目。",
+    PROBLEM_IN_USE: "题目仍在使用中。",
+    PROBLEM_ARCHIVED: "此题已归档，不再接收新提交。",
     NO_DISPLAY_ID: "请先设置题目 ID。",
     INVALID_DISPLAY_ID: "ID 必须为整数。",
     PUBLIC_PROBLEM_MUST_HAVE_DISPLAY_ID: "已公开的题目必须拥有 ID。",

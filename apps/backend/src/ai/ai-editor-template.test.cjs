@@ -2,7 +2,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const path = require('node:path');
+const { statementTemplate } = require('@libreoj/judge-protocol');
 const ts = require('typescript');
 require.extensions['.ts'] = (module, filename) => module._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
   compilerOptions: { target: ts.ScriptTarget.ES2019, module: ts.ModuleKind.CommonJS, esModuleInterop: true }
@@ -16,8 +16,8 @@ const statement = (content, samples = [sample]) => ({ localizedContents: [conten
 const sections = value => value.localizedContents[0].contentSections;
 const byTitle = (value, title) => sections(value).find(item => item.sectionTitle === title);
 function freeze(value) { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } return value; }
-const frontend = fs.readFileSync(path.resolve(__dirname, '../../../../packages/frontend/src/pages/problem/edit/defaultSections.ts'), 'utf8');
-const presetTitles = [...frontend.matchAll(/sectionTitle: "([^"]+)"/g)].map(match => match[1]);
+const presetTitles = ["题目描述", "输入格式", "输出格式", "样例", "数据范围与提示",
+  "Description", "Input", "Output", "Sample", "Limits And Hints"];
 
 test('fixed AI fields reproduce both actual manual-editor preset labels and ordering', () => {
   for (const [locale, expected] of [['zh_CN', presetTitles.slice(0, 5)], ['en_US', presetTitles.slice(5, 10)]]) {
@@ -25,6 +25,11 @@ test('fixed AI fields reproduce both actual manual-editor preset labels and orde
     assert.deepEqual(sections(result).map(section => section.sectionTitle), expected);
     assert.deepEqual(sections(result).map(section => section.type), ['Text', 'Text', 'Text', 'Sample', 'Text']);
     assert.equal(sections(result)[3].sampleId, 0);
+    for (const count of [0, 1, 3]) {
+      const mapped = sections(canonical(statement(fixed(locale), Array(count).fill(sample))));
+      assert.deepEqual(mapped.map(({ text, ...section }) => section),
+        statementTemplate(locale, count).map(({ id, ...section }) => section));
+    }
   }
   assert.equal(presetTitles[9], 'Limits And Hints', 'Case must match the original template exactly');
 });

@@ -12,6 +12,10 @@ export enum QueryAuditLogsResponseError {
 
 export class QueryAuditLogsResponseItemDto {
   @ApiProperty()
+  id: number;
+  @ApiProperty()
+  canViewDetails: boolean;
+  @ApiProperty()
   user: UserMetaDto;
 
   @ApiProperty()
@@ -57,4 +61,10 @@ export class QueryAuditLogsResponseDto {
 
   @ApiProperty()
   count?: number;
+
+  @ApiProperty({ required: false, nullable: true, type: String })
+  nextCursor?: string | null;
+
+  @ApiProperty({ required: false, nullable: true, type: String })
+  previousCursor?: string | null;
 }

@@ -1,5 +1,6 @@
 // Run with: node --test packages/frontend/test/toast.test.cjs (the second test needs Chrome or Chromium)
-// Notifications (src/utils/toast.ts) quote names that other people chose, e.g. of a problem's files. They are text.
+// Notifications (src/utils/toast.ts) quote names that other people chose, e.g. of a problem's files. They are text, and
+// stay long enough to be read.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -12,7 +13,8 @@ const { startPhoneSite } = require("./helpers/phone-site.cjs");
 /** The real module, with what it gives to Noty and to the screen reader's announcer */
 function toasts() {
   const shown = [],
-    announced = [];
+    announced = [],
+    timers = [];
   class Noty {
     constructor({ text }) {
       this.text = text;
@@ -34,9 +36,9 @@ function toasts() {
     module,
     exports: module.exports,
     require: name => modules[name],
-    setTimeout() {}
+    setTimeout: (_callback, time) => timers.push(time)
   });
-  return { toast: module.exports.default, shown, announced };
+  return { toast: module.exports.default, shown, announced, timers };
 }
 
 test("a file's name in a notification is text, not HTML, and is announced as it is", () => {
@@ -55,6 +57,16 @@ test("a file's name in a notification is text, not HTML, and is announced as it 
     announced.map(([text]) => text),
     Array(4).fill(message)
   );
+});
+
+test("a long notification stays longer, a short one five seconds", () => {
+  const { toast, timers } = toasts();
+  toast.success("Saved.");
+  toast.error("The server took too long to answer. ".repeat(4));
+  toast.info("Noted.", 1234);
+  assert.equal(timers[0], 5000);
+  assert.ok(timers[1] > 10000);
+  assert.equal(timers[2], 1234);
 });
 
 test("in the real page the name is shown as it is, and never runs", { skip, timeout: 120000 }, async t => {

@@ -1,6 +1,7 @@
 import { aiProgressCounter } from "@libreoj/judge-protocol";
 
 import type { AiJobCoordinator } from "./ai-job-coordinator.service";
+import { safePhase } from "./ai-evidence-policy";
 import { workflowState } from "./ai-workflow-state";
 import type { AiJobEntity } from "./ai.entity";
 
@@ -11,7 +12,9 @@ export async function saveGenerationProgress(
   range: { base: number; share: number; quality: boolean; count: number },
   value: unknown
 ) {
-  const { phase, completed, total, receipts } = aiProgressCounter(value);
+  const { phase: reported, completed, total, receipts } = aiProgressCounter(value);
+  const phase =
+    reported === "queued" ? reported : safePhase({ phase: reported, role: reported.replace(/^compile-/, "") });
   if (receipts) workflowState(job.state).receipts = receipts;
   const ratio = Math.min(1, completed / Math.max(1, total));
   const stage =
@@ -36,6 +39,7 @@ export async function saveGenerationProgress(
   await coordinator.progress(
     job,
     `testdata.${phase === "validate-sample-inputs" ? "validate-samples" : phase || "generate"}`,
-    Math.max(job.progress, range.base + range.share * stage)
+    Math.max(job.progress, range.base + range.share * stage),
+    { completed, total }
   );
 }

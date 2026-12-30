@@ -113,6 +113,7 @@ test(
       const consumed = [];
       const service = Object.assign(Object.create(UserService.prototype), {
         connection: db,
+        auditService:{logInTransaction:async (tx)=>assert.ok(tx.queryRunner.isTransactionActive)},
         userRepository: users,
         userInformationRepository: information,
         configService: { config: { preference: { security: { requireEmailVerification: false } } } },
@@ -217,6 +218,28 @@ test(
           }
         );
       }
+
+      await t.test("the audit follows locked edits and sink failure rolls back identity and profile",async()=>{
+        await reset();
+        const before=await users.findOneByOrFail({id:1}), logs=[];
+        const original=service.auditService;
+        try {
+          service.auditService={logInTransaction:async tx=>{assert.ok(tx.queryRunner.isTransactionActive);throw new Error("audit unavailable");}};
+          await assert.rejects(profile({...before}),/audit unavailable/);
+          assert.deepEqual(await users.findOneByOrFail({id:1}),before);
+          assert.deepEqual(plain(await information.findOneByOrFail({userId:1})),{userId:1,...originalInformation});
+          service.auditService={logInTransaction:async(tx,actor,action,details)=>{
+            assert.ok(tx.queryRunner.isTransactionActive);
+            assert.equal(actor,1);
+            if(action==="user.change_username") logs.push(details);
+          }};
+          await Promise.all(["editedA","editedB"].map(name=>profile({...before},name,null)));
+          assert.equal(logs.length,2);
+          assert.equal(logs[0].oldUsername,before.username);
+          assert.equal(logs[1].oldUsername,logs[0].newUsername);
+          assert.equal(logs[1].newUsername,(await users.findOneByOrFail({id:1})).username);
+        } finally { service.auditService=original; }
+      });
 
       for (const conflict of ["username", "email"]) {
         await t.test(

@@ -4,19 +4,11 @@ import {
   AI_DEFAULT_COMPILE_OPTIONS,
   AiCpuClass,
   AiExecutionProfiles,
-  AiProfileRole,
+  aiProfileRole as profileRole,
   AiRoleProfile
 } from "@libreoj/judge-protocol";
 
-/** The role of an AI run's program, by the name the runner gives it: its profile is that role's. */
-export function profileRole(name: string): AiProfileRole {
-  if (name === "make" || name === "quality-small-make") return "generator";
-  if (name === "quality-oracle") return "oracle";
-  if (name.startsWith("quality-alt-")) return "alternative";
-  if (name.startsWith("quality-challenge-")) return "challenge";
-  if (["std", "validator", "checker", "interactor", "manager"].includes(name)) return name as AiProfileRole;
-  throw new Error(`No execution profile role for the program ${name}`);
-}
+export { profileRole };
 
 export function roleProfile(profiles: AiExecutionProfiles, name: string): AiRoleProfile {
   const profile = profiles.roles[profileRole(name)];
@@ -89,7 +81,7 @@ export function programSandbox(
   profile: AiRoleProfile,
   binary: { outside: string; inside: string },
   working: { outside: string; inside: string },
-  references: { outside: string; inside: string }
+  references?: { outside: string; inside: string }
 ) {
   return {
     executable: `${binary.inside}/${PROGRAM_FILE}`,
@@ -99,7 +91,7 @@ export function programSandbox(
     extraMounts: [
       { mappedPath: binary, readOnly: true },
       { mappedPath: working, readOnly: false },
-      { mappedPath: references, readOnly: true }
+      ...(references ? [{ mappedPath: references, readOnly: true }] : [])
     ],
     cpuAffinity: profile.cpu
   };

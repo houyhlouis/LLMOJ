@@ -3,7 +3,7 @@ import { ApiProperty } from "@nestjs/swagger";
 import { Locale } from "../../common/locale.type";
 
 import { ProblemMetaDto } from "../../problem/dto";
-import { UserMetaDto } from "../../user/dto";
+import { RankedUserMetaDto } from "../../user/dto";
 import { SubmissionBasicMetaDto } from "../../submission/dto";
 import { DiscussionMetaDto } from "../../discussion/dto";
 
@@ -46,8 +46,8 @@ export class GetHomepageResponseDto {
   @ApiProperty()
   friendLinks?: HomepageSettingsFriendLinks;
 
-  @ApiProperty({ type: [UserMetaDto] })
-  topUsers: UserMetaDto[];
+  @ApiProperty({ type: [RankedUserMetaDto] })
+  topUsers: RankedUserMetaDto[];
 
   @ApiProperty({ type: [GetHomepageResponseProblemDto] })
   latestUpdatedProblems: GetHomepageResponseProblemDto[];

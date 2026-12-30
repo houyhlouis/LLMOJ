@@ -12,7 +12,24 @@ import { auditSchema } from '../upgrade-schema.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const script = path.join(root, 'deploy/initialize-schema.mjs');
 const configPath = process.env.LLMOJ_SCHEMA_TEST_DB_CONFIG;
-const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', timeout: 120000 });
+// Capture the two channels separately even on hosts where child-process pipes are unavailable.
+function run(...args) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'llmoj-schema-output-'));
+  const files = ['stdout', 'stderr'].map(name => path.join(directory, name));
+  const descriptors = [];
+  try {
+    for (const file of files) descriptors.push(fs.openSync(file, 'wx', 0o600));
+    const result = spawnSync(process.execPath, [script, ...args], {
+      stdio: ['ignore', ...descriptors], timeout: 120000
+    });
+    if (result.error) throw result.error;
+    const [stdout, stderr] = files.map(file => fs.readFileSync(file, 'utf8'));
+    return { status: result.status, stdout, stderr };
+  } finally {
+    for (const fd of descriptors) fs.closeSync(fd);
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}
 
 test('invalid arguments and completed installations are refused without connecting', () => {
   for (const args of [[], ['--root'], ['--root', root], ['--root', root, '--config'], ['--root', root, '--other', 'x'],
@@ -51,6 +68,20 @@ test('a new database gets the complete current schema, and running again changes
     assert.equal(first.status, 0, first.stderr);
     const created = await tables();
     assert.ok(created > 30);
+    const guards = await ds.query('SELECT DEFINER=CURRENT_USER() AS localOwner FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE()');
+    if (first.stderr.includes('1419')) {
+      const [flags] = await ds.query('SELECT @@log_bin AS logging, @@log_bin_trust_function_creators AS trusted');
+      assert.equal(Number(flags.logging), 1);
+      assert.equal(Number(flags.trusted), 0);
+      assert.equal(guards.length, 0);
+    } else {
+      assert.equal(guards.length, 10, 'The disposable installer account should have schema TRIGGER');
+      assert.ok(guards.every(row => Number(row.localOwner) === 1));
+    }
+    assert.deepEqual(await ds.query('SELECT * FROM problem_active_data'), []);
+    assert.deepEqual(await ds.query('SELECT * FROM problem_statement_revision'), []);
+    assert.deepEqual(await ds.query("SELECT * FROM ai_generated_file"), []);
+    assert.deepEqual(await ds.query("SELECT privateTestData FROM problem"), []);
     assert.deepEqual(JSON.parse(first.stdout), { initialized: true, tables: created });
     // The schema matches the entities exactly and needs no upgrade migration.
     assert.equal((await ds.driver.createSchemaBuilder().log()).upQueries.length, 0);

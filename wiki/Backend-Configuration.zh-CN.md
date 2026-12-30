@@ -134,7 +134,7 @@ LLMOJ 不会检查邮件能否真正发出。开启邮箱验证之前，请先�
 | `preference.security.allowEveryoneCreateProblem` | `true` | 已登录用户可以创建题目，除非权限规则另有规定 |
 | `preference.security.allowNonPrivilegedUserEditPublicProblem` | `true` | 题目公开后，题目所有者或有写权限的用户仍可编辑 |
 | `preference.security.allowOwnerManageProblemPermission` | `false` | 题目所有者可以修改谁能访问该题（公开题目还需开启上一项） |
-| `preference.security.allowOwnerDeleteProblem` | `true` | 题目所有者可以删除该题（公开题目还需允许编辑公开题目） |
+| `preference.security.allowOwnerDeleteProblem` | `true` | 题目所有者可在无阻止关联时归档、恢复或永久删除该题（公开题目还需允许编辑公开题目；见[归档或删除题目](Problem-Authoring.zh-CN.md#归档或删除题目)） |
 | `preference.security.discussionDefaultPublic` | `true` | 新讨论默认公开 |
 | `preference.security.discussionReplyDefaultPublic` | `true` | 新回复默认公开。设为 `false` 时，新回复在被批准之前只有作者和管理者能看到；团队中的回复由团队的讨论管理者批准（见[团队](Teams.zh-CN.md)）。 |
 | `preference.security.allowEveryoneCreateDiscussion` | `true` | 已登录用户可以发起讨论，除非权限规则另有规定 |
@@ -187,7 +187,7 @@ LLMOJ 不会检查邮件能否真正发出。开启邮箱验证之前，请先�
 | 设置 | 示例 | 含义 |
 | --- | --- | --- |
 | `preference.serverSideOnly.discussionReactionCustomEmojisBlacklist` | `/(\uD83C[\uDDE6-\uDDFF]){2}/` | 禁止用于回应的表情：一个表情、一个 `/正则表达式/`，或由它们组成的一层列表（`[]` 表示不屏蔽）。示例屏蔽旗帜。不支持正则表达式标志 |
-| `preference.serverSideOnly.dynamicTaskPriority` | `true` | 根据提交、题目和用户调整评测队列的顺序；`false` 时按到达顺序评测 |
+| `preference.serverSideOnly.dynamicTaskPriority` | `true` | 使用在入队路径外每 10 秒刷新一次的 15 分钟共享占用快照，按提交、题目和用户调整评测队列顺序（快照缺失、为空、失败或超过 30 秒过期时回退为按类别和递增提交 ID 排序）；`false` 时按静态类别和 ID 顺序评测。入队时的优先级保存在 `submission.judgePriority` 与 `judgePriorityTaskId` 中，比赛结束后恢复队列仍保留原优先级 |
 
 ## `resourceLimit`：题目与文件限制
 

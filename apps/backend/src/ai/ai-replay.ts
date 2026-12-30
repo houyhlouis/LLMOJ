@@ -9,6 +9,8 @@ import {
   AI_MALFORMED_OUTPUT,
   AI_PROGRAM_ROLE,
   aiReplayOutcome,
+  validGeneratorDraw,
+  type AiGeneratorDraw,
   type AiArtifactRole,
   type AiReplayCheck,
   type AiReplayOutcome,
@@ -38,6 +40,8 @@ export interface AiReplayPlan {
   expect?: "reject" | "verdict";
   subtask?: number;
   caseIndex?: number;
+  generatorDraw?: AiGeneratorDraw;
+  selfEvalLink?: true;
   // The kept artifacts it sends
   artifacts: AiArtifactRole[];
   // The programs it compiles
@@ -56,7 +60,7 @@ const sampleNumber = (subject?: string) => Number(/(?:^|\s)sample (\d+)/.exec(su
 /** What to replay for a failure, or why it can't be. `customChecker`: the job's outputs are compared by its checker. */
 export function replayPlan(
   observation: Omit<StoredAiObservation, "attemptId">,
-  options: { customChecker: boolean; protocol: boolean }
+  options: { customChecker: boolean; protocol: boolean; seeded?: boolean }
 ): { plan: AiReplayPlan } | { unsupported: AiReplayUnsupported } {
   const { kind, role } = observation;
   if (observation.context === "tutorial-reference" || observation.operation === "validate-reference")
@@ -83,7 +87,15 @@ export function replayPlan(
           repeat: REPEAT
         };
   };
-  if (kind === "compile_error") plan = { check: "compile", role, artifacts: [], programs: [role], repeat: 1 };
+  if (kind === "compile_error")
+    plan = {
+      check: "compile",
+      role,
+      artifacts: [],
+      programs: [role],
+      repeat: 1,
+      ...(observation.selfEvalLink && { selfEvalLink: true })
+    };
   else if (kind === "validator_rejection" || (EXECUTION_FAILURES.includes(kind) && role === "validator")) {
     plan = validation();
     if (!plan) return { unsupported: "NOT_REPLAYABLE" };
@@ -110,12 +122,19 @@ export function replayPlan(
       repeat: REPEAT
     };
   } else if (EXECUTION_FAILURES.includes(kind) && GENERATORS.includes(role)) {
-    if (observation.subtask == null || observation.scenarioIndex == null) return { unsupported: "NOT_REPLAYABLE" };
+    if (
+      observation.subtask == null ||
+      observation.scenarioIndex == null ||
+      ((options.seeded || observation.generatorDraw !== undefined) &&
+        !validGeneratorDraw(observation.generatorDraw, role))
+    )
+      return { unsupported: "NOT_REPLAYABLE" };
     plan = {
       check: "generate",
       role,
       subtask: observation.subtask,
       caseIndex: observation.scenarioIndex,
+      ...(observation.generatorDraw && { generatorDraw: observation.generatorDraw }),
       artifacts: [],
       programs: [role],
       repeat: REPEAT
@@ -177,6 +196,7 @@ export function replayRevision(
 
 /** A replay as kept with its failure. */
 export interface AiReplayRecord {
+  caseOrigin?: StoredAiObservation["caseOrigin"];
   id: string;
   status: "running" | "failed" | AiReplayOutcome;
   startedAt: string;

@@ -3,7 +3,7 @@
   "features": {
     "aiTestdataManifest": 1,
     "nativeProblemPackage": 1,
-    "contestCandidateRejudge": 1,
+    "contestCandidateRejudge": 2,
     "hackStandardSource": 1
   }
 }

@@ -30,6 +30,12 @@
 
 **详细权限管理**只属于管理员：任何规则或特权都不能授予。在**权限管理**页所做的修改会记入审计日志（`user.set_permissions`）。
 
+- **个人主页活动日历：** `user/getUserDetail` 在查看者请求的 IANA 时区下使用应用内时区规则计算 377 天练习提交活动，不依赖 MariaDB 命名时区表。`activityAvailable: false`（`submissionCountPerDay` 为 `[]`）表示所请求的时区或日历不可用；正常的无提交记录返回 `activityAvailable: true` 及 377 个 0。
+- **审计日志（`user/queryAuditLogs`）：** 普通用户可查阅本人记录，持有 `ManageUser` 特权者可查阅其他用户或全部账号（同时传 `userId` 与 `username` 时须一致）。列表摘要不含题面正文、回复内容或详细变更载荷；仅站点管理员可在相关对象仍可见时（`canViewDetails: true`）通过 `detailId`（配合 `takeCount: 1`，不传偏移或游标）按需读取单条 `details`。非管理员看到的审计对象引用不包含比赛成绩或他人的隐藏回复。
+- **评测能力接口：** `capacity/hint` 面向已登录且具 `ViewSite` 权限的用户；`capacity/status` 仅限站点管理员调用（未授权均返回 HTTP 403）。
+- **Hack 列表：** `hack/list` 仅统计并展示查看者当前仍有权查看的目标提交。
+- **幂等创建：** 通过 `operationId` 重放讨论、回复、团队、比赛或手动 AI 任务的创建请求时，仍会重新校验对原记录的当前访问权限。
+
 ## 示例
 
 **与用户组共享隐藏题目。** Bob 创建了一道题目，它是隐藏的。他在题目的**权限**中给用户组 *Setters* 读取权限。*Setters* 的成员 Carol 可以打开它；不在该组的 Dave 不能。
@@ -117,7 +123,9 @@
 | 管理特权 | 管理注册审核（含拒绝后批准） | `ManageRegistrationReviews` | 拒绝 | 拒绝 |
 | 管理特权 | 详细权限管理（仅管理员） | `ManagePermissions` | 拒绝 | 拒绝 |
 
-**读取题目测试数据**也是如此：没有规则时，能打开题目的人（包括访客）都能读取它的测试数据；**拒绝**规则可以对某个用户收回。上传或导入可迁移的[题目包](Problem-Authoring.zh-CN.md#7-导出与导入题目包)需要**管理题目**特权或**创建题目**（`CreateProblem`）的显式**允许**规则，并同时具备 `EditOwnProblem` 和 `EditProblemData`（仅开启 `preference.security.allowEveryoneCreateProblem` 不能导入题目包）。私人题单、比赛总结和 AI 密钥只属于其所有者：任何规则或特权都不能向他人开放。
+**AI 分步出题权限。** 每项分步 AI 操作只检查所选范围实际需要的权限（见 [AI](AI.zh-CN.md#权限与任务)）：创建私有草稿（`import`）需要 `UseAi`、`ImportProblem` 和 `CreateProblem`；创建草稿后编辑或附加 ZIP 另需 `ViewSite`、`ViewProblem` 和 `EditOwnProblem`；以本站题目包作为来源导入另需题目包级别的 `CreateProblem`、`EditOwnProblem` 和 `EditProblemData`；添加标签需要 `ManageProblemTags`；编写题解需要 `CreateDiscussion`；生成测试数据（`complete`、`testdata`）需要 `GenerateTestdata` 和 `EditProblemData`。
+
+**读取题目测试数据**（`ReadProblemData`）取决于测试数据的来源：普通手动创建的公开题目在没有规则时，能打开题目的人（包括访客）都能读取；对于私有 AI 导入或 AI 生成的测试数据（`problem.privateTestData`），仅凭查看权限不足以读取，必须有显式的 `ReadProblemData` **允许**规则或 `Modify` 权限。显式的 `ReadProblemData` **拒绝**规则始终优先，覆盖所有编辑题目的权限（`Modify` 和 `EditProblemData`），同样适用于查看 AI 任务失败记录、重放已保存的失败以及获取失败文件的下载链接（每次生成链接前都会重新检查；所有者的下载链接有效期为 120 秒）；被拒绝的编辑者仍可打开自己的 AI 任务页（查看状态、时间、计数、题解、翻译建议，执行取消和普通重试），但数据、程序、检查结果、失败详情、候选面板、用量详情与诊断导出会被省略（`testDataWithheld: true`）。无权查看测试数据的用户仍会收到展示与提交所需的公开评测设置（限制、`fileIo`、`runSamples`、子任务与测试点结构、已公开的 grader 别名，以及仅针对 `SubmitAnswer` 的 `userOutputFilename`），但不会看到私有文件路径或生成配方。查看提交的源码和原始详情同样需要站点权限**查看提交记录**（`ViewSubmission`），比赛管理者和参赛选手也不例外；比赛内受限反馈的规则保持不变。豁免未完成的 AI 候选分数对比需要任务所有者同时具备 `UseAi`、`GenerateTestdata`、题目 `Modify`、`EditProblemData` 以及 **管理题目**（`ManageProblem`）特权；豁免及其原因会随批准原子写入 `ai.candidate.approve` 审计日志（不含提交编号、代码和成绩）。**删除自己的题目**和**删除所有题目**用于授权**归档或删除** / **恢复或删除**操作（查看关联记录汇总、归档、恢复与永久删除，所有者同时受 `preference.security.allowOwnerDeleteProblem` 约束）；团队政策仍会拒绝全局删除，团队管理者也不例外。题库中的**仅显示已归档题目**筛选向可查看未公开题目的管理者开放，普通登录用户也可在限定自己为拥有者时筛选。上传或导入可迁移的[题目包](Problem-Authoring.zh-CN.md#7-导出与导入题目包)需要**管理题目**特权或**创建题目**（`CreateProblem`）的显式**允许**规则，并同时具备 `EditOwnProblem` 和 `EditProblemData`（仅开启 `preference.security.allowEveryoneCreateProblem` 不能导入题目包）。私人题单、比赛总结和 AI 密钥只属于其所有者：任何规则或特权都不能向他人开放。
 
 ## 另见
 

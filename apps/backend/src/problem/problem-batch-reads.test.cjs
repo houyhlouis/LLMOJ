@@ -162,7 +162,8 @@ test("a request notes which of its problems belong to teams; checks of the other
   const db = {
     getRepository: entity => ({
       find: async ({ where }) =>
-        entity === TeamResourceEntity ? where.resourceId.value.filter(id => id === 2).map(resourceId => ({ resourceId })) : [],
+        entity === TeamResourceEntity ? where.resourceId.value.filter(id => id === 2).map(resourceId => ({ resourceId, teamId: 1, archived: false })) : [],
+      findBy: async () => [],
       findOne: async ({ where }) => {
         if (entity === TeamResourceEntity) {
           lookups++;
@@ -181,12 +182,12 @@ test("a request notes which of its problems belong to teams; checks of the other
     assert.equal(await teamResourceAccess(db, user, "problem", 1), null);
     assert.equal(await teamResourceAccess(db, user, "problem", 3), null);
     assert.equal(lookups, 0);
-    // A team resource, and one that wasn't noted, are checked in full
+    // A prefetched team row still needs authorization. No individual ownership lookup is necessary.
     assert.equal(await teamResourceAccess(db, user, "problem", 2), false);
     assert.equal(await teamResourceAccess(db, user, "problem", 4), null);
     // Another kind of resource with the same ID
     assert.equal(await teamResourceAccess(db, user, "discussion", 1), null);
-    assert.equal(lookups, 3);
+    assert.equal(lookups, 2);
     // A transaction reads the database
     const manager = Object.assign(Object.create(EntityManager.prototype), { getRepository: db.getRepository });
     lookups = 0;

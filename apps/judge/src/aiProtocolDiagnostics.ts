@@ -6,7 +6,7 @@ export interface ProtocolTransition {
   status?: string;
 }
 
-/** Kept only in an author-private evidence artifact, never ordinary contestant-visible results. */
+/** Private diagnostic bytes inherit the case boundary, including when the run has no other artifacts. */
 export function protocolDiagnostics(
   stage: number,
   helper: "manager" | "interactor",
@@ -17,7 +17,8 @@ export function protocolDiagnostics(
     systemMessage?: OmittableString;
     roleDiagnostics?: { contestant: OmittableString; helper: OmittableString };
   },
-  transitions: ProtocolTransition[]
+  transitions: ProtocolTransition[],
+  caseOrigin: "public_example" | "protected_holdout" = "protected_holdout"
 ): Buffer {
   const bounded = (value: OmittableString) => {
     const text = value == null ? "" : omittableStringToString(value);
@@ -30,6 +31,7 @@ export function protocolDiagnostics(
   return Buffer.from(
     JSON.stringify({
       version: 1,
+      caseOrigin,
       stage,
       status: result.status,
       roles: {

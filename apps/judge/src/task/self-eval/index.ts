@@ -1,7 +1,15 @@
 import fs from "fs";
-import { createHash } from "crypto";
+import { createHash, randomBytes } from "crypto";
 
-import { SelfEvalCase, SelfEvalProgress, SubmissionStatus } from "@libreoj/judge-protocol";
+import {
+  AI_DEFAULT_COMPILE_OPTIONS,
+  caseStdin,
+  containsCaseValue,
+  scorePrediction,
+  SelfEvalCase,
+  SelfEvalProgress,
+  SubmissionStatus
+} from "@libreoj/judge-protocol";
 import { SandboxStatus } from "simple-sandbox";
 import winston from "winston";
 
@@ -23,6 +31,7 @@ import { isOmittableString } from "../../omittableString";
 
 interface Recipe {
   generatorFile: string;
+  caseValueVersion?: 1;
   standardFile: string;
   validatorFile?: string;
   generatorSha256: string;
@@ -41,7 +50,7 @@ interface ExtraInfo {
   cases?: SelfEvalCase[];
   content?: SubmissionContentTraditional;
 }
-const options = { compiler: "g++", std: "c++17", O: "2", m: "64" };
+const options = AI_DEFAULT_COMPILE_OPTIONS;
 
 export async function onSelfEvalPrepare(task: Task<ExtraInfo, SelfEvalProgress>) {
   const compiled: CompileResultSuccess[] = [];
@@ -80,22 +89,25 @@ export async function onSelfEvalPrepare(task: Task<ExtraInfo, SelfEvalProgress>)
       const seed =
         1 + (parseInt(createHash("sha256").update(`${scope}:${subtask}`).digest("hex").slice(0, 8), 16) % 1000000000);
       const content = { language: "cpp", code: "", compileAndRunOptions: options };
-      // Exactly the formal generator interface: stdin and argv both receive subtask/seed.
+      // Prediction sets have their own private bytes. They never open a formal dataset.
+      const prediction = recipe.caseValueVersion === 1 ? randomBytes(32).toString("hex") : null;
       // eslint-disable-next-line no-await-in-loop
       const generated = await runProgram(
         task.taskId,
         content,
         programs[0],
-        `${subtask} ${seed}\n`,
+        prediction ? caseStdin(subtask, seed, prediction, 0) : `${subtask} ${seed}\n`,
         recipe.limits?.generator?.timeLimit ?? Math.max(1000, judgeInfo.timeLimit),
         recipe.limits?.generator?.memoryLimit ?? Math.max(128, judgeInfo.memoryLimit),
         undefined,
-        [String(subtask), String(seed)]
+        [String(subtask), String(seed)],
+        !!prediction
       );
       if (
         generated.status !== SandboxStatus.OK ||
         generated.outputExceeded ||
         generated.missingOutput ||
+        (prediction && containsCaseValue(Buffer.from(generated.output), prediction)) ||
         generated.output.length > 4 * 1048576
       )
         throw new ConfigurationError("The formal generator did not produce a bounded input");
@@ -139,13 +151,7 @@ export async function onSelfEvalPrepare(task: Task<ExtraInfo, SelfEvalProgress>)
     }
     task.reportProgressRaw({ status: "Ready", finished: true, cases });
   } catch (error) {
-    winston.error(
-      `Self-evaluation preparation ${task.taskId} failed at ${stage}: ${
-        error instanceof ConfigurationError || error instanceof FileContentError
-          ? error.message
-          : "Unexpected judge error"
-      }`
-    );
+    winston.error(`Self-evaluation preparation ${task.taskId} failed at ${stage}`);
     task.reportProgressRaw({
       status: error instanceof CanceledError ? "Canceled" : "ConfigurationError",
       finished: true,
@@ -205,19 +211,10 @@ export async function onSelfEval(task: Task<ExtraInfo, SelfEvalProgress>) {
       );
       compiled.push(checker);
     }
-    let total = 0;
     let maxTime = 0;
     let maxMemory = 0;
     let failedStatus: string;
-    const subtasks: { score: number; fullScore: number }[] = [];
-    const specified = judgeInfo.subtasks
-      .filter(subtask => subtask.points != null)
-      .reduce((sum, subtask) => sum + subtask.points, 0);
-    const unspecified = judgeInfo.subtasks.filter(subtask => subtask.points == null).length;
-    const weights = cases.map(
-      testcase => judgeInfo.subtasks[testcase.subtask - 1]?.points ?? (100 - specified) / (unspecified || 1)
-    );
-    const weightTotal = weights.reduce((sum, weight) => sum + weight, 0);
+    const results: { subtask: number; score: number }[] = [];
     for (const testcase of cases) {
       const input = Buffer.from(testcase.input, "base64");
       const answer = Buffer.from(testcase.output, "base64");
@@ -276,26 +273,25 @@ export async function onSelfEval(task: Task<ExtraInfo, SelfEvalProgress>) {
         failedStatus ||= status;
       }
       if ((subtask as { allOrNothing?: boolean })?.allOrNothing && score < 100) score = 0;
-      const fullScore = weightTotal > 0 ? (100 * weights[subtasks.length]) / weightTotal : 100 / cases.length;
-      total += (score * fullScore) / 100;
-      subtasks.push({ score: (score * fullScore) / 100, fullScore });
+      results.push({ subtask: testcase.subtask, score });
     }
+    const prediction = scorePrediction(judgeInfo.subtasks, results);
     let status = failedStatus || SubmissionStatus.WrongAnswer;
-    if (total > 0) status = SubmissionStatus.PartiallyCorrect;
-    if (Math.round(total) === 100) status = SubmissionStatus.Accepted;
+    if (prediction.positive) status = SubmissionStatus.PartiallyCorrect;
+    if (prediction.score === 100) status = SubmissionStatus.Accepted;
     task.reportProgressRaw({
       status,
       finished: true,
-      score: total,
+      score: prediction.score,
       timeUsed: maxTime,
       memoryUsed: maxMemory,
-      subtasks
+      subtasks: prediction.subtasks
     });
   } catch (error) {
     let status = SubmissionStatus.SystemError;
     if (error instanceof ConfigurationError) status = SubmissionStatus.ConfigurationError;
     if (error instanceof CanceledError) status = SubmissionStatus.Canceled;
-    if (error instanceof FileContentError) winston.error(`Self-evaluation ${task.taskId}: ${error.message}`);
+    if (error instanceof FileContentError) winston.error(`Self-evaluation ${task.taskId} failed file verification`);
     task.reportProgressRaw({
       status,
       finished: true,

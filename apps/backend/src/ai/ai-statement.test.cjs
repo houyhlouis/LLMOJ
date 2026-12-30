@@ -19,7 +19,8 @@ require.extensions[".ts"] = (module, filename) =>
   );
 const { aiServices, bareAiServices } = require("./ai-test-services.cjs");
 const { qualityState } = require("./ai-quality.fixture.cjs");
-const { resolveAiFileIo } = require("./ai-file-io.ts");
+const { resolveAiFileIo, detectAiFileIo } = require("./ai-file-io.ts");
+const importedIo = (contents, proposal) => detectAiFileIo(contents, proposal).fileIo;
 const { ProblemLocalizedContentDto } = require("../problem/dto/problem-statement.dto.ts");
 const {
   UpdateProblemRequestUpdatingLocalizedContentDto
@@ -98,35 +99,14 @@ test("normalization never silently drops illegal sample IDs", () => {
     );
 });
 
-test("translate repairs already bilingual statements without another model call and preserves existing tags", async () => {
-  let saved,
-    writes = 0;
-  const svc = aiServices(
-    {},
-    {},
-    {},
-    {},
-    {
-      getProblemTagsByProblem: async () => [{ id: 7 }],
-      updateProblemStatement: async (_problem, value) => {
-        saved = value;
-        writes++;
-      }
-    },
-    {},
-    {}
-  );
-  svc.model = async () => {
-    throw new Error("bilingual statements do not need a translation request");
-  };
-  svc.assertSnapshot = async () => ({ id: 1 });
-  const snapshot = { statements: [localized(), localized("zh_CN")], samples: [sample] };
-  await svc.edit({}, { id: 1 }, { id: 9 }, {}, snapshot, "translate");
-  assert.equal(writes, 1);
-  assert.deepEqual(saved.problemTagIds, [7]);
-  assert(saved.localizedContents.every(x => x.contentSections.at(-1).sampleId === 0));
-  await svc.edit({}, { id: 1 }, { id: 9 }, {}, { statements: saved.localizedContents, samples: [sample] }, "translate");
-  assert.equal(writes, 1, "repeating normalization must not cause another edit");
+test("complete bilingual statements need neither generation nor a normalization write",async()=>{
+  const svc=service();
+  svc.model=async()=>assert.fail("unexpected model call");
+  svc.commitProblem=async()=>assert.fail("unexpected write");
+  const snapshot={statements:[localized(),localized("zh_CN")],samples:[sample],tagIds:[7]};
+  const before=structuredClone(snapshot);
+  await svc.edit({input:{}},{id:1},{id:9},{},snapshot,"translate");
+  assert.deepEqual(snapshot,before);
 });
 
 test("import persists normalized sample references before its durable checkpoint", async () => {
@@ -169,13 +149,13 @@ const named = (input = "homework.in", output = "homework.out") => [
   ])
 ];
 test("file I/O uses explicit bilingual declarations, including underscores, and configured filenames take priority", () => {
-  assert.deepEqual(resolveAiFileIo({}, named()), { inputFilename: "homework.in", outputFilename: "homework.out" });
+  assert.deepEqual(importedIo(named()), { inputFilename: "homework.in", outputFilename: "homework.out" });
   assert.deepEqual(
-    resolveAiFileIo({}, [localized("zh_CN", [text("输入文件", "data_in.txt"), text("输出文件", "data_out.txt")])]),
+    importedIo([localized("zh_CN", [text("输入文件", "data_in.txt"), text("输出文件", "data_out.txt")])]),
     { inputFilename: "data_in.txt", outputFilename: "data_out.txt" }
   );
   assert.deepEqual(
-    resolveAiFileIo({}, [
+    importedIo([
       localized("en_US", [
         text("INPUT FORMAT (file in.dat)", "N integers"),
         text("OUTPUT FORMAT (file out.dat)", "Answer")
@@ -192,7 +172,7 @@ test("file I/O uses explicit bilingual declarations, including underscores, and 
 
 test("file I/O cannot be guessed from the original site or arbitrary filenames and honors explicit standard I/O", () => {
   assert.equal(
-    resolveAiFileIo({}, [
+    importedIo([
       localized("en_US", [
         text("Description", "USACO homework.in homework.out https://usaco.org/homework.in"),
         text("Input", "N integers"),
@@ -202,15 +182,15 @@ test("file I/O cannot be guessed from the original site or arbitrary filenames a
     null
   );
   assert.throws(
-    () => resolveAiFileIo({}, [localized()], { inputFilename: "homework.in", outputFilename: "homework.out" }),
+    () => importedIo([localized()], { inputFilename: "homework.in", outputFilename: "homework.out" }),
     /UNVERIFIED_AI_FILE_IO/
   );
   assert.equal(
-    resolveAiFileIo({}, [...named(), localized("zh_CN", [text("适配说明", "本题使用标准输入和标准输出。")])]),
+    importedIo([...named(), localized("zh_CN", [text("适配说明", "本题使用标准输入和标准输出。")])]),
     null
   );
   assert.equal(
-    resolveAiFileIo({}, [
+    importedIo([
       localized("en_US", [text("Input: N integers", "Then the array"), text("Output: answer", "The answer")])
     ]),
     null
@@ -227,9 +207,9 @@ test("file I/O rejects invalid paths, ambiguity, same-file truncation and guesse
     () => resolveAiFileIo({ fileIo: { inputFilename: "same", outputFilename: "same" } }, []),
     /INVALID_AI_FILE_IO/
   );
-  assert.throws(() => resolveAiFileIo({}, [...named(), ...named("different.in")]), /INVALID_AI_FILE_IO/);
+  assert.throws(() => importedIo([...named(), ...named("different.in")]), /INVALID_AI_FILE_IO/);
   assert.throws(
-    () => resolveAiFileIo({}, named(), { inputFilename: "guess.in", outputFilename: "homework.out" }),
+    () => importedIo(named(), { inputFilename: "guess.in", outputFilename: "homework.out" }),
     /UNVERIFIED_AI_FILE_IO/
   );
 });
@@ -294,7 +274,7 @@ test("invalid I/O and malformed plan retries clear generated code without duplic
 
 test("file-I/O discovery never confuses freopen arguments with standard-I/O requirements", () => {
   assert.deepEqual(
-    resolveAiFileIo({}, [
+    importedIo([
       ...named(),
       localized("zh_CN", [
         text("代码示意", 'freopen("homework.in", "r", stdin); freopen("homework.out", "w", stdout);')
@@ -303,12 +283,12 @@ test("file-I/O discovery never confuses freopen arguments with standard-I/O requ
     { inputFilename: "homework.in", outputFilename: "homework.out" }
   );
   assert.throws(
-    () => resolveAiFileIo({}, [localized("en_US", [text("Input file", "data.in")])]),
+    () => importedIo([localized("en_US", [text("Input file", "data.in")])]),
     /UNVERIFIED_AI_FILE_IO/
   );
 });
 
-test("named I/O from an old durable plan is normalized before sample execution without changing the generation harness", async () => {
+test("omitted I/O on an established problem keeps streams when resuming old plans and rejects stale tutorial I/O", async () => {
   const svc = aiServices(
     {},
     {},
@@ -338,10 +318,18 @@ test("named I/O from an old durable plan is normalized before sample execution w
     throw new Error("MOCK_STOP");
   };
   await assert.rejects(svc.testdata(job, { id: 1 }, { type: "Traditional" }, {}, snapshot, 0, 100), /MOCK_STOP/);
-  assert.deepEqual(job.state.plan.fileIo, { inputFilename: "homework.in", outputFilename: "homework.out" });
+  assert.equal(job.state.plan.fileIo, null);
+  assert.equal(payload.stdFileIo, null);
+  assert.equal(resolveAiFileIo({}, named()), null);
   assert.deepEqual(payload.samples, [{ input: sample.inputData, output: sample.outputData }]);
   assert.equal(payload.fileIo, undefined, "make/std/validator harness still uses isolated stdin/stdout");
   assert.equal(job.state.plan.caseSensitive, true, "old plans retain a compatible default");
+  job.state.stdFileIo = { inputFilename: "homework.in", outputFilename: "homework.out" };
+  await assert.rejects(svc.testdata(job, { id: 1 }, { type: "Traditional" }, {}, snapshot, 0, 100), /INVALID_AI_FILE_IO/);
+  const retry = svc.retryState({ ...job, status: "failed", error: "INVALID_AI_FILE_IO" });
+  assert.equal(retry.stdFileIo, undefined);
+  assert.equal(retry.stdCode, undefined);
+  delete job.state.stdFileIo;
   job.state.plan.caseSensitive = "false";
   await assert.rejects(
     svc.testdata(job, { id: 1 }, { type: "Traditional" }, {}, snapshot, 0, 100),
@@ -388,7 +376,7 @@ test("tutorial instructions use effective judging I/O and reject implicit machin
     { id: 1 },
     { id: 1 },
     {},
-    { statements: [localized()], judgeInfo: {}, samples: [] },
+    { statements: named(), judgeInfo: {}, samples: [] },
     "tutorial"
   );
   assert.match(prompt, /effective judging I\/O is null/);
@@ -534,4 +522,161 @@ test("a fresh model plan cannot replace manually configured named I/O with attac
   svc.checkpoint = async (_job, step) => { if (step === "testdata.make") throw Error("STOP_AFTER_PLAN"); };
   await assert.rejects(svc.testdata(job, { id: 1 }, { type: "Traditional" }, {}, snapshot, 0, 100), /STOP_AFTER_PLAN/);
   assert.deepEqual(job.state.plan.fileIo, actual);
+});
+
+const { translationPlan,translateFragments }=require("./ai-translation.ts");
+const {statementTemplate}=require("@libreoj/judge-protocol");
+const {StartAiJobDto}=require("./ai.dto.ts");
+const outline=(locale,count)=>({locale,title:"",contentSections:statementTemplate(locale,count).map(({id,...section})=>({...section,text:""}))});
+
+function translator(statements,reply,input={},samples=[sample]){
+  let calls=0,writes=0,checkpoints=0;
+  const snapshot={statements:structuredClone(statements),statementRevision:"r1",samples,tagIds:[4],judgeInfo:{}};
+  const job={id:"j",ownerId:1,problemId:7,action:"translate",state:{},input:{features:{prompts:1},...input}};
+  const tx={};
+  const svc=aiServices({}, {}, {}, {}, {
+    applyStatement:async(manager,problem,edit,actor)=>{
+      assert.equal(manager,tx);assert.equal(actor,job.ownerId);
+      assert.equal(edit.revision,snapshot.statementRevision);
+      assert.deepEqual(edit.problemTagIds,[4]);
+      assert.equal(edit.samples,undefined);
+      snapshot.statements=structuredClone(edit.localizedContents);
+      snapshot.statementRevision="r"+(++writes+1);
+      return {revision:snapshot.statementRevision};
+    },
+    invalidateStatement:async()=>{}
+  },{}, {});
+  svc.assertSnapshot=async()=>({id:1});
+  svc.authorizeTestdataCommit=async()=>{};
+  svc.commitProblem=async(_job,_snapshot,write)=>write(tx,{id:7});
+  svc.saveInTransaction=async(manager,job,{state})=>{
+    assert.equal(manager,tx);
+    assert.equal(state.translationReview.revision,snapshot.statementRevision);
+    checkpoints++;
+  };
+  svc.model=async(_config,prompt)=>{calls++;return typeof reply==="function"?reply(prompt):reply;};
+  return {job,snapshot,counts:()=>[calls,writes,checkpoints],run:()=>svc.edit(job,{id:1},{id:7},{},structuredClone(snapshot),"translate")};
+}
+
+test("translation target and review mode are validated at admission",()=>{
+  const errors=patch=>validateSync(plainToInstance(StartAiJobDto,{problemId:1,action:"translate",...patch}),{whitelist:true,forbidNonWhitelisted:true});
+  assert.equal(errors({translationMode:"review",translationTarget:"zh_CN"}).length,0);
+  assert.ok(errors({translationTarget:"ar"}).length);
+  assert.ok(errors({translationMode:"replace"}).length);
+});
+
+test("translation in both directions uses fresh shared templates, without rewriting the source or sample bytes",async()=>{
+  for(const [locale,target] of [["en_US","zh_CN"],["zh_CN","en_US"]]) for(const count of [0,1,3]){
+    const source=localized(locale,[text("Description","   A\r\n"),text("Personal heading","  untouched\r\n")]);
+    const samples=Array.from({length:count},(_,i)=>({inputData:"  "+i+"\r\n",outputData:"\n"}));
+    const f=translator([source],{locale:target,title:"Other title",description:"Translated"},{},samples);
+    await f.run();
+    assert.equal(f.job.state.translationReview.state,"absent");
+    assert.equal(f.job.state.translationReceipt.before,"r1");
+    assert.equal(f.job.state.translationReceipt.after,"r2");
+    assert.deepEqual(f.snapshot.statements[0],source);
+    assert.deepEqual(f.snapshot.samples,samples);
+    assert.deepEqual(f.snapshot.statements[1].contentSections.map(x=>x.sectionTitle),statementTemplate(target,count).map(x=>x.sectionTitle));
+    await f.run();
+    assert.deepEqual(f.counts(),[1,1,1]);
+  }
+});
+
+test("counted translation fills a saved blank preset with shared links exactly once", async()=>{
+  for(const [from,to] of [["zh_CN","en_US"],["en_US","zh_CN"]]){
+    const source=localized(from,[text("Description","Rules"),{type:"Sample",sampleId:0,sectionTitle:"Sample",text:"Explain"}]);
+    const preset=outline(to,1);
+    const f=translator([source,preset],{locale:to,title:"New",description:"Translated",sampleExplanations:[{sampleId:0,text:"Example"}]});
+    await f.run();
+    assert.equal(f.job.state.translationReview.state,"untouched");
+    assert.deepEqual(f.snapshot.statements[0],source);
+    const target=f.snapshot.statements[1];
+    assert.equal(target.title,"New");
+    assert.equal(target.contentSections.length,5);
+    assert.equal(target.contentSections[0].text,"Translated");
+    assert.deepEqual(target.contentSections.filter(x=>x.type==="Sample"),[{...preset.contentSections[3],text:"Example"}]);
+    await f.run();
+    assert.deepEqual(f.counts(),[1,1,1]);
+  }
+});
+
+test("titleless outlines and partial translations fill gaps without replacing the authored text or duplicating explanations",async()=>{
+  const source=localized("zh_CN",[text("描述","任务"),text("输入","输入 n"),{type:"Sample",sampleId:0,sectionTitle:"样例",text:"解释"}]);
+  const target=outline("en_US",1);
+  assert.equal(translationPlan([target,source],1).state,"untouched");
+  target.contentSections[0].text="  Saved\r\n";
+  target.contentSections[3].text="My explanation.";
+  target.contentSections.splice(1,1,text("Manual heading","   "));
+  const f=translator([target,source],prompt=>{
+    assert.match(prompt,/into en_US/);
+    assert.doesNotMatch(prompt,/My explanation/);
+    return {locale:"en_US",title:"Title",description:"Replacement",input:"Read n.",sampleExplanations:[{sampleId:0,text:"Another explanation."}]};
+  });
+  await f.run();
+  const [translated,original]=f.snapshot.statements;
+  assert.deepEqual(original,source);
+  assert.equal(translated.title,"Title");
+  assert.deepEqual(translated.contentSections.filter(s=>s.sectionTitle!=="Input"),target.contentSections);
+  assert.equal(translated.contentSections.filter(s=>s.type==="Sample").length,1);
+  assert.equal(translated.contentSections.find(s=>s.sectionTitle==="Input").text,"Read n.");
+  assert.deepEqual(f.job.state.translationReview,{locale:"en_US",state:"partial",revision:"r2",changes:[
+    {field:"text",sectionIndex:0,current:"  Saved\r\n",proposed:"Replacement"},
+    {field:"text",sectionIndex:4,current:"My explanation.",proposed:"Another explanation."}
+  ]});
+  await f.run();
+  assert.deepEqual(f.counts(),[1,1,1]);
+});
+
+test("review is bound to the current indices and never commits replacements, even for a complete target",async()=>{
+  const source=localized(),target=localized("zh_CN",[text("描述","  原文\r\n")]);
+  const f=translator([source,target],{locale:"zh_CN",title:"新标题",description:"翻译"},{translationTarget:"zh_CN",translationMode:"review"});
+  await f.run();
+  assert.deepEqual(f.counts(),[1,0,1]);
+  assert.deepEqual(f.snapshot.statements,[source,target]);
+  assert.deepEqual(f.job.state.translationReview,{locale:"zh_CN",state:"complete",revision:"r1",changes:[
+    {field:"title",current:"Fixture",proposed:"新标题"},{field:"text",sectionIndex:0,current:"  原文\r\n",proposed:"翻译"}
+  ]});
+});
+
+test("translation rejects bad fragments and illegal or duplicate links independently of manual draft validation",()=>{
+  const source=localized("zh_CN",[text(),{type:"Sample",sampleId:0,sectionTitle:"样例",text:"说明"}]);
+  const plan=translationPlan([source,outline("en_US",1)],1);
+  const explanation={sampleId:0,text:"One."};
+  for(const patch of [{locale:"zh_CN"},{title:"x".repeat(121)},{description:4},{contentSections:[]},
+    {sampleExplanations:[explanation,explanation]},{sampleExplanations:[{...explanation,sampleId:1}]}])
+    assert.throws(()=>translateFragments(plan,{locale:"en_US",title:"Translated",...patch}),/INVALID_AI_TRANSLATION/);
+  assert.throws(()=>translateFragments(plan,{locale:"en_US",title:" ",description:""}),/MODEL_OUTPUT_INCOMPLETE/);
+  const saved=translateFragments(plan,{locale:"en_US",title:"Title",description:"Task",sampleExplanations:[explanation]}).content;
+  assert.equal(saved.contentSections[3].text,"One.");
+  assert.equal(translationPlan([source,saved],1),undefined);
+});
+
+test("each requested translation fragment must be present before a write, review or success", async()=>{
+  const source=localized("zh_CN",[text("描述","任务"),text("输入","读入"),text("输出","结果"),text("数据范围与提示","限制"),
+    {type:"Sample",sampleId:0,sectionTitle:"样例",text:"说明"}]);
+  const complete={locale:"en_US",title:"Title",description:"Task",input:"Read",output:"Print",limitsAndHints:"Bounds",
+    sampleExplanations:[{sampleId:0,text:"Example"}]};
+  for(const field of ["title","description","input","output","limitsAndHints","sampleExplanations"]) {
+    for(const missing of [true,false]) {
+      const reply=structuredClone(complete);
+      if(missing) delete reply[field];
+      else if(field==="sampleExplanations") reply[field][0].text=" \n\t ";
+      else reply[field]="   ";
+      const preset=outline("en_US",1);
+      let answer=reply;
+      const f=translator([source,preset],()=>answer,{translationTarget:"en_US"});
+      const before=structuredClone(f.snapshot);
+      await assert.rejects(f.run(),/MODEL_OUTPUT_INCOMPLETE/,field);
+      assert.deepEqual(f.counts(),[1,0,0]);
+      assert.deepEqual(f.snapshot,before);
+      assert.equal(f.job.state.translationReceipt,undefined);
+      assert.equal(f.job.state.translationReview,undefined);
+      answer=complete;
+      await f.run();
+      assert.deepEqual(f.counts(),[2,1,1]);
+      const review=translator(f.snapshot.statements,reply,{translationTarget:"en_US",translationMode:"review"});
+      await assert.rejects(review.run(),/MODEL_OUTPUT_INCOMPLETE/,field);
+      assert.deepEqual(review.counts(),[1,0,0]);
+    }
+  }
 });

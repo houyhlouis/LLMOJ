@@ -275,8 +275,12 @@ test("server errors quote the ID the request was given, and AI routes no longer 
   const { AiController } = require("./ai.controller.ts");
   const { AiError } = require("./ai.types.ts");
   const headers = {},
-    req = {};
-  new RequestIdMiddleware().use(req, { setHeader: (name, value) => (headers[name] = value) }, () => {});
+    req = { headers: {} };
+  new RequestIdMiddleware().use(
+    req,
+    { setHeader: (name, value) => (headers[name] = value), once() {}, removeListener() {} },
+    () => {}
+  );
   assert.match(req.requestId, /^[0-9a-f-]{36}$/);
   assert.equal(headers["X-Request-Id"], req.requestId);
 

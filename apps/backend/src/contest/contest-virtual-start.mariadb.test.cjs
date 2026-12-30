@@ -33,6 +33,9 @@ const { ContestAccessService } = require("./contest-access.service.ts");
 const { ContestSubmissionService } = require("./contest-submission.service.ts");
 const { ContestService } = require("./contest.service.ts");
 const { ContestScoreService } = require("./contest-score.service.ts");
+const { ContestScoreChangeEntity, ContestScoreRevisionEntity } = require("../submission/contest-score-revision.entity.ts");
+const { ContestRejudgeBatchEntity, ContestRejudgeItemEntity } = require("./contest-rejudge.entity.ts");
+const { ContestRejudgeCandidateEntity, ContestRejudgeCandidateResultEntity } = require("./contest-rejudge-candidate.entity.ts");
 
 const configPath = process.env.LLMOJ_CONTEST_VIRTUAL_TEST_DB_CONFIG;
 const errorCode = code => error => error.getResponse().error === code;
@@ -87,7 +90,10 @@ test("virtual contest transactions and replay queries in MariaDB", {
   const cfg = require("js-yaml").load(fs.readFileSync(configPath, "utf8")).services.database;
   assert.equal(cfg.database, "llmoj_test_contest_virtual", "The virtual contest suite requires its dedicated database");
   const entities = [UserEntity, UserAuthEntity, UserPrivilegeEntity, UserPermissionRuleEntity, TeamResourceEntity, AuditLogEntity,
-    ProblemEntity, ProblemSampleEntity, ProblemJudgeInfoEntity, SubmissionEntity, SubmissionDetailEntity, ContestEntity, ContestProblemEntity, Run];
+    ...Object.values(require("./contest-publication.entity.ts")),
+    ...Object.values(require("../submission/contest-score-projection.entity.ts")),
+    ContestRejudgeBatchEntity, ContestRejudgeItemEntity, ContestRejudgeCandidateEntity, ContestRejudgeCandidateResultEntity,
+    ProblemEntity, ProblemSampleEntity, ProblemJudgeInfoEntity, SubmissionEntity, SubmissionDetailEntity, ContestEntity, ContestProblemEntity, Run, ContestScoreRevisionEntity, ContestScoreChangeEntity];
   const db = new DataSource({ ...cfg, entities, synchronize: false, dropSchema: false, migrationsRun: false, logging: false });
   await db.initialize();
   let ownsFixture = false;
@@ -189,7 +195,7 @@ test("virtual contest transactions and replay queries in MariaDB", {
         assert.deepEqual(own.ownResults[slot.id], golden.find(row => row.userId === actor.id).problems[slot.id]);
         assert.equal(reads.length, 2);
         assert.match(reads[0].query, /`s`\.`submitterId` = \?/);
-        assert.equal(reads[0].parameters.at(-1), actor.id);
+        assert.deepEqual(reads[0].parameters.slice(-2), [actor.id,0], "owner and first submission cursor");
         assert.equal(reads[1].parameters.length, 2, "own history only");
         await contests.detail(actor, entry.id);
         assert.equal(reads.length, 2, "warm personal cache");

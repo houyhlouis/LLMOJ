@@ -7,6 +7,7 @@ const { test } = require("node:test");
 function load(file) {
   const filename = path.join(__dirname, file);
   const loaded = new Module(filename, module);
+  loaded.paths = module.paths;
   loaded._compile(ts.transpileModule(fs.readFileSync(filename, "utf8"), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
   }).outputText, filename);

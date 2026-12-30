@@ -35,7 +35,7 @@ const { ProblemFileEntity } = require("../problem/problem-file.entity.ts");
 const { ProblemJudgeInfoEntity } = require("../problem/problem-judge-info.entity.ts");
 const { ProblemSampleEntity } = require("../problem/problem-sample.entity.ts");
 const { ProblemLockService } = require("../problem/problem-lock.service.ts");
-const { ProblemService } = require("../problem/problem.service.ts");
+const { ProblemLifecycleService } = require("../problem/problem-lifecycle.service.ts");
 const { ProblemTypeTraditionalService } = require("../problem-type/types/traditional/problem-type.service.ts");
 const { LockService } = require("../redis/lock.service.ts");
 const { RedisService } = require("../redis/redis.service.ts");
@@ -204,13 +204,15 @@ test(
       submissionJudgingService: judging,
       auditService: { log: async () => {} }
     });
-    const problemService = Object.assign(Object.create(ProblemService.prototype), {
-      connection: db,
-      submissionService,
-      redisService: writerRedis,
-      userService: { onDeleteProblem: async () => {} },
-      fileService: { deleteFile: async files => assert.deepEqual(files, []) },
-      permissionService: { replaceUsersAndGroupsPermissionForObject: async () => {} }
+    // This prefixed fixture contains only submission and counter tables. The lifecycle suite covers the other dependencies.
+    t.mock.method(require("../problem/problem-dependencies.ts"), "problemDependencies", async () => ({ summary: { canDelete: true } }));
+    const lifecycle = Object.assign(Object.create(ProblemLifecycleService.prototype), {
+      db, submissions: submissionService, redis: writerRedis, locks: shared.problemLocks,
+      problems: { findProblemById: id => problems.findOneBy({ id }), getProblemAllLocalizedContents: async () => [],
+        getProblemJudgeInfo: async () => [{}, true], getProblemSamples: async () => [] },
+      access: { userHasPermission: async () => true }, privileges: { userHasPrivilege: async () => true },
+      audit: { logInTransaction: async () => {} },
+      remove: (manager, id) => shared.statisticsOutboxService.removeProblem(manager, id, () => manager.delete(ProblemEntity, { id }))
     });
     const progress = {
       progressType: "Finished",
@@ -278,9 +280,7 @@ test(
         true,
         null,
         submission =>
-          shared.problemLocks.lockProblemById(submission.problemId, "Write", problem =>
-            problemService.deleteProblem(problem)
-          )
+          lifecycle.manage({ id: submission.submitterId }, submission.problemId, "delete")
       ]
     ];
     for (const [name, initiallyAccepted, status, mutate] of transitions) {

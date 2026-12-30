@@ -23,6 +23,7 @@ import {
 
 import { stageKind } from "../ai/ai-job-view";
 import { defaultAiExecutionMode } from "../ai/ai-execution-mode";
+import { jobErrorCode } from "../ai/ai-error-code";
 import { diagnosticMetrics } from "../ai/ai-job-metrics";
 import { diagnosticJobIdentity, redactDiagnostic } from "../ai/ai-diagnostic-export";
 import { AI_JOB_STATUSES, AiJobEntity } from "../ai/ai.entity";
@@ -68,157 +69,6 @@ const ARCHITECTURES = [
 const STATUSES = Object.values(SubmissionStatus);
 const KINDS = Object.values(JudgeTaskType);
 
-// Stored error text may contain arbitrary private values. Only these backend error codes may be exported.
-const JOB_ERROR_CODES = new Set([
-  "AI_ALLOCATION_REVIEW_REQUIRED",
-  "AI_ARTIFACT_COMPILE_FAILED",
-  "AI_BUDGET_EXCEEDED",
-  "AI_BUSY",
-  "AI_CAPABILITY_UNSUPPORTED",
-  "AI_DIAGNOSTICS_BUSY",
-  "AI_HELPER_SETTINGS_UNSUPPORTED",
-  "AI_IMPORT_TRADITIONAL_ONLY",
-  "AI_IMPORT_TYPE_UNSUPPORTED",
-  "AI_INTERFACE_MISMATCH",
-  "AI_JOB_ACTIVE",
-  "AI_JOB_REQUEST_LIMIT",
-  "AI_NOVEL_TARGET_REQUIRED",
-  "AI_PAUSED",
-  "AI_PLAN_REPAIR_EXHAUSTED",
-  "AI_PROBLEM_TYPE_MISMATCH",
-  "AI_PROFILE_MISMATCH",
-  "AI_PROTOCOL_HELPER_MISSING",
-  "AI_PROTOCOL_HELPER_UNSUPPORTED",
-  "AI_PROVENANCE_POLICY",
-  "AI_REPAIR_REVIEW_REQUIRED",
-  "AI_REPLAY_BUSY",
-  "AI_REPLAY_UNSUPPORTED",
-  "AI_REQUEST_EXCEEDS_BUDGET",
-  "AI_SCORING_REVIEW_REQUIRED",
-  "AI_SOURCE_BUDGET_EXHAUSTED",
-  "AI_TASK_NEEDS_CONFIGURATION",
-  "ALLOCATION_REVIEW_CHANGED",
-  "AMBIGUOUS_ZIP_PAIR",
-  "ATTACHMENT_SIZE_MISMATCH",
-  "CREATE_PROBLEM_FAILED",
-  "DEEPSEEK_MAX_OUTPUT_TOKENS",
-  "DUPLICATE_ZIP_PATH",
-  "EMPTY_MODEL_OUTPUT",
-  "ENDPOINT_NOT_APPROVED",
-  "EVIDENCE_UNAVAILABLE",
-  "FILE_ALREADY_EXISTS",
-  "FILE_HASH_MISMATCH",
-  "GENERATOR_FILENAME_CONFLICT",
-  "HIDDEN_SAMPLE_FILE_MISSING",
-  "IMPORT_CONTENT_REQUIRED",
-  "INCOMPLETE_TESTDATA",
-  "INTERNAL_ERROR",
-  "INVALID_AI_CONCURRENCY",
-  "INVALID_AI_DIFFICULTY",
-  "INVALID_AI_FILE_IO",
-  "INVALID_AI_PLAN_FIELD_REPAIR",
-  "INVALID_AI_PROTOCOL",
-  "INVALID_AI_QUALITY_PLAN",
-  "INVALID_AI_RESOURCE_LIMITS",
-  "INVALID_AI_SAMPLE",
-  "INVALID_AI_STATEMENT",
-  "INVALID_AI_TAGS",
-  "INVALID_AI_TASK_CONTRACT",
-  "INVALID_AI_TRANSLATION",
-  "INVALID_AI_TUTORIAL",
-  "INVALID_ARTIFACT_RANGE",
-  "INVALID_ATTACHMENT_TOKEN",
-  "INVALID_BASE_URL",
-  "INVALID_DEEPSEEK_REASONING",
-  "INVALID_GENERATED_CODE",
-  "INVALID_GENERATED_JUDGE_INFO",
-  "INVALID_HIDDEN_SAMPLES",
-  "INVALID_IMAGE",
-  "INVALID_IMPORT_TARGET",
-  "INVALID_JOB_CURSOR",
-  "INVALID_MAX_TOKENS",
-  "INVALID_MODEL_JSON",
-  "INVALID_PROVIDER_RESPONSE",
-  "INVALID_REASONING_BUDGET",
-  "INVALID_RESPONSES_RECOVERY",
-  "INVALID_RETRY_MODE",
-  "INVALID_SANDBOX_FILE",
-  "INVALID_SANDBOX_RESPONSE",
-  "INVALID_SEARCH_RESPONSE",
-  "INVALID_SUBTASK_SCORES",
-  "INVALID_TEST_COUNT",
-  "INVALID_TEST_PLAN",
-  "INVALID_USAGE_PERIOD",
-  "INVALID_ZIP",
-  "INVALID_ZIP_FILENAME",
-  "INVALID_ZIP_LIMIT",
-  "JOB_CANCELLED",
-  "JOB_LEASE_LOST",
-  "JOB_NOT_COMPLETED",
-  "JOB_NOT_FAILED",
-  "LLM_NOT_CONFIGURED",
-  "MCP_ERROR",
-  "MCP_SEARCH_FAILED",
-  "MCP_SEARCH_TOOL_NOT_FOUND",
-  "MODEL_DISCOVERY_UNSUPPORTED",
-  "MODEL_NOT_CONFIGURED",
-  "MODEL_OUTPUT_INCOMPLETE",
-  "MODEL_OUTPUT_TRUNCATED",
-  "NO_SUCH_DISCUSSION",
-  "NO_SUCH_JOB",
-  "NO_SUCH_OBSERVATION",
-  "NO_SUCH_PROBLEM",
-  "NO_SUCH_REPAIR",
-  "PARTIAL_SCORE_CHECKER_NOT_ALLOWED",
-  "PERMISSION_DENIED",
-  "PRIVATE_ENDPOINT_BLOCKED",
-  "PROBLEM_AI_BUSY",
-  "PROBLEM_CHANGED_DURING_AI",
-  "PROVIDER_ACKNOWLEDGEMENT_UNKNOWN",
-  "PROVIDER_CANCEL_UNSUPPORTED",
-  "PROVIDER_HTTP_ERROR",
-  "PROVIDER_NETWORK_ERROR",
-  "PROVIDER_RESPONSE_TOO_LARGE",
-  "PROVIDER_RESULT_UNRECOVERABLE",
-  "PROVIDER_TIMEOUT",
-  "RESPONSES_RECOVERY_UNSUPPORTED",
-  "RESPONSE_RECOVERY_EXPIRED",
-  "RESPONSE_RECOVERY_INTERRUPTED",
-  "SAMPLES_TOO_LARGE",
-  "SAMPLE_SIZE_LIMIT",
-  "SANDBOX_DISCONNECTED",
-  "SANDBOX_GENERATION_FAILED",
-  "SANDBOX_TIMEOUT",
-  "SANDBOX_UNAVAILABLE",
-  "SEARCH_NOT_CONFIGURED",
-  "TESTDATA_QUALITY_GATE_FAILED",
-  "TESTDATA_TOO_LARGE",
-  "TEST_COUNT_COVERAGE_EXCEEDED",
-  "TEST_COUNT_RATIO_UNREPRESENTABLE",
-  "TOO_MANY_ACTIVE_JOBS",
-  "TOO_MANY_FILES",
-  "TOTAL_SIZE_TOO_LARGE",
-  "TUTORIAL_CORRECTION_UNAVAILABLE",
-  "UNREADABLE_STATEMENT",
-  "UNSAFE_ZIP_ENTRY",
-  "UNSAFE_ZIP_PATH",
-  "UNSUPPORTED_ZIP",
-  "UNVERIFIED_AI_FILE_IO",
-  "UNVERIFIED_AI_SOURCE",
-  "UPLOAD_GENERATED_FILE_FAILED",
-  "ZIP_DESTINATION_NOT_EMPTY",
-  "ZIP_DIRECTORY_LIMIT",
-  "ZIP_EXPANSION_LIMIT",
-  "ZIP_FILENAME_CONFLICT",
-  "ZIP_FILE_COUNT_LIMIT",
-  "ZIP_FILE_SIZE_LIMIT",
-  "ZIP_INSUFFICIENT_STORAGE",
-  "ZIP_INTEGRITY_ERROR",
-  "ZIP_SIZE_LIMIT",
-  "ZIP_TIMEOUT",
-  "ZIP_TOTAL_SIZE_LIMIT"
-]);
-
 function numberOrNull(value: unknown): number | null {
   if (typeof value !== "number" && !(typeof value === "string" && /^-?\d+(?:\.\d+)?$/.test(value))) return null;
   return Number.isFinite(Number(value)) ? Number(value) : null;
@@ -260,7 +110,7 @@ function diagnosticJob(row: JobRow): DiagnosticJobDto {
     problemId: numberOrNull(row.problemId),
     stage: stageKind(row.step),
     attempt: row.attempt,
-    errorCode: row.errorCode == null ? null : JOB_ERROR_CODES.has(row.errorCode) ? row.errorCode : "UNCLASSIFIED_ERROR",
+    errorCode: jobErrorCode(row.errorCode),
     failureRole: role,
     createdAt: iso(row.createdAt),
     updatedAt: iso(row.updatedAt),
@@ -324,7 +174,7 @@ function finishBundle(bundle: DiagnosticBundleResponseDto, rows: CaseRow[]): Dia
       job.metricsOmitted = true;
       return { job, metrics };
     });
-  let bytes = Buffer.byteLength(JSON.stringify(bundle, safeString));
+  let bytes = Buffer.byteLength(JSON.stringify(bundle, safeString)) + 128;
   if (bytes > BUNDLE_BYTE_LIMIT) throw new Error("Diagnostic metadata exceeds the bundle byte limit");
   for (const { job, metrics } of candidates) {
     const extra =
@@ -349,6 +199,28 @@ function finishBundle(bundle: DiagnosticBundleResponseDto, rows: CaseRow[]): Dia
     if (bytes + added > BUNDLE_BYTE_LIMIT) break;
     submission.testcases.push(testcase);
     bytes += added;
+  }
+  for (const status of bundle.sections) {
+    if (status.section === "errors")
+      status.omitted = Math.max(
+        0,
+        bundle.errors.totals.reduce((sum, row) => sum + row.count, 0) - bundle.errors.recent.length
+      );
+    if (status.section === "judging")
+      status.omitted = Math.max(0, bundle.judging.machineCount - bundle.judging.machines.length);
+    if (status.section === "ai")
+      status.omitted =
+        Math.max(0, bundle.ai.jobCounts.failed - bundle.ai.recentFailed.length) +
+        bundle.ai.recentFailed.filter(job => job.metricsOmitted).length;
+    if (status.section === "selected" && bundle.selected)
+      status.omitted =
+        bundle.selected.aiJobs.filter(job => job.metricsOmitted).length +
+        bundle.selected.submissions.reduce(
+          (sum, row) => sum + Math.max(0, row.testcaseCount - row.testcases.length),
+          0
+        ) +
+        bundle.selected.missingSubmissionIds.length +
+        bundle.selected.missingAiJobIds.length;
   }
   return JSON.parse(JSON.stringify(bundle, safeString));
 }
@@ -391,6 +263,12 @@ export class DiagnosticBundleService {
     });
     const bundle = finishBundle(
       {
+        sections: ["deployment", "health", "judging", "errors", "ai", "selected"].map(section => ({
+          section,
+          retentionDays: section === "errors" ? 1 : null,
+          limited: ["judging", "errors", "ai", "selected"].includes(section),
+          omitted: 0
+        })),
         bundle: {
           bundleVersion: 2,
           generatedAt: new Date(now).toISOString(),

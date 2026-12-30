@@ -17,7 +17,7 @@ const { ForbiddenException } = require("@nestjs/common");
 function fixture(rule = "strictioi") {
   const now = Date.now();
   const contest = { id: 1, rule, ruleOptions: {}, startTime: new Date(now - 60000), endTime: new Date(now + 60000), hideStatistics: false };
-  const user = { id: 7, allowed: [P.ViewContestScoreboard, P.ViewSubmission, P.ParticipateContest] };
+  const user = { id: 7, allowed: [P.ViewSite, P.ViewContestScoreboard, P.ViewSubmission, P.ParticipateContest] };
   const runs = [
     { id: 1, contestId: 1, contestProblemId: 2, submitterId: 7, submitTime: new Date(now - 30000), status: "PartiallyCorrect", score: 40, codeLanguage: "cpp", timeUsed: 55, memoryUsed: 64 },
     { id: 2, contestId: 1, contestProblemId: 2, submitterId: 7, submitTime: new Date(now - 20000), status: "PartiallyCorrect", score: 60, codeLanguage: "cpp", timeUsed: 55, memoryUsed: 64 }
@@ -27,18 +27,30 @@ function fixture(rule = "strictioi") {
   const privileges = { userHasPrivilege: async (who, privilege) => !!who?.allowed.includes(privilege) };
   const db = { getRepository: entity => {
     if (entity.name === "SubmissionEntity") return {
-      createQueryBuilder: () => { const q = { select: () => q, where: () => q, andWhere: () => q, getMany: async () => runs }; return q; },
+      createQueryBuilder: () => { const q = { select: () => q, where: () => q, andWhere: () => q,
+        leftJoin: () => q, addSelect: () => q, orderBy: () => q, limit: () => q, setParameter: () => q,
+        getRawMany: async () => runs.map(row => Object.fromEntries(Object.entries(row).map(([key,value])=>["s_"+key,value]))) }; return q; },
       findOneBy: async query => runs.find(run => run.id === query.id && run.contestId === query.contestId)
     };
     if (entity.name === "SubmissionDetailEntity") return {
       find: async ({ select, where }) => details.filter(row => where.submissionId.value.includes(row.submissionId))
         .map(row => Object.fromEntries(Object.keys(select).map(key => [key, row[key]])))
     };
-    if (entity.name === "UserEntity") return { findBy: async () => [{ id: 7, username: "owner" }] };
+    if (entity.name === "UserEntity") return { find: async () => [{ id: 7, username: "owner" }] };
     throw new Error("Unexpected repository: " + entity.name);
   } };
+  db.query = async (sql,ids) => {
+    assert.match(sql,/^SELECT id,username FROM user WHERE id IN/);
+    return ids.map(id=>({id,username:"owner"}));
+  };
+  db.findOne = async (entity, { where }) => { assert.equal(entity.name, "UserEntity"); return where.id === user.id ? user : null; };
+  db.transaction = (isolation, read) => {
+    assert.equal(isolation, "REPEATABLE READ");
+    return read(db);
+  };
   const access = Object.assign(Object.create(ContestAccessService.prototype), { db, privileges });
-  access.get = async who => ({ contest, manager: !!who?.manager });
+  access.get = access.open = async who => ({ contest, manager: !!who?.manager });
+  access.boardRows = async (snapshot, who) => ({ actor: who && await snapshot.findOne(require("../user/user.entity.ts").UserEntity, { where: { id: who.id } }), contest });
   const scores = Object.assign(Object.create(ContestScoreService.prototype), { db });
   const contestProblems = { problemList: async () => [{ id: 2, weight: 1, title: "Merged subtasks" }] };
   const service = Object.assign(Object.create(ContestService.prototype), { db, access, scores, contestProblems });
@@ -135,4 +147,45 @@ test("NOI and Strict IOI cannot expose live records through a configured hack wi
     f.contest.ruleOptions.hackEnabled = false;
     assert.equal((await f.access.hackAccess(f.user, f.contest)).allowed, false);
   }
+});
+
+test("a slow viewer lookup cannot open a private board across the old deadline", async t => {
+  const f = fixture("noi");
+  f.contest.isPublic = true;
+  f.contest.adminIds = [];
+  const actor = { id: 7, isAdmin: false, allowed: [P.ViewSite, P.ViewContest, P.ViewContestScoreboard] };
+  const staleSession = { ...actor, isAdmin: true };
+  let clock = +f.contest.endTime - 1;
+  t.mock.method(Date, "now", () => clock);
+  const snapshot = {
+    async findOne(entity, options) {
+      assert.equal(options.lock, undefined);
+      if (entity.name === "UserEntity") {
+        clock += 2;
+        return actor;
+      }
+      assert.equal(entity.name, "ContestEntity");
+      return f.contest;
+    },
+    getRepository(entity) {
+      assert.equal(entity.name, "TeamResourceEntity", "no grade or virtual run may be read");
+      return { findOne: async options => {
+        assert.equal(options.lock, undefined);
+        return null;
+      } };
+    }
+  };
+  f.service.db.transaction = (isolation, read) => {
+    assert.equal(isolation, "REPEATABLE READ");
+    return read(snapshot);
+  };
+  delete f.access.get;
+  delete f.access.open;
+  f.access.privileges.userHasPrivilege = async (user, privilege, view) => {
+    assert.equal(user, actor);
+    assert.equal(view.snapshot, snapshot);
+    return actor.allowed.includes(privilege);
+  };
+  await assert.rejects(f.service.ranklist(staleSession, 1), /Ranklist is hidden/);
+  assert.ok(clock > +f.contest.endTime);
 });

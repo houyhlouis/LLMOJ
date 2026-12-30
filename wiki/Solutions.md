@@ -10,6 +10,6 @@ To post a solution, create a discussion, choose the **Solution** type and the pr
 
 The author, or a user who can moderate discussions site-wide, can change an existing discussion into a solution (or back) if they can edit it; its ID, replies and link stay the same. Permission to edit a single discussion isn't enough to change its type. Old posts are never classified by guessing from their titles.
 
-Solutions written by AI are saved as solutions directly. When upgrading, older AI-written posts become solutions only when the AI job's record names both the post and its problem; everything else stays an ordinary discussion for its author or a moderator to classify. Running the migration again never creates copies.
+Solutions written by AI are saved as solutions directly. Each AI tutorial carries an assurance badge (**Code untested**, **Code passed samples**, **Code independently verified, awaiting activation**, **Active reference**, **Superseded**, **Code rejected**, or **No code**) alongside **Code tests do not prove the explanation.** (see [AI](AI.md#solutions-and-self-eval)). When upgrading, older AI-written posts become solutions only when the AI job's record names both the post and its problem; everything else stays an ordinary discussion for its author or a moderator to classify. Running the migration again never creates copies.
 
 Installations from before solutions existed need the `discussion.type` column and its index; see [Feature upgrades](Community-Upgrade.md).

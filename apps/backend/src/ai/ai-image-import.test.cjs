@@ -41,7 +41,7 @@ function fullImportService(responseForCall) {
           events.push({ kind: entity === ProblemJudgeInfoEntity ? 'judge' : entity === AiJobEntity ? 'job' : 'other', where, patch });
           return { affected: 1 };
         }
-      });
+      }, undefined, publish => publish());
       return { id: 15 };
     }
   };
@@ -191,6 +191,55 @@ test('full legacy image import persists IO in judge settings and state without a
   assert.deepEqual(created.contentSections.map(section => section.sectionTitle), ['题目描述', '输入格式', '输出格式', '数据范围与提示']);
   assert(!JSON.stringify(created).includes(namedEvidence));
   assert.equal(events.at(-1).kind, 'attachment');
+});
+
+test('only the committed draft checkpoint contributes its initial judging and first draft time', async t => {
+  const { bareProblemServices } = require('../problem/problem-test-services.cjs');
+  const { ProblemEntity } = require('../problem/problem.entity.ts');
+  const { svc, calls, events } = fullImportService(() => fixtureStatement());
+  const job = fixtureJob({ markdown: 'Read an integer.', features: { dispatch: 1 } });
+  let now = Date.now();
+  job.createdAt = new Date(now - 40);
+  t.mock.method(Date, 'now', () => now);
+  job.state.measuredWork = { queueWaitMs: 20 };
+  const writes = [], beforeCommit = [];
+  const problems = bareProblemServices();
+  problems.userHasCreateProblemPermission = async () => true;
+  problems.problemTypeFactoryService = { type: () => ({ getDefaultJudgeInfo: () => ({ timeLimit: 1000, memoryLimit: 128 }) }) };
+  problems.persistStatement = async () => ({ revision: 'draft' });
+  problems.connection = {
+    transaction: async (isolation, work) => {
+      assert.equal(isolation, 'SERIALIZABLE');
+      const id = 21 + writes.length;
+      let settings;
+      const result = await work({
+        save: async row => {
+          if (row instanceof ProblemEntity) row.id = id;
+          if (row instanceof ProblemJudgeInfoEntity) settings = row;
+        },
+        findOneBy: async () => settings,
+        update: async (type, where, patch) => {
+          if (type === AiJobEntity) writes.push(structuredClone(patch));
+          return { affected: 1 };
+        }
+      });
+      beforeCommit.push([job.problemId, job.state.initialJudging, structuredClone(job.state.measuredWork)]);
+      if (id === 21) {
+        now += 80;
+        throw Object.assign(new Error('conflict after checkpoint'), { driverError: { errno: 1020 } });
+      }
+      return result;
+    }
+  };
+  svc.problems = problems;
+  await svc.importProblem(job, { id: 1 }, {});
+  assert.equal(calls.length, 1);
+  assert.deepEqual(writes.map(w => [w.problemId, w.state.measuredWork.firstDraftMs]), [[21, 40], [22, 120]]);
+  assert.deepEqual(beforeCommit, Array(2).fill([undefined, undefined, { queueWaitMs: 20 }]));
+  assert.notEqual(writes[0].state.initialJudging, writes[1].state.initialJudging);
+  assert.equal(job.problemId, 22);
+  assert.deepEqual(job.state, writes[1].state);
+  assert.deepEqual(events.filter(event => event.kind === 'checkpoint').at(-1).state, job.state);
 });
 
 test('fixed fields create the exact original preset layout while tags/time/memory/Filename remain metadata', async () => {

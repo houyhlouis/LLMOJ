@@ -34,9 +34,18 @@ export class StudyListService {
     private readonly submissions: SubmissionService
   ) {}
 
+  private async visibleSummaries(lists: StudyListEntity[]) {
+    const ids = [...new Set(lists.flatMap(list => list.items.map(item => item.problemId)))];
+    const archived = await this.problems.archivedProblemIds(ids);
+    for (const list of lists) list.items = list.items.filter(item => !archived.has(item.problemId));
+    return lists;
+  }
+
   /** The user's lists in ID order, as the problem set lists problems. */
   async listOwned(user: UserEntity): Promise<StudyListEntity[]> {
-    return await this.db.getRepository(StudyListEntity).find({ where: { ownerId: user.id }, order: { id: "ASC" } });
+    return await this.visibleSummaries(
+      await this.db.getRepository(StudyListEntity).find({ where: { ownerId: user.id }, order: { id: "ASC" } })
+    );
   }
 
   /**
@@ -60,7 +69,7 @@ export class StudyListService {
       // All of the user's lists, so an empty page can say whether only the search found none
       this.db.getRepository(StudyListEntity).countBy({ ownerId: user.id })
     ]);
-    return { lists, count, total };
+    return { lists: await this.visibleSummaries(lists), count, total };
   }
 
   async findOwned(user: UserEntity, id: number): Promise<StudyListEntity> {
@@ -84,6 +93,7 @@ export class StudyListService {
     for (const problem of problems) {
       visible.push(
         !!problem &&
+          !problem.isArchived &&
           // eslint-disable-next-line no-await-in-loop -- Checked in order; most need no query
           (await this.problemAccess.userHasPermission(user, problem, ProblemPermissionType.View))
       );
@@ -101,7 +111,7 @@ export class StudyListService {
       )
     );
     const shownIndex = new Map(shown.map((problem, index) => [problem.id, index]));
-    return await Promise.all(
+    const details = await Promise.all(
       list.items.map(async (item, index) => {
         const problem = problems[index];
         if (!visible[index]) return { ...item, unavailable: true };
@@ -115,6 +125,7 @@ export class StudyListService {
         };
       })
     );
+    return details.filter((_, index) => !problems[index]?.isArchived);
   }
 
   /**
@@ -135,20 +146,29 @@ export class StudyListService {
     if (!list) return { error: "NOT_FOUND" };
     if (id && version !== list.version) return { error: "CHANGED" };
     const existingIds = new Set((list.items ?? []).map(item => item.problemId));
-    for (const item of changes.items) {
-      // Existing notes are the user's own data even if a problem was deleted or made private.
-      // Only newly added references need fresh problem-view authorization.
-      if (existingIds.has(item.problemId)) continue;
-      // eslint-disable-next-line no-await-in-loop -- Resolve access and parent checks before processing the next list.
-      const problem = await this.problems.findProblemById(item.problemId);
-      // eslint-disable-next-line no-await-in-loop -- Resolve access and parent checks before processing the next list.
-      if (!problem || !(await this.problemAccess.userHasPermission(user, problem, ProblemPermissionType.View)))
-        return { error: "PROBLEM_UNAVAILABLE" };
+    // Only new references need a grant. Existing notes survive deletion or revocation.
+    const added = changes.items.map(item => item.problemId).filter(problemId => !existingIds.has(problemId));
+    if (added.length) {
+      const problems = await this.problems.findProblemsByExistingIds(added, { fields: "references", visibleTo: user });
+      if (problems.some(problem => !problem || problem.isArchived)) return { error: "PROBLEM_UNAVAILABLE" };
+    }
+    // Archived items were omitted from the editor. Preserve them and their notes in their original positions.
+    const items = [...changes.items];
+    if (id) {
+      const present = new Set(items.map(item => item.problemId));
+      const omitted = list.items.filter(item => !present.has(item.problemId));
+      if (omitted.length) {
+        const hidden = await this.problems.archivedProblemIds(omitted.map(item => item.problemId));
+        list.items.forEach((item, index) => {
+          if (hidden.has(item.problemId)) items.splice(index, 0, item);
+        });
+        if (items.length > 1000) return { error: "INVALID" };
+      }
     }
     const values = {
       title,
       description: changes.description,
-      items: changes.items,
+      items,
       starred: changes.starred,
       archived: changes.archived
     };

@@ -204,7 +204,7 @@ test('a Linux cgroup probe without /proc/self/fd skips in Code and fails in Nati
   assert.equal(fs.existsSync(path.join(fixture.cwd, 'compiler-started')), false);
 });
 
-test('without the checker executable both native probes fail in Native and give a reason in Code', async t => {
+test('without the checker executable all native probes fail in Native and give a reason in Code', async t => {
   // Use the real wrapper and probes in a source tree with dependencies but no build/Release.
   const judge = fileURLToPath(new URL('../../apps/judge/', import.meta.url));
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'llmoj-checker-probe-'));
@@ -216,16 +216,19 @@ test('without the checker executable both native probes fail in Native and give 
   delete env.LLMOJ_REQUIRE_NATIVE;
   let output = '';
   const stdout = new Writable({ write(chunk, encoding, done) { output += chunk; done(); } });
+  const source = fs.readFileSync(path.join(cwd, 'src/checkers/builtin.test.cjs'), 'utf8');
+  const probes = [...source.matchAll(/^testWithChecker\(/gm)].length;
+  assert.ok(probes > 0, 'expected native checker probes');
   const probe = () => runSuite(process.execPath, ['--test', '--test-isolation=none', '--test-reporter=tap',
     '--test-name-pattern=^required native:', 'src/checkers/builtin.test.cjs'],
     { cwd, env, stdout, format: 'tap', timeout: 30000 });
   const optional = await probe();
   assert.equal(optional.ok, true, output);
-  assert.deepEqual([optional.executed, optional.skipped], [0, 2]);
-  assert.equal(optional.skips.filter(skip => skip.reason.startsWith('built-in checker executable is absent')).length, 2);
+  assert.deepEqual([optional.executed, optional.skipped], [0, probes]);
+  assert.equal(optional.skips.filter(skip => skip.reason.startsWith('built-in checker executable is absent')).length, probes);
   env.LLMOJ_REQUIRE_NATIVE = '1';
   const required = await probe();
   assert.equal(required.status, 1, output);
-  assert.deepEqual([required.failed, required.skipped], [2, 0]);
+  assert.deepEqual([required.failed, required.skipped], [probes, 0]);
   assert.match(output, /Missing required checker executable: .*build\/Release\/builtin_checker/);
 });

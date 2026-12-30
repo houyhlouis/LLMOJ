@@ -14,3 +14,19 @@ test('permission denial skips reading private tutorial contents',async()=>{const
 test('no samples never treats a tutorial as validated or launches a preflight',async()=>{const f=fixture([]);f.svc.runSandbox=async()=>assert.fail('must not run');await f.run();assert.equal(f.job.state.stdCode,undefined);assert.equal(f.job.state.referenceSource,undefined);assert(f.job.state.warnings.includes('REFERENCE_SAMPLES_UNAVAILABLE'));});
 test('invalid validation counts and infrastructure/cancel errors never silently become fallback success',async()=>{const f=fixture();f.svc.runSandbox=async()=>({validation:{samplesPassed:0,sampleInputsPassed:1,inputsPassed:0}});await assert.rejects(f.run(),/INVALID_SANDBOX_RESPONSE/);assert.equal(f.job.state.stdCode,undefined);for(const code of ['JOB_CANCELLED','PERMISSION_DENIED','SANDBOX_UNAVAILABLE','SANDBOX_GENERATION_FAILED']){f.svc.runSandbox=async()=>{throw new AiError(code);};await assert.rejects(f.run(),new RegExp(code));}});
 test('std retry removes reference provenance and preserves already published tutorial IDs',()=>{const f=fixture();const state=f.svc.retryState({status:'failed',action:'all',step:'testdata.validate-samples',error:'SANDBOX_GENERATION_FAILED: sample failed',state:{makeCode:source,plan:{},stdCode:source,stdFileIo:{inputFilename:'a.in',outputFilename:'a.out'},referenceSource:{kind:'tutorial'},discussionIds:{zh_CN:31,en_US:32}}},'std');assert.equal(state.stdCode,undefined);assert.equal(state.stdFileIo,undefined);assert.equal(state.referenceSource,undefined);assert.deepEqual(state.discussionIds,{zh_CN:31,en_US:32});assert(state.generationFailure);});
+
+test("tutorial validation uses the authoritative comparison for every built-in checker",async()=>{
+  for(const checker of [{type:"integers"},{type:"binary"},{type:"floats",precision:7},
+    ...["tokens","lines"].flatMap(type=>[true,false].map(caseSensitive=>({type,caseSensitive})))]){
+    const f=fixture();
+    f.snapshot.judgeInfo.checker=checker;
+    f.plan.builtinChecker={type:"binary"};
+    f.svc.runSandbox=async(_,request)=>{
+      assert.deepEqual(request.checker,checker);
+      assert.equal(request.checkerCode,undefined);
+      return {validation:{samplesPassed:1,sampleInputsPassed:1,inputsPassed:0}};
+    };
+    await f.run();
+    assert.equal(f.job.state.stdCode,source);
+  }
+});

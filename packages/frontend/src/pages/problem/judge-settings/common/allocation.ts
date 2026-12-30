@@ -1,6 +1,8 @@
 // How a problem's 100 points are divided, as the backend checks it when the settings are saved: members without a weight
 // share what the others leave, and members that all have one must add up to exactly 100.
 
+import { allocatedPoints, allocationError, roundPoints } from "@judge-protocol/point-allocation";
+
 interface Weighted {
   points?: number;
 }
@@ -20,12 +22,21 @@ export type AllocationError =
 // The total of a group that can't be saved and whether it is too large, or null if the group is valid. A group's only
 // member takes the full score (see dropLoneWeight).
 export function allocationProblem(members: Weighted[]): { sum: number; over: boolean } | null {
-  if (members.length < 2) return null;
+  const error = members.length < 2 ? null : allocationError(members);
+  // A single weight above 100 is too much as well
+  return error && { sum: error.sum, over: error.kind === "over" || error.sum > 100 };
+}
 
-  const weights = members.map(member => member.points).filter(points => points != null);
-  const sum = weights.reduce((total, points) => total + points, 0);
-  if (sum > 100) return { sum, over: true };
-  return weights.length === members.length && sum < 100 ? { sum, over: false } : null;
+// What a member without a weight gets, as the editor shows it
+export function defaultWeight(members: Weighted[]) {
+  const index = members.findIndex(member => member.points == null);
+  return index < 0 ? 0 : roundPoints(allocatedPoints(members)[index], 2);
+}
+
+// A weight as it was stored or written by hand. Decimals count: without them, saving the settings would quietly change
+// how the problem is scored.
+export function parseWeight(points: unknown, members: unknown[]) {
+  return members.length > 1 && typeof points === "number" && Number.isFinite(points) && points >= 0 ? points : null;
 }
 
 // The editor has no weight field for a group's only member, so a weight left over from deleted members, or stored by an

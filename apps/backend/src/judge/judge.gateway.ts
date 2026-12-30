@@ -9,8 +9,6 @@ import {
   OnGatewayDisconnect
 } from "@nestjs/websockets";
 
-import { currentRunnerCapabilities, type AiRunnerCapabilities } from "@libreoj/judge-protocol";
-
 import { Server, Socket } from "socket.io"; // eslint-disable-line import/no-extraneous-dependencies
 import SocketIOParser from "socket.io-msgpack-parser";
 import { Redis } from "ioredis";
@@ -22,24 +20,35 @@ import {
   AI_RECEIPT_VERSION,
   AiExecutionProgress,
   AiProgressWindow,
+  type AiRunnerCapabilities,
+  currentRunnerCapabilities,
+  type ExecutionSnapshot,
+  judgeWorkClass,
+  parseExecutionSnapshot,
   JudgeClientCapabilities,
   JudgeClientSystemInfo,
   JudgeTaskMeta,
+  type JudgeTaskPayload,
   JudgeTaskType,
+  legacyExecutionGroups,
+  type ScoringSubtask,
   JudgeUploadRequest,
   JudgeUploadTarget
 } from "@libreoj/judge-protocol";
 
+import { seededPreparation, skippedAiRequirements } from "./ai-requirements";
+import { collectTaskFileUuids } from "./judge-task-files";
 import { JudgeClientChange, JudgeClientService, REDIS_CHANNEL_JUDGE_CLIENT_CHANGED } from "./judge-client.service";
 
 import { JudgeClientEntity } from "./judge-client.entity";
+import { registerExecutionMetrics } from "./judge-execution-metrics";
 
 import {
   JudgeClaimOptions,
+  JudgeJobLease,
+  judgeTaskPriorityTypeOf,
+  nextJudgePoll,
   JudgeQueueService,
-  JudgeTask,
-  JudgeTaskExtraInfo,
-  JudgeTaskPriorityType,
   isFinalProgress,
   LEASE_RENEW_INTERVAL,
   LeasedJudgeTask
@@ -62,18 +71,27 @@ import { JudgePolicyService } from "../settings/judge-policy.service";
 import { SOCKET_IO_MAX_MESSAGE_SIZE } from "../socket-io.constants";
 
 // A task sent to a judge client connection, under the lease with this fence.
-interface JudgeTaskAssignment {
-  task: JudgeTask<JudgeTaskExtraInfo>;
-  fence: number;
+interface JudgeTaskAssignment extends LeasedJudgeTask {
   finished?: boolean;
+  cancelled?: boolean;
   aiProgress?: AiProgressWindow;
+  waitForCleanupAck?: boolean;
+  deliveredAt?: number;
+  submissionWaitMs?: number;
+  cleanupWatchdog?: ReturnType<typeof setTimeout>;
   // What it's judged with, recorded with its result
   judgeRuntimeId: number;
 }
 
+type LeaseClass = Pick<JudgeTaskPayload<unknown>, "type" | "priorityType"> & { submissionWaitMs?: number };
+
 interface PendingRelease {
   fence: number;
-  outcome: JudgeJobAttemptOutcome.Disconnected | JudgeJobAttemptOutcome.Abandoned;
+  outcome:
+    | JudgeJobAttemptOutcome.Disconnected
+    | JudgeJobAttemptOutcome.Abandoned
+    | JudgeJobAttemptOutcome.Incompatible
+    | JudgeJobAttemptOutcome.NotPrepared;
 }
 
 interface JudgeClientState {
@@ -81,12 +99,17 @@ interface JudgeClientState {
   judgeClient: JudgeClientEntity;
   // As announced by the judge client; null for one that announces nothing (protocol version 1)
   capabilities: JudgeClientCapabilities;
+  execution?: { at: number; snapshot: ExecutionSnapshot };
   // The record of the runtime it announced (protocol version 3), once recorded; null for none
   judgeRuntimeId: Promise<number>;
   // Tasks sent to this client, by task ID: until it acknowledges them, plus a grace time.
   // A client may only report progress for, and download files of, its own assigned tasks.
   assignedTasks: Map<string, JudgeTaskAssignment>;
-  // Resolves when the preceding immediately available claim has registered its assignment.
+  preparing: Map<JudgeJobLease, LeaseClass>;
+  empty: Map<string, { version: number; until: number; waiting?: Promise<void> }>;
+  capacity?: AbortController;
+  submissionTurn?: ReturnType<typeof setTimeout>;
+  // The chain ends when a successful lease counts against its actual class.
   claimFinished: Promise<void>;
   // A failed release still owns SQL capacity. Retry it before granting any other lease on this connection.
   pendingReleases: Map<string, PendingRelease>;
@@ -110,6 +133,10 @@ const REDIS_CHANNEL_CANCEL_TASK = "cancel-task";
 // held after that ended without a result, and its job is queued again.
 const ACKNOWLEDGED_TASK_GRACE_TIME = 10 * 1000;
 
+// The worker sent its terminal report. Allow five minutes to unlink
+// local scratch files, well beyond the worker's two-minute result timeout.
+const AI_CLEANUP_TIMEOUT = 5 * 60 * 1000;
+
 const MAX_FILES_PER_REQUEST = 10000;
 
 const CONSUME_TASK_RETRY_DELAY = 1000;
@@ -119,18 +146,24 @@ function logJudgeLockFailure(message: string, error: unknown): void {
   if (!LockLeaseLostError.isShutdown(error)) logger.error(`${message}: ${error}`);
 }
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 // Sent as the third argument of "ready"; judge clients that predate it ignore it (see apps/judge/src/rpc.ts).
 // progressAck: a "progress" message is acknowledged once processed (for a final result: stored).
 const SERVER_CAPABILITIES = {
-  progressAck: true
+  progressAck: true,
+  executionScheduling: 1
 };
 
 // Judge clients older than protocol version 2 announce nothing and are sent only submissions.
 const LEGACY_TASK_TYPES = [JudgeTaskType.Submission];
 
 const MAX_UPLOADS_PER_REQUEST = 20000;
+
+function backgroundLimit(capabilities: JudgeClientCapabilities): number {
+  return Math.max(
+    1,
+    Math.min(capabilities.aiExecutionSlots || 1, capabilities.consumerThreads - 1, capabilities.executionSlots - 1)
+  );
+}
 
 // A judge must advertise the required AI protocol, capabilities, quality policy and receipt version before it can
 // take an AI task. Its AI slots are capped to reserve at least one task thread for other work.
@@ -143,7 +176,7 @@ export function aiExecutionLimit(capabilities: JudgeClientCapabilities): number 
     !capabilities.aiReceiptVersions?.includes(AI_RECEIPT_VERSION)
   )
     return 0;
-  return Math.max(1, Math.min(capabilities.aiExecutionSlots || 1, capabilities.consumerThreads - 1));
+  return backgroundLimit(capabilities);
 }
 
 const isCount = (value: unknown, maximum: number) =>
@@ -171,6 +204,11 @@ function parseCapabilities(value: unknown): JudgeClientCapabilities {
     return null;
   return {
     protocolVersion: capabilities.protocolVersion,
+    ...(capabilities.protocolVersion >= 9 &&
+      capabilities.executionScheduling === 1 && { executionScheduling: 1 as const }),
+    ...(capabilities.protocolVersion >= AI_EXECUTION_PROTOCOL_VERSION &&
+      capabilities.aiCleanupAck === 1 && { aiCleanupAck: 1 as const }),
+    ...(capabilities.exactSubmissionScoring === true && { exactSubmissionScoring: true as const }),
     ...(currentRunnerCapabilities(capabilities.aiCapabilities) ? { aiCapabilities: capabilities.aiCapabilities } : {}),
     ...(Array.isArray(capabilities.aiQualityPolicyVersions)
       ? { aiQualityPolicyVersions: capabilities.aiQualityPolicyVersions.filter(v => isCount(v, 1000)).slice(0, 32) }
@@ -196,14 +234,6 @@ function isJudgeTaskMeta(value: unknown): value is JudgeTaskMeta {
     typeof taskMeta.taskId === "string" &&
     (Object.values(JudgeTaskType) as unknown[]).includes(taskMeta.type)
   );
-}
-
-// Every file a judge client needs for a task is referenced by its UUID somewhere in the task's payload.
-function collectFileUuids(value: unknown, result: Set<string>): void {
-  if (typeof value === "string") {
-    if (UUID_PATTERN.test(value)) result.add(value);
-  } else if (Array.isArray(value)) value.forEach(item => collectFileUuids(item, result));
-  else if (value && typeof value === "object") Object.values(value).forEach(item => collectFileUuids(item, result));
 }
 
 @WebSocketGateway({
@@ -257,6 +287,8 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
   }
 
   onModuleInit(): void {
+    if (this.metricsService)
+      registerExecutionMetrics(this.metricsService, () => this.mapSessionIdToJudgeClient.values());
     // Judge clients connected to this process
     this.metricsService?.gauge("libreoj_judge_clients", ["state"], gauge => {
       const states = [...this.mapSessionIdToJudgeClient.values()];
@@ -267,9 +299,11 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
       this.renewLeases().catch(e => logger.error(`Failed to renew judge task leases: ${e}`));
       const connected = [...this.mapSessionIdToJudgeClient.values()].filter(state => state.socket.connected);
       // Diagnostics are best effort; a Redis outage must not hold up the database lease renewal.
-      this.judgeClientService.noteConnected(connected.map(state => state.judgeClient.id)).catch(() => {
-        // Leave the last known time available. The next sampling tick retries.
-      });
+      this.judgeClientService
+        .noteConnected(connected.map(state => ({ id: state.judgeClient.id, sessionId: state.socket.id })))
+        .catch(() => {
+          // Leave the last known time available. The next sampling tick retries.
+        });
     }, LEASE_RENEW_INTERVAL);
     this.leaseRenewalTimer.unref();
   }
@@ -278,40 +312,49 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
     clearInterval(this.leaseRenewalTimer);
   }
 
-  // The leases of the tasks sent to connected judge clients don't expire while they stay connected.
+  // Preparation can take longer than a lease, for example during a storage outage.
   private async renewLeases(): Promise<void> {
-    const leases = [...this.mapSessionIdToJudgeClient].flatMap(([connectionId, state]) =>
-      [...state.assignedTasks.keys()].map(taskId => ({ taskId, connectionId }))
-    );
+    const leases = [...this.mapSessionIdToJudgeClient].flatMap(([connectionId, state]) => [
+      ...[...state.assignedTasks].map(([taskId, { fence }]) => ({ taskId, connectionId, fence })),
+      ...[...state.preparing.keys()].map(({ job, fence }) => ({ taskId: job.taskId, connectionId, fence }))
+    ]);
     await this.judgeQueueService.renewLeases(leases);
   }
 
   async availableAiCapabilities(): Promise<AiRunnerCapabilities[]> {
-    const clients = await this.judgeClientService.listJudgeClients();
-    const announced = await Promise.all(
-      clients
-        .filter(client => !client.draining)
-        .map(client => this.judgeClientService.getJudgeClientCapabilities(client))
-    );
-    return announced
-      .filter(capabilities => aiExecutionLimit(capabilities) > 0)
-      .map(capabilities => capabilities.aiCapabilities);
+    const states = await this.judgeClientService.fleetStates();
+    return states
+      .filter(
+        s =>
+          s.online &&
+          s.revoked === false &&
+          s.capabilities?.taskTypes.includes(JudgeTaskType.AiExecution) &&
+          aiExecutionLimit(s.capabilities) > 0
+      )
+      .map(s => s.capabilities.aiCapabilities);
   }
 
-  // Send the cancel task operation to ALL nodes
-  async cancelTask(taskId: string): Promise<void> {
+  // The resource transaction has already ended the lease. Notify connected workers after commit.
+  async notifyCancellation(taskId: string): Promise<void> {
     assertLockLeasesHeld();
-    await Promise.all(
-      [
-        writeWithLockLeases(this.redis, "publish", REDIS_CHANNEL_CANCEL_TASK, taskId),
-        this.judgeQueueService.cancel(taskId)
-      ].map(operation =>
-        operation.catch(e => {
-          if (e instanceof LockLeaseLostError) throw e;
-          logger.error(`Failed to cancel judge task ${taskId}: ${e}`);
-        })
-      )
-    );
+    try {
+      await writeWithLockLeases(this.redis, "publish", REDIS_CHANNEL_CANCEL_TASK, taskId);
+    } catch (e) {
+      if (e instanceof LockLeaseLostError) throw e;
+      logger.error(`Failed to announce cancellation of judge task ${taskId}: ${e}`);
+    }
+  }
+
+  // Cleanup may encounter a retired task whose old backend never canceled its job.
+  async cancelTask(taskId: string, retryOnFailure = false): Promise<void> {
+    assertLockLeasesHeld();
+    try {
+      await this.judgeQueueService.cancel(taskId);
+      await writeWithLockLeases(this.redis, "publish", REDIS_CHANNEL_CANCEL_TASK, taskId);
+    } catch (e) {
+      if (retryOnFailure || e instanceof LockLeaseLostError) throw e;
+      logger.error(`Failed to cancel judge task ${taskId}: ${e}`);
+    }
   }
 
   // A revoked judge client (its key was reset, or it was deleted) is disconnected at once, in every backend process;
@@ -344,7 +387,11 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
     const client = this.mapTaskIdToSocket.get(taskId);
     if (!client) return;
 
-    this.mapSessionIdToJudgeClient.get(client.id)?.assignedTasks.get(taskId)?.aiProgress?.cancel();
+    const current = this.mapSessionIdToJudgeClient.get(client.id)?.assignedTasks.get(taskId);
+    if (current?.task.type === JudgeTaskType.AiExecution) {
+      current.cancelled = true;
+      current.aiProgress?.cancel();
+    }
     client.emit("cancel", taskId);
   }
 
@@ -380,11 +427,9 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
         await this.judgeClientService.setJudgeClientOnlineSessionId(judgeClient, client.id);
         // What it leased through an earlier connection ended with it (e.g. this backend restarted meanwhile)
         await this.judgeQueueService.releaseEarlierLeases(judgeClient.id, client.id);
-        // Until it announces them again
-        await this.judgeClientService.updateJudgeClientCapabilities(judgeClient, null);
-
         if (!client.connected) {
           await this.judgeClientService.disconnectJudgeClient(judgeClient);
+          return;
         }
 
         assertLockLeasesHeld();
@@ -395,6 +440,8 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
           judgeRuntimeId: Promise.resolve(null),
           assignedTasks: new Map(),
           claimFinished: Promise.resolve(),
+          preparing: new Map(),
+          empty: new Map(),
           pendingReleases: new Map()
         });
       });
@@ -447,7 +494,12 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
     logger.log(message);
 
     this.mapSessionIdToJudgeClient.delete(client.id);
-    for (const assignment of state.assignedTasks.values()) assignment.aiProgress?.cancel();
+    state.capacity?.abort();
+    clearTimeout(state.submissionTurn);
+    for (const assignment of state.assignedTasks.values()) {
+      if (assignment.cleanupWatchdog) clearTimeout(assignment.cleanupWatchdog);
+      assignment.aiProgress?.cancel();
+    }
 
     // Another "connect" may be fired before the disconnect event
     // So directly call "disconnectJudgeClient" will disconnect the newly connected client
@@ -515,6 +567,14 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
     await this.judgeClientService.updateJudgeClientSystemInfo(state.judgeClient, systemInfo);
   }
 
+  @SubscribeMessage("executionStatus")
+  onExecutionStatus(@ConnectedSocket() client: Socket, @MessageBody() message: unknown): void {
+    const state = this.mapSessionIdToJudgeClient.get(client.id);
+    if (state?.capabilities?.executionScheduling !== 1) return;
+    const snapshot = parseExecutionSnapshot(message);
+    if (snapshot) state.execution = { at: Date.now(), snapshot };
+  }
+
   @SubscribeMessage("capabilities")
   async onCapabilities(@ConnectedSocket() client: Socket, @MessageBody() message: unknown): Promise<void> {
     const state = this.mapSessionIdToJudgeClient.get(client.id);
@@ -527,15 +587,21 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
       logger.warn(`Invalid "capabilities" from judge client ${client.id} (${state.judgeClient.name}), ignoring`);
       return;
     }
+    // Each parsed object identifies a new capability generation, even after a change back.
     state.capabilities = capabilities;
+    state.empty.clear();
+    state.capacity?.abort();
+    state.execution = undefined;
     // Before anything is awaited, so that the tasks this connection is sent next are recorded with it
-    if (capabilities.runtime) state.judgeRuntimeId = this.recordRuntime(state, capabilities.runtime);
+    state.judgeRuntimeId = capabilities.runtime
+      ? this.recordRuntime(state, capabilities.runtime)
+      : Promise.resolve(null);
     logger.log(
       `Judge client ${client.id} (${state.judgeClient.name}) judges ${capabilities.taskTypes.join(", ")} (protocol ${
         capabilities.protocolVersion
       })`
     );
-    await this.judgeClientService.updateJudgeClientCapabilities(state.judgeClient, capabilities);
+    await this.judgeClientService.updateJudgeClientCapabilities(state.judgeClient, capabilities, client.id);
     await state.judgeRuntimeId;
   }
 
@@ -568,7 +634,7 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
     }
 
     const allowedFileUuids = new Set<string>();
-    state.assignedTasks.forEach(({ task }) => collectFileUuids(task.extraInfo, allowedFileUuids));
+    state.assignedTasks.forEach(({ task }) => collectTaskFileUuids(task, allowedFileUuids));
     const deniedCount = fileUuids.filter(fileUuid => !allowedFileUuids.has(fileUuid)).length;
     if (deniedCount > 0) {
       logger.warn(
@@ -636,16 +702,28 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
    * While a contest is running, a judge machine keeps the policy's number of task threads for its submissions: once
    * its other tasks fill the rest, a thread asking for a task gets only those. It needs more threads than it keeps.
    */
-  private async claimOptions(state: JudgeClientState, active: JudgeTaskAssignment[]): Promise<JudgeClaimOptions> {
-    const skipArchitectures = await this.skippedArchitectures(state);
-    const architectures = skipArchitectures.length ? { skipArchitectures } : {};
-    if (!this.judgePolicyService) return architectures;
-    const policy = await this.judgePolicyService.current();
+  private async claimOptions(state: JudgeClientState, active: LeaseClass[]): Promise<JudgeClaimOptions> {
+    const skipRequirements = await this.skippedArchitectures(state);
+    if (aiExecutionLimit(state.capabilities) > 0)
+      skipRequirements.push(...skippedAiRequirements(state.capabilities.aiCapabilities));
+    else if (
+      state.capabilities?.taskTypes?.includes(JudgeTaskType.SelfEvalPrepare) &&
+      state.capabilities.aiCapabilities?.datasetSeeds !== 1
+    )
+      skipRequirements.push(seededPreparation);
     const threads = state.capabilities?.consumerThreads ?? 0;
+    const background =
+      active.filter(task => judgeWorkClass(task) === "background").length + (state.submissionTurn ? 1 : 0);
+    const limits = {
+      ...(skipRequirements.length ? { skipRequirements } : {}),
+      ...(threads > 1 && background >= backgroundLimit(state.capabilities) ? { excludeBackground: true } : {})
+    };
+    if (!this.judgePolicyService) return limits;
+    const policy = await this.judgePolicyService.current();
     const reserved = policy.contestReservedThreads;
-    const otherTasks = active.filter(({ task }) => task.priorityType !== JudgeTaskPriorityType.LiveContest).length;
+    const otherTasks = active.filter(task => judgeWorkClass(task) !== "live_contest").length;
     return {
-      ...architectures,
+      ...limits,
       liveContestOnly:
         reserved > 0 &&
         threads > reserved &&
@@ -661,50 +739,89 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
     taskId: string,
     release: PendingRelease
   ): Promise<void> {
+    if (state.pendingReleases.get(taskId)?.fence > release.fence) return;
     state.pendingReleases.set(taskId, release);
     await this.judgeQueueService.release(taskId, release.fence, client.id, release.outcome);
     if (state.pendingReleases.get(taskId) === release) state.pendingReleases.delete(taskId);
   }
 
-  private async tryAssign(client: Socket, state: JudgeClientState, threadId: number): Promise<boolean> {
-    if (!client.connected || this.mapSessionIdToJudgeClient.get(client.id) !== state || state.judgeClient.draining)
-      return false;
-    for (const [id, release] of state.pendingReleases)
-      // eslint-disable-next-line no-await-in-loop -- Confirm outstanding releases before making an admission decision.
-      await this.releaseForClient(client, state, id, release);
-    const active = [...state.assignedTasks.values()].filter(assignment => !assignment.finished);
-    if (state.capabilities && active.length >= state.capabilities.consumerThreads) return false;
-    const aiExecutions = active.filter(({ task }) => task.type === JudgeTaskType.AiExecution).length;
-    const taskTypes = (state.capabilities?.taskTypes ?? LEGACY_TASK_TYPES).filter(
-      type => type !== JudgeTaskType.AiExecution || aiExecutions < aiExecutionLimit(state.capabilities)
-    );
-    const judgeRuntimeId = await state.judgeRuntimeId;
-    const leased: LeasedJudgeTask = await this.judgeQueueService.claim(
-      { connectionId: client.id, judgeClientId: state.judgeClient.id, judgeRuntimeId },
-      taskTypes,
-      await this.claimOptions(state, active)
-    );
-    if (!leased) return false;
-    const { task, fence } = leased;
-    const assignment: JudgeTaskAssignment = { task, fence, judgeRuntimeId };
-    let delivered = false;
+  private async tryAssign(
+    client: Socket,
+    state: JudgeClientState,
+    threadId: number,
+    lease: JudgeJobLease,
+    capabilities: JudgeClientCapabilities
+  ): Promise<boolean> {
+    const { job, fence, owner } = lease;
+    const work: LeaseClass = { type: job.type, priorityType: judgeTaskPriorityTypeOf(job.priority) };
+    const kind = judgeWorkClass(work);
+    // Both timestamps come from the queue's clock, before preparation.
+    if (capabilities?.aiCleanupAck === 1 && (kind === "ordinary" || kind === "live_contest"))
+      work.submissionWaitMs = +job.selectedAt - +job.availableAt;
+    state.preparing.set(lease, work);
+    let assignment: JudgeTaskAssignment;
+    let release = true;
     try {
-      if (!(await this.checkConnection(client)) || state.judgeClient.draining) return false;
+      if (capabilities !== state.capabilities) return false;
+      const ready = await this.judgeQueueService.prepare(lease);
+      if (!ready) {
+        release = false;
+        return false;
+      }
+      const { task } = ready;
+      let payload: JudgeTaskPayload<unknown> = task;
+      if (task.type === JudgeTaskType.Submission && !state.capabilities?.exactSubmissionScoring) {
+        // Change only the provisional arithmetic on the wire. Keep the assigned
+        // judge info intact for scoring, acknowledgements and recovery.
+        const { judgeInfo } = (task.extraInfo ?? {}) as { judgeInfo?: { subtasks?: ScoringSubtask[] } };
+        if (judgeInfo?.subtasks?.length) {
+          const subtasks = legacyExecutionGroups(judgeInfo.subtasks);
+          payload = { ...task, extraInfo: { ...task.extraInfo, judgeInfo: { ...judgeInfo, subtasks } } };
+        }
+      }
+      if (!(await this.checkConnection(client)) || !(await this.judgeQueueService.ownsLease(lease))) return false;
+      if (
+        !client.connected ||
+        this.mapSessionIdToJudgeClient.get(client.id) !== state ||
+        state.judgeClient.draining ||
+        capabilities !== state.capabilities ||
+        state.assignedTasks.get(task.taskId)?.fence > fence
+      )
+        return false;
+      assignment = {
+        ...ready,
+        judgeRuntimeId: owner.judgeRuntimeId,
+        submissionWaitMs: work.submissionWaitMs,
+        // Pin the worker's promise at assignment, even across later announcements.
+        ...(task.type === JudgeTaskType.AiExecution &&
+          capabilities?.aiCleanupAck === 1 && { waitForCleanupAck: true, deliveredAt: performance.now() })
+      };
+      const previousWatchdog = state.assignedTasks.get(task.taskId)?.cleanupWatchdog;
+      if (previousWatchdog) clearTimeout(previousWatchdog);
       state.assignedTasks.set(task.taskId, assignment);
       this.mapTaskIdToSocket.set(task.taskId, client);
-      client.emit("task", threadId, task, () => this.onTaskAcknowledged(client, state, assignment));
-      delivered = true;
+      client.emit("task", threadId, payload, () => this.onTaskAcknowledged(client, state, assignment));
+      release = false;
+      assignment.observation?.delivered?.();
       return true;
     } finally {
-      if (!delivered) {
-        if (state.assignedTasks.get(task.taskId) === assignment) {
-          state.assignedTasks.delete(task.taskId);
-          if (this.mapTaskIdToSocket.get(task.taskId) === client) this.mapTaskIdToSocket.delete(task.taskId);
+      try {
+        if (release) {
+          if (assignment && state.assignedTasks.get(job.taskId) === assignment) {
+            state.assignedTasks.delete(job.taskId);
+            if (this.mapTaskIdToSocket.get(job.taskId) === client) this.mapTaskIdToSocket.delete(job.taskId);
+          }
+          await this.releaseForClient(client, state, job.taskId, {
+            fence,
+            outcome:
+              capabilities === state.capabilities
+                ? JudgeJobAttemptOutcome.Disconnected
+                : JudgeJobAttemptOutcome.Incompatible
+          });
         }
-        await this.releaseForClient(client, state, task.taskId, {
-          fence,
-          outcome: JudgeJobAttemptOutcome.Disconnected
-        });
+      } finally {
+        state.preparing.delete(lease);
+        if (!assignment || release) state.capacity?.abort();
       }
     }
   }
@@ -718,22 +835,80 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
     }
 
     /* eslint-disable no-await-in-loop */
-    while (await this.checkConnection(client)) {
-      const attempt = state.claimFinished.then(() => this.tryAssign(client, state, threadId));
-      state.claimFinished = attempt.then(
-        () => undefined,
-        () => undefined
-      );
+    for (;;) {
+      const previous = state.claimFinished;
+      let next: () => void;
+      state.claimFinished = new Promise(resolve => {
+        next = resolve;
+      });
+      await previous;
       try {
-        if (await attempt) return;
+        if (!client.connected || this.mapSessionIdToJudgeClient.get(client.id) !== state) return;
+        if (!state.capacity || state.capacity.signal.aborted) state.capacity = new AbortController();
+        const { signal } = state.capacity;
+        const { capabilities } = state;
+        for (const [id, release] of state.pendingReleases) await this.releaseForClient(client, state, id, release);
+        const active = [
+          ...[...state.assignedTasks.values()].filter(a => !a.finished).map(a => a.task),
+          ...state.preparing.values()
+        ];
+        const options =
+          !state.judgeClient.draining && (!capabilities || active.length < capabilities.consumerThreads)
+            ? await this.claimOptions(state, active)
+            : null;
+        const types =
+          options &&
+          (capabilities?.taskTypes ?? LEGACY_TASK_TYPES).filter(
+            type =>
+              type !== JudgeTaskType.AiExecution ||
+              (!options.liveContestOnly && !options.excludeBackground && aiExecutionLimit(capabilities) > 0)
+          );
+        if (signal.aborted) continue;
+        const queue = this.judgeQueueService;
+        const key = JSON.stringify([types, options]);
+        let empty = state.empty.get(key);
+        if (!empty || empty.version !== queue.availabilityVersion || empty.until <= Date.now()) {
+          const judgeRuntimeId = options && (await state.judgeRuntimeId);
+          if (options && !(await this.checkConnection(client))) return;
+          if (signal.aborted) continue;
+          const version = queue.availabilityVersion;
+          if (options) {
+            const lease = await queue.select(
+              { connectionId: client.id, judgeClientId: state.judgeClient.id, judgeRuntimeId },
+              types,
+              options,
+              (taskId, fence) =>
+                state.pendingReleases.set(taskId, { fence, outcome: JudgeJobAttemptOutcome.NotPrepared })
+            );
+            if (lease) {
+              // tryAssign counts the lease before its first await. Legacy clients
+              // report no capacity, so serialize their preparation too.
+              const assigned = this.tryAssign(client, state, threadId, lease, capabilities);
+              if (capabilities) next();
+              if (await assigned) return;
+              continue;
+            }
+          }
+          empty = { version, until: nextJudgePoll() };
+          state.empty.set(key, empty);
+        }
+        // A capacity change can wake several consumers without changing what they
+        // can take. Keep the original expiry when they find the same miss.
+        const miss = empty;
+        miss.waiting ??= queue.waitForJobs(miss.version, signal, miss.until).finally(() => {
+          miss.waiting = null;
+          if (!signal.aborted && state.empty.get(key) === miss) state.empty.delete(key);
+        });
+        next();
+        await miss.waiting;
       } catch (e) {
         if (!client.connected || this.mapSessionIdToJudgeClient.get(client.id) !== state) throw e;
         logger.error(`Failed to consume judge queue for client ${client.id} (${state.judgeClient.name}): ${e}`);
+        next();
         await new Promise(resolve => setTimeout(resolve, CONSUME_TASK_RETRY_DELAY));
-        continue;
+      } finally {
+        next();
       }
-      if (client.connected && this.mapSessionIdToJudgeClient.get(client.id) === state)
-        await this.judgeQueueService.waitForJobs();
     }
     /* eslint-enable no-await-in-loop */
   }
@@ -744,6 +919,37 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
     logger.verbose(
       `Judge client ${client.id} (${state.judgeClient.name}) acknowledged task { taskId: ${task.taskId}, type: ${task.type} }`
     );
+    if (assignment.cleanupWatchdog) clearTimeout(assignment.cleanupWatchdog);
+    if (task.type === JudgeTaskType.AiExecution && (!assignment.finished || assignment.cancelled))
+      this.judgeQueueService
+        .acknowledgeStopped(task.taskId, fence, client.id)
+        .catch(() => logger.warn(`Failed to record stop of judge task ${task.taskId}`));
+    // AI work and cancellations release their consumer here. Keep the
+    // assignment through the grace period for late progress from old clients.
+    if (!assignment.finished) {
+      assignment.finished = true;
+      // A long assignment can leave a stream of submissions one turn behind,
+      // even though the queue briefly empties at each dispatch. Lend one
+      // background slot for the delay of work still in flight. New arrivals
+      // cannot extend it or consume the next background turn's allowance.
+      if (assignment.waitForCleanupAck && !assignment.cancelled && client.connected && !state.submissionTurn) {
+        let delay = 0;
+        for (const current of state.assignedTasks.values())
+          if (!current.finished && current.submissionWaitMs > delay) delay = current.submissionWaitMs;
+        for (const current of state.preparing.values())
+          if (current.submissionWaitMs > delay) delay = current.submissionWaitMs;
+        // At most one second and a quarter of the preceding assignment's duration.
+        const duration = Math.min(delay, 1000, (performance.now() - assignment.deliveredAt) / 4);
+        if (duration >= 1) {
+          state.submissionTurn = setTimeout(() => {
+            state.submissionTurn = undefined;
+            state.capacity?.abort();
+          }, duration);
+          state.submissionTurn.unref();
+        }
+      }
+      state.capacity?.abort();
+    }
     if (this.mapTaskIdToSocket.get(task.taskId) === client) this.mapTaskIdToSocket.delete(task.taskId);
     setTimeout(async () => {
       if (state.assignedTasks.get(task.taskId) !== assignment) return;
@@ -806,15 +1012,41 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
         return accepted;
       });
       if (value.finished !== true) return await assignment.aiProgress.push(value);
-      if (!(await assignment.aiProgress.finish())) return false;
     }
-    const notCanceled = await this.judgeQueueService.onTaskProgress(message.taskMeta, lease, message.progress);
-    // Keep the assignment for idempotent final acknowledgements, but its durable lease has ended.
-    if (isFinalProgress(message.progress)) assignment.finished = true;
-    if (!notCanceled) {
-      logger.log(`Emitting cancel event for task ${message.taskMeta.taskId}`);
-      client.emit("cancel", message.taskMeta.taskId);
+    try {
+      if (type === JudgeTaskType.AiExecution) {
+        // A worker can have spent resources even if the buffered progress or
+        // fenced completion below has since been superseded by another lease.
+        assignment.observation?.report?.(message.progress as AiExecutionProgress);
+        if (!(await assignment.aiProgress.finish())) return false;
+      }
+      // Only the server's assignment contains the pinned settings, including the contest overlay.
+      const notCanceled = await this.judgeQueueService.onTaskProgress(assignment.task, lease, message.progress);
+      if (!assignment.waitForCleanupAck && !assignment.finished && isFinalProgress(message.progress)) {
+        assignment.finished = true;
+        state.capacity?.abort();
+      }
+      if (!notCanceled) {
+        logger.log(`Emitting cancel event for task ${taskId} from judge client ${client.id}`);
+        client.emit("cancel", taskId);
+      }
+      return notCanceled;
+    } finally {
+      // Interim AI counters return above. Even if cancellation prevented the
+      // terminal write, the worker still has to finish cleanup and acknowledge.
+      if (assignment.waitForCleanupAck && !assignment.cleanupWatchdog) {
+        const current = () =>
+          client.connected &&
+          this.mapSessionIdToJudgeClient.get(client.id) === state &&
+          state.assignedTasks.get(taskId) === assignment &&
+          !assignment.finished;
+        if (current())
+          assignment.cleanupWatchdog = setTimeout(() => {
+            if (!current()) return;
+            logger.warn(`Disconnecting judge client ${client.id} after AI cleanup timed out for task ${taskId}`);
+            client.disconnect(true);
+          }, AI_CLEANUP_TIMEOUT).unref();
+      }
     }
-    return notCanceled;
   }
 }

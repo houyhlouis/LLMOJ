@@ -9,6 +9,8 @@ import { RequestWithId } from "./common/request-id.middleware";
 import { EventReportService, EventReportType } from "./event-report/event-report.service";
 import { MetricsService } from "./metrics/metrics.service";
 import { isAiRequest, AI_ERROR_REPORT_MESSAGE } from "./ai/ai-security";
+import { urlErrorBody } from "./ai/ai-error-code";
+import { UrlImportError } from "./ai/url-import/types";
 import { localErrorDiagnostics, reportErrorClass, reportErrorMessage } from "./event-report/report-redaction";
 
 import { unexpectedErrors } from "./event-report/unexpected-errors";
@@ -17,6 +19,37 @@ import { LockLeaseLostError } from "./redis/lock-lease";
 const logger = new Logger("ErrorFilter");
 
 const CONNECTION_ERROR_LOG_INTERVAL = 60 * 1000;
+
+const statusCodes: Record<number, string> = {
+  400: "BAD_REQUEST",
+  401: "UNAUTHORIZED",
+  403: "FORBIDDEN",
+  404: "NOT_FOUND",
+  409: "CONFLICT",
+  413: "PAYLOAD_TOO_LARGE",
+  429: "RATE_LIMITED",
+  500: "INTERNAL_ERROR",
+  503: "SERVICE_UNAVAILABLE"
+};
+
+function publicError(exception: HttpException, requestId: string) {
+  const statusCode = exception.getStatus();
+  if (exception.cause instanceof UrlImportError) return { statusCode, requestId, ...urlErrorBody(exception.cause) };
+  const response = exception.getResponse();
+  const data = typeof response === "object" && response ? (response as Record<string, unknown>) : {};
+  const code = data.error;
+  const error =
+    typeof code === "string" && code.length <= 80 && /^[A-Z][A-Z0-9_]*$/.test(code)
+      ? code
+      : (statusCodes[statusCode] ?? "HTTP_ERROR");
+  return {
+    statusCode,
+    error,
+    requestId,
+    ...(error === "REJUDGE_IN_PROGRESS" && Number.isSafeInteger(data.batchId) ? { batchId: data.batchId } : {}),
+    ...(error === "SESSION_REVOCATION_UNAVAILABLE" && data.outcome === "pending" ? { outcome: "pending" } : {})
+  };
+}
 
 @Catch()
 export class ErrorFilter implements ExceptionFilter {
@@ -38,9 +71,16 @@ export class ErrorFilter implements ExceptionFilter {
       request = host.switchToHttp().getRequest<RequestWithSession & RequestWithId>();
       requestId = request.requestId ?? requestId;
       const response = host.switchToHttp().getResponse<Response>();
-      if (error instanceof HttpException) response.status(error.getStatus()).send(error.getResponse());
-      else if (error instanceof LockLeaseLostError) response.status(500).send({ error: error.code, requestId });
-      else response.status(500).send({ error: "INTERNAL_ERROR", requestId });
+      if (!response.headersSent) {
+        response.setHeader?.("X-Request-Id", requestId);
+        if (error instanceof HttpException) {
+          const body = publicError(error, requestId);
+          if ("retryAfter" in body && body.retryAfter !== undefined)
+            response.setHeader("Retry-After", String(body.retryAfter));
+          response.status(error.getStatus()).send(body);
+        } else if (error instanceof LockLeaseLostError) response.status(500).send({ error: error.code, requestId });
+        else response.status(500).send({ error: "INTERNAL_ERROR", requestId });
+      } else if (!response.writableEnded) response.end();
     }
 
     if (!(error instanceof HttpException)) {

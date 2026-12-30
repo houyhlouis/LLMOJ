@@ -1,4 +1,8 @@
+import { Points } from "@libreoj/judge-protocol";
+
 import type { ContestRule } from "./contest-rules";
+
+import type { GradeEvidence } from "../submission/submission-grade";
 
 export interface ScoringSubmission {
   id: number;
@@ -10,6 +14,7 @@ export interface ScoringSubmission {
   /** The problem data version it was judged with; null for a result from before data versions */
   problemDataVersionId?: number | null;
   subtasks?: { score: number; fullScore: number }[];
+  scoring?: GradeEvidence;
 }
 
 export interface ProblemScore {
@@ -28,8 +33,22 @@ export interface ProblemScore {
 
 interface StrictGroup {
   entry: ProblemScore;
-  exact: number;
+  exact: number | Points;
   full: boolean[];
+  weights?: Points[];
+  earned?: Points[];
+}
+
+function higher(a: number | Points, b: number | Points) {
+  if (typeof a === "number" && typeof b === "number") return a > b;
+  return (typeof a === "number" ? Points.from(a) : a).compare(typeof b === "number" ? Points.from(b) : b) > 0;
+}
+
+// In a mixed layout only the stored decimal is available for a historical
+// partial result. A historical full share still represents the entire share.
+function historicalPoints(subtask: { score: number; fullScore: number }, weight: Points) {
+  const points = Points.from(subtask.score);
+  return (subtask.fullScore > 0 && subtask.score === subtask.fullScore) || points.compare(weight) > 0 ? weight : points;
 }
 
 const invalidated = (status: string) => status === "Fake" || status === "Hacked";
@@ -44,6 +63,24 @@ const FULL_CREDIT_TOLERANCE = 1e-9;
 const fullCredit = (subtask: { score: number; fullScore: number }) =>
   subtask.score >= subtask.fullScore - FULL_CREDIT_TOLERANCE * Math.max(1, subtask.fullScore);
 
+export function submissionOrder(
+  a: Pick<ScoringSubmission, "id" | "submitTime">,
+  b: Pick<ScoringSubmission, "id" | "submitTime">
+) {
+  return +a.submitTime - +b.submitTime || a.id - b.id;
+}
+
+export function rankContest<T extends { userId: number; score: number; penalty: number }>(rows: T[]) {
+  rows.sort((a, b) => b.score - a.score || a.penalty - b.penalty || a.userId - b.userId);
+  // Equal score and penalty share the rank of the first of them
+  let rank = 0;
+  return rows.map((row, index) => {
+    const previous = rows[index - 1];
+    if (!previous || previous.score !== row.score || previous.penalty !== row.penalty) rank = index + 1;
+    return "rank" in row && row.rank === rank ? (row as T & { rank: number }) : { ...row, rank };
+  });
+}
+
 /**
  * NOI: latest; IOI: best; strict IOI: per-subtask best; ICPC: solved count and penalty.
  *
@@ -57,7 +94,9 @@ export function scoreContest(
   rule: ContestRule,
   startTime: Date,
   problems: { id: number; weight: number }[],
-  submissions: ScoringSubmission[]
+  submissions: readonly ScoringSubmission[],
+  ordered = false,
+  end = submissions.length
 ) {
   const problemIds = new Set(problems.map(problem => problem.id));
   const users = new Map<
@@ -73,7 +112,9 @@ export function scoreContest(
   const strictGroups = new Map<string, StrictGroup>();
   const strictChosen = new Map<string, StrictGroup>();
   const strictVersions = new Map<string, Set<string>>();
-  for (const s of [...submissions].sort((a, b) => +a.submitTime - +b.submitTime || a.id - b.id)) {
+  const input = ordered ? submissions : [...submissions].sort(submissionOrder);
+  for (let offset = 0; offset < end; offset++) {
+    const s = input[offset];
     if (!problemIds.has(s.contestProblemId)) continue;
     const row = getUser(s.submitterId);
     const prior = row.problems[s.contestProblemId];
@@ -93,7 +134,10 @@ export function scoreContest(
       if (s.status !== "Pending" && (!prior || (score >= (prior.score ?? -1) && prior.status !== "Accepted")))
         row.problems[s.contestProblemId] = makeEntry();
     } else if (rule === "strictioi") {
-      if (s.status === "Pending" || invalidated(s.status) || noAttemptPenalty(s.status)) {
+      // Preserve historical exclusions. New case-level errors can have earned
+      // points from other cases, even when they carry no ICPC attempt penalty.
+      const evidence = s.scoring?.version === 1 ? s.scoring : undefined;
+      if (s.status === "Pending" || invalidated(s.status) || (!evidence && noAttemptPenalty(s.status))) {
         if (!prior) row.problems[s.contestProblemId] = makeEntry(0);
         continue;
       }
@@ -115,45 +159,63 @@ export function scoreContest(
       const version = s.problemDataVersionId ?? null;
       const userProblem = `${s.submitterId}:${s.contestProblemId}`;
       // Never merge results of different data versions, or of different subtask layouts in one version
-      const group = `${userProblem}:${version ?? "legacy"}:${incoming.map(subtask => subtask.fullScore).join(",")}`;
+      const layout = evidence?.layout ?? incoming.map(subtask => subtask.fullScore).join(",");
+      const group = `${userProblem}:${version ?? "legacy"}:${layout}`;
       if (!strictVersions.has(userProblem)) strictVersions.set(userProblem, new Set());
       strictVersions.get(userProblem).add(String(version));
       const previous = strictGroups.get(group);
       const merged = [...(previous?.entry.subtasks ?? [])];
       const full = [...(previous?.full ?? [])];
+      const weights = previous?.weights ?? evidence?.subtasks.map(part => Points.fromRatio(part.weight));
+      const best =
+        weights && (previous?.earned?.slice() ?? merged.map((part, i) => historicalPoints(part, weights[i])));
       let improved = false;
       incoming.forEach((subtask, index) => {
         const earned = Math.max(0, Math.min(subtask.fullScore, subtask.score ?? 0));
-        const credited = s.subtasks?.length
-          ? fullCredit({ score: earned, fullScore: subtask.fullScore })
-          : s.status === "Accepted";
-        if (
-          !merged[index] ||
-          earned > merged[index].score ||
-          (earned === merged[index].score && credited && !full[index])
-        ) {
+        const exact = evidence
+          ? Points.fromRatio(evidence.subtasks[index].earned)
+          : weights && historicalPoints({ score: earned, fullScore: subtask.fullScore }, weights[index]);
+        const credited = evidence
+          ? evidence.subtasks[index].accepted
+          : s.subtasks?.length
+            ? fullCredit({ score: earned, fullScore: subtask.fullScore })
+            : s.status === "Accepted";
+        const difference = !merged[index] ? 1 : best ? exact.compare(best[index]) : earned - merged[index].score;
+        if (difference > 0 || (difference === 0 && credited && !full[index])) {
           merged[index] = { score: earned, fullScore: subtask.fullScore, submissionId: s.id };
+          if (best) best[index] = exact;
           full[index] = credited;
           improved = true;
         }
       });
-      if (previous && !improved) continue;
+      const firstExact = weights && !previous?.weights;
+      if (previous && !improved && !firstExact) continue;
+      // Keep the original calculation for a wholly historical group. New
+      // contributions are already weighted in points and must not be normalized again.
       const totalFull = merged.reduce((sum, subtask) => sum + subtask.fullScore, 0);
-      const exact = totalFull ? (merged.reduce((sum, subtask) => sum + subtask.score, 0) / totalFull) * 100 : 0;
+      const exact = best
+        ? best.reduce((sum, part) => sum.add(part), Points.from(0))
+        : totalFull
+          ? (merged.reduce((sum, subtask) => sum + subtask.score, 0) / totalFull) * 100
+          : 0;
+      const rounded = typeof exact === "number" ? Math.round(exact) : Math.min(100, exact.round());
       const accepted = totalFull > 0 && full.every(Boolean);
       const state: StrictGroup = {
         entry: {
-          ...makeEntry(Math.round(exact)),
-          status: accepted ? "Accepted" : exact > 0 ? "PartiallyCorrect" : s.status,
+          ...(improved ? makeEntry() : previous.entry),
+          score: rounded,
+          status: accepted ? "Accepted" : higher(exact, 0) ? "PartiallyCorrect" : s.status,
           subtasks: merged
         },
         exact,
+        weights,
+        earned: best,
         full
       };
       strictGroups.set(group, state);
       // The user's problem shows the best group, compared exactly; on a tie the earlier one stays
       const chosen = strictChosen.get(userProblem);
-      if (!chosen || chosen === previous || exact > chosen.exact) {
+      if (!chosen || chosen === previous || higher(exact, chosen.exact)) {
         row.problems[s.contestProblemId] = state.entry;
         strictChosen.set(userProblem, state);
       }
@@ -185,12 +247,5 @@ export function scoreContest(
         if (rule === "noi" || rule === "ioi") row.penalty = Math.max(row.penalty, entry.seconds);
       }
     }
-  const rows = [...users.values()].sort((a, b) => b.score - a.score || a.penalty - b.penalty || a.userId - b.userId);
-  // Equal score and penalty share the rank of the first of them
-  let rank = 0;
-  return rows.map((row, index) => {
-    const previous = rows[index - 1];
-    if (!previous || previous.score !== row.score || previous.penalty !== row.penalty) rank = index + 1;
-    return { ...row, rank };
-  });
+  return rankContest([...users.values()]);
 }

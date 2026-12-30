@@ -4,6 +4,8 @@ import { InjectDataSource } from "@nestjs/typeorm";
 import { DataSource, EntityManager } from "typeorm";
 
 import { ProblemEntity } from "./problem.entity";
+import { readProblemForAccess } from "./problem-access-read";
+import { lockProblemRow } from "./problem-row-lock";
 
 import { UserEntity } from "../user/user.entity";
 import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
@@ -39,14 +41,41 @@ export class ProblemAccessService {
     private readonly configService: ConfigService
   ) {}
 
+  /** Progress delivery already joins the current problem in its authorization read.
+   * An unclassified or superseded data set never grants public access. */
+  async canReadTestData(user: UserEntity, problem: ProblemEntity, refresh = false): Promise<boolean> {
+    if (
+      !problem ||
+      (refresh && !(await this.userHasPermission(user, problem, ProblemPermissionType.View, undefined, "response"))) ||
+      !(await this.userPrivilegeService.permissionDecision(user, UserPrivilegeType.ReadProblemData, true))
+    )
+      return false;
+    if (problem.privateTestData === false) return true;
+    return (
+      !!user &&
+      ((await this.userPrivilegeService.permissionDecision(user, UserPrivilegeType.ReadProblemData, false)) ||
+        (await this.userHasPermission(user, problem, ProblemPermissionType.Modify)))
+    );
+  }
+
   async userHasPermission(
     user: UserEntity,
     problem: ProblemEntity,
     type: ProblemPermissionType,
     hasPrivilege?: boolean,
-    manager?: EntityManager
+    context?: EntityManager | "response"
   ): Promise<boolean> {
     if (!problem) return false;
+    if (context === "response") {
+      const current = await readProblemForAccess(this.connection.getRepository(ProblemEntity), problem.id, user);
+      if (!current) return false;
+      // Subsequent checks, including the public/private classification, must
+      // use the refreshed row and cannot reuse a previously computed grant.
+      Object.assign(problem, current);
+      if (!(await this.userPrivilegeService.userHasPrivilege(user, UserPrivilegeType.ViewSite))) return false;
+      return await this.userHasPermission(user, problem, type);
+    }
+    const manager = context;
     if (!(await this.userPrivilegeService.userHasPrivilege(user, UserPrivilegeType.ViewProblem, manager))) return false;
     const teamAccess = await teamResourceAccess(
       manager ?? this.connection,
@@ -208,18 +237,77 @@ export class ProblemAccessService {
     return await this.userPrivilegeService.permissionDecision(user, UserPrivilegeType.CreateProblem, fallback, manager);
   }
 
-  /** Requires the acting user, if given, to be able to modify the problem now (inside the caller's transaction). */
+  async lockAndCheckTagManagement(manager: EntityManager, actorId: number): Promise<boolean> {
+    const current = await manager.findOne(UserEntity, { where: { id: actorId }, lock: { mode: "pessimistic_read" } });
+    return await this.canManageTags(current, manager);
+  }
+
+  async canManageTags(current: UserEntity, manager?: EntityManager): Promise<boolean> {
+    return (
+      !!current &&
+      (await this.userPrivilegeService.userHasPrivilege(current, UserPrivilegeType.ViewSite, manager)) &&
+      (await this.userPrivilegeService.userHasPrivilege(current, UserPrivilegeType.ViewProblem, manager)) &&
+      (await this.userPrivilegeService.permissionDecision(
+        current,
+        UserPrivilegeType.ManageProblemTags,
+        await this.userPrivilegeService.userHasPrivilege(current, UserPrivilegeType.ManageProblem, manager),
+        manager
+      ))
+    );
+  }
+
+  private async lockedEditor(
+    manager: EntityManager,
+    problem: ProblemEntity,
+    actorId: number,
+    permission: ProblemPermissionType
+  ) {
+    if (!problem) return null;
+    const actor = await manager.findOne(UserEntity, { where: { id: actorId }, lock: { mode: "pessimistic_read" } });
+    if (
+      !actor ||
+      !(await this.userPrivilegeService.userHasPrivilege(actor, UserPrivilegeType.ViewSite, manager)) ||
+      !(await this.userHasPermission(actor, problem, permission, undefined, manager))
+    )
+      return null;
+    return actor;
+  }
+
+  async canManageVisibility(manager: EntityManager, problem: ProblemEntity, actor: UserEntity) {
+    return !!actor && !!(await this.lockedEditor(manager, problem, actor.id, ProblemPermissionType.ManagePublicness));
+  }
+
+  /** Recheck both the actor and the problem under the same locks as lifecycle changes. */
+  async lockAndCheckPermission(
+    manager: EntityManager,
+    problemId: number,
+    actorId: number,
+    permission: ProblemPermissionType,
+    lock: "pessimistic_read" | "pessimistic_write"
+  ) {
+    const current = await lockProblemRow(manager, problemId, lock);
+    return !!(await this.lockedEditor(manager, current, actorId, permission));
+  }
+
+  /** Reject unauthorized edits under lock. The return value controls the upload quota exemption. */
   async authorizeProblemMutation(
     manager: EntityManager,
     problem: ProblemEntity,
-    actingUser?: UserEntity
-  ): Promise<void> {
-    // Legacy internal callers retain their existing authorization contract; HTTP callers always supply the actor.
-    if (!actingUser) return;
-    if (
-      !(await this.userPrivilegeService.userHasPrivilege(actingUser, UserPrivilegeType.ViewSite, manager)) ||
-      !(await this.userHasPermission(actingUser, problem, ProblemPermissionType.Modify, undefined, manager))
-    )
+    actingUser?: UserEntity,
+    lock: "pessimistic_read" | "pessimistic_write" = "pessimistic_read",
+    mutation: "files" | "type" = "files"
+  ): Promise<boolean> {
+    const current = await lockProblemRow(manager, problem.id, lock);
+    // Internal jobs have their own authorization, but still serialize with every publisher.
+    if (!current) throw new ForbiddenException();
+    if (!actingUser) return false;
+    const actor = await this.lockedEditor(manager, current, actingUser.id, ProblemPermissionType.Modify);
+    if (!actor) throw new ForbiddenException();
+    if (mutation === "type") {
+      if (!(await this.userHasPermission(actor, current, ProblemPermissionType.Delete, undefined, manager)))
+        throw new ForbiddenException();
+    } else if (!(await this.userPrivilegeService.userHasPrivilege(actor, UserPrivilegeType.EditProblemData, manager)))
       throw new ForbiddenException();
+    return await this.userPrivilegeService.userHasPrivilege(actor, UserPrivilegeType.ManageProblem, manager);
   }
 }

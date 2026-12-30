@@ -1,22 +1,63 @@
 import { calibrationExamples, type CalibrationAnchor } from "./codeforces-calibration";
 import { AiError } from "./ai.types";
 
-const words = (text: string) =>
-  new Set(
-    text
+// Translate topic vocabulary only. Preserve mathematical identifiers and Latin words in mixed statements.
+export const topicNames: Record<string, string> = {
+  "binary search": "二分查找",
+  "two pointers": "双指针",
+  "brute force": "暴力枚举",
+  "dynamic programming": "动态规划",
+  dp: "动态规划",
+  "data structures": "数据结构",
+  "dfs and similar": "深度优先搜索",
+  greedy: "贪心",
+  graphs: "图论",
+  trees: "树形",
+  "shortest paths": "最短路",
+  "number theory": "数论",
+  math: "数学",
+  strings: "字符串",
+  hashing: "哈希",
+  combinatorics: "组合数学",
+  sortings: "排序",
+  geometry: "几何",
+  games: "博弈",
+  "constructive algorithms": "构造",
+  implementation: "模拟",
+  bitmasks: "位掩码",
+  probabilities: "概率",
+  flows: "网络流",
+  dsu: "并查集",
+  "divide and conquer": "分治",
+  matrices: "矩阵",
+  interactive: "交互",
+  "graph matchings": "图匹配",
+  schedules: "调度",
+  "ternary search": "三分查找"
+};
+export function calibrationTerms(text: string) {
+  const extra = Object.entries(topicNames)
+    .filter(([, name]) => text.includes(name))
+    .map(([tag]) => tag);
+  const result = new Set(
+    [text, ...extra]
+      .join(" ")
       .toLowerCase()
       .normalize("NFKC")
-      .match(/[a-z0-9]{3,}/g) || []
+      .match(/[a-z0-9]{3,}|\bdp\b/g) || []
   );
+  if (result.has("dynamic") && result.has("programming")) result.add("dp");
+  return result;
+}
 
 /** Keep every band represented. With sparse matches, expand to two anchors per band.
  * Rank from authored text only, never the expected answer or target rating. */
 export function shortlistCalibration(problem: string, pool: CalibrationAnchor[] = calibrationExamples) {
-  const terms = words(problem);
+  const terms = calibrationTerms(problem);
   const ranked = pool
     .map(row => ({
       row,
-      score: [...words(`${row.title} ${row.tags.join(" ")}`)].filter(term => terms.has(term)).length
+      score: [...calibrationTerms(`${row.title} ${row.tags.join(" ")}`)].filter(term => terms.has(term)).length
     }))
     .sort((a, b) => b.score - a.score || a.row.id.localeCompare(b.row.id, "en"));
   const matching = ranked.filter(item => item.score > 0);

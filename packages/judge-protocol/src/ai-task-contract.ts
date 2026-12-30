@@ -23,7 +23,25 @@ export interface AiRunnerCapabilities {
   scoring: string[];
   compileLink: boolean;
   qualification: boolean;
+  buildReceipts?: 1;
+  verificationReceipts?: 1;
+  datasetSeeds?: 1;
+  smallGeneratorSearch?: 1;
+  searchBatches?: 1;
+  generatorReplay?: 1;
+  wholeProgram?: 1;
+  selfEvalProbe?: 1;
+  resultBundle?: 1;
+  filteredQualification?: 1;
   sharedQualification?: 1;
+  compoundExecution?: 1;
+  semanticControls?: 1;
+  verifiedTargets?: 1;
+  targetMeanings?: 1;
+  protocolExecution?: 1;
+  protocolDefaults?: 1;
+  holdoutExclusion?: 1;
+  protectedSamples?: 1;
   receipts: boolean;
 }
 /** No persistent duplex or cross-case communication-length reducer is implemented. */
@@ -34,7 +52,25 @@ export const AI_RUNNER_CAPABILITIES: AiRunnerCapabilities = {
   scoring: ["case:binary"],
   compileLink: true,
   qualification: true,
+  buildReceipts: 1,
+  verificationReceipts: 1,
+  datasetSeeds: 1,
+  smallGeneratorSearch: 1,
+  searchBatches: 1,
+  generatorReplay: 1,
+  wholeProgram: 1,
+  selfEvalProbe: 1,
+  resultBundle: 1,
+  filteredQualification: 1,
   sharedQualification: 1,
+  compoundExecution: 1,
+  semanticControls: 1,
+  verifiedTargets: 1,
+  targetMeanings: 1,
+  protocolExecution: 1,
+  protocolDefaults: 1,
+  holdoutExclusion: 1,
+  protectedSamples: 1,
   receipts: true
 };
 export function taskCapabilityGaps(contract: AiTaskContract, available?: AiRunnerCapabilities): string[] {

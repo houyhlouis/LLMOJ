@@ -4,6 +4,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { componentHarness } = require("./helpers/component-harness.cjs");
+const { aiModules } = require("./helpers/transport.cjs");
 
 const page = "pages/ai/AiFailureDetails.tsx";
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -11,20 +12,12 @@ const text = node => (node == null || typeof node === "boolean" ? "" : typeof no
 
 // The AI API as aiCall reaches it, answering from `answers` by method
 function aiApi(answers, calls) {
-  return {
-    axios: {
-      post: async (url, body) => {
-        const method = url.replace(/^.*api\/ai\//, "");
-        calls.push({ method, body });
-        const answer = answers[method];
-        if (!answer) return { status: 200, data: { error: "NO_SUCH_JOB" }, headers: {} };
-        return { status: 200, data: typeof answer === "function" ? answer(body) : answer, headers: {} };
-      },
-      isCancel: () => false
-    },
-    "@/utils/callApiWithFileUpload": { callApiWithFileUpload: async () => ({}) },
-    "@/utils/session": { noteSessionEnded() {}, responseRequestId() {}, sessionHeaders: () => ({}) }
-  };
+  return aiModules((method, body) => {
+    calls.push({ method, body });
+    const answer = answers[method];
+    if (!answer) return { error: "NO_SUCH_JOB" };
+    return typeof answer === "function" ? answer(body) : answer;
+  });
 }
 
 const job = (overrides = {}) => ({
@@ -111,6 +104,22 @@ test("an observation says what failed, how, and what it was compared with", () =
   assert.deepEqual(h.all(node => node.type?.name === "ArtifactView").map(node => node.props.artifact.role), ["input", "actual", "expected"]);
 });
 
+test("a protected validation case tells its status and nothing about its content", () => {
+  // Whatever an answer holds beside the mark, none of it is shown
+  const h = componentHarness(page, {
+    component: "ObservationView",
+    props: { job: job(), observation: observation({ protected: true, replay: { available: true } }), onReplayed() {} },
+    deps: aiApi({}, [])
+  });
+  const shown = h
+    .all(node => node.type === "p" || node.type?.name === "Button")
+    .map(text)
+    .join(" ");
+  assert.match(shown, /^Outputs differ · .* This validation case is protected/);
+  assert.doesNotMatch(shown, /differential case|WA|token|subtask|Replay/);
+  assert.equal(h.all(node => ["ArtifactView", "ReplayPanel", "Button"].includes(node.type?.name)).length, 0);
+});
+
 test("a challenge that survived says whether its search could run, and its small counterexample isn't a rejection", () => {
   const survived = observation({
     kind: "challenge_survived",
@@ -130,7 +139,7 @@ test("a challenge that survived says whether its search could run, and its small
   });
   let h = componentHarness(page, { component: "ObservationView", props: { job: job(), observation: survived }, deps: aiApi({}, []) });
   let all = text(h.all(node => node.type === "p"));
-  assert.match(all, /A wrong or slow algorithm wasn't rejected · challenge greedy/);
+  assert.match(all, /A wrong or slow algorithm wasn't rejected · wrong or slow solution greedy/);
   assert.match(all, /stopped after 0 of 16 attempts: no test case could be replaced, so it couldn't go on/);
   assert.doesNotMatch(all, /Evidence kept/);
   const related = observation({ fatal: false, current: false, relation: "small_counterexample", role: "quality-challenge-0", candidate: "greedy", execution: undefined });

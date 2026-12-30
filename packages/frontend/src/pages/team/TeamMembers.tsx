@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { observer } from "mobx-react";
 import {
   Button,
@@ -10,6 +10,7 @@ import {
   Loader,
   Message,
   Modal,
+  Pagination,
   Segment,
   Table
 } from "semantic-ui-react";
@@ -17,6 +18,7 @@ import { appState } from "@/appState";
 import UserLink from "@/components/UserLink";
 import UserSearch from "@/components/UserSearch";
 import copyToClipboard from "@/utils/copyToClipboard";
+import { MemberPicker } from "./TeamPicker";
 import { dateText, teamApi, tr } from "./api";
 import style from "./TeamPage.module.less";
 import membersStyle from "./TeamMembers.module.less";
@@ -27,12 +29,17 @@ interface TeamMembersProps {
   team: any;
   membership: any;
   permissions: string[];
-  members: any[];
   groups: any[];
+  /** Changes when the team was read again, e.g. after a change to its members */
+  version: unknown;
   busy: boolean;
   run: (action: string, body: any) => Promise<any | null>;
   error: string;
 }
+
+const MEMBERS_PER_PAGE = 50;
+// As many as one bulk action takes
+const MAX_SELECTED = 1000;
 
 const memberStatus = (member: any) => ({ member: "active", applicant: "pending" })[member?.status] || member?.status;
 const permissionLabels = () => [
@@ -50,8 +57,8 @@ export default observer(function TeamMembers({
   team,
   membership,
   permissions,
-  members,
   groups,
+  version,
   busy,
   run,
   error
@@ -64,6 +71,12 @@ export default observer(function TeamMembers({
   const [statusFilter, setStatusFilter] = useState("all");
   const [groupFilter, setGroupFilter] = useState("all");
   const [selected, setSelected] = useState<number[]>([]);
+  // One page of the matching members; `known` keeps everybody seen, because a selection goes over several pages
+  const [query, setQuery] = useState({ search: "", page: 1 });
+  const [result, setResult] = useState<{ members: any[]; total: number; memberTotal: number }>(null);
+  const [loading, setLoading] = useState(false);
+  const [known, setKnown] = useState<ReadonlyMap<number, any>>(new Map());
+  const filtered = result?.members ?? [];
   const [editor, setEditor] = useState<any>(null);
   const [confirmation, setConfirmation] = useState<any>(null);
   const [groupId, setGroupId] = useState(0);
@@ -91,22 +104,78 @@ export default observer(function TeamMembers({
       pending: tr("待审核", "Pending"),
       blocked: tr("黑名单", "Blocked")
     })[memberStatus(member)] || member.status;
-  const filtered = members.filter(member => {
-    const query = search.trim().toLowerCase();
-    return (
-      (statusFilter === "all" || memberStatus(member) === statusFilter) &&
-      (groupFilter === "all" || (groupFilter === "none" ? !member.groupId : member.groupId === Number(groupFilter))) &&
-      (!query ||
-        [member.userMeta?.username, member.userId, member.note, member.application]
-          .join(" ")
-          .toLowerCase()
-          .includes(query))
-    );
+  const request = (page: number, pageSize: number) => ({
+    teamId,
+    page,
+    pageSize,
+    status: statusFilter,
+    ...(query.search ? { search: query.search } : {}),
+    ...(groupFilter === "all" ? {} : { group: groupFilter === "none" ? "none" : Number(groupFilter) })
   });
+  const remember = (rows: any[], fresh = false) =>
+    setKnown(previous => new Map([...(fresh ? [] : previous), ...rows.map((row): [number, any] => [row.userId, row])]));
 
+  // The text is searched for once the typing pauses
   useEffect(() => {
-    setSelected(ids => ids.filter(id => members.some(member => member.userId === id)));
-  }, [members]);
+    const timer = setTimeout(
+      () => setQuery(previous => (previous.search === search.trim() ? previous : { search: search.trim(), page: 1 })),
+      300
+    );
+    return () => clearTimeout(timer);
+  }, [search]);
+  useEffect(() => setSelected([]), [version]);
+  const [selecting, setSelecting] = useState(false);
+  const selection = useRef<AbortController>(null);
+  // With another search or filter, "all that match" would be others than the ones asked for
+  useEffect(
+    () => () => {
+      selection.current?.abort();
+      setSelecting(false);
+    },
+    [teamId, version, search, statusFilter, groupFilter]
+  );
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    teamApi("members", request(query.page, MEMBERS_PER_PAGE), { signal: controller.signal })
+      .then(value => {
+        setResult(value);
+        remember(value.members, query.page === 1 && !selected.length);
+        // Members left while this page was open
+        if (!value.members.length && query.page > 1) setQuery({ ...query, page: 1 });
+      })
+      .catch(reason => {
+        if (!controller.signal.aborted) setLocalError(reason.message);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [teamId, version, query, statusFilter, groupFilter]);
+  // Everybody who matches, with their state and permissions, which the bulk actions need; at most as many as those take
+  async function selectMatching() {
+    const controller = new AbortController();
+    selection.current?.abort();
+    selection.current = controller;
+    setSelecting(true);
+    setLocalError("");
+    try {
+      const rows: any[] = [];
+      for (let page = 1; rows.length < Math.min(result.total, MAX_SELECTED); page++) {
+        // eslint-disable-next-line no-await-in-loop -- One page after the other, at most ten
+        const { members } = await teamApi("members", request(page, 100), { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        if (!members.length) break;
+        rows.push(...members);
+      }
+      remember(rows);
+      setSelected(rows.slice(0, MAX_SELECTED).map(row => row.userId));
+    } catch (reason) {
+      if (!controller.signal.aborted) setLocalError(reason.message);
+    } finally {
+      if (selection.current === controller) setSelecting(false);
+    }
+  }
   useEffect(() => {
     setSelected([]);
     setEditor(null);
@@ -152,7 +221,7 @@ export default observer(function TeamMembers({
   }
   function eligible(action: string, ids = selected): number[] {
     return ids.filter(id => {
-      const member = members.find(item => item.userId === id);
+      const member = known.get(id);
       if (!member) return false;
       if (!["note", "setGroup"].includes(action) && id === team.ownerId) return false;
       if (!["note", "setGroup"].includes(action) && member.permissions?.length && !owner) return false;
@@ -166,7 +235,7 @@ export default observer(function TeamMembers({
   function openEditor(mode: string, ids: number[] = selected, group?: any) {
     setLocalError("");
     setNotice("");
-    const member = ids.length === 1 ? members.find(item => item.userId === ids[0]) : null;
+    const member = ids.length === 1 ? known.get(ids[0]) : null;
     setGroupId(member?.groupId || 0);
     setNote(member?.note || "");
     setGrants(member?.permissions || []);
@@ -276,13 +345,18 @@ export default observer(function TeamMembers({
             label={tr("搜索成员", "Search members")}
             icon="search"
             value={search}
-            placeholder={tr("用户名、编号或备注", "Username, ID or note")}
+            placeholder={
+              manage ? tr("用户名、编号或备注", "Username, ID or note") : tr("用户名或编号", "Username or ID")
+            }
             onChange={(_, data) => setSearch(data.value)}
           />
           <Form.Select
             label={tr("状态", "Status")}
             value={statusFilter}
-            onChange={(_, data) => setStatusFilter(String(data.value))}
+            onChange={(_, data) => {
+              setStatusFilter(String(data.value));
+              setQuery({ ...query, page: 1 });
+            }}
             options={[
               { value: "all", text: tr("全部", "All") },
               { value: "active", text: tr("正式成员", "Members") },
@@ -297,7 +371,10 @@ export default observer(function TeamMembers({
           <Form.Select
             label={tr("分组", "Group")}
             value={groupFilter}
-            onChange={(_, data) => setGroupFilter(String(data.value))}
+            onChange={(_, data) => {
+              setGroupFilter(String(data.value));
+              setQuery({ ...query, page: 1 });
+            }}
             options={[
               { value: "all", text: tr("全部分组", "All groups") },
               { value: "none", text: tr("未分组", "No group") },
@@ -318,6 +395,18 @@ export default observer(function TeamMembers({
             <Button size="small" disabled={!selected.length || busy} onClick={() => setSelected([])}>
               {tr("清空选择", "Clear selection")}
             </Button>
+            {result?.total > filtered.length && (
+              <Button
+                size="small"
+                loading={selecting}
+                disabled={busy || loading || selecting || search.trim() !== query.search}
+                onClick={selectMatching}
+              >
+                {result.total > MAX_SELECTED
+                  ? tr(`选择前 ${MAX_SELECTED} 位符合条件的成员`, `Select the first ${MAX_SELECTED} matching members`)
+                  : tr(`选择全部 ${result.total} 位符合条件的成员`, `Select all ${result.total} matching members`)}
+              </Button>
+            )}
             {actions.map(({ action, text }) => {
               const ids = eligible(action);
               return (
@@ -370,7 +459,7 @@ export default observer(function TeamMembers({
           </div>
         </>
       )}
-      <div className={style.table}>
+      <div className={style.table} aria-busy={loading}>
         <Table basic="very" unstackable>
           <Table.Header>
             <Table.Row>
@@ -503,8 +592,29 @@ export default observer(function TeamMembers({
             ))}
           </Table.Body>
         </Table>
-        {!filtered.length && <div className={style.empty}>{tr("没有符合条件的成员。", "No matching members.")}</div>}
+        {!filtered.length && (
+          <div className={style.empty} role="status">
+            {result ? tr("没有符合条件的成员。", "No matching members.") : tr("正在加载…", "Loading…")}
+          </div>
+        )}
       </div>
+      {result?.total > MEMBERS_PER_PAGE && (
+        <div className={style.actions}>
+          <span role="status">
+            {tr(
+              `第 ${query.page} 页，共 ${result.total} 人`,
+              `Page ${query.page} of ${Math.ceil(result.total / MEMBERS_PER_PAGE)} · ${result.total} members`
+            )}
+          </span>
+          <Pagination
+            firstItem={null}
+            lastItem={null}
+            activePage={query.page}
+            totalPages={Math.ceil(result.total / MEMBERS_PER_PAGE)}
+            onPageChange={(_, { activePage }) => setQuery({ ...query, page: Number(activePage) })}
+          />
+        </div>
+      )}
       <Segment>
         <div className={membersStyle.groupHeader}>
           <Header as="h3">{tr("成员分组", "Member groups")}</Header>
@@ -816,21 +926,13 @@ export default observer(function TeamMembers({
             )}
             {editor?.mode === "transfer" && (
               <>
-                <Form.Select
+                <MemberPicker
+                  teamId={teamId}
                   required
-                  search
                   label={tr("新团主（正式成员）", "New owner (active member)")}
-                  value={targetUser?.id}
-                  options={members
-                    .filter(member => memberStatus(member) === "active" && member.userId !== team.ownerId)
-                    .map(member => ({
-                      value: member.userId,
-                      text: (member.userMeta?.username || "#" + member.userId) + " (#" + member.userId + ")"
-                    }))}
-                  onChange={(_, data) => {
-                    const member = members.find(item => item.userId === data.value);
-                    setTargetUser(member ? { id: member.userId } : null);
-                  }}
+                  value={targetUser ? [targetUser.id] : []}
+                  exclude={team.ownerId}
+                  onChange={([member]) => setTargetUser(member ? { id: member.id } : null)}
                 />
                 <Form.Checkbox
                   label={tr(

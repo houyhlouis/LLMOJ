@@ -1,44 +1,70 @@
 import React, { useState } from "react";
+import CapacityHint from "@/components/CapacityHint";
 import { Button, Dropdown, Form, Header, Message } from "semantic-ui-react";
 import { observer } from "mobx-react";
 import { appState } from "@/appState";
 import { Link } from "@/utils/hooks";
-import { aiCall, aiText, actionName } from "./api";
+import { AiJobSummary, aiText, actionName, startAiJob } from "./api";
 import AiJobs from "./AiJobs";
+import AiAuthoringPanel, { authoringGoals } from "./AiAuthoringPanel";
 import AiStartOptions, { defaultStartOptions, startOptionFields } from "./AiStartOptions";
+import AiWorkDialog, { AiWorkOrder, workGoals } from "./AiWorkDialog";
 import style from "./Ai.module.less";
 import { keyboardMenu } from "@/utils/keyboard";
 export { startAiAfterSave } from "./api";
 
+type Order = { name: keyof typeof workGoals; order: AiWorkOrder };
+const solutionOrders: Order[] = [
+  { name: "solve", order: { goal: "solve" } },
+  { name: "verify", order: { goal: "verify" } }
+];
+/** Verified by programs of independent sessions, and never in use before somebody approves it */
+const traditionalOrders: Order[] = [
+  { name: "official", order: { goal: "data" } },
+  { name: "strengthen", order: { goal: "strengthen" } },
+  { name: "validator", order: { goal: "validator" } },
+  { name: "checker", order: { goal: "checker" } }
+];
+const protocolOrders: Order[] = [
+  { name: "official", order: { goal: "data" } },
+  { name: "helper", order: { goal: "helper" } }
+];
+
+/** The single steps that have no review of their own */
+const steps = ["source", "tags", "difficulty", "testdata"];
+
 export const AiProblemPanel = observer(function AiProblemPanel({
   problemId,
   problemType,
+  unsaved,
+  revision,
   onCompleted
 }: {
   problemId: number;
   problemType: string;
-  onCompleted?: () => void;
+  /** The page has changes that the saved problem doesn't have */
+  unsaved?: boolean;
+  /** Of the statement that the page shows, if it shows one */
+  revision?: string;
+  onCompleted?: (job: AiJobSummary) => void;
 }) {
   const [count, setCount] = useState(20),
     [error, setError] = useState(""),
     [pending, setPending] = useState(false),
     [refreshKey, setRefreshKey] = useState(0),
-    [startOptions, setStartOptions] = useState(defaultStartOptions);
+    [startOptions, setStartOptions] = useState(defaultStartOptions),
+    [work, setWork] = useState<AiWorkOrder>(null),
+    [authoring, setAuthoring] = useState<keyof typeof authoringGoals>(null);
   if (!appState.currentUserHasPrivilege("UseAi" as any)) return null;
   const generate = async (action: string) => {
     setPending(true);
     setError("");
     try {
-      await aiCall("start", {
+      await startAiJob({
         problemId,
         action,
-        count,
-        // The order of work applies to "Run all"; what the model may see of uploaded samples to test data
-        ...startOptionFields({
-          workflow: action === "all" ? startOptions.workflow : "default",
-          corpusPolicy: ["all", "testdata"].includes(action) ? startOptions.corpusPolicy : "private",
-          candidatePreview: ["all", "testdata"].includes(action) ? startOptions.candidatePreview : "site"
-        })
+        // The options are about test data
+        ...(action === "testdata" ? { count, ...startOptionFields({ ...startOptions, workflow: "default" }) } : {})
       });
       setRefreshKey(x => x + 1);
     } catch (e) {
@@ -50,6 +76,11 @@ export const AiProblemPanel = observer(function AiProblemPanel({
   const canGenerate =
     ["Traditional", "Interaction", "Communication"].includes(problemType) &&
     appState.currentUserHasPrivilege("GenerateTestdata" as any);
+  // The site lets models work on programs by themselves, and the answers can be compared or a helper judges them
+  const canSolve =
+    ["Traditional", "Interaction", "Communication"].includes(problemType) &&
+    !!appState.serverPreference.misc.aiSolutions;
+  const dataOrders = problemType === "Traditional" ? traditionalOrders : protocolOrders;
   const invalidCount = !Number.isInteger(count) || count < 5 || count > 1000;
   return (
     <section className={style.problemPanel}>
@@ -72,32 +103,22 @@ export const AiProblemPanel = observer(function AiProblemPanel({
         </p>
       )}
       {error && <Message negative>{error}</Message>}
-      <Form className={style.problemToolbar} onSubmit={e => e.preventDefault()}>
-        {canGenerate && (
-          <>
-            <Form.Input
-              inline
-              className={style.caseCount}
-              label={aiText("数据组数", "Test cases")}
-              aria-label={aiText("测试数据组数（5–1000）", "Test cases (5–1000)")}
-              type="number"
-              min={5}
-              max={1000}
-              value={count}
-              onChange={(_e, value) => setCount(Number(value.value))}
-            />
+      {canGenerate && <CapacityHint role="AiExecution" />}
+      <div className={style.problemToolbar}>
+        {(Object.keys(authoringGoals) as (keyof typeof authoringGoals)[])
+          .filter(goal => goal !== "complete" || canGenerate)
+          .map(goal => (
             <Button
+              key={goal}
               size="small"
               type="button"
-              primary
-              disabled={pending || invalidCount}
-              loading={pending}
-              onClick={() => generate("all")}
+              primary={goal === "complete"}
+              aria-expanded={authoring === goal}
+              onClick={() => setAuthoring(authoring === goal ? null : goal)}
             >
-              {actionName("all")}
+              {authoringGoals[goal]()}
             </Button>
-          </>
-        )}
+          ))}
         <Dropdown
           {...keyboardMenu}
           button
@@ -107,7 +128,20 @@ export const AiProblemPanel = observer(function AiProblemPanel({
           aria-label={aiText("单步执行 AI 功能", "Run an AI step")}
         >
           <Dropdown.Menu>
-            {["source", "translate", "tags", "difficulty", "tutorial", "testdata"]
+            {canSolve &&
+              solutionOrders.map(({ name, order }) => (
+                <Dropdown.Item key={name} text={aiText(...workGoals[name].name)} onClick={() => setWork(order)} />
+              ))}
+            {canSolve && canGenerate && (
+              <>
+                <Dropdown.Divider />
+                {dataOrders.map(({ name, order }) => (
+                  <Dropdown.Item key={name} text={aiText(...workGoals[name].name)} onClick={() => setWork(order)} />
+                ))}
+              </>
+            )}
+            {canSolve && <Dropdown.Divider />}
+            {steps
               .filter(action => action !== "testdata" || canGenerate)
               .map(action => (
                 <Dropdown.Item
@@ -119,15 +153,51 @@ export const AiProblemPanel = observer(function AiProblemPanel({
               ))}
           </Dropdown.Menu>
         </Dropdown>
-        {canGenerate && <span className={style.rangeNote}>{aiText("5–1000 组", "5–1000 cases")}</span>}
-      </Form>
-      <details className={style.startOptionsToggle}>
-        <summary>{aiText("更多选项", "More options")}</summary>
-        <Form onSubmit={e => e.preventDefault()}>
-          <AiStartOptions value={startOptions} onChange={setStartOptions} disabled={pending} testdata={canGenerate} />
-        </Form>
-      </details>
-      <AiJobs problemId={problemId} refreshKey={refreshKey} onCompleted={onCompleted} />
+      </div>
+      {authoring && (
+        <AiAuthoringPanel
+          key={authoring}
+          problemId={problemId}
+          revision={revision}
+          goal={authoring}
+          unsaved={unsaved}
+          onClose={() => setAuthoring(null)}
+        />
+      )}
+      {canGenerate && (
+        <details className={style.startOptionsToggle}>
+          <summary>{aiText("测试数据的选项", "Options for test data")}</summary>
+          <Form onSubmit={e => e.preventDefault()}>
+            <Form.Input
+              className={style.importCount}
+              label={aiText("测试数据组数（5–1000）", "Test cases (5–1000)")}
+              id="ai-problem-count"
+              type="number"
+              min={5}
+              max={1000}
+              value={count}
+              onChange={(_e, value) => setCount(Number(value.value))}
+            />
+            <AiStartOptions value={startOptions} onChange={setStartOptions} disabled={pending} ordered={false} />
+          </Form>
+        </details>
+      )}
+      <AiJobs
+        problemId={problemId}
+        refreshKey={refreshKey}
+        // Work on a solution changes nothing about the problem
+        onCompleted={job => !["solve", "verify"].includes(job.action) && onCompleted?.(job)}
+      />
+      {work && (
+        <AiWorkDialog
+          key={work.goal}
+          problemId={problemId}
+          problemType={problemType}
+          order={work}
+          unsaved={unsaved}
+          onClose={() => setWork(null)}
+        />
+      )}
     </section>
   );
 });

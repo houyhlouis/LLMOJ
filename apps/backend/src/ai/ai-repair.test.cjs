@@ -267,7 +267,7 @@ test("a repair replaces one program of the state and of the request, and nothing
   assert.equal("checkerCode" in plain, false);
 });
 
-test("the default repair policy withholds the problem's sample files and reveals generated evidence", () => {
+test("repair withholds private samples and independent evidence, including derived text", () => {
   const artifact = (role, classification, preview) => ({
     role,
     classification,
@@ -289,24 +289,36 @@ test("the default repair policy withholds the problem's sample files and reveals
   for (const secret of ["secret-input", "secret-out", "secret-actual", "secret-expected", "secret diagnostics", "secret-sample"])
     assert(!text.includes(secret), secret);
   assert.match(text, /isn't shared/);
-  // A statement sample and what the job's programs made are shown, bounded
-  const generated = {
-    ...own,
-    phase: "generate",
-    subject: "case 3",
-    artifacts: [artifact("input", "hidden-test", "3\n1 2 3\n"), artifact("diagnostics", "author-private", "boom")]
-  };
-  const shown = failureContext(generated, "boom");
-  assert.equal(shown.diagnostics, "boom");
-  assert.deepEqual(shown.artifacts[0], { role: "input", size: 8, preview: "3\n1 2 3\n", truncated: false });
-  assert.equal(shown.difference.actual, "secret-actual");
+  for (const policy of ["private", "summaries", "model_visible"]) {
+    for (const phase of ["generate", "quality-differential", "quality-search", "qualify-boundaries", "unknown"]) {
+      const generated = {
+        ...own, phase, subject: "secret-subject", search: { text: "secret-search" },
+        execution: { timeLimitMs: 500, memoryLimitBytes: 1024, memoryBytes: 77123, status: "secret-status" },
+        artifacts: [artifact("input", phase === "generate" ? "hidden-test" : "author-private", "secret-input"),
+          artifact("diagnostics", "author-private", "secret-stderr")]
+      };
+      for (const extra of [{}, {caseOrigin: "protected_holdout"}, {caseOrigin:"public_example"}, {artifacts:[]}]) {
+        const shown = failureContext({...generated, ...extra}, "secret diagnostics", policy);
+        assert(shown.protected && !JSON.stringify(shown).includes("secret"));
+        assert.deepEqual(shown.artifacts, []);
+        assert.deepEqual(shown.limits, {timeLimitMs: 500, memoryLimitBytes: 1024});
+        assert.equal(shown.program, "std.cpp");
+        assert(!shown.search && !shown.difference && !shown.execution && !shown.structuralSummary);
+      }
+    }
+  }
+  for (const [phase, caseOrigin] of [["validate-samples","public_example"], ["development","development"]]) {
+    const shown = failureContext({...own, phase, caseOrigin, artifacts:[artifact("input", "public", "visible")]}, "permitted");
+    assert.equal(shown.diagnostics, "permitted");
+    assert.equal(shown.artifacts[0].preview, "visible");
+  }
 });
 
 for (const policy of ["private", "summaries", "model_visible"]) {
   test(`sample input validation uses the ${policy} repair policy`, () => {
     const preview = "input-preview-marker", summary = "validator-summary-marker", diagnostics = "stderr-marker";
     const context = failureContext({
-      kind: "validator_rejection", phase: "validate-sample-inputs", summary,
+      caseOrigin: "author_validation", validationChecked:true, kind: "validator_rejection", phase: "validate-sample-inputs", summary,
       artifacts: [{ role: "input", classification: "author-private", originalSize: 32, preview }]
     }, diagnostics, policy);
     const serialized = JSON.stringify(context);

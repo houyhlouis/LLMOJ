@@ -5,11 +5,13 @@
  * publishes give them the same.
  */
 import {
+  allocatedPoints,
   judgeInfoAllocationError,
   AI_DEFAULT_COMPILE_OPTIONS,
   AI_PROFILE_LIMITS,
   AI_PROFILE_VERSION,
   aiContractDigest,
+  selfEvalProfiles,
   isAiCompileOptions,
   type AiCompileOptions,
   type AiExecutionProfiles,
@@ -17,6 +19,9 @@ import {
 } from "@libreoj/judge-protocol";
 
 import { AiError } from "./ai.types";
+
+import { CodeLanguage } from "../code-language/code-language.type";
+import type { Checker } from "../problem-type/common/checker";
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- Judging settings are read from stored JSON and checked here. */
 
@@ -66,11 +71,15 @@ function problemHelper(
   extraSources: boolean
 ): AiRoleProfile {
   const limits = {
-    timeLimitMs: helper.timeLimit || problem.timeLimitMs,
-    memoryLimitMiB: helper.memoryLimit || problem.memoryLimitMiB
+    timeLimitMs: helper.timeLimit ?? problem.timeLimitMs,
+    memoryLimitMiB: helper.memoryLimit ?? problem.memoryLimitMiB
   };
   if (
     !isAiCompileOptions(helper.compileAndRunOptions) ||
+    !Number.isSafeInteger(limits.timeLimitMs) ||
+    !Number.isSafeInteger(limits.memoryLimitMiB) ||
+    limits.timeLimitMs < 1 ||
+    limits.memoryLimitMiB < 1 ||
     limits.timeLimitMs > AI_PROFILE_LIMITS.timeLimitMs ||
     limits.memoryLimitMiB > AI_PROFILE_LIMITS.memoryLimitMiB ||
     (helper.sharedMemorySize != null &&
@@ -133,13 +142,16 @@ export function resolveAiProfiles(input: AiProfileInput): AiExecutionProfiles {
 }
 
 /** The settings a published checker gets: the problem's own as they were, or the generated one's explicit limits. */
-export function publishedChecker(profiles: AiExecutionProfiles, previous: any, filename: string) {
+export function publishedChecker(profiles: AiExecutionProfiles, previous: Checker, filename: string): Checker {
   const profile = profiles.roles.checker;
-  if (profile.origin === "problem") return { ...previous, filename };
+  if (profile.origin === "problem") {
+    if (previous?.type !== "custom") throw new AiError("AI_PROTOCOL_HELPER_MISSING");
+    return structuredClone(previous);
+  }
   return {
     type: "custom",
     interface: "testlib",
-    language: "cpp",
+    language: CodeLanguage.Cpp,
     compileAndRunOptions: { ...profile.compileAndRunOptions },
     filename,
     timeLimit: profile.timeLimitMs,
@@ -180,7 +192,12 @@ const sameOptions = (a: AiCompileOptions, b: unknown) =>
  * with, the way the judge reads those settings: the differences, none if they agree. A checker with no limits of its own
  * gets the problem's; an interactor or manager gets at least the problem's time limit.
  */
-export function profileDifferences(profiles: AiExecutionProfiles, judgeInfo: any, problemType: string): string[] {
+export function profileDifferences(
+  profiles: AiExecutionProfiles,
+  judgeInfo: any,
+  problemType: string,
+  ordinaryDigest?: string
+): string[] {
   const differences: string[] = [];
   const { roles } = profiles;
   const time = judgeInfo.timeLimit;
@@ -221,6 +238,11 @@ export function profileDifferences(profiles: AiExecutionProfiles, judgeInfo: any
   }
   const recipe = judgeInfo.selfEval;
   if (recipe) {
+    if (
+      (roles.generator?.wholeProgram || roles.validator?.wholeProgram) &&
+      ordinaryDigest !== aiContractDigest(selfEvalProfiles(profiles))
+    )
+      differences.push("Self Eval compilation");
     const io = recipe.standardFileIo;
     const expected = roles.std?.fileIo;
     if (io?.inputFilename !== expected?.inputFilename || io?.outputFilename !== expected?.outputFilename)
@@ -303,14 +325,6 @@ function without<T extends object>(object: T, keys: string[]): T {
   return copy;
 }
 
-// The judge's automatic points: what the subtasks without points share of what's left of 100
-function effectivePoints(subtasks: { points?: number }[]) {
-  const specified = subtasks.filter(subtask => subtask.points != null);
-  const left = 100 - specified.reduce((sum, subtask) => sum + subtask.points, 0);
-  const share = left / (subtasks.length - specified.length || 1);
-  return subtasks.map(subtask => (subtask.points != null ? subtask.points : share));
-}
-
 /** The digest of a scoring policy: unchanged by regenerated cases that keep it. */
 export function scoringDigest(policy: AiScoringPolicy): string {
   return aiContractDigest(policy);
@@ -325,7 +339,7 @@ export function existingScoring(judgeInfo: any): AiExistingScoring | null {
   const { timeLimit, memoryLimit } = judgeInfo;
   const error = judgeInfoAllocationError(judgeInfo.subtasks);
   if (error) throw new AiError("INVALID_JUDGE_INFO", error.join(", "));
-  const points = effectivePoints(judgeInfo.subtasks);
+  const points = allocatedPoints(judgeInfo.subtasks);
   const unsupported: AiScoringReason[] = [];
   const policy: AiScoringPolicy = {
     version: 1,

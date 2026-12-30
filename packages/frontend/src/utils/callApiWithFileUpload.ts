@@ -1,10 +1,11 @@
 import Axios, { type AxiosProgressEvent } from "axios";
 
-import { ApiResponse } from "@/api";
+import type { ApiResponse } from "@/api";
+import { describeTransferError, RequestOptions, TransferError } from "@/utils/transport";
 
 export interface ApiResponseWithUploadResult<T extends { error?: string }> {
   uploadCancelled?: boolean;
-  uploadError?: any;
+  uploadError?: TransferError;
   requestError?: ApiResponse<T>["requestError"];
   requestErrorStatus?: number;
   response?: Omit<T, "signedUploadRequest">;
@@ -20,8 +21,13 @@ interface CallApiWithFileUploadOptions<
   Request extends { uploadInfo?: ApiTypes.FileUploadInfoDto },
   Response extends { error?: string; signedUploadRequest?: ApiTypes.SignedFileUploadRequestDto }
 > {
-  api: (request: Request) => Promise<ApiResponse<Response>>;
-  prepareUploadApi?: (request: Omit<Request, "uploadInfo">, file: Blob) => Promise<ApiResponse<Response>>;
+  // Until the file is on the server, cancelling also aborts the request that prepares the upload
+  api: (request: Request, options?: RequestOptions) => Promise<ApiResponse<Response>>;
+  prepareUploadApi?: (
+    request: Omit<Request, "uploadInfo">,
+    file: Blob,
+    options?: RequestOptions
+  ) => Promise<ApiResponse<Response>>;
   request: Omit<Request, "uploadInfo">;
   file: Blob;
   onProgress?: (progress: FileUploadApiProgress) => void;
@@ -42,6 +48,7 @@ export async function callApiWithFileUpload<
   Response extends { error?: string; signedUploadRequest?: ApiTypes.SignedFileUploadRequestDto }
 >(options: CallApiWithFileUploadOptions<Request, Response>): Promise<ApiResponseWithUploadResult<Response>> {
   const cancelTokenSource = Axios.CancelToken.source();
+  const preparing = new AbortController();
   let isCancelled = false;
   let finished = false;
   // From the moment the finishing request is sent, the server may already have the file
@@ -51,6 +58,7 @@ export async function callApiWithFileUpload<
     if (isCancelled || finished || committing) return;
     isCancelled = true;
     cancelTokenSource.cancel();
+    preparing.abort();
     cancelRetryDelay?.();
   };
   const progress = (value: FileUploadApiProgress) => {
@@ -66,11 +74,14 @@ export async function callApiWithFileUpload<
 
     const result =
       options.file && options.prepareUploadApi
-        ? await options.prepareUploadApi(options.request, options.file)
-        : await options.api({
-            ...options.request,
-            uploadInfo: options.file ? { size: options.file.size, uuid: null } : null
-          } as Request);
+        ? await options.prepareUploadApi(options.request, options.file, { signal: preparing.signal })
+        : await options.api(
+            {
+              ...options.request,
+              uploadInfo: options.file ? { size: options.file.size, uuid: null } : null
+            } as Request,
+            { signal: preparing.signal }
+          );
     if (isCancelled || result.requestCancelled) return { uploadCancelled: true };
     if (result.requestError) return result;
     if (!result.response?.signedUploadRequest) return result;
@@ -109,7 +120,7 @@ export async function callApiWithFileUpload<
         break;
       } catch (error) {
         if (isCancelled || Axios.isCancel(error)) return { uploadCancelled: true };
-        if (attempt === attempts - 1) return { uploadError: error };
+        if (attempt === attempts - 1) return { uploadError: describeTransferError(error) };
         uploadActive = false;
         progress({ status: "Retrying", progress: 0 });
         if (isCancelled) return { uploadCancelled: true };

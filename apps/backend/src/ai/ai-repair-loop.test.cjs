@@ -113,6 +113,7 @@ function fixture({ runs = [], replays = [], state = jobState(), privileges } = {
     const failure = { fatal: true, summary: "It failed", artifacts: [], ...next };
     const error = new AiError("SANDBOX_GENERATION_FAILED", failure.summary);
     error.failure = failure;
+    error.generatorFeedback = next.generatorFeedback;
     error.observationId = id;
     rows.set(id, {
       id,
@@ -236,6 +237,7 @@ const diagnostics = {
   stored: true
 };
 const altCompile = {
+  caseOrigin: "program_source",
   kind: "compile_error",
   role: "quality-alt-0",
   phase: "compile-quality-alt-0",
@@ -268,6 +270,7 @@ test("an alternative that doesn't compile is repaired alone; every other program
       round: 1,
       role: "quality-alt-0",
       by: "automatic",
+      caseOrigin: "program_source",
       failure: { kind: "compile_error", phase: "compile-quality-alt-0" },
       from: sha256(program("alt")),
       to: sha256(program("alt fixed")),
@@ -503,12 +506,19 @@ test("a standard and an oracle that disagree stop for the owner, who chooses whi
   f.job.status = "running";
   assert.deepEqual(f.job.state.repair.pending, { role: "std", observationId: thrown.observationId });
   assert.equal(f.job.state.repair.review, undefined);
+  // The targeted observation can also be present in the retained regression list.
+  const obligations = require("./ai-workflow-state.ts").workflowState(f.job.state).regressions;
+  obligations.push({observationId:thrown.observationId,role:"std",kind:"solver_disagreement",replay:"pending"});
   const prompts = await withModel(program("std fixed"), async () => {
     await f.ownerRepair();
   });
+  assert.equal(obligations.at(-1).replay,"passed");
   assert.equal(prompts.length, 1);
   assert.match(prompts[0], /Repair ONLY std\.cpp/);
-  assert.match(prompts[0], /"preview":"1 2\\n"/, "the input the job's own small generator made");
+  assert.match(prompts[0], /"protected":true/);
+  assert(!prompts[0].includes('"preview"'));
+  assert.equal(f.job.state.repair.revisions[0].diff, undefined);
+  assert.equal(f.job.state.repair.revisions[0].caseOrigin, "protected_holdout");
   assert.equal(f.job.state.stdCode, program("std fixed"));
   assert.deepEqual(f.job.state.referenceSource, { kind: "model", sha256: sha256(program("std fixed")), validated: false, repaired: true });
   const { repair } = f.job.state;
@@ -646,3 +656,112 @@ test("a plain retry runs the same programs again; regenerating writes them all a
   assert.throws(() => f.svc.retryState({ ...failed, state: jobState() }, "regenerate"), /INVALID_RETRY_MODE/);
   assert.throws(() => f.svc.retryState({ ...failed, state: jobState() }, "repair", "std"), /INVALID_RETRY_MODE/);
 });
+
+test("the scripted benchmark repairs the generator once without any independent validator evidence", async () => {
+  const {answerFor} = await import("../../../../deploy/benchmark/ai/provider.mjs");
+  const {problem} = await import("../../../../deploy/benchmark/ai/fixtures/index.mjs");
+  const marker = "independent-" + require("node:crypto").randomUUID();
+  const failure = {caseOrigin:"protected_holdout",kind:"validator_rejection",role:"validator",
+    phase:"generate",subtask:1,scenarioIndex:3,subject:marker,summary:marker,
+    artifacts:[{...diagnostics,preview:marker,classification:"hidden-test"}]};
+  const f = fixture({runs:[failure]});
+  const prompts = await withModel(prompt => answerFor(problem("ledger"),prompt).value,
+    async()=>assert.equal((await f.run()).ok,true));
+  assert.equal(prompts.length,1);
+  assert.equal(f.job.state.repair.automatic,1);
+  assert.equal(f.log.runs.length,2);
+  assert.deepEqual(changedPrograms(...f.log.runs),["make"]);
+  assert(prompts[0].includes("validator_rejection") && prompts[0].includes("validator.cpp"));
+  assert(!JSON.stringify([prompts,f.log.audits]).includes(marker));
+  assert(!f.job.state.repair.revisions[0].diff);
+});
+
+test("a narrow generator receives confirmed coverage feedback without any protected summary or diagnostics", async () => {
+  const marker = crypto.randomUUID();
+  const generatorFeedback = 'Generator too narrow for subtask 1. It made 1 distinct inputs in 9 draws. One legal input never generated was "2".';
+  const f = fixture({runs:[{kind:"generator_too_narrow", role:"quality-small-make", phase:"quality-differential",
+    caseOrigin:"protected_holdout", subtask:1, scenarioIndex:8, summary:marker, generatorFeedback}]});
+  const prompts = await withModel(program("small generator fixed"), async () => assert.equal((await f.run()).ok, true));
+  assert.equal(prompts.length,1);
+  assert.ok(prompts[0].includes(generatorFeedback));
+  assert.ok(!prompts[0].includes(marker));
+  assert.deepEqual(changedPrograms(...f.log.runs),["quality-small-make"]);
+});
+
+test("a private declaration quoted at a use in the program cannot reach its author's repair prompt", async () => {
+  const marker = "Hidden" + crypto.randomUUID().replaceAll("-", "");
+  const state = jobState();
+  state.protocolExtraSourceFiles = { "private.hpp": "#define ACCESS " + marker };
+  // Macro tracking may be disabled, leaving only the main-file reference.
+  const raw = "main.cpp:7:14: error: '" + marker + "' was not declared in this scope";
+  const f = fixture({ state, runs: [{ ...altCompile, summary: raw, artifacts: [{ ...diagnostics, preview: raw }] }] });
+  f.svc.services.workflow.evidence.readText = async () => raw;
+  const prompts = await withModel(program("repaired"), async () => assert.equal((await f.run()).ok, true));
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /main\.cpp:7:14: undeclared identifier involving a private header of the problem/);
+  assert(!prompts[0].includes(marker));
+  assert(!prompts[0].includes("private.hpp"));
+});
+
+for (const engine of ["legacy", "graph"])
+  test(engine + " retries a surviving challenge with a fresh dataset even when make is unchanged", async t => {
+    const failure = {
+      caseOrigin: "protected_holdout",
+      kind: "challenge_survived",
+      phase: "quality-adversarial",
+      role: "quality-challenge-0",
+      search: { attempts: 16, budget: 16, stoppedBy: "budget" }
+    };
+    const f = fixture({ runs: [failure] });
+    const { job } = f;
+    const { workflow, coordinator } = f.svc.services;
+    const { admissionFixture, provisionDataset } = require("./ai-runner-contract.fixture.cjs");
+    const managerFixture = admissionFixture(t, true);
+    const { manager } = managerFixture;
+    job.input = { features: {} };
+    job.state.workflow = managerFixture.job.state.workflow;
+    await provisionDataset(t, { ...managerFixture, job });
+    job.input.engine = engine;
+    Object.assign(manager, {
+      queryRunner: { isTransactionActive: true },
+      createQueryBuilder: () => ({
+        select() {
+          return this;
+        },
+        addSelect() {
+          return this;
+        },
+        where() {
+          return this;
+        },
+        andWhere() {
+          return this;
+        },
+        setLock() {
+          return this;
+        },
+        getRawOne: async () => ({ status: "running", runToken: job.runToken })
+      })
+    });
+    workflow.db = { transaction: (_, write) => write(manager) };
+    coordinator.assertJob = async () => ({ id: job.ownerId });
+    const { drawValues } = require("./ai-dataset.ts");
+    const seeds = [];
+    const run = workflow.runSandbox;
+    workflow.runSandbox = async (j, req, progress) => {
+      const { caseValues } = await drawValues(manager, {
+        ...req,
+        dataset: j.state.dataset,
+        cases: [{ subtask: 1, seed: 3 }]
+      });
+      seeds.push(caseValues["search:1:1000000000"][0]);
+      return run(j, req, progress);
+    };
+    const prompts = await withModel(job.state.makeCode, async () => assert((await f.run()).ok));
+    assert.equal(prompts.length, 1);
+    assert.equal(job.state.datasetRevision, 2);
+    assert.equal(seeds.length, 2);
+    assert.notEqual(seeds[0], seeds[1]);
+    assert.deepEqual(f.log.runs[0], f.log.runs[1]);
+    assert.equal(job.state.repair.revisions[0].result, "passed");
+  });

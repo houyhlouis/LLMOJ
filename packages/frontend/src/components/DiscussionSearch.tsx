@@ -30,18 +30,20 @@ export let DiscussionSearch: React.FC<DiscussionSearchProps> = props => {
       placeholder={_(".placeholder")}
       noResultsMessage={_(".no_result")}
       onGetResultKey={result => result.meta.id}
-      onSearch={async input => {
+      onSearch={async (input, signal) => {
         if (!input) return [];
 
-        const { requestError, response } = await api.discussion.queryDiscussions(
+        const { requestCancelled, requestError, response } = await api.discussion.queryDiscussions(
           Object.assign({ locale: appState.locale }, props.queryParameters, {
             keyword: input,
             titleOnly: true,
             skipCount: 0,
             takeCount: SEARCH_DISCUSSION_PREVIEW_LIST_LENGTH
-          })
+          }),
+          { signal }
         );
 
+        if (requestCancelled) return [];
         if (requestError) toast.error(requestError(_));
         else return response.discussions;
 

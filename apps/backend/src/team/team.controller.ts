@@ -2,7 +2,7 @@ import { Body, Controller, Get, Post, Query, BadRequestException } from "@nestjs
 import { ApiTags } from "@nestjs/swagger";
 
 import { TeamService } from "./team.service";
-import { TeamRequestDto } from "./team-request.dto";
+import { TeamRequestDto, CreateTeamRequestDto } from "./team-request.dto";
 
 import { CurrentUser } from "../common/user.decorator";
 import { UserEntity } from "../user/user.entity";
@@ -25,14 +25,14 @@ export class TeamController {
   }
 
   @Post("get") get(@CurrentUser() user: UserEntity, @Body() body: TeamRequestDto) {
-    return this.teams.get(user, body.teamId);
+    return this.teams.get(user, body.teamId, body.page ?? 1, body.groupPage ?? 1, body);
   }
 
   @Post("joinPreview") joinPreview(@CurrentUser() user: UserEntity, @Body() body: TeamRequestDto) {
     return this.teams.joinPreview(user, body.teamId);
   }
 
-  @Post("create") create(@CurrentUser() user: UserEntity, @Body() body: TeamRequestDto) {
+  @Post("create") create(@CurrentUser() user: UserEntity, @Body() body: CreateTeamRequestDto) {
     return this.teams.create(user, body);
   }
 
@@ -49,7 +49,7 @@ export class TeamController {
   }
 
   @Post("members") members(@CurrentUser() user: UserEntity, @Body() body: TeamRequestDto) {
-    return this.teams.members(user, body.teamId);
+    return this.teams.members(user, body.teamId, body.page ?? 1, body.groupPage ?? 1, body);
   }
 
   @Post("manageMembers") manageMembers(@CurrentUser() user: UserEntity, @Body() body: TeamRequestDto) {

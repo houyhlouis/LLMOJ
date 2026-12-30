@@ -44,6 +44,9 @@ export class QueryProblemSetResponsePermissionDto {
 
   @ApiProperty()
   filterNonpublic?: boolean;
+
+  @ApiProperty()
+  filterArchived?: boolean;
 }
 
 export class QueryProblemSetResponseDto {

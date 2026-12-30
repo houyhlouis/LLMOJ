@@ -1,91 +1,64 @@
-import type { AiJobEntity } from "./ai.entity";
-import type { AiRetryFrom } from "./ai.types";
-import { jobProgram } from "./ai-replay";
-import { plannedProgramRoles } from "./ai-dependency-receipts";
-import { PLAN_LIMITS } from "./ai-plan-definition";
-import { workflowActions } from "./ai-workflow-state";
+import { In, type EntityManager } from "typeorm";
 
-/** Describe the prospective checkpoint. Counts exclude transport attempts and contingent repairs after a new failure. */
+import { AiResponseCheckpointEntity } from "./ai-usage.entity";
+import type { AiStageAttempt } from "./ai-workflow-state";
+import type { AiJobEntity } from "./ai.entity";
+import type { AiConfiguration, AiRetryFrom } from "./ai.types";
+import type { AiProblemSnapshot } from "./ai-artifact-publisher.service";
+import { planAttempt } from "./ai-task-plan";
+import { retainedFieldRepair } from "./ai-plan-schema";
+
+/** Read only operation identities, never response handles or payloads. Prepared requests have not run yet. */
+export async function retainedOperations(job: AiJobEntity, manager: EntityManager) {
+  const stages: AiStageAttempt[] = job.state.workflow?.stages || [];
+  const identity = job.input?.features?.dispatch === 1;
+  const interrupted = job.error?.startsWith("RESPONSE_RECOVERY_INTERRUPTED");
+  const repair = retainedFieldRepair(job.state);
+  if (!identity && !interrupted && !repair) return [];
+  const pending = stages.filter(
+    stage => stage.generationId && (stage.status !== "completed" || stage.generationId === repair)
+  );
+  if (!pending.length) return undefined;
+  const rows = await manager.find(AiResponseCheckpointEntity, {
+    select: { stageId: true, generationId: true, requestHash: true, lifecycle: true },
+    where: { ownerId: job.ownerId, jobId: job.id, stageId: In(pending.map(stage => stage.id)) }
+  });
+  return pending
+    .filter(stage =>
+      rows.some(
+        row =>
+          row.stageId === stage.id &&
+          row.generationId === stage.generationId &&
+          (!stage.operationKey || stage.operationKey === row.requestHash) &&
+          (row.lifecycle === "pending" ||
+            row.lifecycle === "dispatching" ||
+            ((interrupted || row.generationId === repair) && row.lifecycle !== "prepared"))
+      )
+    )
+    .map(stage => stage.stage);
+}
+
+export type RetryEvidence = { factsDigest?: string; resumptions?: string[] };
+
 export function describeAiRetry(
   job: AiJobEntity,
-  next: AiJobEntity["state"],
+  state: AiJobEntity["state"],
   mode?: AiRetryFrom,
-  repairRole?: string,
-  problemType?: string
+  snapshot?: AiProblemSnapshot,
+  config?: AiConfiguration,
+  snapshotHash?: string,
+  evidence?: RetryEvidence
 ) {
-  const repeats: { step: string; reason: string }[] = [];
-  const reuses: { step: string }[] = [];
-  const newGenerations = { min: 0, max: 0 };
-  function repeat(step: string, reason: string, min = 0, max = min) {
-    repeats.push({ step, reason });
-    newGenerations.min += min;
-    newGenerations.max += max;
-  }
-  const actions = workflowActions(job.action, job.input?.workflow || "default");
-  for (const action of actions) {
-    if (next.completed?.includes(action)) {
-      reuses.push({ step: action });
-      continue;
-    }
-    if (action !== "testdata") {
-      if (
-        (action === "import" && (job.problemId || next.importStatement)) ||
-        (action === "tutorial" && next.tutorialContents)
-      ) {
-        repeat(action, "finish_publication");
-      } else if (job.error?.startsWith("RESPONSE_RECOVERY_INTERRUPTED") && job.step.split(".")[0] === action) {
-        repeat(action, "resume_provider");
-      } else {
-        repeat(
-          action,
-          "unfinished",
-          action === "import" ? 1 : 0,
-          action === "source" ? 4 : action === "import" && job.input?.image ? 2 : 1
-        );
-      }
-      continue;
-    }
-
-    const type = problemType || job.input?.problemType || next.technical?.problemType || "Traditional";
-    const traditional = type === "Traditional";
-    for (const [key, step] of [["plan", "plan"], ...(traditional ? [["qualityPlan", "quality-plan"]] : [])]) {
-      if (next[key]) reuses.push({ step });
-      else repeat(step, mode === "regenerate" ? "owner_requested" : "missing_artifact", 1);
-    }
-    const roles = plannedProgramRoles({
-      ...next,
-      qualityPlan: traditional ? next.qualityPlan || { targets: [] } : undefined
-    });
-    if (!traditional) {
-      if (type === "Interaction" && !roles.includes("interactor")) roles.push("interactor");
-      if (type === "Communication" && !roles.includes("manager")) roles.push("manager");
-      if (
-        type === "Communication" &&
-        (next.communicationMode || job.input?.communicationMode) === "grader" &&
-        !roles.includes("grader")
-      )
-        roles.push("grader");
-    }
-    for (const role of roles) {
-      const retained = role === "grader" ? next.graderCode : jobProgram(next, role);
-      if (retained && !(mode === "repair" && role === repairRole)) reuses.push({ step: role });
-      else {
-        const reason =
-          mode === "regenerate" || (mode === "std" && role === "std") || (mode === "repair" && role === repairRole)
-            ? "owner_requested"
-            : mode === "std"
-              ? "unverified_dependencies"
-              : "missing_artifact";
-        repeat(role, reason, role === "std" && !next.generationFailure && mode !== "repair" ? 0 : 1, 1);
-      }
-      repeat(`compile.${role}`, "verify_runtime");
-    }
-    if (traditional && !next.qualityPlan)
-      repeat("challenges", "plan_pending", PLAN_LIMITS.targets[0], PLAN_LIMITS.targets[1]);
-    repeat("validate-samples", mode === "validate-samples" ? "owner_requested" : "validate_inputs");
-    if (traditional) repeat("qualify", "revalidate_witnesses");
-    repeat("generate-data", "validate_inputs");
-    repeat("publish", "finish_publication");
-  }
-  return { repeats, reuses, newGenerations };
+  const { repeats, reuses, estimate } = planAttempt({
+    action: job.action,
+    input: job.input || {},
+    job: { ...job, state },
+    mode,
+    snapshot,
+    config,
+    snapshotHash,
+    ...evidence,
+    repairKind: job.state.repair?.review?.kind
+  });
+  return { repeats, reuses, newGenerations: estimate };
 }

@@ -212,7 +212,7 @@ function transportError(error) {
 }
 
 export function apiClient(options, fetchImpl) {
-  return async (route, params, { method = "POST", token, proof } = {}) => {
+  return async (route, params, { method = "POST", token, proof, signal } = {}) => {
     const url = new URL("api/" + route, options.url);
     const headers = { "Content-Type": "application/json" };
     if (token) headers.Authorization = "Bearer " + token;
@@ -220,11 +220,12 @@ export function apiClient(options, fetchImpl) {
     if (method === "GET") url.search = new URLSearchParams(params);
     let response, text;
     try {
+      const timeout = AbortSignal.timeout(options.timeoutMs);
       response = await fetchImpl(url, {
         method,
         headers,
         body: method === "POST" ? JSON.stringify(params) : undefined,
-        signal: AbortSignal.timeout(options.timeoutMs),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
         redirect: "error"
       });
       text = await response.text();
@@ -352,7 +353,7 @@ export async function runLoad(
   options,
   manifest,
   profile,
-  { fetchImpl = fetch, now = () => performance.now(), pause = sleep, duringWindow } = {}
+  { fetchImpl = fetch, now = () => performance.now(), pause = sleep, duringWindow, onPage } = {}
 ) {
   if (
     manifest.version !== 1 ||
@@ -451,7 +452,9 @@ export async function runLoad(
           record(routes, request.route, now() - since, failure);
           if (failure) break;
         }
-        record(pages, page.name, now() - start, failure);
+        const elapsed = now() - start;
+        record(pages, page.name, elapsed, failure);
+        onPage?.(elapsed);
       },
       now,
       pause

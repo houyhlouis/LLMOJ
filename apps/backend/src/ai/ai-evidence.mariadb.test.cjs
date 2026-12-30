@@ -103,7 +103,7 @@ async function fixture(t, mode = "judges") {
   const { database } = JSON.parse(fs.readFileSync(configPath, "utf8")).services;
   const ds = new DataSource({
     ...database,
-    entities: [AiExecutionEntity, AiObservationEntity, AiJobEntity],
+    entities: [AiExecutionEntity, AiObservationEntity, AiJobEntity, require("./operation/operation.entity.ts").AiOperationEntity],
     synchronize: true,
     dropSchema: true,
     logging: false
@@ -127,12 +127,16 @@ async function fixture(t, mode = "judges") {
     enqueued: [],
     registerTaskType() {},
     enqueue: async (taskId, type, priority) => queue.enqueued.push({ taskId, type, priority }),
+    cancel: async (_taskId, manager) => assert.ok(manager.queryRunner.isTransactionActive),
     notifyJobsAvailable() {}
   };
-  const gateway = { canceled: [], cancelTask: taskId => gateway.canceled.push(taskId) };
+  const gateway = { canceled: [], notifyCancellation: taskId => gateway.canceled.push(taskId) };
   const evidence = new AiEvidenceService(ds, files);
   // A backend: what restarting it makes anew
-  const backend = () => new AiExecutionService(ds, files, queue, gateway, { takeTurn: async () => true }, evidence);
+  const backend = () => Object.assign(new AiExecutionService(ds, files, queue, gateway, {
+    takeTurn: async () => true,
+    getClient: () => ({ on() {}, subscribe: async () => {}, publish: async () => {}, disconnect() {} })
+  }, evidence), { coordinator: { assertJob: async () => {}, assertReplayAccess: async () => {} } });
   const jobs = ds.getRepository(AiJobEntity);
   const job = async (values = {}) =>
     await jobs.save({
@@ -211,6 +215,19 @@ const runFailure = (attemptId, overrides = {}) => ({
   ...overrides
 });
 const bytesOf = { input, actual, expected, diagnostics };
+
+// Range, expiry and privilege controls use an admitted public example. Generated inputs are never downloads.
+function publicFailure(data) {
+  const failure = runFailure(crypto.randomUUID());
+  const observation = failure.observations[0];
+  observation.phase = "validate-samples";
+  observation.caseOrigin = "public_example";
+  observation.expectedBasis = "official_sample";
+  observation.artifacts = Object.entries({...bytesOf, input: data}).map(([role, bytes]) =>
+    artifact(0, role, bytes, "public"));
+  return failure;
+}
+const publicRequest = data => ({ samples: [{ input: data.toString(), output: expected.toString() }] });
 
 // The judge's side of a failed run: evidence uploads through the forms it's given, then the failure
 async function judgeFails(service, files, taskId, failure, upload = true) {
@@ -339,26 +356,36 @@ test(
     await after.onTaskProgress(next.taskId, { finished: true, status: "Failed", message: "again" });
     await retried.catch(() => {});
 
-    // A job that never runs again: the cleanup records it before removing the old run
+    // A live waiter consumes the immediate notification. Its real run token
+    // identifies the owner independently of the judge's attempt UUID.
     const other = await job();
-    const run = after.run(
-      other,
-      request(other.id),
-      async () => {},
-      async () => {}
+    const run = after.run(other, request(other.id), async () => {}, async () => {});
+    const live = await until(() => queue.enqueued[2], "another task");
+    await after.getTaskToBeSentToJudgeByTaskId(live.taskId, 1);
+    const rejected = assert.rejects(run, error => error.observationId === observationId(live.taskId, 0));
+    await judgeFails(after, files, live.taskId, runFailure(live.taskId));
+    await rejected;
+    assert.deepEqual(
+      (await observations(other.id)).map(row => [row.runToken, row.observation.attemptId, row.evidence]),
+      [[other.runToken, live.taskId, "stored"]]
     );
-    const lost = await until(() => queue.enqueued[2], "another task");
-    await after.getTaskToBeSentToJudgeByTaskId(lost.taskId, 1);
-    run.catch(() => {});
-    await ds.getRepository(AiExecutionEntity).update({ taskId: lost.taskId }, { state: "Running" });
-    await judgeFails(after, files, lost.taskId, runFailure(lost.taskId));
-    await ds.getRepository(AiExecutionEntity).update({ taskId: lost.taskId }, { state: "Failed" });
+
+    // With no waiter, cleanup knows the task UUID but cannot attribute the
+    // failure to a job run. Older null tokens are historical too.
+    const orphan = await job();
+    const lost = await after.dispatch(orphan.id, "1".repeat(64), "generate",
+      Buffer.from(JSON.stringify(request(orphan.id))), []);
+    await after.getTaskToBeSentToJudgeByTaskId(lost, 1);
+    await judgeFails(after, files, lost, runFailure(lost));
     await after.sweep(Date.now() + 2 * 60 * 60 * 1000);
     assert.deepEqual(
-      (await observations(other.id)).map(row => [row.runToken, row.evidence]),
-      [[null, "stored"]]
+      (await observations(orphan.id)).map(row => [row.runToken, row.observation.attemptId, row.evidence]),
+      [[null, lost, "stored"]]
     );
-    assert.equal(await ds.getRepository(AiExecutionEntity).findOneBy({ taskId: lost.taskId }), null);
+    const failed = { ...orphan, status: "failed" };
+    assert.equal((await after.evidence.list(failed))[0].current, false);
+    assert.equal((await after.evidence.summaries([failed])).get(orphan.id).failure, undefined);
+    assert.equal(await ds.getRepository(AiExecutionEntity).findOneBy({ taskId: lost }), null);
   }
 );
 
@@ -602,13 +629,12 @@ test(
         return { path: file, done: async () => fs.rmSync(file, { force: true }) };
       }
     };
-    const failure = runFailure(crypto.randomUUID());
-    failure.observations[0].artifacts[0] = artifact(0, "input", text);
+    const failure = publicFailure(text);
     const old = await evidence.record(owner, runFailure(crypto.randomUUID()), source, {
       runToken: crypto.randomUUID()
     });
     await new Promise(resolve => setTimeout(resolve, 5));
-    const id = await evidence.record(owner, failure, source, { runToken: owner.runToken });
+    const id = await evidence.record(owner, failure, source, { runToken: owner.runToken, request: publicRequest(text) });
     const views = await evidence.list(owner);
     assert.deepEqual(
       views.map(view => [view.id, view.current]),
@@ -618,6 +644,10 @@ test(
       ]
     );
     assert.equal("attemptId" in views[0], false);
+    assert.equal(views[1].protected, true);
+    assert.deepEqual(views[1].artifacts, []);
+    await assert.rejects(evidence.readArtifact(owner, old, "input", 0), /EVIDENCE_UNAVAILABLE/);
+    await assert.rejects(evidence.downloadLink(owner, old, "input"), /EVIDENCE_UNAVAILABLE/);
     const summaries = await evidence.summaries([owner, await job({ status: "completed" })]);
     assert.deepEqual(summaries.get(owner.id).count, 2);
     assert.deepEqual(summaries.get(owner.id).failure.id, id);
@@ -631,7 +661,7 @@ test(
     await assert.rejects(evidence.readArtifact(owner, id, "input", text.length + 1), /INVALID_ARTIFACT_RANGE/);
     await assert.rejects(evidence.readArtifact(await job(), id, "input", 0), /NO_SUCH_OBSERVATION/, "another job's");
     assert.match(
-      await evidence.downloadLink(owner, id, "diagnostics"),
+      await evidence.downloadLink(owner, id, "diagnostics",async()=>{}),
       /temporary\/ai-evidence\/.*\/diagnostics\?expires=120&name=ai-failure-.*-diagnostics\.txt/
     );
 
@@ -665,9 +695,16 @@ test("only the job's owner, still allowed to run it, reads its evidence; downloa
   const { bareAiServices } = require("./ai-test-services.cjs");
   const owner = { id: 1 };
   const testdata = await job({ status: "failed" });
+  const failure=publicFailure(input);
+  failure.observations[0].caseOrigin="author_validation";
+  for(const item of failure.observations[0].artifacts) item.classification="author-private";
+  const sampleSnapshot={hashes:{"1.in":sha256(input),"1.out":sha256(expected)},id:crypto.randomUUID()};
+  const sampleFiles=[{inputFile:"1.in",outputFile:"1.out",inputUuid:crypto.randomUUID(),outputUuid:crypto.randomUUID()}];
+  await require("./ai-sample-provenance.ts").classifySamples({findBy:async()=>[]},testdata.problemId,
+    {files:sampleFiles,snapshot:sampleSnapshot});
   const id = await evidence.record(
     testdata,
-    runFailure(crypto.randomUUID()),
+    failure,
     {
       origin: "judge",
       fetch: async name => {
@@ -676,16 +713,17 @@ test("only the job's owner, still allowed to run it, reads its evidence; downloa
         return { path: file, done: async () => fs.rmSync(file, { force: true }) };
       }
     },
-    { runToken: testdata.runToken }
+    { runToken: testdata.runToken, request: {sampleSnapshot,sampleFiles} }
   );
   const service = bareAiServices();
-  const granted = { privileges: new Set(["UseAi", "GenerateTestdata"]), modify: true, editData: true };
+  const granted = { privileges: new Set(["UseAi", "GenerateTestdata"]), modify: true, editData: true, readData: true };
   const audits = [];
   Object.assign(service.services.facade, { evidence, jobs: evidence.connection.getRepository(AiJobEntity) });
   Object.assign(service.services.coordinator, {
+    db:evidence.connection,
     privileges: {
       userHasPrivilege: async (user, privilege) => granted.privileges.has(privilege),
-      permissionDecision: async () => granted.editData
+      permissionDecision: async (_user,p) => p==="ReadProblemData"?granted.readData:granted.editData
     },
     problems: { findProblemById: async problemId => ({ id: problemId }) },
     problemAccess: { userHasPermission: async () => granted.modify },
@@ -713,10 +751,13 @@ test("only the job's owner, still allowed to run it, reads its evidence; downloa
     () => (granted.modify = false),
     () => granted.privileges.delete("GenerateTestdata"),
     () => granted.privileges.delete("UseAi"),
+    () => (granted.readData = false),
     () => (granted.editData = false)
   ]) {
-    const saved = { privileges: new Set(granted.privileges), modify: granted.modify, editData: granted.editData };
+    const saved = { ...granted, privileges: new Set(granted.privileges) };
     revoke();
+    await assert.rejects(service.failures(owner,testdata.id),/PERMISSION_DENIED/);
+    await assert.rejects(service.replayFailure(owner,{jobId:testdata.id,id}),/PERMISSION_DENIED/);
     await assert.rejects(
       service.failureArtifact(owner, { jobId: testdata.id, id, role: "input" }),
       /PERMISSION_DENIED/,

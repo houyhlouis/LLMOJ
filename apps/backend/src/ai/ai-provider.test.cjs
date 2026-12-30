@@ -36,11 +36,15 @@ const { LlmConfigurationDto } = require("./ai.dto.ts");
 const { plainToInstance } = require("class-transformer");
 const { validateSync } = require("class-validator");
 let server,
-  baseUrl,
+  baseUrl = "http://127.0.0.1",
   mode = "",
   requests = [];
 before(async () => {
   process.env.HYHOJ_AI_PRIVATE_HOSTS = "127.0.0.1";
+});
+// Metadata and checkpoint tests do not use a socket. Only bring up the HTTP fixture for transport tests.
+async function startProviderServer() {
+  if (server?.listening) return;
   server = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -141,12 +145,15 @@ before(async () => {
     res.statusCode = 404;
     res.end("{}");
   });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
   baseUrl = `http://127.0.0.1:${server.address().port}`;
-});
+}
 after(async () => {
   delete process.env.HYHOJ_AI_PRIVATE_HOSTS;
-  await new Promise(resolve => server.close(resolve));
+  if (server?.listening) await new Promise(resolve => server.close(resolve));
 });
 const config = type => ({
   type,
@@ -157,6 +164,7 @@ const config = type => ({
   reasoning: "high"
 });
 test("chat completions: headers, reasoning, vision and output", async () => {
+  await startProviderServer();
   mode = "";
   const text = await generateText(config("chat"), "system", "prompt", "data:image/png;base64,YQ==");
   assert.equal(text, "chat-ok");
@@ -166,6 +174,7 @@ test("chat completions: headers, reasoning, vision and output", async () => {
   assert.equal(r.body.messages[1].content[1].image_url.url, "data:image/png;base64,YQ==");
 });
 test("responses: no server storage, typed image content and reasoning", async () => {
+  await startProviderServer();
   assert.equal(
     await generateText(config("responses"), "system", "prompt", "data:image/png;base64,YQ=="),
     "responses-ok"
@@ -176,6 +185,7 @@ test("responses: no server storage, typed image content and reasoning", async ()
   assert.equal(b.input[0].content[1].type, "input_image");
 });
 test("Anthropic: separate system, x-api-key and adaptive/budget reasoning", async () => {
+  await startProviderServer();
   assert.equal(
     await generateText(config("anthropic"), "system", "prompt", "data:image/png;base64,YQ=="),
     "anthropic-ok"
@@ -193,12 +203,14 @@ test("Anthropic: separate system, x-api-key and adaptive/budget reasoning", asyn
   );
 });
 test("models and Anthropic pagination", async () => {
+  await startProviderServer();
   mode = "paged";
   assert.deepEqual(await listModels(config("anthropic")), ["model-a", "model-b"]);
   mode = "";
   assert.deepEqual(await listModels(config("chat")), ["model-a"]);
 });
 test("Tavily and initialized MCP sessions including SSE", async () => {
+  await startProviderServer();
   assert.match(await searchWeb({ type: "tavily", baseUrl, apiKey: "search-secret" }, "query"), /example.org/);
   assert.equal(requests.at(-1).headers.authorization, "Bearer search-secret");
   assert.match(
@@ -211,6 +223,7 @@ test("Tavily and initialized MCP sessions including SSE", async () => {
   assert.equal(r.body.params.arguments.query, "query");
 });
 test("errors never expose upstream response or secrets", async () => {
+  await startProviderServer();
   mode = "http-error";
   await assert.rejects(
     generateText(config("chat"), "", ""),
@@ -223,6 +236,7 @@ test("errors never expose upstream response or secrets", async () => {
   await assert.rejects(searchWeb({ type: "tavily", baseUrl, apiKey: "" }, ""), /SEARCH_NOT_CONFIGURED/);
 });
 test("private providers need the server allowlist while credential URL validation remains enforced", async () => {
+  await startProviderServer();
   for (const url of [
     "file:///etc/passwd",
     "https://u:p@example.org",
@@ -239,12 +253,26 @@ test("strict JSON output accepts fences but rejects surrounding text", () => {
   assert.deepEqual(parseModelJson('```json\n{"a":1}\n```'), { a: 1 });
   assert.throws(() => parseModelJson('answer {"a":1}'), /INVALID_MODEL_JSON/);
 });
-test("configuration AES-GCM and response key redaction, owner-scoped storage", async () => {
-  const stored = new Map();
+function configurationRepo(stored) {
   const repo = {
     findOneBy: async ({ userId }) => stored.get(userId),
-    save: async value => stored.set(value.userId, value)
+    save: async value => stored.set(value.userId, value),
+    manager: {
+      transaction: work =>
+        work({
+          findOne: async (_, { where, lock }) => {
+            assert.equal(lock.mode, "pessimistic_write");
+            return { id: where.id };
+          },
+          getRepository: () => repo
+        })
+    }
   };
+  return repo;
+}
+test("configuration AES-GCM and response key redaction, owner-scoped storage", async () => {
+  const stored = new Map();
+  const repo = configurationRepo(stored);
   const svc = aiServices({}, repo, {}, { userHasPrivilege: async user => !!user }, {}, {}, {});
   svc.key = require("node:crypto").randomBytes(32);
   const user = { id: 1 };
@@ -293,7 +321,9 @@ test("jobs expose only the owner and no persisted private prompts or source code
       ];
     }
   };
-  const svc = aiServices({}, {}, repo, {}, {}, {}, {});
+  const svc = aiServices({}, {}, repo,
+    {userHasPrivilege:async()=>true,permissionDecision:async()=>true},
+    {findProblemById:async id=>({id}),userHasPermission:async()=>true}, {}, {});
   const result = await svc.listJobs({ id: 7 }, 12);
   assert.deepEqual(calls[0].where, { ownerId: 7, problemId: 12 });
   assert.equal(JSON.stringify(result).includes("PRIVATE"), false);
@@ -363,6 +393,7 @@ test("stale problem snapshot refuses AI overwrite", async () => {
   await assert.rejects(svc.assertSnapshot({ problemId: 8 }, { statements: "old" }), /PROBLEM_CHANGED_DURING_AI/);
 });
 test("hostname DNS lookup supports Node autoSelectFamily", async () => {
+  await startProviderServer();
   process.env.HYHOJ_AI_PRIVATE_HOSTS = "127.0.0.1,localhost";
   const address = baseUrl.replace("127.0.0.1", "localhost");
   assert.deepEqual(await listModels({ ...config("chat"), baseUrl: address }), ["model-a"]);
@@ -445,7 +476,6 @@ test("testdata publishes a uniquely named SPJ before switching and preserves old
           timeLimit: 1000,
           memoryLimit: 256,
           fileIo: { inputFilename: "configured.in", outputFilename: "configured.out" },
-          checker: { type: "custom", filename: "checker.cpp" },
           extraSourceFiles: { cpp: { "helper.h": "helper.h" } }
         }
       };
@@ -661,6 +691,7 @@ test("validator artifact cannot replace an existing judging dependency", async (
 });
 
 test("input validator is generated independently from make/std and a runner rejection never publishes", async () => {
+  await startProviderServer();
   mode = "validator-code";
   const user = { id: 1 },
     checkpoints = [];
@@ -784,7 +815,7 @@ test("a retry keeps the programs of a failed run; writing them again is the owne
   assert.deepEqual(result.completed, ["import", "tutorial"]);
   assert.equal(result.discussionId, 7);
   assert.equal(result.plan, state.plan);
-  assert.match(result.generationFailure, /checker failed sample/);
+  assert.equal(result.generationFailure, "SANDBOX_GENERATION_FAILED");
   assert.equal(state.makeCode, "bad make");
   // A plan the problem no longer matches: everything written from it goes
   const changed = svc.retryState({ status: "failed", state, error: "PROBLEM_CHANGED_DURING_AI" });
@@ -842,7 +873,7 @@ test("old 1M save requests are capped, keep both keys, and return the applied bu
   const stored = new Map();
   const svc = aiServices(
     {},
-    { findOneBy: async ({ userId }) => stored.get(userId), save: async row => stored.set(row.userId, row) },
+    configurationRepo(stored),
     {},
     { userHasPrivilege: async user => !!user },
     {},
@@ -901,10 +932,7 @@ test("HTTP save with the real controller and DTO accepts stale 1M settings on th
   const stored = new Map();
   const svc = aiServices(
     {},
-    {
-      findOneBy: async ({ userId }) => stored.get(userId),
-      save: async row => stored.set(row.userId, row)
-    },
+    configurationRepo(stored),
     {},
     { userHasPrivilege: async user => user?.id === 1 },
     {},
@@ -988,6 +1016,7 @@ test("HTTP save with the real controller and DTO accepts stale 1M settings on th
 });
 
 test("Responses forwards max effort, 393216 output tokens and image input unchanged", async () => {
+  await startProviderServer();
   assert.equal(
     await generateText(
       { ...config("responses"), model: "deepseek-flash", maxTokens: 393216, reasoning: "max" },
@@ -1005,6 +1034,7 @@ test("Responses forwards max effort, 393216 output tokens and image input unchan
 });
 
 test("non-streaming whitespace keepalives and Responses terminal SSE are parsed correctly", async () => {
+  await startProviderServer();
   try {
     for (mode of ["blank-keepalive", "responses-sse"])
       assert.equal(await generateText(config("responses"), "system", "prompt"), "responses-ok");

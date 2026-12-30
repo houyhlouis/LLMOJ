@@ -42,6 +42,7 @@ function fixture(t, rule = "ioi") {
       findOneBy: async where => findBy(runs, where),
       existsBy: async where => !!findBy(runs, where)
     };
+    if (entity.name === "ProblemEntity") return { findOneBy: async where => findBy([problem], where) };
     if (entity.name === "ContestProblemEntity") return { findOneBy: async where => findBy([slot], where) };
     if (entity.name === "SubmissionEntity") return {
       createQueryBuilder() {
@@ -63,14 +64,21 @@ function fixture(t, rule = "ioi") {
   };
   const transaction = {
     getRepository: repo,
-    findOne: async (entity, { where }) => repo(entity).findOneBy(where),
+    findOne: async (entity, { where, lock }) => {
+      if (entity.name === "ProblemEntity") assert.equal(lock.mode, "pessimistic_read");
+      return repo(entity).findOneBy(where);
+    },
     insert: async (entity, row) => { assert.equal(entity.name, "ContestVirtualParticipationEntity"); runs.push(row); },
     save: async (entity, row) => { assert.equal(entity.name, "AuditLogEntity"); audits.push(row); }
   };
   const db = { getRepository: repo, transaction: (_isolation, callback) => callback(transaction) };
   const privileges = { userHasPrivilege: async (user, permission) =>
-    user ? user.isAdmin || user.permissions.includes(permission) : permission === P.ViewContest };
+    permission === P.ViewSite || (user ? user.isAdmin || user.permissions.includes(permission) : permission === P.ViewContest) };
   const access = new ContestAccessService(db, privileges);
+  access.boardRows = async (tx, who, id) => ({
+    actor: who && await tx.findOne(require("../user/user.entity.ts").UserEntity, { where: { id: who.id } }),
+    contest: findBy([contest], { id })
+  });
   const own = { userId: me.id, problems: { [slot.id]: { submissionId: 12, status: "Accepted", score: 100, accepted: true } } };
   const scores = {
     contestScores: async () => [],
@@ -223,6 +231,11 @@ test("schedule edits hold the exclusive contest lock and preserve every stored r
   await assert.rejects(update({ startTime: new Date(start + 100).toISOString(), endTime: new Date(start + 900).toISOString() }),
     /Invalid time range/);
   assert.deepEqual(locks, Array(4).fill("pessimistic_write"));
+  // Team contests start with SQL NULL, which is part of an existing review's fingerprint.
+  saved.ruleOptions = null;
+  await update({ description: "New description", ruleOptions: {} });
+  assert.equal(saved.ruleOptions, null);
+  assert.equal(saved.description, "New description");
 });
 
 test("an API-created schedule keeps its seconds through title edits across the DST offset change and a virtual start", async t => {
@@ -271,6 +284,13 @@ test("contest deletion drains new submissions outside its finalization lock", as
     return f.contest;
   };
   f.transaction.find = async entity => { assert.equal(entity.name, "SubmissionEntity"); return [...records]; };
+  let copying = true;
+  f.transaction.existsBy = async (entity, where) => {
+    assert.equal(entity.name,"ContestGradeReleaseEntity");
+    assert.equal(where.contestId,f.contest.id);
+    assert.ok(locked);
+    return copying;
+  };
   f.transaction.getRepository = () => {
     const query = { where: () => query, setLock: () => query, getMany: async () => [{ attachments: [{ uuid: "file" }] }] };
     return { createQueryBuilder: () => query };
@@ -288,6 +308,9 @@ test("contest deletion drains new submissions outside its finalization lock", as
     assert.deepEqual(ids, ["file"]); assert.equal(locked, true);
     return () => { assert.equal(locked, false); removedFiles = true; return removal.promise; };
   } };
+  await assert.rejects(f.service.delete(f.me, f.contest.id),e=>e.getStatus()===409);
+  assert.deepEqual(cleaned,[]);
+  copying = false;
   assert.deepEqual(await f.service.delete(f.me, f.contest.id), {});
   assert.deepEqual(cleaned, [8, 9]);
   assert.equal(contestDeleted, true);

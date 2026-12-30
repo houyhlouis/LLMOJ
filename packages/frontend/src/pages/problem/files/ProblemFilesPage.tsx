@@ -55,7 +55,7 @@ import { onEnterPress } from "@/utils/onEnterPress";
 import { isValidFilename } from "@/utils/validators";
 import { Localizer, makeToBeLocalizedText } from "@/locales";
 import { EmojiRenderer } from "@/components/EmojiRenderer";
-import { actsAsButton, keyboardMenu } from "@/utils/keyboard";
+import { actsAsButton, focusInPopup, keyboardMenu } from "@/utils/keyboard";
 
 export async function downloadProblemFile(
   problemId: number,
@@ -135,12 +135,11 @@ export async function downloadProblemFilesAsArchive(
 const MAX_UPLOAD_CONCURRENCY = 5;
 
 async function fetchData(idType: "id" | "displayId", id: number) {
-  const { requestError, response } = await api.problem.getProblem({
-    [idType]: id,
-    testData: true,
-    additionalFiles: true,
-    permissionOfCurrentUser: true
-  });
+  const request = (testData: boolean) =>
+    api.problem.getProblem({ [idType]: id, testData, additionalFiles: true, permissionOfCurrentUser: true });
+  let { requestError, response } = await request(true);
+  // Without access to the test data, the additional files can still be there to download
+  if (response?.error === "PERMISSION_DENIED") ({ requestError, response } = await request(false));
 
   if (requestError) throw new RouteError(requestError, { showRefresh: true, showBack: true });
   else if (response.error) throw new RouteError(makeToBeLocalizedText(`problem_files.error.${response.error}`));
@@ -697,7 +696,7 @@ let FileTable: React.FC<FileTableProps> = props => {
                             </EmojiRenderer>
                           ))}
                         </List>
-                        <Ref innerRef={button => button && window.requestAnimationFrame(() => button.focus())}>
+                        <Ref innerRef={focusInPopup}>
                           <Button
                             onClick={() => {
                               setOverridingFiles([]);
@@ -747,7 +746,9 @@ let ProblemFilesPage: React.FC<ProblemFilesPageProps> = props => {
     }));
   }
 
-  const [fileListTestData, setFileListTestData] = useState(transformResponseToFileTableItems(props.problem.testData));
+  const [fileListTestData, setFileListTestData] = useState(
+    transformResponseToFileTableItems(props.problem.testData ?? [])
+  );
   const [fileListAdditionalFiles, setFileListAdditionalFiles] = useState(
     transformResponseToFileTableItems(props.problem.additionalFiles)
   );
@@ -1094,8 +1095,7 @@ let ProblemFilesPage: React.FC<ProblemFilesPageProps> = props => {
           retry: () => restartItem(item)
         });
       } else if (uploadError) {
-        console.log("Error uploading file", uploadError);
-        failed(String(uploadError));
+        failed(uploadError.text);
       } else if (requestError) {
         failed(requestError(_));
       } else if (response.error) {
@@ -1136,19 +1136,23 @@ let ProblemFilesPage: React.FC<ProblemFilesPageProps> = props => {
           </>
         }
       />
-      <FileTable
-        hasPermission={props.problem.permissionOfCurrentUser.includes("Modify")}
-        color="green"
-        files={fileListTestData}
-        onDownloadFile={filename => downloadProblemFile(props.problem.meta.id, "TestData", filename, _)}
-        onDownloadFilesAsArchive={filenames =>
-          downloadProblemFilesAsArchive(props.problem.meta.id, `TestData_${idString}.zip`, "TestData", filenames, _)
-        }
-        onRenameFile={(filename, newFilename) => onRenameFile("TestData", setFileListTestData, filename, newFilename)}
-        onDeleteFiles={filenames => onDeleteFiles("TestData", setFileListTestData, filenames)}
-        onUploadFiles={files => onUploadFiles("TestData", fileListTestData, setFileListTestData, files)}
-        onUploadArchive={selectArchive}
-      />
+      {props.problem.testData ? (
+        <FileTable
+          hasPermission={props.problem.permissionOfCurrentUser.includes("Modify")}
+          color="green"
+          files={fileListTestData}
+          onDownloadFile={filename => downloadProblemFile(props.problem.meta.id, "TestData", filename, _)}
+          onDownloadFilesAsArchive={filenames =>
+            downloadProblemFilesAsArchive(props.problem.meta.id, `TestData_${idString}.zip`, "TestData", filenames, _)
+          }
+          onRenameFile={(filename, newFilename) => onRenameFile("TestData", setFileListTestData, filename, newFilename)}
+          onDeleteFiles={filenames => onDeleteFiles("TestData", setFileListTestData, filenames)}
+          onUploadFiles={files => onUploadFiles("TestData", fileListTestData, setFileListTestData, files)}
+          onUploadArchive={selectArchive}
+        />
+      ) : (
+        <Message info content={_(".test_data_hidden")} />
+      )}
     </>
   );
 

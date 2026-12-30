@@ -32,6 +32,27 @@ declare namespace ApiTypes {
   export interface AddUserToGroupResponseDto {
     error?: "PERMISSION_DENIED" | "NO_SUCH_USER" | "NO_SUCH_GROUP" | "USER_ALREADY_IN_GROUP";
   }
+  export interface AiAccountingDto {
+    requests: number;
+    covered: number;
+    complete: boolean;
+    truncated: boolean;
+    input: number | null;
+    uncached: number | null;
+    read: number | null;
+    write: number | null;
+    output: number | null;
+    reasoning: number | null;
+    searchCredits: number | null;
+    cost: number | null;
+    currency: string | null;
+    priceTableVersion: string | null;
+  }
+  export interface AiAdmittedV2Dto {
+    version: 1;
+    id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    revision: number;
+  }
   export interface AiAllocationApprovalDto {
     digest: string; // ^[a-f0-9]{64}$
     id: string;
@@ -63,6 +84,73 @@ declare namespace ApiTypes {
     basis: string;
     provenance: ApiTypes.BuildProvenanceDto;
   }
+  export interface AiArtifactsV2Dto {
+    version: 1;
+    id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    revision: number;
+    expired: boolean;
+    artifacts: {
+      role:
+        | "statement"
+        | "specification"
+        | "settings"
+        | "sample"
+        | "header"
+        | "plan"
+        | "solution"
+        | "oracle"
+        | "generator"
+        | "small-generator"
+        | "validator"
+        | "checker"
+        | "challenge"
+        | "alternative"
+        | "grader"
+        | "manager"
+        | "interactor"
+        | "input"
+        | "answer"
+        | "build"
+        | "comparison"
+        | "evidence"
+        | "report"
+        | "manifest"
+        | "workspace"
+        | "proposal"
+        | "patch"
+        | "context"
+        | "tutorial";
+      ref: {
+        id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+        revision: number;
+        digest: string; // ^[a-f0-9]{64}$
+      } | null;
+      bytes: null | number;
+      availability: "retained" | "legacy" | "expired" | "missing";
+      expiresAt: string | null; // date-time
+    }[];
+    truncated: boolean;
+  }
+  export interface AiAttachmentEntryDto {
+    id: string;
+    archivePath: string;
+    filename: string;
+    size: number;
+    kind: "public_attachment" | "public_header" | "private_helper" | "validation_pair" | "unknown";
+    selectable: boolean;
+    pairId?: string;
+    role?: "input" | "output";
+  }
+  export interface AiAttachmentReviewDto {
+    digest: string;
+    entries: ApiTypes.AiAttachmentEntryDto[];
+    skippedFiles: string[];
+    originalPrivate: "true";
+  }
+  export interface AiAttachmentSelectionDto {
+    digest: string;
+    publicFileIds: string[];
+  }
   export interface AiAttentionDto {
     data?: {
       [name: string]: any;
@@ -72,6 +160,34 @@ declare namespace ApiTypes {
     retryable: boolean;
     kind?: string;
   }
+  export interface AiAuthoringEstimateV2Dto {
+    limits?: ApiTypes.AiAuthoringLimitsDto;
+    engine?: "legacy" | "graph";
+    attachmentReview?: ApiTypes.AiAttachmentReviewDto;
+    scope?: ApiTypes.AiImportScopeDto;
+    extraction?: "structured" | "model";
+    searchPolicy?: "required" | "optional" | "off";
+    goal: "import" | "metadata" | "translate" | "tutorial" | "complete";
+    urlReview?: ApiTypes.AiUrlReviewDto;
+    scopeDigest?: string;
+    expectedRevision?: string;
+    materialHandle?: string;
+    materialExpiresAt?: string;
+    phases?: ApiTypes.AiImportPhaseDto[];
+    sources?: ApiTypes.AiImportSourcesDto;
+    expectedCases?: number;
+    estimatedGenerations?: ApiTypes.AiGenerationEstimateDto;
+    error?: string;
+    message?: string;
+    unchanged?: boolean;
+  }
+  export interface AiAuthoringLimitsDto {
+    jobRequests: number;
+    userDailyRequests: number;
+    userDailyTokens: number;
+    concurrentRequests: number;
+    paused: boolean;
+  }
   export interface AiBackendIdentityDto {
     sha256: string | null;
     status: "available" | "missing" | "truncated";
@@ -79,9 +195,42 @@ declare namespace ApiTypes {
     provenance: ApiTypes.BuildProvenanceDto;
     capturedAt: string; // date-time
   }
+  export interface AiCancelV2Dto {
+    expectedRevision: number;
+    attempt?: number;
+  }
+  export interface AiCancelledV2Dto {
+    version: 1;
+    id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    revision: number;
+    status: "queued" | "running" | "completed" | "failed" | "cancelled";
+    cancellation: {
+      state: "requested" | "stopping" | "stopped" | "unknown";
+      fence: null | number;
+      facts: (
+        | "requested"
+        | "stopping"
+        | "local-stopped"
+        | "remote-acknowledged"
+        | "provider-confirmed"
+        | "provider-unknown"
+        | "cleanup-complete"
+        | "accounting-complete"
+      )[];
+      provider: "confirmed" | "unknown" | "pending" | "none";
+      remote: "acknowledged" | "expired" | "pending" | "none" | "unknown";
+      cleanup: boolean;
+      settled: boolean;
+    } | null;
+    publication: {
+      state: "none" | "pending" | "active" | "stale" | "superseded" | "discarded" | "expired" | "unknown";
+      activated: null | number;
+    };
+  }
   export interface AiCandidateApprovalDto {
     jobId: string;
     digest: string; // ^[a-f0-9]{64}$
+    waiver?: ApiTypes.AiComparisonWaiverDto;
   }
   export interface AiCaseCountersDto {
     planned: number | null;
@@ -89,6 +238,126 @@ declare namespace ApiTypes {
     qualified: number | null;
     activated: number | null;
     requested: number;
+  }
+  export interface AiComparisonWaiverDto {
+    digest: string;
+    reason: string;
+  }
+  export interface AiCompleteEstimateV2Dto {
+    goal: "complete";
+    expectedOwnerId?: number;
+    problemId?: number;
+    expectedRevision?: string;
+    materialHandle?: string;
+    attachmentSelection?: {
+      digest: string; // ^[a-f0-9]{64}$
+      publicFileIds: string /* ^[a-f0-9]{64}$ */[];
+    };
+    problemType?: "Traditional" | "Interaction" | "Communication";
+    communicationMode?: "run-twice" | "grader";
+    problemUrl?: string;
+    markdown?: string;
+    image?: string;
+    attachmentToken?: string;
+    metadataSteps?: ("source" | "translate" | "tags" | "difficulty")[];
+    workflow?: "default" | "qualify_first";
+    skipTutorial?: boolean;
+    count?: number;
+    corpusPolicy?: "private" | "summaries" | "model_visible";
+    allocationMode?: "coverage" | "score_ratio";
+    candidatePreview?: boolean;
+    candidateSubmissionIds?: number[];
+  }
+  export interface AiCompleteStartV2Dto {
+    goal: "complete";
+    expectedOwnerId: number;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+    problemId?: number;
+    expectedRevision?: string;
+    materialHandle?: string;
+    attachmentSelection?: {
+      digest: string; // ^[a-f0-9]{64}$
+      publicFileIds: string /* ^[a-f0-9]{64}$ */[];
+    };
+    problemType?: "Traditional" | "Interaction" | "Communication";
+    communicationMode?: "run-twice" | "grader";
+    metadataSteps?: ("source" | "translate" | "tags" | "difficulty")[];
+    workflow?: "default" | "qualify_first";
+    skipTutorial?: boolean;
+    count?: number;
+    corpusPolicy?: "private" | "summaries" | "model_visible";
+    allocationMode?: "coverage" | "score_ratio";
+    candidatePreview?: boolean;
+    candidateSubmissionIds?: number[];
+  }
+  export interface AiConflictV2Dto {
+    error:
+      | "AI_SCOPE_CHANGED"
+      | "AI_OPERATION_CONFLICT"
+      | "SOLUTION_UNAVAILABLE"
+      | "STALE_REVISION"
+      | "STALE_ATTEMPT"
+      | "JOB_FINISHED"
+      | "RETRY_PREVIEW_CHANGED"
+      | "AI_JOB_BUSY"
+      | "PROBLEM_AI_BUSY"
+      | "JOB_NOT_FAILED"
+      | "AI_PAUSED"
+      | "ARTIFACT_UNAVAILABLE"
+      | "WORKSPACE_QUOTA";
+    message:
+      | "AI_SCOPE_CHANGED"
+      | "AI_OPERATION_CONFLICT"
+      | "SOLUTION_UNAVAILABLE"
+      | "STALE_REVISION"
+      | "STALE_ATTEMPT"
+      | "JOB_FINISHED"
+      | "RETRY_PREVIEW_CHANGED"
+      | "AI_JOB_BUSY"
+      | "PROBLEM_AI_BUSY"
+      | "JOB_NOT_FAILED"
+      | "AI_PAUSED"
+      | "ARTIFACT_UNAVAILABLE"
+      | "WORKSPACE_QUOTA";
+    publication?: {
+      state: "none" | "pending" | "active" | "stale" | "superseded" | "discarded" | "expired" | "unknown";
+      activated: null | number;
+    };
+  }
+  export type AiDataEstimateChoiceV2Dto =
+    ApiTypes.AiDataEstimateV2Dto | ApiTypes.AiVerificationDataEstimateV2Dto | ApiTypes.AiProtocolDataEstimateV2Dto;
+  export interface AiDataEstimateV2Dto {
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    goal: "data";
+    fromSolution: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      digest: string; // ^[a-f0-9]{64}$
+    };
+    count: number;
+  }
+  export type AiDataStartChoiceV2Dto =
+    ApiTypes.AiDataStartV2Dto | ApiTypes.AiVerificationDataStartV2Dto | ApiTypes.AiProtocolDataStartV2Dto;
+  export interface AiDataStartV2Dto {
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    goal: "data";
+    fromSolution: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      digest: string; // ^[a-f0-9]{64}$
+    };
+    count: number;
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
   }
   export interface AiDeploymentIdentityResponseDto {
     backend?: ApiTypes.AiBackendIdentityDto;
@@ -113,6 +382,9 @@ declare namespace ApiTypes {
     id: string;
   }
   export interface AiDiagnosticExportResponseDto {
+    sections?: {
+      [name: string]: any;
+    };
     deployment?: {
       [name: string]: any;
     };
@@ -151,6 +423,137 @@ declare namespace ApiTypes {
     customEndpoints: "public" | "approved";
     endpoints: ApiTypes.AiApprovedEndpointDto[];
   }
+  export type AiEstimateResultV2Dto = ApiTypes.AiEstimateViewV2Dto | ApiTypes.AiAuthoringEstimateV2Dto;
+  export type AiEstimateV2Dto =
+    | ApiTypes.AiSolveEstimateChoiceV2Dto
+    | ApiTypes.AiVerifyEstimateChoiceV2Dto
+    | ApiTypes.AiDataEstimateChoiceV2Dto
+    | ApiTypes.AiImportEstimateV2Dto
+    | ApiTypes.AiMetadataEstimateV2Dto
+    | ApiTypes.AiTranslateEstimateV2Dto
+    | ApiTypes.AiTutorialEstimateV2Dto
+    | ApiTypes.AiCompleteEstimateV2Dto
+    | ApiTypes.AiVerificationStrengthenEstimateV2Dto
+    | ApiTypes.AiVerificationValidatorEstimateV2Dto
+    | ApiTypes.AiVerificationCheckerEstimateV2Dto
+    | ApiTypes.AiVerificationRepairEstimateV2Dto
+    | ApiTypes.AiProtocolHelperEstimateV2Dto;
+  export interface AiEstimateViewV2Dto {
+    version: 1;
+    goal: "solve" | "verify" | "data" | "strengthen" | "validator" | "checker" | "repair" | "helper";
+    baseline?: string | null; // ^[a-f0-9]{64}$
+    existingHelper?: boolean;
+    unchecked?: string /* ^(?:information_flow|illegal_query|excess_queries|non_numeric|out_of_range|simulation|independence|framing|malformed\.(?:[1-9]\d?|100)\.[12])$ */[];
+    reviewedSubtasks?: number[];
+    scopeDigest: string; // ^[a-f0-9]{64}$
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    engine: "hybrid" | "graph";
+    review: "private" | "candidate";
+    permissions: ("site" | "ai" | "modify" | "readEvidence" | "generate" | "editData")[];
+    obligations: (
+      | "snapshot"
+      | "plan"
+      | "solution"
+      | "oracle"
+      | "generator"
+      | "validator"
+      | "checker"
+      | "challenge"
+      | "compile"
+      | "samples"
+      | "legality"
+      | "differential"
+      | "agreement"
+      | "controls"
+      | "coverage"
+      | "performance"
+      | "qualification"
+      | "final"
+      | "seal"
+      | "review"
+      | "publication"
+      | "tutorial"
+      | "metadata"
+      | "translate"
+      | "import"
+      | "source"
+      | "tags"
+      | "difficulty"
+      | "repair"
+    )[];
+    samples: number;
+    cases: number;
+    assurance: "samples" | "independent-small" | "official-candidate" | "controls" | "protocol";
+    models: {
+      role:
+        | "source"
+        | "contract"
+        | "solver"
+        | "verifier"
+        | "data"
+        | "solution"
+        | "oracle"
+        | "alternative"
+        | "validator"
+        | "checker";
+      model: string;
+      mode: "action" | "native" | "graph";
+      reasoning: string | null;
+      retention: "none" | "continuation" | "background";
+      outputTokens: number;
+    }[];
+    context: null | number;
+    retentionDays: number;
+    execution: "local" | "judges";
+    requires: (
+      | "compoundExecution"
+      | "wholeProgram"
+      | "buildReceipts"
+      | "semanticControls"
+      | "datasetSeeds"
+      | "smallGeneratorSearch"
+      | "searchBatches"
+      | "verificationReceipts"
+      | "protectedSamples"
+      | "sharedQualification"
+      | "filteredQualification"
+      | "selfEvalProbe"
+      | "holdoutExclusion"
+      | "protocolExecution"
+      | "protocolDefaults"
+      | "verifiedTargets"
+      | "targetMeanings"
+    )[];
+    generations: {
+      minimum: number;
+      ordinary: number;
+      maximum: number;
+    };
+    budget: {
+      version: 1;
+      wallMs: number;
+      modelTurns: number;
+      tools: number;
+      sessions: number;
+      repairs: number;
+      cpuMs: number;
+      networkBytes: number;
+      storedBytes: number;
+      artifacts: number;
+      cases: number;
+      outputTokens: number;
+      totalTokens: number;
+      repeatedFailures: number;
+      costMicros: null | number;
+    };
+    price: {
+      currency: string; // ^[A-Z]{3}$
+      date: string;
+      maximumMicros: number;
+    } | null;
+  }
   export interface AiFailureArtifactDto {
     jobId: string;
     id: string;
@@ -172,9 +575,42 @@ declare namespace ApiTypes {
     createdAt: string;
     identityStatus: string;
   }
+  export interface AiGenerationContingencyDto {
+    step: string;
+    max: number;
+  }
+  export interface AiGenerationEstimateDto {
+    ordinary: ApiTypes.AiGenerationRangeDto;
+    contingent: ApiTypes.AiGenerationRangeDto;
+    maximum: number;
+    contingencies: ApiTypes.AiGenerationContingencyDto[];
+    min: number;
+    max: number;
+  }
   export interface AiGenerationRangeDto {
     min: number;
     max: number;
+  }
+  export interface AiImportEstimateV2Dto {
+    goal: "import";
+    expectedOwnerId?: number;
+    materialHandle?: string;
+    attachmentSelection?: {
+      digest: string; // ^[a-f0-9]{64}$
+      publicFileIds: string /* ^[a-f0-9]{64}$ */[];
+    };
+    problemType?: "Traditional" | "Interaction" | "Communication";
+    communicationMode?: "run-twice" | "grader";
+    problemUrl?: string;
+    markdown?: string;
+    image?: string;
+    attachmentToken?: string;
+  }
+  export interface AiImportOriginDto {
+    judge: "atcoder" | "codeforces" | "luogu" | "qoj" | "uoj";
+    problemKey: string;
+    canonicalUrl: string;
+    retrievedAt: string; // date-time
   }
   export interface AiImportPhaseDto {
     action: string;
@@ -183,18 +619,63 @@ declare namespace ApiTypes {
     optional: boolean;
   }
   export interface AiImportPreflightResponseDto {
+    limits?: ApiTypes.AiAuthoringLimitsDto;
+    engine?: "legacy" | "graph";
+    attachmentReview?: ApiTypes.AiAttachmentReviewDto;
+    scope?: ApiTypes.AiImportScopeDto;
+    extraction?: "structured" | "model";
     searchPolicy?: "required" | "optional" | "off";
+    scopeDigest?: string;
+    expectedRevision?: string;
+    materialHandle?: string;
+    materialExpiresAt?: string;
     phases?: ApiTypes.AiImportPhaseDto[];
     sources?: ApiTypes.AiImportSourcesDto;
     expectedCases?: number;
-    estimatedGenerations?: ApiTypes.AiGenerationRangeDto;
+    estimatedGenerations?: ApiTypes.AiGenerationEstimateDto;
     error?: string;
     message?: string;
     unchanged?: boolean;
   }
+  export interface AiImportScopeDto {
+    gaps: string[];
+    actions: string[];
+    requirements: string[];
+    unavailable: string[];
+    optionalUnavailable: string[];
+  }
   export interface AiImportSourcesDto {
-    kind: "photo" | "markdown" | "text";
+    kind: "photo" | "markdown" | "text" | "package" | "url";
     attachment: boolean;
+  }
+  export interface AiImportStartV2Dto {
+    goal: "import";
+    expectedOwnerId: number;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+    materialHandle: string;
+    attachmentSelection?: {
+      digest: string; // ^[a-f0-9]{64}$
+      publicFileIds: string /* ^[a-f0-9]{64}$ */[];
+    };
+    problemType?: "Traditional" | "Interaction" | "Communication";
+    communicationMode?: "run-twice" | "grader";
+  }
+  /**
+   * Changed metrics-only detail for an administrator without owner access.
+   */
+  export interface AiJobAdministratorDetailDto {
+    unchanged: "false";
+    id: string;
+    revision: number;
+    /**
+     * Measured AI import work.
+     */
+    metrics: {
+      roles: ApiTypes.AiRoleMetricsDto[];
+      phases: ApiTypes.AiPhaseMetricsDto;
+      priceTableVersion: string | null;
+    } | null;
   }
   export interface AiJobCountersDto {
     cases: ApiTypes.AiCaseCountersDto;
@@ -207,70 +688,176 @@ declare namespace ApiTypes {
     failedQualifications: number;
   }
   export interface AiJobDetailDto {
+    includeSpans?: boolean;
     ifRevision?: number;
     id: string;
   }
-  export interface AiJobDetailResponseDto {
-    /**
-     * Measured AI import work.
-     */
-    metrics?: {
-      roles: ApiTypes.AiRoleMetricsDto[];
-      phases: ApiTypes.AiPhaseMetricsDto;
-      priceTableVersion: string | null;
-    } | null;
-    errorCode?: string | null;
-    job?: {
-      [name: string]: any;
-    };
-    blockingReason?: {
-      data?: {
-        [name: string]: any;
+  /**
+   * Job detail, administrator metrics, an unchanged revision or an expected error.
+   */
+  export type AiJobDetailResponseDto =
+    | {
+        unchanged: "false";
+      }
+    | ApiTypes.AiJobAdministratorDetailDto
+    | {
+        unchanged: "true";
+        id: string;
+        revision: number;
+      }
+    | {
+        error: string;
+        message?: string;
       };
-      code: string;
-      message: string;
-      retryable: boolean;
-      kind?: string;
-    } | null;
-    technical?: {
-      [name: string]: any;
-    };
-    runs?: {
-      [name: string]: any;
-    };
-    usage?: {
-      [name: string]: any;
-    };
-    ioProfile?: {
-      [name: string]: any;
-    } | null;
-    planIssues?: {}[];
-    planRepair?: {
-      [name: string]: any;
-    } | null;
-    allocationReview?: {
-      [name: string]: any;
-    } | null;
-    scoringReview?: {
-      [name: string]: any;
-    } | null;
-    failures?: {}[];
-    retention?: {
-      [name: string]: any;
-    };
-    requestFailures?: ApiTypes.AiProviderRequestFailureDto[];
-    warnings?: string[];
-    id?: string;
-    revision?: number;
-    summary?: ApiTypes.AiJobSummaryDto;
-    timeline?: ApiTypes.AiTimelineDto;
-    retry?: ApiTypes.AiRetryExplanationDto;
-    counters?: ApiTypes.AiJobCountersDto;
-    provenance?: string;
-    providerCancellation?: ApiTypes.AiProviderCancellationDto;
-    error?: string;
-    message?: string;
-    unchanged?: boolean;
+  export interface AiJobEventDto {
+    id: string; // ^(0|[1-9][0-9]*)$
+    jobId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    createdAt: string; // date-time
+    payload:
+      | {
+          version: 1;
+          revision: number;
+          attempt: number;
+          kind: "phase";
+          phase:
+            | "created"
+            | "admitted"
+            | "snapshot"
+            | "prepare"
+            | "develop"
+            | "wait-model"
+            | "wait-tool"
+            | "repair"
+            | "verify"
+            | "qualify"
+            | "sealed"
+            | "review"
+            | "activate"
+            | "completed"
+            | "failed"
+            | "cancelled";
+          obligation?:
+            | "snapshot"
+            | "plan"
+            | "solution"
+            | "oracle"
+            | "generator"
+            | "validator"
+            | "checker"
+            | "challenge"
+            | "compile"
+            | "samples"
+            | "legality"
+            | "differential"
+            | "agreement"
+            | "controls"
+            | "coverage"
+            | "performance"
+            | "qualification"
+            | "final"
+            | "seal"
+            | "review"
+            | "publication"
+            | "tutorial"
+            | "metadata"
+            | "translate"
+            | "import"
+            | "source"
+            | "tags"
+            | "difficulty"
+            | "repair";
+          blocker?:
+            | "configuration"
+            | "ambiguity"
+            | "permission"
+            | "budget"
+            | "stale-input"
+            | "provider"
+            | "judge"
+            | "review"
+            | "uncertain";
+          resumable?: boolean;
+        }
+      | {
+          version: 1;
+          revision: number;
+          attempt: number;
+          kind: "operation";
+          operationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+          operationKind: "model" | "search" | "tool" | "judge" | "verify" | "seal" | "publish";
+          status: "ready" | "claimed" | "running" | "blocked" | "completed" | "failed" | "expired" | "cancelled";
+          outcome?:
+            | "success"
+            | "invalid"
+            | "inconclusive"
+            | "uncertain"
+            | "conflict"
+            | "budget"
+            | "permission"
+            | "unavailable"
+            | "deadline"
+            | "cancelled";
+        }
+      | {
+          version: 1;
+          revision: number;
+          attempt: number;
+          kind: "progress";
+          obligation:
+            | "snapshot"
+            | "plan"
+            | "solution"
+            | "oracle"
+            | "generator"
+            | "validator"
+            | "checker"
+            | "challenge"
+            | "compile"
+            | "samples"
+            | "legality"
+            | "differential"
+            | "agreement"
+            | "controls"
+            | "coverage"
+            | "performance"
+            | "qualification"
+            | "final"
+            | "seal"
+            | "review"
+            | "publication"
+            | "tutorial"
+            | "metadata"
+            | "translate"
+            | "import"
+            | "source"
+            | "tags"
+            | "difficulty"
+            | "repair";
+          count: number;
+          total: null | number;
+        }
+      | {
+          version: 1;
+          revision: number;
+          attempt: number;
+          kind: "cancellation";
+          fact:
+            | "requested"
+            | "stopping"
+            | "local-stopped"
+            | "remote-acknowledged"
+            | "provider-confirmed"
+            | "provider-unknown"
+            | "cleanup-complete"
+            | "accounting-complete";
+        }
+      | {
+          version: 1;
+          revision: number;
+          attempt: number;
+          kind: "workspace";
+          revisionNumber: number;
+        };
   }
   export interface AiJobIdDto {
     id: string;
@@ -309,7 +896,187 @@ declare namespace ApiTypes {
     elapsedMs: number | null;
     step: string;
   }
+  export interface AiJobStatusV2Dto {
+    version: 1;
+    id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    revision: number;
+    solution?: {
+      sessions: number;
+      turns: number;
+      tools: number;
+      operations: number;
+      maxOperations: number;
+      checks: number;
+      repairs: number;
+      plannedCases: number;
+      compiled: boolean;
+      samples: number;
+      differential: number;
+      error: string | null;
+      result: {
+        verdict: "passed" | "counterexample" | "rejected" | "review";
+        assurance: "samples" | "independent-small" | "none" | "protocol";
+      } | null;
+    };
+    unchanged: "false";
+    action:
+      | "metadata"
+      | "tags"
+      | "source"
+      | "difficulty"
+      | "translate"
+      | "tutorial"
+      | "testdata"
+      | "all"
+      | "import"
+      | "solve"
+      | "verify";
+    goal:
+      | "import"
+      | "metadata"
+      | "solve"
+      | "verify"
+      | "data"
+      | "strengthen"
+      | "validator"
+      | "checker"
+      | "helper"
+      | "tutorial"
+      | "complete"
+      | "repair";
+    engine: "legacy" | "graph" | "hybrid";
+    problemId: null | number;
+    attempt: number;
+    status: "queued" | "running" | "completed" | "failed" | "cancelled";
+    phase:
+      | "created"
+      | "admitted"
+      | "snapshot"
+      | "prepare"
+      | "develop"
+      | "wait-model"
+      | "wait-tool"
+      | "repair"
+      | "verify"
+      | "qualify"
+      | "sealed"
+      | "review"
+      | "activate"
+      | "completed"
+      | "failed"
+      | "cancelled";
+    obligation:
+      | "snapshot"
+      | "plan"
+      | "solution"
+      | "oracle"
+      | "generator"
+      | "validator"
+      | "checker"
+      | "challenge"
+      | "compile"
+      | "samples"
+      | "legality"
+      | "differential"
+      | "agreement"
+      | "controls"
+      | "coverage"
+      | "performance"
+      | "qualification"
+      | "final"
+      | "seal"
+      | "review"
+      | "publication"
+      | "tutorial"
+      | "metadata"
+      | "translate"
+      | "import"
+      | "source"
+      | "tags"
+      | "difficulty"
+      | "repair";
+    blocker:
+      | "configuration"
+      | "ambiguity"
+      | "permission"
+      | "budget"
+      | "stale-input"
+      | "provider"
+      | "judge"
+      | "review"
+      | "uncertain";
+    milestones: {
+      phase:
+        | "created"
+        | "admitted"
+        | "snapshot"
+        | "prepare"
+        | "develop"
+        | "wait-model"
+        | "wait-tool"
+        | "repair"
+        | "verify"
+        | "qualify"
+        | "sealed"
+        | "review"
+        | "activate"
+        | "completed"
+        | "failed"
+        | "cancelled";
+      at: string; // date-time
+    }[];
+    paused: boolean;
+    publication: {
+      state: "none" | "pending" | "active" | "stale" | "superseded" | "discarded" | "expired" | "unknown";
+      activated: null | number;
+    };
+    counters: {
+      planned: null | number;
+      generated: null | number;
+      qualified: null | number;
+      models: number;
+      judges: number;
+    };
+    budget: {
+      generations: null | number;
+      polls: null | number;
+      inputTokens: null | number;
+      outputTokens: null | number;
+      unreported: null | number;
+      heldTokens: number;
+      outstanding: number;
+      maxTurns: null | number;
+      maxWallMs: null | number;
+    };
+    cancellation: {
+      state: "requested" | "stopping" | "stopped" | "unknown";
+      fence: null | number;
+      facts: (
+        | "requested"
+        | "stopping"
+        | "local-stopped"
+        | "remote-acknowledged"
+        | "provider-confirmed"
+        | "provider-unknown"
+        | "cleanup-complete"
+        | "accounting-complete"
+      )[];
+      provider: "confirmed" | "unknown" | "pending" | "none";
+      remote: "acknowledged" | "expired" | "pending" | "none" | "unknown";
+      cleanup: boolean;
+      settled: boolean;
+    } | null;
+    canCancel: boolean;
+    resume: {
+      mode: "continue" | "validate-samples" | "std" | "replace-scoring" | "repair" | "regenerate";
+      role?: string; // ^(?:make|std|checker|validator|interactor|manager|quality-small-make|quality-oracle|quality-alt-[0-9]{1,2}|quality-challenge-[0-9]{1,2})$
+    }[];
+    cursor: string; // ^(0|[1-9][0-9]*)$
+    createdAt: string; // date-time
+    updatedAt: string; // date-time
+  }
   export interface AiJobSummaryDto {
+    publication?: ApiTypes.AiPublicationDto;
     problem: {
       displayId: number | null;
       title: string | null;
@@ -351,6 +1118,134 @@ declare namespace ApiTypes {
     message?: string;
     unchanged?: boolean;
   }
+  export interface AiMeasurementsDto {
+    version: number;
+    complete: boolean;
+    retentionDays: number;
+    omitted: number;
+    sequenceGaps: number;
+    interrupted: boolean;
+    broken: boolean;
+    wallMs: number | null;
+    unattributedMs: number | null;
+    criticalPathMs: number | null;
+    serviceMs: number | null;
+    criticalPath?: ApiTypes.AiPathItemDto[];
+    pathOmitted: number;
+    slowest: {
+      id: string;
+      kind:
+        | "job"
+        | "delivery"
+        | "jobQueue"
+        | "generation"
+        | "post"
+        | "poll"
+        | "cancel"
+        | "search"
+        | "searchSetup"
+        | "searchCall"
+        | "providerAdmission"
+        | "backoff"
+        | "judge"
+        | "judgeReport"
+        | "remoteQueue"
+        | "collect"
+        | "checkpoint"
+        | "progress"
+        | "transaction"
+        | "listing"
+        | "copy"
+        | "readback"
+        | "tool"
+        | "publication"
+        | "reviewWait"
+        | "privateDraft"
+        | "compiledSolution"
+        | "sampleTested"
+        | "independentlyVerified"
+        | "sealed"
+        | "review"
+        | "active"
+        | "cancelRequested"
+        | "cancelled"
+        | "recovered"
+        | "retryCompleted"
+        | "judgeQueue"
+        | "judgeSlot"
+        | "preparation"
+        | "materialize"
+        | "compile"
+        | "freshBuild"
+        | "reusedBuild"
+        | "sandboxStart"
+        | "sandbox"
+        | "checker"
+        | "validation"
+        | "differential"
+        | "distinctInput"
+        | "receiptHit"
+        | "confirmation"
+        | "upload"
+        | "download";
+      role?: string;
+      logicalId: string;
+      durationMs: number;
+    } | null;
+    counters: {
+      [name: string]: number | null;
+    };
+    durationsMs: {
+      [name: string]: number | null;
+    };
+    milestones: {
+      [name: string]: string | null; // date-time
+    };
+    accounting: ApiTypes.AiAccountingDto;
+    reviewWaitMs: number | null;
+    pendingInvalidations: number | null;
+    firstTokenMs: number | null;
+    firstToolCallMs: number | null;
+    decodeMs: number | null;
+    operations?: ApiTypes.AiSpanDto[];
+    operationsOmitted: number;
+    spans?: ApiTypes.AiSpanDto[];
+    spansOmitted: number;
+  }
+  export interface AiMetadataEstimateV2Dto {
+    goal: "metadata";
+    expectedOwnerId?: number;
+    problemId?: number;
+    expectedRevision?: string;
+    materialHandle?: string;
+    attachmentSelection?: {
+      digest: string; // ^[a-f0-9]{64}$
+      publicFileIds: string /* ^[a-f0-9]{64}$ */[];
+    };
+    problemType?: "Traditional" | "Interaction" | "Communication";
+    communicationMode?: "run-twice" | "grader";
+    problemUrl?: string;
+    markdown?: string;
+    image?: string;
+    attachmentToken?: string;
+    metadataSteps?: ("source" | "translate" | "tags" | "difficulty")[];
+  }
+  export interface AiMetadataStartV2Dto {
+    goal: "metadata";
+    expectedOwnerId: number;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+    problemId?: number;
+    expectedRevision?: string;
+    materialHandle?: string;
+    attachmentSelection?: {
+      digest: string; // ^[a-f0-9]{64}$
+      publicFileIds: string /* ^[a-f0-9]{64}$ */[];
+    };
+    problemType?: "Traditional" | "Interaction" | "Communication";
+    communicationMode?: "run-twice" | "grader";
+    metadataSteps?: ("source" | "translate" | "tags" | "difficulty")[];
+  }
   /**
    * Measured AI import work.
    */
@@ -364,6 +1259,66 @@ declare namespace ApiTypes {
     schema_repair?: ApiTypes.AiPurposePolicyDto;
     metadata?: ApiTypes.AiPurposePolicyDto;
     compiler_fix?: ApiTypes.AiPurposePolicyDto;
+  }
+  export interface AiPathItemDto {
+    id: string;
+    kind:
+      | "job"
+      | "delivery"
+      | "jobQueue"
+      | "generation"
+      | "post"
+      | "poll"
+      | "cancel"
+      | "search"
+      | "searchSetup"
+      | "searchCall"
+      | "providerAdmission"
+      | "backoff"
+      | "judge"
+      | "judgeReport"
+      | "remoteQueue"
+      | "collect"
+      | "checkpoint"
+      | "progress"
+      | "transaction"
+      | "listing"
+      | "copy"
+      | "readback"
+      | "tool"
+      | "publication"
+      | "reviewWait"
+      | "privateDraft"
+      | "compiledSolution"
+      | "sampleTested"
+      | "independentlyVerified"
+      | "sealed"
+      | "review"
+      | "active"
+      | "cancelRequested"
+      | "cancelled"
+      | "recovered"
+      | "retryCompleted"
+      | "judgeQueue"
+      | "judgeSlot"
+      | "preparation"
+      | "materialize"
+      | "compile"
+      | "freshBuild"
+      | "reusedBuild"
+      | "sandboxStart"
+      | "sandbox"
+      | "checker"
+      | "validation"
+      | "differential"
+      | "distinctInput"
+      | "receiptHit"
+      | "confirmation"
+      | "upload"
+      | "download";
+    role?: string;
+    logicalId: string;
+    durationMs: number;
   }
   /**
    * Measured AI import work.
@@ -399,10 +1354,731 @@ declare namespace ApiTypes {
      * AI provider requests running at the same time in one backend process.
      */
     concurrentRequests: number;
+    revision?: string;
   }
   export interface AiPrepareAttachmentDto {
     filename: string;
     size: number;
+  }
+  export interface AiProtocolDataEstimateV2Dto {
+    goal: "data";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    source?: string;
+    count?: number;
+    protocol?: {
+      contract?: {
+        version?: 1;
+        mode?: "batch" | "interactive_stdio" | "sequential_communication" | "persistent_duplex";
+        lifetime?: "single_process" | "single_session" | "two_fresh_processes" | "two_live_isolated_roles";
+        roles?: {
+          name: string;
+          permittedInformation: string[];
+        }[];
+        framing?: string;
+        scoring?: {
+          scope: "case" | "subtask";
+          reduction: "binary" | "sum" | "min" | "max";
+          metric: string;
+        };
+        interface?: {
+          headers: {
+            name: string;
+            identity: string;
+          }[];
+          functions: {
+            name: string;
+            signature: string;
+            owner: "contestant" | "grader";
+            role: string;
+          }[];
+        };
+      };
+      stages?: {
+        incoming?: {
+          oneOf?: string[];
+          /**
+           * Must be true.
+           */
+          forward?: boolean;
+          prefix?: string;
+          suffix?: string;
+        }[];
+        framing?: "line" | "length";
+        payloadBytes?: number;
+        integer?: {
+          min?: number;
+          max?: number;
+        };
+        queries?: {
+          max?: number;
+          command?: string;
+          answer?: string;
+          opening?: number;
+        };
+      }[];
+      examples?: {
+        sample?: number;
+        input?: string;
+        stages?: {
+          incoming?: {
+            oneOf?: string[];
+            /**
+             * Must be true.
+             */
+            forward?: boolean;
+            prefix?: string;
+            suffix?: string;
+          }[];
+          framing?: "line" | "length";
+          payloadBytes?: number;
+          integer?: {
+            min?: number;
+            max?: number;
+          };
+          queries?: {
+            max?: number;
+            command?: string;
+            answer?: string;
+            opening?: number;
+          };
+        }[];
+      }[];
+    };
+  }
+  export interface AiProtocolDataStartV2Dto {
+    goal: "data";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    source?: string;
+    count?: number;
+    protocol?: {
+      contract?: {
+        version?: 1;
+        mode?: "batch" | "interactive_stdio" | "sequential_communication" | "persistent_duplex";
+        lifetime?: "single_process" | "single_session" | "two_fresh_processes" | "two_live_isolated_roles";
+        roles?: {
+          name: string;
+          permittedInformation: string[];
+        }[];
+        framing?: string;
+        scoring?: {
+          scope: "case" | "subtask";
+          reduction: "binary" | "sum" | "min" | "max";
+          metric: string;
+        };
+        interface?: {
+          headers: {
+            name: string;
+            identity: string;
+          }[];
+          functions: {
+            name: string;
+            signature: string;
+            owner: "contestant" | "grader";
+            role: string;
+          }[];
+        };
+      };
+      stages?: {
+        incoming?: {
+          oneOf?: string[];
+          /**
+           * Must be true.
+           */
+          forward?: boolean;
+          prefix?: string;
+          suffix?: string;
+        }[];
+        framing?: "line" | "length";
+        payloadBytes?: number;
+        integer?: {
+          min?: number;
+          max?: number;
+        };
+        queries?: {
+          max?: number;
+          command?: string;
+          answer?: string;
+          opening?: number;
+        };
+      }[];
+      examples?: {
+        sample?: number;
+        input?: string;
+        stages?: {
+          incoming?: {
+            oneOf?: string[];
+            /**
+             * Must be true.
+             */
+            forward?: boolean;
+            prefix?: string;
+            suffix?: string;
+          }[];
+          framing?: "line" | "length";
+          payloadBytes?: number;
+          integer?: {
+            min?: number;
+            max?: number;
+          };
+          queries?: {
+            max?: number;
+            command?: string;
+            answer?: string;
+            opening?: number;
+          };
+        }[];
+      }[];
+    };
+    scopeDigest: string; // ^[a-f0-9]{64}$
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+  }
+  export interface AiProtocolHelperEstimateV2Dto {
+    goal: "helper";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    source?: string;
+    count?: number;
+    protocol?: {
+      contract?: {
+        version?: 1;
+        mode?: "batch" | "interactive_stdio" | "sequential_communication" | "persistent_duplex";
+        lifetime?: "single_process" | "single_session" | "two_fresh_processes" | "two_live_isolated_roles";
+        roles?: {
+          name: string;
+          permittedInformation: string[];
+        }[];
+        framing?: string;
+        scoring?: {
+          scope: "case" | "subtask";
+          reduction: "binary" | "sum" | "min" | "max";
+          metric: string;
+        };
+        interface?: {
+          headers: {
+            name: string;
+            identity: string;
+          }[];
+          functions: {
+            name: string;
+            signature: string;
+            owner: "contestant" | "grader";
+            role: string;
+          }[];
+        };
+      };
+      stages?: {
+        incoming?: {
+          oneOf?: string[];
+          /**
+           * Must be true.
+           */
+          forward?: boolean;
+          prefix?: string;
+          suffix?: string;
+        }[];
+        framing?: "line" | "length";
+        payloadBytes?: number;
+        integer?: {
+          min?: number;
+          max?: number;
+        };
+        queries?: {
+          max?: number;
+          command?: string;
+          answer?: string;
+          opening?: number;
+        };
+      }[];
+      examples?: {
+        sample?: number;
+        input?: string;
+        stages?: {
+          incoming?: {
+            oneOf?: string[];
+            /**
+             * Must be true.
+             */
+            forward?: boolean;
+            prefix?: string;
+            suffix?: string;
+          }[];
+          framing?: "line" | "length";
+          payloadBytes?: number;
+          integer?: {
+            min?: number;
+            max?: number;
+          };
+          queries?: {
+            max?: number;
+            command?: string;
+            answer?: string;
+            opening?: number;
+          };
+        }[];
+      }[];
+    };
+  }
+  export interface AiProtocolHelperStartV2Dto {
+    goal: "helper";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    source?: string;
+    count?: number;
+    protocol?: {
+      contract?: {
+        version?: 1;
+        mode?: "batch" | "interactive_stdio" | "sequential_communication" | "persistent_duplex";
+        lifetime?: "single_process" | "single_session" | "two_fresh_processes" | "two_live_isolated_roles";
+        roles?: {
+          name: string;
+          permittedInformation: string[];
+        }[];
+        framing?: string;
+        scoring?: {
+          scope: "case" | "subtask";
+          reduction: "binary" | "sum" | "min" | "max";
+          metric: string;
+        };
+        interface?: {
+          headers: {
+            name: string;
+            identity: string;
+          }[];
+          functions: {
+            name: string;
+            signature: string;
+            owner: "contestant" | "grader";
+            role: string;
+          }[];
+        };
+      };
+      stages?: {
+        incoming?: {
+          oneOf?: string[];
+          /**
+           * Must be true.
+           */
+          forward?: boolean;
+          prefix?: string;
+          suffix?: string;
+        }[];
+        framing?: "line" | "length";
+        payloadBytes?: number;
+        integer?: {
+          min?: number;
+          max?: number;
+        };
+        queries?: {
+          max?: number;
+          command?: string;
+          answer?: string;
+          opening?: number;
+        };
+      }[];
+      examples?: {
+        sample?: number;
+        input?: string;
+        stages?: {
+          incoming?: {
+            oneOf?: string[];
+            /**
+             * Must be true.
+             */
+            forward?: boolean;
+            prefix?: string;
+            suffix?: string;
+          }[];
+          framing?: "line" | "length";
+          payloadBytes?: number;
+          integer?: {
+            min?: number;
+            max?: number;
+          };
+          queries?: {
+            max?: number;
+            command?: string;
+            answer?: string;
+            opening?: number;
+          };
+        }[];
+      }[];
+    };
+    scopeDigest: string; // ^[a-f0-9]{64}$
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+  }
+  export interface AiProtocolSolveEstimateV2Dto {
+    goal: "solve";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    source?: string;
+    count?: number;
+    protocol?: {
+      contract?: {
+        version?: 1;
+        mode?: "batch" | "interactive_stdio" | "sequential_communication" | "persistent_duplex";
+        lifetime?: "single_process" | "single_session" | "two_fresh_processes" | "two_live_isolated_roles";
+        roles?: {
+          name: string;
+          permittedInformation: string[];
+        }[];
+        framing?: string;
+        scoring?: {
+          scope: "case" | "subtask";
+          reduction: "binary" | "sum" | "min" | "max";
+          metric: string;
+        };
+        interface?: {
+          headers: {
+            name: string;
+            identity: string;
+          }[];
+          functions: {
+            name: string;
+            signature: string;
+            owner: "contestant" | "grader";
+            role: string;
+          }[];
+        };
+      };
+      stages?: {
+        incoming?: {
+          oneOf?: string[];
+          /**
+           * Must be true.
+           */
+          forward?: boolean;
+          prefix?: string;
+          suffix?: string;
+        }[];
+        framing?: "line" | "length";
+        payloadBytes?: number;
+        integer?: {
+          min?: number;
+          max?: number;
+        };
+        queries?: {
+          max?: number;
+          command?: string;
+          answer?: string;
+          opening?: number;
+        };
+      }[];
+      examples?: {
+        sample?: number;
+        input?: string;
+        stages?: {
+          incoming?: {
+            oneOf?: string[];
+            /**
+             * Must be true.
+             */
+            forward?: boolean;
+            prefix?: string;
+            suffix?: string;
+          }[];
+          framing?: "line" | "length";
+          payloadBytes?: number;
+          integer?: {
+            min?: number;
+            max?: number;
+          };
+          queries?: {
+            max?: number;
+            command?: string;
+            answer?: string;
+            opening?: number;
+          };
+        }[];
+      }[];
+    };
+  }
+  export interface AiProtocolSolveStartV2Dto {
+    goal: "solve";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    source?: string;
+    count?: number;
+    protocol?: {
+      contract?: {
+        version?: 1;
+        mode?: "batch" | "interactive_stdio" | "sequential_communication" | "persistent_duplex";
+        lifetime?: "single_process" | "single_session" | "two_fresh_processes" | "two_live_isolated_roles";
+        roles?: {
+          name: string;
+          permittedInformation: string[];
+        }[];
+        framing?: string;
+        scoring?: {
+          scope: "case" | "subtask";
+          reduction: "binary" | "sum" | "min" | "max";
+          metric: string;
+        };
+        interface?: {
+          headers: {
+            name: string;
+            identity: string;
+          }[];
+          functions: {
+            name: string;
+            signature: string;
+            owner: "contestant" | "grader";
+            role: string;
+          }[];
+        };
+      };
+      stages?: {
+        incoming?: {
+          oneOf?: string[];
+          /**
+           * Must be true.
+           */
+          forward?: boolean;
+          prefix?: string;
+          suffix?: string;
+        }[];
+        framing?: "line" | "length";
+        payloadBytes?: number;
+        integer?: {
+          min?: number;
+          max?: number;
+        };
+        queries?: {
+          max?: number;
+          command?: string;
+          answer?: string;
+          opening?: number;
+        };
+      }[];
+      examples?: {
+        sample?: number;
+        input?: string;
+        stages?: {
+          incoming?: {
+            oneOf?: string[];
+            /**
+             * Must be true.
+             */
+            forward?: boolean;
+            prefix?: string;
+            suffix?: string;
+          }[];
+          framing?: "line" | "length";
+          payloadBytes?: number;
+          integer?: {
+            min?: number;
+            max?: number;
+          };
+          queries?: {
+            max?: number;
+            command?: string;
+            answer?: string;
+            opening?: number;
+          };
+        }[];
+      }[];
+    };
+    scopeDigest: string; // ^[a-f0-9]{64}$
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+  }
+  export interface AiProtocolVerifyEstimateV2Dto {
+    goal: "verify";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    source?: string;
+    count?: number;
+    protocol?: {
+      contract?: {
+        version?: 1;
+        mode?: "batch" | "interactive_stdio" | "sequential_communication" | "persistent_duplex";
+        lifetime?: "single_process" | "single_session" | "two_fresh_processes" | "two_live_isolated_roles";
+        roles?: {
+          name: string;
+          permittedInformation: string[];
+        }[];
+        framing?: string;
+        scoring?: {
+          scope: "case" | "subtask";
+          reduction: "binary" | "sum" | "min" | "max";
+          metric: string;
+        };
+        interface?: {
+          headers: {
+            name: string;
+            identity: string;
+          }[];
+          functions: {
+            name: string;
+            signature: string;
+            owner: "contestant" | "grader";
+            role: string;
+          }[];
+        };
+      };
+      stages?: {
+        incoming?: {
+          oneOf?: string[];
+          /**
+           * Must be true.
+           */
+          forward?: boolean;
+          prefix?: string;
+          suffix?: string;
+        }[];
+        framing?: "line" | "length";
+        payloadBytes?: number;
+        integer?: {
+          min?: number;
+          max?: number;
+        };
+        queries?: {
+          max?: number;
+          command?: string;
+          answer?: string;
+          opening?: number;
+        };
+      }[];
+      examples?: {
+        sample?: number;
+        input?: string;
+        stages?: {
+          incoming?: {
+            oneOf?: string[];
+            /**
+             * Must be true.
+             */
+            forward?: boolean;
+            prefix?: string;
+            suffix?: string;
+          }[];
+          framing?: "line" | "length";
+          payloadBytes?: number;
+          integer?: {
+            min?: number;
+            max?: number;
+          };
+          queries?: {
+            max?: number;
+            command?: string;
+            answer?: string;
+            opening?: number;
+          };
+        }[];
+      }[];
+    };
+  }
+  export interface AiProtocolVerifyStartV2Dto {
+    goal: "verify";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    source?: string;
+    count?: number;
+    protocol?: {
+      contract?: {
+        version?: 1;
+        mode?: "batch" | "interactive_stdio" | "sequential_communication" | "persistent_duplex";
+        lifetime?: "single_process" | "single_session" | "two_fresh_processes" | "two_live_isolated_roles";
+        roles?: {
+          name: string;
+          permittedInformation: string[];
+        }[];
+        framing?: string;
+        scoring?: {
+          scope: "case" | "subtask";
+          reduction: "binary" | "sum" | "min" | "max";
+          metric: string;
+        };
+        interface?: {
+          headers: {
+            name: string;
+            identity: string;
+          }[];
+          functions: {
+            name: string;
+            signature: string;
+            owner: "contestant" | "grader";
+            role: string;
+          }[];
+        };
+      };
+      stages?: {
+        incoming?: {
+          oneOf?: string[];
+          /**
+           * Must be true.
+           */
+          forward?: boolean;
+          prefix?: string;
+          suffix?: string;
+        }[];
+        framing?: "line" | "length";
+        payloadBytes?: number;
+        integer?: {
+          min?: number;
+          max?: number;
+        };
+        queries?: {
+          max?: number;
+          command?: string;
+          answer?: string;
+          opening?: number;
+        };
+      }[];
+      examples?: {
+        sample?: number;
+        input?: string;
+        stages?: {
+          incoming?: {
+            oneOf?: string[];
+            /**
+             * Must be true.
+             */
+            forward?: boolean;
+            prefix?: string;
+            suffix?: string;
+          }[];
+          framing?: "line" | "length";
+          payloadBytes?: number;
+          integer?: {
+            min?: number;
+            max?: number;
+          };
+          queries?: {
+            max?: number;
+            command?: string;
+            answer?: string;
+            opening?: number;
+          };
+        }[];
+      }[];
+    };
+    scopeDigest: string; // ^[a-f0-9]{64}$
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
   }
   export interface AiProviderCancellationDto {
     localCancelled: boolean;
@@ -425,6 +2101,10 @@ declare namespace ApiTypes {
     operation: string;
     createdAt: string;
   }
+  export interface AiPublicationDto {
+    state: "none" | "pending" | "active" | "stale" | "superseded" | "discarded" | "expired" | "unknown";
+    activated: number | null;
+  }
   export interface AiPurposePolicyDto {
     model: string;
     reasoning?: string;
@@ -446,6 +2126,13 @@ declare namespace ApiTypes {
     jobId: string;
     id: string;
   }
+  export interface AiRetriedV2Dto {
+    version: 1;
+    id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    revision: number;
+    queued: boolean;
+    previewDigest: string; // ^[a-f0-9]{64}$
+  }
   export interface AiRetryExplanationDto {
     options: string[];
     roles: string[];
@@ -459,15 +2146,104 @@ declare namespace ApiTypes {
     role?: string;
   }
   export interface AiRetryPreviewResponseDto {
+    attemptSeconds?: number | null;
     repeats?: ApiTypes.AiRepeatedStepDto[];
     reuses?: ApiTypes.AiRetryStepDto[];
-    newGenerations?: ApiTypes.AiGenerationRangeDto;
+    newGenerations?: ApiTypes.AiGenerationEstimateDto;
     error?: string;
     message?: string;
     unchanged?: boolean;
   }
+  export interface AiRetryPreviewV2Dto {
+    version: 1;
+    id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    revision: number;
+    attemptSeconds: null | number;
+    choice: {
+      mode: "continue" | "validate-samples" | "std" | "replace-scoring" | "repair" | "regenerate";
+      role?: string; // ^(?:make|std|checker|validator|interactor|manager|quality-small-make|quality-oracle|quality-alt-[0-9]{1,2}|quality-challenge-[0-9]{1,2})$
+    };
+    previewDigest: string; // ^[a-f0-9]{64}$
+    proposedDigest?: string; // ^[a-f0-9]{64}$
+    keep: (
+      | "snapshot"
+      | "plan"
+      | "solution"
+      | "oracle"
+      | "generator"
+      | "validator"
+      | "checker"
+      | "challenge"
+      | "compile"
+      | "samples"
+      | "legality"
+      | "differential"
+      | "agreement"
+      | "controls"
+      | "coverage"
+      | "performance"
+      | "qualification"
+      | "final"
+      | "seal"
+      | "review"
+      | "publication"
+      | "tutorial"
+      | "metadata"
+      | "translate"
+      | "import"
+      | "source"
+      | "tags"
+      | "difficulty"
+      | "repair"
+    )[];
+    repeat: (
+      | "snapshot"
+      | "plan"
+      | "solution"
+      | "oracle"
+      | "generator"
+      | "validator"
+      | "checker"
+      | "challenge"
+      | "compile"
+      | "samples"
+      | "legality"
+      | "differential"
+      | "agreement"
+      | "controls"
+      | "coverage"
+      | "performance"
+      | "qualification"
+      | "final"
+      | "seal"
+      | "review"
+      | "publication"
+      | "tutorial"
+      | "metadata"
+      | "translate"
+      | "import"
+      | "source"
+      | "tags"
+      | "difficulty"
+      | "repair"
+    )[];
+    paid: {
+      minimum: number;
+      ordinary: number;
+      maximum: number;
+      uncertain: number;
+      resumable: number;
+      heldTokens: number;
+    };
+  }
   export interface AiRetryStepDto {
     step: string;
+  }
+  export interface AiRetryV2Dto {
+    mode: "continue" | "validate-samples" | "std" | "replace-scoring" | "repair" | "regenerate";
+    role?: string; // ^(?:make|std|checker|validator|interactor|manager|quality-small-make|quality-oracle|quality-alt-[0-9]{1,2}|quality-challenge-[0-9]{1,2})$
+    expectedRevision: number;
+    previewDigest: string; // ^[a-f0-9]{64}$
   }
   /**
    * Measured AI import work.
@@ -487,6 +2263,206 @@ declare namespace ApiTypes {
       output: number;
     } | null;
     reportedTokens: ApiTypes.AiMetricTokensDto;
+  }
+  export interface AiRolloutChoiceDto {
+    engine: "legacy" | "graph";
+    agent: boolean;
+  }
+  export interface AiRolloutDto {
+    stops: ApiTypes.AiRolloutStopDto[];
+    signals: ApiTypes.AiRolloutSignalDto[];
+    limits: ApiTypes.AiRolloutLimitsDto;
+    revision: string;
+    paused: boolean;
+    stopAgent: boolean;
+    stopGraph: boolean;
+    rules: ApiTypes.AiRolloutRuleDto[];
+  }
+  export interface AiRolloutLimitsDto {
+    engine: "legacy" | "graph";
+    turns: number | null;
+    toolCalls: number | null;
+    context: number | null;
+    verification: "default" | "independent";
+    jobSeconds: number | null;
+    execution: "local" | "judges";
+    providerRetention: "none" | "continuation" | "background";
+    agent: boolean;
+    workspaceBytes: number;
+    artifactDays: number;
+    traceDays: number;
+    jobRequests: number;
+    tasks: ApiTypes.AiTaskLimitDto[];
+  }
+  export interface AiRolloutRuleDto {
+    work: "import" | "tutorial" | "data" | "solve" | "protocol";
+    administrators: {
+      engine: "legacy" | "graph";
+      agent: boolean;
+    } | null;
+    listed: {
+      engine: "legacy" | "graph";
+      agent: boolean;
+    } | null;
+    share: 0 | 5 | 25 | 50 | 100;
+    enabled: boolean;
+    accountIds: number[];
+    sample: ApiTypes.AiRolloutChoiceDto;
+    review: boolean;
+  }
+  export interface AiRolloutSignalDto {
+    target: "agent" | "graph";
+    reason: "errors" | "cost" | "time" | "submissions";
+    count: number;
+    total: number;
+    excluded: number;
+    accounts: number;
+    minimumAccounts: number;
+    minimum: number;
+    percent: number;
+    windowSeconds: number;
+  }
+  export interface AiRolloutStopDto {
+    target: "agent" | "graph";
+    reason: "manual" | "incorrectActivation" | "publicationCheck" | "errors" | "cost" | "time" | "submissions";
+    at: string;
+  }
+  export type AiSolveEstimateChoiceV2Dto = ApiTypes.AiSolveEstimateV2Dto | ApiTypes.AiProtocolSolveEstimateV2Dto;
+  export interface AiSolveEstimateV2Dto {
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    goal: "solve";
+    independent?: boolean;
+    reading?: string;
+    limits?: {
+      turns?: number;
+      toolCalls?: number;
+      sessions?: number;
+      wallSeconds?: number;
+      tokens?: number;
+      outputTokens?: number;
+      reasoningTokens?: number;
+      costMicros?: number;
+    };
+  }
+  export type AiSolveStartChoiceV2Dto = ApiTypes.AiSolveStartV2Dto | ApiTypes.AiProtocolSolveStartV2Dto;
+  export interface AiSolveStartV2Dto {
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    goal: "solve";
+    independent?: boolean;
+    reading?: string;
+    limits?: {
+      turns?: number;
+      toolCalls?: number;
+      sessions?: number;
+      wallSeconds?: number;
+      tokens?: number;
+      outputTokens?: number;
+      reasoningTokens?: number;
+      costMicros?: number;
+    };
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+  }
+  export interface AiSpanDto {
+    id: string;
+    kind:
+      | "job"
+      | "delivery"
+      | "jobQueue"
+      | "generation"
+      | "post"
+      | "poll"
+      | "cancel"
+      | "search"
+      | "searchSetup"
+      | "searchCall"
+      | "providerAdmission"
+      | "backoff"
+      | "judge"
+      | "judgeReport"
+      | "remoteQueue"
+      | "collect"
+      | "checkpoint"
+      | "progress"
+      | "transaction"
+      | "listing"
+      | "copy"
+      | "readback"
+      | "tool"
+      | "publication"
+      | "reviewWait"
+      | "privateDraft"
+      | "compiledSolution"
+      | "sampleTested"
+      | "independentlyVerified"
+      | "sealed"
+      | "review"
+      | "active"
+      | "cancelRequested"
+      | "cancelled"
+      | "recovered"
+      | "retryCompleted"
+      | "judgeQueue"
+      | "judgeSlot"
+      | "preparation"
+      | "materialize"
+      | "compile"
+      | "freshBuild"
+      | "reusedBuild"
+      | "sandboxStart"
+      | "sandbox"
+      | "checker"
+      | "validation"
+      | "differential"
+      | "distinctInput"
+      | "receiptHit"
+      | "confirmation"
+      | "upload"
+      | "download";
+    role?: string;
+    logicalId: string;
+    durationMs: number;
+    jobId: string;
+    parent: string | null;
+    after: string | null;
+    attempt: number;
+    attemptId: string;
+    leaseId?: string;
+    leaseTask?: string;
+    leaseCount?: number;
+    leaseFence?: number;
+    worker: "local" | "judge" | "backend";
+    runtime: string | null;
+    startedAt: number;
+    endedAt: number;
+    startMs: number | null;
+    endMs: number | null;
+    outcome: "ok" | "error";
+    cause?: "provider" | "scheduler" | "capacity" | "poll" | "retry" | "owner" | "database" | "storage";
+    reuse?: "build" | "receipt" | "resumed" | "collected-again" | "recovered";
+    bytes?: number;
+    stateBytes?: number;
+    statements?: number;
+    sqlBytes?: number;
+    sqlMs?: number;
+    lockingStatementMs?: number;
+    rows?: number;
+    cpuMs?: number;
+    memoryBytes?: number;
+    failed?: number;
+    count?: number;
+    retry?: number;
+    missingTelemetry?: number;
+    promptBytes?: number;
+    responseBytes?: number;
   }
   export interface AiStageAttemptDto {
     resumptions?: {}[];
@@ -521,6 +2497,88 @@ declare namespace ApiTypes {
     reuses?: string[];
     invalidates?: string[];
   }
+  export interface AiStartErrorV2Dto {
+    statusCode: number;
+    error: string;
+    requestId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    message?:
+      | "URL_UNSUPPORTED"
+      | "URL_ACCESS_DENIED"
+      | "URL_NOT_FOUND"
+      | "URL_ID_MISMATCH"
+      | "URL_INCOMPLETE"
+      | "URL_FORMAT_UNSUPPORTED"
+      | "URL_TIMEOUT"
+      | "URL_RATE_LIMITED";
+    reason?:
+      | "link"
+      | "host"
+      | "path"
+      | "judge_disabled"
+      | "blocked"
+      | "sign_in"
+      | "robots"
+      | "policy_unavailable"
+      | "restricted"
+      | "missing"
+      | "identity"
+      | "redirect"
+      | "title"
+      | "description"
+      | "input_format"
+      | "output_format"
+      | "samples"
+      | "sample_input"
+      | "sample_output"
+      | "sample_pairing"
+      | "time_limit"
+      | "memory_limit"
+      | "truncated"
+      | "unknown_content"
+      | "layout"
+      | "language"
+      | "translated"
+      | "pdf"
+      | "image"
+      | "attachment"
+      | "type"
+      | "answer_only"
+      | "limits"
+      | "file_io"
+      | "formula"
+      | "table"
+      | "size"
+      | "timeout"
+      | "unreachable"
+      | "account"
+      | "judge"
+      | "upstream";
+    sample?: number;
+    retryAfter?: number;
+  }
+  export type AiStartV2Dto =
+    | ApiTypes.AiSolveStartChoiceV2Dto
+    | ApiTypes.AiVerifyStartChoiceV2Dto
+    | ApiTypes.AiDataStartChoiceV2Dto
+    | ApiTypes.AiImportStartV2Dto
+    | ApiTypes.AiMetadataStartV2Dto
+    | ApiTypes.AiTranslateStartV2Dto
+    | ApiTypes.AiTutorialStartV2Dto
+    | ApiTypes.AiCompleteStartV2Dto
+    | ApiTypes.AiVerificationStrengthenStartV2Dto
+    | ApiTypes.AiVerificationValidatorStartV2Dto
+    | ApiTypes.AiVerificationCheckerStartV2Dto
+    | ApiTypes.AiVerificationRepairStartV2Dto
+    | ApiTypes.AiProtocolHelperStartV2Dto;
+  export interface AiTaskLimitDto {
+    cost: number | null;
+    task: string;
+    turns: number;
+    toolCalls: number;
+    wallSeconds: number;
+    tokens: number;
+    outputTokens: number;
+  }
   export interface AiTestDto {
     target: "llm" | "search";
   }
@@ -529,18 +2587,901 @@ declare namespace ApiTypes {
     omitted: number;
     legacyHistoryUnavailable: boolean;
   }
+  export interface AiTranslateEstimateV2Dto {
+    goal: "translate";
+    expectedOwnerId?: number;
+    problemId: number;
+    expectedRevision?: string;
+    translationTarget?: "zh_CN" | "en_US";
+    translationMode?: "fill_missing" | "review";
+  }
+  export interface AiTranslateStartV2Dto {
+    goal: "translate";
+    expectedOwnerId: number;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+    problemId: number;
+    expectedRevision: string;
+    translationTarget?: "zh_CN" | "en_US";
+    translationMode?: "fill_missing" | "review";
+  }
+  export interface AiTranslationChangeDto {
+    field: "title" | "sectionTitle" | "text";
+    sectionIndex?: number;
+    current: string;
+    proposed: string;
+  }
+  export interface AiTranslationReviewDto {
+    revision: string;
+    locale: "zh_CN" | "en_US";
+    state: "absent" | "untouched" | "partial" | "complete";
+    changes: ApiTypes.AiTranslationChangeDto[];
+  }
+  export interface AiTutorialEstimateV2Dto {
+    goal: "tutorial";
+    expectedOwnerId?: number;
+    problemId: number;
+    expectedRevision?: string;
+  }
+  export interface AiTutorialStartV2Dto {
+    goal: "tutorial";
+    expectedOwnerId: number;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+    problemId: number;
+    expectedRevision: string;
+  }
   export interface AiTutorialStatusDto {
     discussionId: number;
   }
+  export interface AiUnchangedV2Dto {
+    version: 1;
+    id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    revision: number;
+    unchanged: "true";
+  }
+  export interface AiUrlReviewDto {
+    judge: "atcoder" | "codeforces" | "luogu" | "qoj" | "uoj";
+    problemKey: string;
+    canonicalUrl: string;
+    retrievedAt: string; // date-time
+    resourceLabels: {
+      time: string;
+      memory: string;
+    };
+    statementDigest: string; // ^[a-f0-9]{64}$
+    sourceTags?: string[];
+    statement: {
+      localizedContents: {
+        locale: "en_US" | "zh_CN";
+        title: string;
+        contentSections: {
+          type: "Text" | "Sample";
+          sectionTitle: string;
+          text: string;
+          sampleId?: number;
+        }[];
+      }[];
+      samples: {
+        inputData: string;
+        outputData: string;
+      }[];
+      problemType: "Traditional" | "Interaction" | "Communication";
+      communicationMode?: "run-twice" | "grader";
+      judgeInfo: {
+        timeLimit: number;
+        memoryLimit: number;
+        fileIo?: {
+          inputFilename: string;
+          outputFilename: string;
+        } | null;
+      };
+    };
+  }
   export interface AiUsageQueryDto {
     days?: number;
+  }
+  export interface AiVerificationApprovalDto {
+    digest: string; // ^[a-f0-9]{64}$
+    waiver?: {
+      digest: string; // ^[a-f0-9]{64}$
+      reason: string;
+    };
+  }
+  export interface AiVerificationCheckerEstimateV2Dto {
+    goal: "checker";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    count?: number;
+    candidateSubmissionIds?: number[];
+    repair?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      artifact: "validator" | "checker" | "generator" | "solution";
+    };
+    controls?: {
+      subtask: number;
+      input: string;
+      boundary?: string;
+      whitespace?: "tokens" | "strict";
+      invalidInput?: string;
+      answer?: string;
+      alternative?: string;
+      invalidOutput?: string;
+      bounds?: {
+        index: number;
+        min: string;
+        max: string;
+      }[];
+      edges?: {
+        label: "absolute" | "relative";
+        inside: string;
+        outside: string;
+      }[];
+      partial?: {
+        actual: string;
+        score: number;
+      };
+    }[];
+  }
+  export interface AiVerificationCheckerStartV2Dto {
+    goal: "checker";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    count?: number;
+    candidateSubmissionIds?: number[];
+    repair?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      artifact: "validator" | "checker" | "generator" | "solution";
+    };
+    controls?: {
+      subtask: number;
+      input: string;
+      boundary?: string;
+      whitespace?: "tokens" | "strict";
+      invalidInput?: string;
+      answer?: string;
+      alternative?: string;
+      invalidOutput?: string;
+      bounds?: {
+        index: number;
+        min: string;
+        max: string;
+      }[];
+      edges?: {
+        label: "absolute" | "relative";
+        inside: string;
+        outside: string;
+      }[];
+      partial?: {
+        actual: string;
+        score: number;
+      };
+    }[];
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+  }
+  export interface AiVerificationDataEstimateV2Dto {
+    goal: "data";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    count?: number;
+    candidateSubmissionIds?: number[];
+    repair?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      artifact: "validator" | "checker" | "generator" | "solution";
+    };
+    controls?: {
+      subtask: number;
+      input: string;
+      boundary?: string;
+      whitespace?: "tokens" | "strict";
+      invalidInput?: string;
+      answer?: string;
+      alternative?: string;
+      invalidOutput?: string;
+      bounds?: {
+        index: number;
+        min: string;
+        max: string;
+      }[];
+      edges?: {
+        label: "absolute" | "relative";
+        inside: string;
+        outside: string;
+      }[];
+      partial?: {
+        actual: string;
+        score: number;
+      };
+    }[];
+  }
+  export interface AiVerificationDataStartV2Dto {
+    goal: "data";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    count?: number;
+    candidateSubmissionIds?: number[];
+    repair?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      artifact: "validator" | "checker" | "generator" | "solution";
+    };
+    controls?: {
+      subtask: number;
+      input: string;
+      boundary?: string;
+      whitespace?: "tokens" | "strict";
+      invalidInput?: string;
+      answer?: string;
+      alternative?: string;
+      invalidOutput?: string;
+      bounds?: {
+        index: number;
+        min: string;
+        max: string;
+      }[];
+      edges?: {
+        label: "absolute" | "relative";
+        inside: string;
+        outside: string;
+      }[];
+      partial?: {
+        actual: string;
+        score: number;
+      };
+    }[];
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+  }
+  export interface AiVerificationRepairEstimateV2Dto {
+    goal: "repair";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    count?: number;
+    candidateSubmissionIds?: number[];
+    repair?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      artifact: "validator" | "checker" | "generator" | "solution";
+    };
+    controls?: {
+      subtask: number;
+      input: string;
+      boundary?: string;
+      whitespace?: "tokens" | "strict";
+      invalidInput?: string;
+      answer?: string;
+      alternative?: string;
+      invalidOutput?: string;
+      bounds?: {
+        index: number;
+        min: string;
+        max: string;
+      }[];
+      edges?: {
+        label: "absolute" | "relative";
+        inside: string;
+        outside: string;
+      }[];
+      partial?: {
+        actual: string;
+        score: number;
+      };
+    }[];
+  }
+  export interface AiVerificationRepairStartV2Dto {
+    goal: "repair";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    count?: number;
+    candidateSubmissionIds?: number[];
+    repair?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      artifact: "validator" | "checker" | "generator" | "solution";
+    };
+    controls?: {
+      subtask: number;
+      input: string;
+      boundary?: string;
+      whitespace?: "tokens" | "strict";
+      invalidInput?: string;
+      answer?: string;
+      alternative?: string;
+      invalidOutput?: string;
+      bounds?: {
+        index: number;
+        min: string;
+        max: string;
+      }[];
+      edges?: {
+        label: "absolute" | "relative";
+        inside: string;
+        outside: string;
+      }[];
+      partial?: {
+        actual: string;
+        score: number;
+      };
+    }[];
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+  }
+  export interface AiVerificationReportDto {
+    version: 1;
+    id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    revision: number;
+    goal: "data" | "strengthen" | "validator" | "checker" | "repair" | "helper";
+    repairs: ("validator" | "checker" | "generator" | "solution")[];
+    report: {
+      protocol?: {
+        version: 1;
+        pin: string; // ^[a-f0-9]{64}$
+        unchecked: string /* ^(?:information_flow|illegal_query|excess_queries|non_numeric|out_of_range|simulation|independence|framing|malformed\.(?:[1-9]\d?|100)\.[12])$ */[];
+        declared: ("contract" | "examples" | "framing" | "payloadBytes" | "integer" | "queries" | "incoming")[];
+        roles: string[];
+        assurance: "independent" | "author-only" | "none";
+        agreement: "agree" | "disagree" | "unknown";
+        checks: {
+          kind: "inspect" | "link" | "simulate" | "malformed";
+          simulator: "author" | "draft" | "independent" | "none";
+          example: null | number;
+          fault: "truncated" | "oversized" | "empty" | "non_numeric" | "out_of_range" | "silence" | "broken_pipe";
+          stage: null | number;
+          status: "passed" | "failed";
+          diagnosis: {
+            role: "std" | "interface" | "grader" | "interactor" | "manager" | "both";
+            cause:
+              | "compile_error"
+              | "missing_symbol"
+              | "extra_symbol"
+              | "wrong_signature"
+              | "own_main"
+              | "missing_callback"
+              | "wrong_owner"
+              | "bad_framing"
+              | "wrong_length"
+              | "no_flush"
+              | "deadlock"
+              | "livelock"
+              | "excess_queries"
+              | "illegal_query"
+              | "information_flow"
+              | "early_exit"
+              | "helper_failure"
+              | "accepted_malformed"
+              | "rejected"
+              | "resource_limit";
+            declaration?: number;
+          } | null;
+          truncated: boolean;
+          transcript: {
+            stage: number;
+            direction: "to_solution" | "to_helper";
+            atMs: number;
+            bytes: number;
+            frame: "message" | "query" | "answer" | "invalid";
+          }[];
+        }[];
+        omitted: number;
+      };
+      state: "pass" | "fail" | "inconclusive";
+      similar: boolean;
+      obligations: {
+        id:
+          | "snapshot"
+          | "plan"
+          | "solution"
+          | "oracle"
+          | "alternative"
+          | "generator"
+          | "validator"
+          | "checker"
+          | "challenge"
+          | "compile"
+          | "samples"
+          | "legality"
+          | "differential"
+          | "agreement"
+          | "validatorControls"
+          | "checkerControls"
+          | "coverage"
+          | "witnesses"
+          | "performance"
+          | "existing"
+          | "regression"
+          | "abi"
+          | "simulation"
+          | "framing"
+          | "isolation"
+          | "final"
+          | "seal"
+          | "review"
+          | "publication";
+        outcome: "pass" | "fail" | "inconclusive";
+        evidence: ("samples" | "derived" | "independent" | "reviewed")[];
+        missing?: string; // ^[a-zA-Z0-9-]+$
+      }[];
+      coverage: {
+        id: number;
+        cases: number;
+        distinct: number;
+      }[];
+      uncoveredFamilies?: (
+        | "endpoint"
+        | "range"
+        | "duplicates"
+        | "greedy"
+        | "state"
+        | "graph"
+        | "complexity"
+        | "stability"
+        | "certificate"
+        | "protocol"
+      )[];
+      mutations?: {
+        family:
+          | "endpoint"
+          | "range"
+          | "duplicates"
+          | "greedy"
+          | "state"
+          | "graph"
+          | "complexity"
+          | "stability"
+          | "certificate"
+          | "protocol";
+        tested: number;
+        rejected: number;
+        unknown: number;
+      }[];
+      targets: {
+        family:
+          | "endpoint"
+          | "range"
+          | "duplicates"
+          | "greedy"
+          | "state"
+          | "graph"
+          | "complexity"
+          | "stability"
+          | "certificate"
+          | "protocol";
+        familyVerified?: boolean;
+        kind: "wrong" | "slow";
+        applicable: number;
+        tested: number;
+        unknown: number;
+        kills: number;
+      }[];
+      changes: {
+        added: number[];
+        removed: number[];
+        replaced: number[];
+        newlyDetected: number[];
+        surviving: number[];
+        lost: number[];
+        unknown: number;
+      } | null;
+      helper: {
+        role: "validator" | "checker" | "interactor" | "manager";
+        source: string;
+      } | null;
+    } | null;
+  }
+  export interface AiVerificationStrengthenEstimateV2Dto {
+    goal: "strengthen";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    count?: number;
+    candidateSubmissionIds?: number[];
+    repair?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      artifact: "validator" | "checker" | "generator" | "solution";
+    };
+    controls?: {
+      subtask: number;
+      input: string;
+      boundary?: string;
+      whitespace?: "tokens" | "strict";
+      invalidInput?: string;
+      answer?: string;
+      alternative?: string;
+      invalidOutput?: string;
+      bounds?: {
+        index: number;
+        min: string;
+        max: string;
+      }[];
+      edges?: {
+        label: "absolute" | "relative";
+        inside: string;
+        outside: string;
+      }[];
+      partial?: {
+        actual: string;
+        score: number;
+      };
+    }[];
+  }
+  export interface AiVerificationStrengthenStartV2Dto {
+    goal: "strengthen";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    count?: number;
+    candidateSubmissionIds?: number[];
+    repair?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      artifact: "validator" | "checker" | "generator" | "solution";
+    };
+    controls?: {
+      subtask: number;
+      input: string;
+      boundary?: string;
+      whitespace?: "tokens" | "strict";
+      invalidInput?: string;
+      answer?: string;
+      alternative?: string;
+      invalidOutput?: string;
+      bounds?: {
+        index: number;
+        min: string;
+        max: string;
+      }[];
+      edges?: {
+        label: "absolute" | "relative";
+        inside: string;
+        outside: string;
+      }[];
+      partial?: {
+        actual: string;
+        score: number;
+      };
+    }[];
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+  }
+  export interface AiVerificationV2Dto {
+    version: 1;
+    id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    revision: number;
+    solution?: {
+      protocol?: {
+        version: 1;
+        pin: string; // ^[a-f0-9]{64}$
+        unchecked: string /* ^(?:information_flow|illegal_query|excess_queries|non_numeric|out_of_range|simulation|independence|framing|malformed\.(?:[1-9]\d?|100)\.[12])$ */[];
+        declared: ("contract" | "examples" | "framing" | "payloadBytes" | "integer" | "queries" | "incoming")[];
+        roles: string[];
+        assurance: "independent" | "author-only" | "none";
+        agreement: "agree" | "disagree" | "unknown";
+        checks: {
+          kind: "inspect" | "link" | "simulate" | "malformed";
+          simulator: "author" | "draft" | "independent" | "none";
+          example: null | number;
+          fault: "truncated" | "oversized" | "empty" | "non_numeric" | "out_of_range" | "silence" | "broken_pipe";
+          stage: null | number;
+          status: "passed" | "failed";
+          diagnosis: {
+            role: "std" | "interface" | "grader" | "interactor" | "manager" | "both";
+            cause:
+              | "compile_error"
+              | "missing_symbol"
+              | "extra_symbol"
+              | "wrong_signature"
+              | "own_main"
+              | "missing_callback"
+              | "wrong_owner"
+              | "bad_framing"
+              | "wrong_length"
+              | "no_flush"
+              | "deadlock"
+              | "livelock"
+              | "excess_queries"
+              | "illegal_query"
+              | "information_flow"
+              | "early_exit"
+              | "helper_failure"
+              | "accepted_malformed"
+              | "rejected"
+              | "resource_limit";
+            declaration?: number;
+          } | null;
+          truncated: boolean;
+          transcript: {
+            stage: number;
+            direction: "to_solution" | "to_helper";
+            atMs: number;
+            bytes: number;
+            frame: "message" | "query" | "answer" | "invalid";
+          }[];
+        }[];
+        omitted: number;
+      };
+      verdict: "passed" | "counterexample" | "rejected" | "review";
+      assurance: "samples" | "independent-small" | "none" | "protocol";
+      decision: {
+        question: string;
+        alternatives: string[];
+      } | null;
+      reading: string | null;
+      reason: "request" | "repeat" | "limit" | "attribution" | "unstable" | "inconclusive" | "similar" | "coverage";
+      digest: string | null; // ^[a-f0-9]{64}$
+      explanation: string | null;
+      complexity: string | null;
+      explanationCurrent: boolean;
+      samples: number;
+      confirmations: number;
+      differential: {
+        checked: number;
+        distinct: number;
+        compared: number;
+      } | null;
+      checks: {
+        phase: "admission" | "preflight" | "final" | "replay";
+        kind:
+          "compile" | "run_samples" | "validate_cases" | "differential_test" | "minimize_failure" | "replay_failure";
+        subject: "solution" | "oracle" | "validator" | "generator" | "small-generator";
+        current: boolean;
+        requested: number;
+        passed: number;
+        cases: number;
+        comparisons: number;
+        outcome: "pass" | "fail" | "inconclusive";
+        failure: {
+          verdict: "compile" | "invalid" | "generator" | "oracle" | "mismatch" | "runtime" | "time" | "memory";
+          input: string | null;
+          expected: string | null;
+          actual: string | null;
+          diagnostic: string | null;
+          truncated: boolean;
+          withheld: boolean;
+        } | null;
+      }[];
+      repairs: {
+        before: string; // ^[a-f0-9]{64}$
+        after: string; // ^[a-f0-9]{64}$
+        check: number;
+        diff: string | null;
+        added: number;
+        removed: number;
+        truncated: boolean;
+      }[];
+    } | null;
+    resources?: {
+      costMicros: null | number;
+      currency: string | null; // ^[A-Z]{3}$
+      wallMs: null | number;
+      assignments: number;
+      cpuMs: null | number;
+      cases: null | number;
+      bytes: null | number;
+      comparisons: null | number;
+      launches: null | number;
+      storedBytes: null | number;
+      artifacts: null | number;
+    };
+    obligations: (
+      | "snapshot"
+      | "plan"
+      | "solution"
+      | "oracle"
+      | "generator"
+      | "validator"
+      | "checker"
+      | "challenge"
+      | "compile"
+      | "samples"
+      | "legality"
+      | "differential"
+      | "agreement"
+      | "controls"
+      | "coverage"
+      | "performance"
+      | "qualification"
+      | "final"
+      | "seal"
+      | "review"
+      | "publication"
+      | "tutorial"
+      | "metadata"
+      | "translate"
+      | "import"
+      | "source"
+      | "tags"
+      | "difficulty"
+      | "repair"
+    )[];
+    publication: {
+      state: "none" | "pending" | "active" | "stale" | "superseded" | "discarded" | "expired" | "unknown";
+      activated: null | number;
+    };
+    coverage: {
+      planned: null | number;
+      generated: null | number;
+      qualified: null | number;
+      differential: null | number;
+      targets: null | number;
+      detected: null | number;
+    };
+    agreement: "passed" | "failed" | "unknown";
+    receipts: {
+      kind: "build" | "run" | "comparison" | "operation" | "storage" | "qualification" | "final";
+      passed: number;
+      failed: number;
+      inconclusive: number;
+      fresh: number;
+    }[];
+    evidence: {
+      retained: number;
+      expired: number;
+    };
+    expired: boolean;
+  }
+  export interface AiVerificationValidatorEstimateV2Dto {
+    goal: "validator";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    count?: number;
+    candidateSubmissionIds?: number[];
+    repair?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      artifact: "validator" | "checker" | "generator" | "solution";
+    };
+    controls?: {
+      subtask: number;
+      input: string;
+      boundary?: string;
+      whitespace?: "tokens" | "strict";
+      invalidInput?: string;
+      answer?: string;
+      alternative?: string;
+      invalidOutput?: string;
+      bounds?: {
+        index: number;
+        min: string;
+        max: string;
+      }[];
+      edges?: {
+        label: "absolute" | "relative";
+        inside: string;
+        outside: string;
+      }[];
+      partial?: {
+        actual: string;
+        score: number;
+      };
+    }[];
+  }
+  export interface AiVerificationValidatorStartV2Dto {
+    goal: "validator";
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    count?: number;
+    candidateSubmissionIds?: number[];
+    repair?: {
+      id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+      revision: number;
+      artifact: "validator" | "checker" | "generator" | "solution";
+    };
+    controls?: {
+      subtask: number;
+      input: string;
+      boundary?: string;
+      whitespace?: "tokens" | "strict";
+      invalidInput?: string;
+      answer?: string;
+      alternative?: string;
+      invalidOutput?: string;
+      bounds?: {
+        index: number;
+        min: string;
+        max: string;
+      }[];
+      edges?: {
+        label: "absolute" | "relative";
+        inside: string;
+        outside: string;
+      }[];
+      partial?: {
+        actual: string;
+        score: number;
+      };
+    }[];
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
+  }
+  export type AiVerifyEstimateChoiceV2Dto = ApiTypes.AiVerifyEstimateV2Dto | ApiTypes.AiProtocolVerifyEstimateV2Dto;
+  export interface AiVerifyEstimateV2Dto {
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    goal: "verify";
+    /**
+     * Must be true.
+     */
+    independent?: boolean;
+    source: string;
+    limits?: {
+      turns?: number;
+      toolCalls?: number;
+      sessions?: number;
+      wallSeconds?: number;
+      tokens?: number;
+      outputTokens?: number;
+      reasoningTokens?: number;
+      costMicros?: number;
+    };
+  }
+  export type AiVerifyStartChoiceV2Dto = ApiTypes.AiVerifyStartV2Dto | ApiTypes.AiProtocolVerifyStartV2Dto;
+  export interface AiVerifyStartV2Dto {
+    problemId: number;
+    expectedOwnerId: number;
+    expectedRevision: string; // ^(0|[1-9][0-9]{0,18})(\.[a-f0-9]{64})?$
+    goal: "verify";
+    /**
+     * Must be true.
+     */
+    independent?: boolean;
+    source: string;
+    limits?: {
+      turns?: number;
+      toolCalls?: number;
+      sessions?: number;
+      wallSeconds?: number;
+      tokens?: number;
+      outputTokens?: number;
+      reasoningTokens?: number;
+      costMicros?: number;
+    };
+    /**
+     * Must be true.
+     */
+    optIn: boolean;
+    clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
+    scopeDigest: string; // ^[a-f0-9]{64}$
   }
   /**
    * Measured AI import work.
    */
   export interface AiWorkCountsDto {
-    fresh: number;
-    reused: number;
+    fresh: number | null;
+    reused: number | null;
   }
   export interface AiWorkerIdentityDto {
     id: number;
@@ -678,6 +3619,34 @@ declare namespace ApiTypes {
   export interface CancelSubmissionResponseDto {
     error?: "NO_SUCH_SUBMISSION" | "PERMISSION_DENIED";
   }
+  export interface CapacityHint {
+    state: "unknown" | "unavailable" | "waiting" | "available";
+    queued?: number;
+    message?: string;
+  }
+  export interface CapacityHintRequest {
+    role: "Submission" | "Hack" | "SelfEvalPrepare" | "SelfEval" | "AiExecution";
+    architecture?: "32" | "64";
+    locale?: "en_US" | "zh_CN";
+  }
+  export interface CapacityRow {
+    role: "Submission" | "Hack" | "SelfEvalPrepare" | "SelfEval" | "AiExecution";
+    architecture: "32" | "64";
+    requiredProtocol: number;
+    compatibleJudges: number;
+    slots: number;
+    protocols: number[];
+    hosts: string[];
+    queued: number;
+    oldestEligibleAt: string | null; // date-time
+    ageSeconds: number | null;
+  }
+  export interface CapacityStatus {
+    status: "ok" | "unknown";
+    checkedAt?: string; // date-time
+    onlineJudges?: number;
+    rows?: ApiTypes.CapacityRow[];
+  }
   export interface ChangeProblemTypeRequestDto {
     problemId: number;
     type: "Traditional" | "Interaction" | "SubmitAnswer" | "Communication";
@@ -724,14 +3693,41 @@ declare namespace ApiTypes {
     id?: number;
     problemId?: number;
     submissionId?: number;
+    /**
+     * Ranklist uses this page only with pageSize. The first page is 1.
+     */
     page?: number;
+    cursor?: string;
+    /**
+     * Enables ranklist paging. Omit for the complete board.
+     */
+    pageSize?: number;
     data?: {};
+  }
+  export interface ContestSaveRequestDto {
+    id?: number;
+    problemId?: number;
+    submissionId?: number;
+    /**
+     * Ranklist uses this page only with pageSize. The first page is 1.
+     */
+    page?: number;
+    cursor?: string;
+    /**
+     * Enables ranklist paging. Omit for the complete board.
+     */
+    pageSize?: number;
+    data?: {};
+    operationId?: string; // uuid
+    expectedOwnerId?: number;
   }
   export interface ContestVirtualRunDto {
     startTime: string; // date-time
     endTime: string; // date-time
   }
   export interface CreateDiscussionReplyRequestDto {
+    operationId?: string; // uuid
+    expectedOwnerId?: number;
     discussionId: number;
     content: string;
     isPublic?: boolean;
@@ -741,6 +3737,8 @@ declare namespace ApiTypes {
     reply?: ApiTypes.DiscussionReplyDto;
   }
   export interface CreateDiscussionRequestDto {
+    operationId?: string; // uuid
+    expectedOwnerId?: number;
     type?: "Discussion" | "Solution";
     problemId?: number;
     title: string;
@@ -759,12 +3757,17 @@ declare namespace ApiTypes {
     groupId?: number;
   }
   export interface CreateProblemRequestDto {
+    operationId?: string; // uuid
+    expectedOwnerId?: number;
     type: "Traditional" | "Interaction" | "SubmitAnswer" | "Communication";
     statement: ApiTypes.ProblemStatementDto;
   }
   export interface CreateProblemResponseDto {
-    error?: "PERMISSION_DENIED" | "NO_SUCH_PROBLEM_TAG" | "FAILED";
+    error?: "PERMISSION_DENIED" | "NO_SUCH_PROBLEM_TAG" | "OPERATION_CONFLICT" | "OPERATION_OWNER_CHANGED" | "FAILED";
     id?: number;
+    operationId?: string;
+    acceptedAt?: string; // date-time
+    replayed?: boolean;
   }
   export interface CreateProblemTagRequestDto {
     localizedNames: ApiTypes.ProblemTagLocalizedNameDto[];
@@ -773,6 +3776,59 @@ declare namespace ApiTypes {
   export interface CreateProblemTagResponseDto {
     error?: "PERMISSION_DENIED";
     id?: number;
+  }
+  export interface CreateTeamRequestDto {
+    group?: number | "none";
+    operationId?: string; // uuid
+    expectedOwnerId?: number;
+    groupPage?: number;
+    groupPageSize?: number;
+    page?: number;
+    pageSize?: number;
+    search?: string;
+    resource?: "problems" | "contests" | "discussions" | "assignments" | "files";
+    status?: "all" | "active" | "pending" | "blocked";
+    ids?: boolean;
+    teamId?: number;
+    id?: number;
+    name?: string;
+    description?: string;
+    announcement?: string;
+    joinPolicy?: "open" | "approval" | "closed";
+    groupChangeLocked?: boolean;
+    archived?: boolean;
+    message?: string;
+    userId?: number;
+    userIds?: number[];
+    action?: "approve" | "reject" | "remove" | "block" | "unblock" | "setGroup" | "note" | "permissions";
+    groupId?: number | null;
+    note?: string;
+    permissions?: ("settings" | "members" | "problems" | "contests" | "assignments" | "discussions" | "files")[];
+    sourceProblemId?: number;
+    title?: string;
+    subtitle?: string;
+    rule?: "noi" | "ioi" | "acm" | "strictioi";
+    startTime?: string;
+    endTime?: string;
+    languages?: string[];
+    visibility?: "private" | "public" | "invite";
+    invitedUserIds?: number[];
+    contestId?: number;
+    problemId?: number;
+    content?: string;
+    kind?: "problem" | "contest" | "discussion" | "assignment";
+    resourceId?: number;
+    items?: ApiTypes.TeamAssignmentItemDto[];
+    deadline?: string | null;
+    assignedUserIds?: number[];
+    assignedGroupIds?: number[];
+    size?: number;
+    uuid?: string; // uuid
+    part?: number;
+    uploadInfo?: ApiTypes.FileUploadInfoDto;
+    token?: string; // uuid
+    maxUses?: number;
+    expiresAt?: string;
   }
   export interface DeleteDiscussionReplyRequestDto {
     discussionReplyId: number;
@@ -802,7 +3858,8 @@ declare namespace ApiTypes {
     problemId: number;
   }
   export interface DeleteProblemResponseDto {
-    error?: "PERMISSION_DENIED" | "NO_SUCH_PROBLEM";
+    error?: "PERMISSION_DENIED" | "NO_SUCH_PROBLEM" | "PROBLEM_IN_USE";
+    summary?: ApiTypes.ProblemDeletionSummaryDto;
   }
   export interface DeleteProblemTagRequestDto {
     id: number;
@@ -836,6 +3893,7 @@ declare namespace ApiTypes {
    * Allowlisted site diagnostic metadata.
    */
   export interface DiagnosticBundleResponseDto {
+    sections: ApiTypes.DiagnosticSectionDto[];
     bundle: ApiTypes.BundleHeaderDto;
     deployment: ApiTypes.DiagnosticDeploymentDto;
     health: ApiTypes.DiagnosticHealthDto;
@@ -969,6 +4027,15 @@ declare namespace ApiTypes {
     kind: "Submission" | "Hack" | "SelfEvalPrepare" | "SelfEval" | "AiExecution";
     queued: number;
     leased: number;
+  }
+  /**
+   * Allowlisted site diagnostic metadata.
+   */
+  export interface DiagnosticSectionDto {
+    section: string;
+    retentionDays: number | null;
+    limited: boolean;
+    omitted: number;
   }
   /**
    * Allowlisted site diagnostic metadata.
@@ -1216,6 +4283,9 @@ declare namespace ApiTypes {
     error?: "NO_SUCH_GROUP";
     groupMeta?: ApiTypes.GroupMetaDto;
   }
+  export interface GetHackRequestDto {
+    id: number;
+  }
   export interface GetHomepageResponseDto {
     notice: string;
     noticeLocale: "en_US" | "zh_CN";
@@ -1224,7 +4294,7 @@ declare namespace ApiTypes {
     hitokoto?: ApiTypes.HomepageSettingsHitokoto;
     countdown?: ApiTypes.HomepageSettingsCountdown;
     friendLinks?: ApiTypes.HomepageSettingsFriendLinks;
-    topUsers: ApiTypes.UserMetaDto[];
+    topUsers: ApiTypes.RankedUserMetaDto[];
     latestUpdatedProblems: ApiTypes.GetHomepageResponseProblemDto[];
   }
   export interface GetHomepageResponseProblemDto {
@@ -1270,6 +4340,7 @@ declare namespace ApiTypes {
     lastSubmissionAndLastAcceptedSubmission?: boolean;
   }
   export interface GetProblemResponseDto {
+    statementRevision?: string;
     error?: "PERMISSION_DENIED" | "NO_SUCH_PROBLEM";
     meta?: ApiTypes.ProblemMetaDto;
     owner?: ApiTypes.UserMetaDto;
@@ -1503,6 +4574,12 @@ declare namespace ApiTypes {
      */
     earlierResults?: ApiTypes.SubmissionEarlierResultDto[];
   }
+  export interface GetSubmissionReceiptRequestDto {
+    expectedOwnerId?: number;
+    operationId: string; // uuid
+    problemId: number;
+    contestId?: number;
+  }
   export interface GetTencentCaptchaAppIdResponseDto {
     appId: string;
     encryptedAppId: string;
@@ -1543,18 +4620,22 @@ declare namespace ApiTypes {
     meta?: ApiTypes.UserMetaDto;
     information?: ApiTypes.UserInformationDto;
     submissionCountPerDay?: number[];
+    activityAvailable?: boolean;
     rank?: number;
     hasPrivilege?: boolean;
   }
   export interface GetUserListRequestDto {
     sortBy: "acceptedProblemCount" | "rating";
-    skipCount: number;
+    cursor?: string;
+    skipCount?: number;
     takeCount: number;
   }
   export interface GetUserListResponseDto {
     error?: "TAKE_TOO_MANY";
-    userMetas?: ApiTypes.UserMetaDto[];
+    userMetas?: ApiTypes.RankedUserMetaDto[];
     count?: number;
+    nextCursor?: string | null;
+    previousCursor?: string | null;
   }
   export interface GetUserMetaRequestDto {
     userId?: number;
@@ -1666,6 +4747,8 @@ declare namespace ApiTypes {
     memberCount: number;
   }
   export interface HackRequestDto {
+    operationId?: string; // uuid
+    expectedOwnerId?: number;
     mine?: string;
     id?: number;
     problemId?: number;
@@ -1690,7 +4773,8 @@ declare namespace ApiTypes {
     validatorLanguage?: string;
   }
   export interface HeaderParameters {
-    "X-Proof-Of-Work": ApiTypes.Parameters.XProofOfWork;
+    "last-event-id": ApiTypes.Parameters.LastEventId;
+    "Last-Event-ID"?: ApiTypes.Parameters.LastEventID;
   }
   export interface HomepageSettings {
     notice: ApiTypes.HomepageSettingsNotice;
@@ -1780,6 +4864,10 @@ declare namespace ApiTypes {
     memoryBudget: number;
     aiExecutionSlots: number;
     /**
+     * Version of the worker's memory reservations and scheduling metrics
+     */
+    executionScheduling?: number;
+    /**
      * What it judges with; absent for judge clients older than protocol version 3
      */
     runtime?: {
@@ -1844,6 +4932,10 @@ declare namespace ApiTypes {
        */
       memoryBudget: number;
       aiExecutionSlots: number;
+      /**
+       * Version of the worker's memory reservations and scheduling metrics
+       */
+      executionScheduling?: number;
       /**
        * What it judges with; absent for judge clients older than protocol version 3
        */
@@ -2021,6 +5113,9 @@ declare namespace ApiTypes {
     error?: "ALREADY_LOGGEDIN" | "NO_SUCH_USER" | "WRONG_PASSWORD" | "ALREADY_MIGRATED" | "DUPLICATE_USERNAME";
     token?: string;
   }
+  export interface ModelCheckDto {}
+  export interface ModelCheckPreviewDto {}
+  export interface ModelPreferencesDto {}
   export interface MoveSessionToCookieResponseDto {
     token?: string;
   }
@@ -2029,20 +5124,29 @@ declare namespace ApiTypes {
   }
   namespace Parameters {
     export type ContestId = number;
+    export type Cursor = string;
+    export type Digest = string;
     export type Email = string; // email
+    export type ExpectedOwnerId = number;
     export type GroupId = string;
     export type Hacker = string;
     export type HackerId = number;
     export type Id = number;
+    export type IfRevision = number;
     export type InputData = string;
     export type Jsonp = string;
+    export type LastEventID = string;
+    export type LastEventId = string;
     export type Locale = "en_US" | "zh_CN";
     export type MaintainceKey = string;
     export type Mine = string;
+    export type Mode = "continue" | "validate-samples" | "std" | "replace-scoring" | "repair" | "regenerate";
+    export type OperationId = string; // uuid
     export type Page = number;
     export type ProblemId = number;
     export type Query = string;
     export type ReferenceSubmissionId = number;
+    export type Role = string;
     export type StandardCode = string;
     export interface StandardCompileAndRunOptions {
       [name: string]: string;
@@ -2084,6 +5188,9 @@ declare namespace ApiTypes {
     attestationObject: string;
     transports?: string[];
   }
+  export interface PathParameters {
+    id: ApiTypes.Parameters.Id;
+  }
   export interface PreferenceConfig {
     siteName: string;
     copyrightNotice: string;
@@ -2092,6 +5199,8 @@ declare namespace ApiTypes {
     misc: ApiTypes.PreferenceConfigMisc;
   }
   export interface PreferenceConfigMisc {
+    readonly aiSolutions: boolean;
+    readonly aiUrlImportJudges: ("atcoder" | "codeforces" | "luogu" | "qoj" | "uoj")[];
     appLogo: string;
     appLogoForTheme: {};
     googleAnalyticsId: string;
@@ -2151,6 +5260,23 @@ declare namespace ApiTypes {
     sampleId?: number;
     text?: string;
   }
+  export interface ProblemDeletionSummaryDto {
+    isArchived: boolean;
+    canDelete: boolean;
+    contests: number;
+    retainedGrades: number;
+    keptVersions: number;
+    pendingWork: number;
+    practiceSubmissions: number;
+    hacks: number;
+    selfEvals: number;
+    selfEvalSets: number;
+    aiJobs: number;
+    teams: number;
+    studyLists: number;
+    discussions: number;
+    files: number;
+  }
   export interface ProblemFileDownloadInfoDto {
     filename: string;
     downloadUrl: string;
@@ -2180,6 +5306,7 @@ declare namespace ApiTypes {
     displayId?: number;
     type: "Traditional" | "Interaction" | "SubmitAnswer" | "Communication";
     isPublic: boolean;
+    isArchived: boolean;
     publicTime: string; // date-time
     ownerId: number;
     locales: ("en_US" | "zh_CN")[];
@@ -2205,6 +5332,14 @@ declare namespace ApiTypes {
     samples: ApiTypes.ProblemSampleDataMemberDto[];
     problemTagIds: number[];
   }
+  export interface ProblemStatementSnapshotDto {
+    revision: string;
+    localizedContents: ApiTypes.ProblemLocalizedContentDto[];
+    samples: ApiTypes.ProblemSampleDataMemberDto[];
+    problemTagIds: number[];
+    difficulty: number | null;
+    originalProblem: string;
+  }
   export interface ProblemTagLocalizedNameDto {
     name: string;
     locale: "en_US" | "zh_CN";
@@ -2228,16 +5363,24 @@ declare namespace ApiTypes {
     ip?: string;
     firstObjectId?: number;
     secondObjectId?: number;
+    from?: string; // T.*(?:Z|[+-]\d{2}:\d{2})$
+    until?: string; // T.*(?:Z|[+-]\d{2}:\d{2})$
+    detailId?: number;
     locale: "en_US" | "zh_CN";
-    skipCount: number;
+    cursor?: string;
+    skipCount?: number;
     takeCount: number;
   }
   export interface QueryAuditLogsResponseDto {
     error?: "NO_SUCH_USER" | "PERMISSION_DENIED" | "TAKE_TOO_MANY";
     results?: ApiTypes.QueryAuditLogsResponseItemDto[];
     count?: number;
+    nextCursor?: string | null;
+    previousCursor?: string | null;
   }
   export interface QueryAuditLogsResponseItemDto {
+    id: number;
+    canViewDetails: boolean;
     user: ApiTypes.UserMetaDto;
     ip: string;
     ipLocation: string;
@@ -2265,7 +5408,8 @@ declare namespace ApiTypes {
      * Pass true to return discussion title only. For a preview in search bar.
      */
     titleOnly?: boolean;
-    skipCount: number;
+    cursor?: string;
+    skipCount?: number;
     takeCount: number;
   }
   export interface QueryDiscussionsResponseDiscussionDto {
@@ -2278,6 +5422,8 @@ declare namespace ApiTypes {
     discussions?: ApiTypes.QueryDiscussionsResponseDiscussionDto[];
     permissions?: ApiTypes.QueryDiscussionsResponsePermissionDto;
     count?: number;
+    nextCursor?: string | null;
+    previousCursor?: string | null;
     filterPublisher?: ApiTypes.UserMetaDto;
     filterProblem?: ApiTypes.QueryDiscussionsResponseProblemDto;
   }
@@ -2291,6 +5437,8 @@ declare namespace ApiTypes {
     titleLocale: "en_US" | "zh_CN";
   }
   export interface QueryParameters {
+    operationId?: ApiTypes.Parameters.OperationId; // uuid
+    expectedOwnerId?: ApiTypes.Parameters.ExpectedOwnerId;
     mine?: ApiTypes.Parameters.Mine;
     id?: ApiTypes.Parameters.Id;
     problemId?: ApiTypes.Parameters.ProblemId;
@@ -2321,6 +5469,7 @@ declare namespace ApiTypes {
     tagIds?: number[];
     ownerId?: number;
     nonpublic?: boolean;
+    archived?: boolean;
     /**
      * Pass true to return problem title only. For a preview in search bar.
      */
@@ -2348,6 +5497,7 @@ declare namespace ApiTypes {
     manageTags?: boolean;
     filterByOwner?: boolean;
     filterNonpublic?: boolean;
+    filterArchived?: boolean;
   }
   export interface QueryStudyListsRequestDto {}
   export interface QuerySubmissionRequestDto {
@@ -2406,6 +5556,20 @@ declare namespace ApiTypes {
     error?: "ALREADY_LOGGEDIN" | "NO_SUCH_USER";
     migrated?: boolean;
     usernameMustChange?: boolean;
+  }
+  export interface RankedUserMetaDto {
+    id: number;
+    username: string;
+    email: string;
+    nickname: string;
+    bio: string;
+    avatar: ApiTypes.UserAvatarDto;
+    isAdmin: boolean;
+    acceptedProblemCount: number;
+    submissionCount: number;
+    rating: number;
+    registrationTime: string; // date-time
+    rank: number;
   }
   export interface ReauthenticateRequestDto {
     totpCode?: string;
@@ -2553,6 +5717,10 @@ declare namespace ApiTypes {
   export interface RenameProblemFileResponseDto {
     error?: "NO_SUCH_PROBLEM" | "PERMISSION_DENIED" | "NO_SUCH_FILE" | "FILE_ALREADY_EXISTS";
   }
+  export interface ReportAiIncidentDto {
+    reason: "incorrectActivation" | "publicationCheck";
+    revision: string;
+  }
   export type RequestBody = ApiTypes.SelfEvalRequestDto;
   export interface ResetJudgeClientKeyRequestDto {
     id: number;
@@ -2582,7 +5750,12 @@ declare namespace ApiTypes {
   namespace Responses {
     export interface $200 {}
     export interface $201 {}
-    export interface $403 {}
+    export type $400 = ApiTypes.AiStartErrorV2Dto;
+    export type $403 = ApiTypes.AiStartErrorV2Dto;
+    export type $404 = ApiTypes.AiStartErrorV2Dto;
+    export type $409 = ApiTypes.AiStartErrorV2Dto;
+    export type $429 = ApiTypes.AiStartErrorV2Dto;
+    export type $504 = ApiTypes.AiStartErrorV2Dto;
   }
   export interface ReviewRegistrationRequestDto {
     applicationId: number;
@@ -2627,6 +5800,8 @@ declare namespace ApiTypes {
     userMetas: ApiTypes.UserMetaDto[];
   }
   export interface SelfEvalRequestDto {
+    operationId?: string; // uuid
+    expectedOwnerId?: number;
     id?: number;
     problemId?: number;
     contestId?: number;
@@ -2862,13 +6037,24 @@ declare namespace ApiTypes {
     usesOverride: boolean;
   }
   export interface StartAiJobDto {
+    operationId?: string; // uuid
+    expectedOwnerId?: number;
+    translationTarget?: "en_US" | "zh_CN";
+    translationMode?: "fill_missing" | "review";
     candidatePreview?: boolean;
     candidateSubmissionIds?: number[];
-    workflow?: "default" | "qualify_first" | "metadata_only";
+    expectedRevision?: string;
+    scopeDigest?: string; // ^[a-f0-9]{64}$
+    stageMaterial?: boolean;
+    materialHandle?: string;
+    metadataSteps?: ("tags" | "difficulty" | "translate" | "source")[];
+    skipTutorial?: boolean;
+    workflow?: "default" | "qualify_first" | "metadata_only" | "draft_only";
     corpusPolicy?: "private" | "summaries" | "model_visible";
     problemId?: number;
     action: "metadata" | "tags" | "source" | "difficulty" | "translate" | "tutorial" | "testdata" | "all" | "import";
     attachmentToken?: string;
+    attachmentSelection?: ApiTypes.AiAttachmentSelectionDto;
     count?: number;
     allocationMode?: "coverage" | "score_ratio";
     markdown?: string;
@@ -3106,12 +6292,26 @@ declare namespace ApiTypes {
     progressType?: "Preparing" | "Compiling" | "Running" | "Finished";
   }
   export interface SubmitRequestDto {
+    expectedOwnerId?: number;
+    operationId?: string; // uuid
     problemId: number;
     content: {};
     uploadInfo?: ApiTypes.FileUploadInfoDto;
   }
   export interface SubmitResponseDto {
-    error?: "PERMISSION_DENIED" | "NO_SUCH_PROBLEM" | "FILE_TOO_LARGE" | "FILE_UUID_EXISTS" | "FILE_NOT_UPLOADED";
+    error?:
+      | "PERMISSION_DENIED"
+      | "NO_SUCH_PROBLEM"
+      | "PROBLEM_ARCHIVED"
+      | "OPERATION_OWNER_CHANGED"
+      | "OPERATION_CONFLICT"
+      | "RECEIPT_NOT_FOUND"
+      | "FILE_TOO_LARGE"
+      | "FILE_UUID_EXISTS"
+      | "FILE_NOT_UPLOADED";
+    operationId?: string;
+    acceptedAt?: string; // date-time
+    replayed?: boolean;
     submissionId?: number;
     signedUploadRequest?: ApiTypes.SignedFileUploadRequestDto;
   }
@@ -3121,6 +6321,15 @@ declare namespace ApiTypes {
     note: string;
   }
   export interface TeamRequestDto {
+    group?: number | "none";
+    groupPage?: number;
+    groupPageSize?: number;
+    page?: number;
+    pageSize?: number;
+    search?: string;
+    resource?: "problems" | "contests" | "discussions" | "assignments" | "files";
+    status?: "all" | "active" | "pending" | "blocked";
+    ids?: boolean;
     teamId?: number;
     id?: number;
     name?: string;
@@ -3339,6 +6548,13 @@ declare namespace ApiTypes {
     recoveryCodesRemaining: number;
     passkeys: ApiTypes.PasskeyInfoDto[];
   }
+  export interface UpdateAiRolloutDto {
+    revision: string;
+    paused: boolean;
+    stopAgent: boolean;
+    stopGraph: boolean;
+    rules: ApiTypes.AiRolloutRuleDto[];
+  }
   export interface UpdateDiscussionReplyRequestDto {
     discussionReplyId: number;
     content: string;
@@ -3383,19 +6599,23 @@ declare namespace ApiTypes {
   }
   export interface UpdateProblemRequestUpdatingLocalizedContentDto {
     locale: "en_US" | "zh_CN";
-    title: string;
-    contentSections: ApiTypes.ProblemContentSectionDto[];
+    title?: string;
+    contentSections?: ApiTypes.ProblemContentSectionDto[];
   }
   export interface UpdateProblemStatementRequestDto {
+    revision?: string;
+    removedLocales?: ("en_US" | "zh_CN")[];
     difficulty?: number | null;
     originalProblem?: string;
     problemId: number;
     localizedContents: ApiTypes.UpdateProblemRequestUpdatingLocalizedContentDto[];
-    samples: ApiTypes.ProblemSampleDataMemberDto[];
+    samples?: ApiTypes.ProblemSampleDataMemberDto[];
     problemTagIds: number[];
   }
   export interface UpdateProblemStatementResponseDto {
-    error?: "PERMISSION_DENIED" | "NO_SUCH_PROBLEM" | "NO_SUCH_PROBLEM_TAG" | "FAILED";
+    revision?: string;
+    current?: ApiTypes.ProblemStatementSnapshotDto;
+    error?: "STATEMENT_CHANGED" | "PERMISSION_DENIED" | "NO_SUCH_PROBLEM" | "NO_SUCH_PROBLEM_TAG" | "FAILED";
   }
   export interface UpdateProblemTagRequestDto {
     id: number;

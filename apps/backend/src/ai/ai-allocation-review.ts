@@ -61,3 +61,16 @@ export function automaticAllocationSnapshot<T extends { subtasks?: unknown }>(
     digest: createHash("sha256").update(JSON.stringify({ subtasks, identities })).digest("hex")
   };
 }
+
+/** The judge's empty automatic group establishes no partial credit. Still pin
+ * discovery so a newly matched case invalidates the plan before activation. */
+export function automaticScoringSnapshot<T extends { subtasks?: unknown }>(
+  judgeInfo: T,
+  files: ProblemFileEntity[],
+  protocol: boolean
+) {
+  const snapshot = automaticAllocationSnapshot(judgeInfo, files, protocol);
+  return snapshot.judgeInfo.subtasks.some(group => group.testcases.length)
+    ? snapshot
+    : { judgeInfo, digest: snapshot.digest };
+}

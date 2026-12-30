@@ -48,6 +48,17 @@ test("MariaDB serializes retry and replay, rechecks the owner and fences expired
       await assert.rejects(retry(b, job), /AI_JOB_BUSY/);
       assert.equal(await actions.count(), 0);
     });
+    await t.test("another worker reloads a fresh attempt deadline after a confirmed retry",async()=>{
+      const job=await failed();
+      const admittedAt=Date.now()-3600000;
+      await jobs.update(job.id,{input:{settings:{jobSeconds:60,admittedAt}}});
+      await retry(a,await jobs.findOneByOrFail({id:job.id}));
+      const read=await second.getRepository(AiJobEntity).findOneByOrFail({id:job.id});
+      assert.equal(read.input.settings.admittedAt,admittedAt);
+      assert(read.input.settings.attemptAt>admittedAt);
+      assert.equal(read.input.settings.attemptSeconds,60);
+      require("./configuration/job.ts").checkElapsed(read);
+    });
     await t.test("replay first wins both interleavings, an expired owner cannot finish a replacement", async () => {
       const job = await failed(), entered = gate(), release = gate();
       const winner = replay(a, job, async (_manager, _job, _problem, token) => {

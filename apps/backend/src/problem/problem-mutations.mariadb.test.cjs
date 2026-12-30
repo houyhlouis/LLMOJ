@@ -18,6 +18,7 @@ const { DataSource, EntitySchema, Repository } = require('typeorm');
 const { ProblemService } = require('./problem.service.ts');
 const { bareProblemServices } = require("./problem-test-services.cjs");
 const { ProblemEntity } = require('./problem.entity.ts');
+const { ProblemStatementRevisionEntity } = require("../problem/problem-statement-revision.entity.ts");
 const { ProblemSampleEntity } = require('./problem-sample.entity.ts');
 const { ProblemJudgeInfoEntity } = require('./problem-judge-info.entity.ts');
 const { ProblemFileEntity, ProblemFileType } = require('./problem-file.entity.ts');
@@ -33,7 +34,8 @@ test('problem mutations preserve concurrent fields and file ownership (real Mari
       type: { type: String }, isPublic: { type: Boolean }, publicTime: { type: 'datetime', nullable: true }, ownerId: int,
       locales: json, difficulty: { ...int, nullable: true }, originalProblem: { type: String }, originalProblemTitle: { type: String },
       submissionCount: int, acceptedSubmissionCount: int }],
-    [ProblemSampleEntity, 'sample', { problemId: { ...int, primary: true }, data: json }],
+    [ProblemStatementRevisionEntity, "statement_revision", {problemId:{...int,primary:true},revision:{type:"bigint"},digest:{type:String},updatedAt:{type:Date}}],
+      [ProblemSampleEntity, 'sample', { problemId: { ...int, primary: true }, data: json }],
     [ProblemJudgeInfoEntity, 'judgeinfo', { problemId: { ...int, primary: true }, judgeInfo: json, submittable: { type: Boolean } }],
     [ProblemFileEntity, 'file', { problemId: { ...int, primary: true }, type: { type: String, primary: true },
       filename: { type: String, length: 256, primary: true }, uuid: { type: String } }],
@@ -49,7 +51,7 @@ test('problem mutations preserve concurrent fields and file ownership (real Mari
     const sample = db.getRepository(ProblemSampleEntity), info = db.getRepository(ProblemJudgeInfoEntity);
     const localized = db.getRepository(LocalizedContentEntity);
     const svc = bareProblemServices();
-    Object.assign(svc, { connection: db, problemRepository: repo, problemFileRepository: files,
+    Object.assign(svc, { connection: db,lockAndCheckPermission:async()=>true,getProblemTagIdsByProblem:async()=>[], auditService:{logInTransaction:async()=>{}}, problemRepository: repo, problemFileRepository: files,
       submissionService: { setSubmissionsPublic: async () => {}, problemHasAnySubmission: async () => false },
       redisService: { generationCache: { invalidate: async () => {} } },
       problemTypeFactoryService: { type: () => ({ getDefaultJudgeInfo: () => ({ default: true }) }) },
@@ -80,7 +82,7 @@ test('problem mutations preserve concurrent fields and file ownership (real Mari
       await repo.update(p.id, { isPublic: false, difficulty: 1800, originalProblemTitle: 'Concurrent title' });
       if (action === 'visibility') await svc.setProblemPublic(p, false);
       if (action === 'display ID') await svc.setProblemDisplayId(p, p.id + 10000);
-      if (action === 'statement') await svc.updateProblemStatement(p, { localizedContents: [{ locale: 'en_US', title: 'Edited', contentSections: [] }] }, []);
+      if (action === 'statement') await svc.updateProblemStatement(p, { localizedContents: [{ locale: 'en_US', title: 'Edited', contentSections: [] }] }, {id:99});
       if (action === 'type') await svc.changeProblemType(p, 'Communication');
       const after = await repo.findOneBy({ id: p.id });
       assert.equal(after.submissionCount, 3); assert.equal(after.acceptedSubmissionCount, 2);
@@ -182,7 +184,7 @@ test('problem mutations preserve concurrent fields and file ownership (real Mari
       const p = await fixture(); await repo.update(p.id, { originalProblem: 'current source', originalProblemTitle: 'Current source title' });
       const request = { localizedContents: [{ locale: 'en_US', title: 'Edit', contentSections: [] }] };
       if (mode !== 'omitted') request.originalProblem = mode === 'changed source' ? 'new source' : 'current source';
-      await svc.updateProblemStatement(p, request, []); const after = await repo.findOneBy({ id: p.id });
+      await svc.updateProblemStatement(p, request, {id:99}); const after = await repo.findOneBy({ id: p.id });
       assert.equal(after.originalProblem, mode === 'changed source' ? 'new source' : 'current source');
       assert.equal(after.originalProblemTitle, mode === 'changed source' ? '' : 'Current source title');
     });
@@ -193,7 +195,7 @@ test('problem mutations preserve concurrent fields and file ownership (real Mari
         await localized.update({ objectId: p.id, type: LocalizedContentType.ProblemContent }, { data: '[{"type":"Text","text":"Concurrent body"}]' });
         return db.transaction(level, callback);
       } };
-      try { await svc.updateProblemStatement(p, { localizedContents: [{ locale: 'en_US' }] }, []); }
+      try { await svc.updateProblemStatement(p, { localizedContents: [{ locale: 'en_US' }] }, {id:99}); }
       finally { svc.connection = original; }
       assert.equal((await localized.findOneBy({ objectId: p.id, type: LocalizedContentType.ProblemTitle })).data, 'Concurrent title');
       assert.match((await localized.findOneBy({ objectId: p.id, type: LocalizedContentType.ProblemContent })).data, /Concurrent body/);
@@ -202,7 +204,7 @@ test('problem mutations preserve concurrent fields and file ownership (real Mari
       const p = await fixture(), before = await repo.findOneBy({ id: p.id }), original = svc.localizedContentService.createOrUpdate;
       svc.localizedContentService.createOrUpdate = async (...args) => { await original(...args); throw new Error('injected write failure'); };
       try { await assert.rejects(svc.updateProblemStatement(p, { difficulty: 2000, samples: [],
-        localizedContents: [{ locale: 'en_US', title: 'Edit', contentSections: [] }] }, []), /injected write failure/); }
+        localizedContents: [{ locale: 'en_US', title: 'Edit', contentSections: [] }] }, {id:99}), /injected write failure/); }
       finally { svc.localizedContentService.createOrUpdate = original; }
       assert.deepEqual(await repo.findOneBy({ id: p.id }), before); assert.equal((await sample.findOneBy({ problemId: p.id })).data.length, 1);
       assert.equal((await localized.findOneBy({ objectId: p.id, type: LocalizedContentType.ProblemTitle })).data, 'Initial title');
@@ -385,7 +387,7 @@ test('revoking management while an owner waits for the settings lock also remove
     problemService: service,
     userPrivilegeService: { userHasPrivilege: async (actor, _permission, tx) => {
       if (tx) assert.equal(tx, manager);
-      return actor.isAdmin;
+      return _permission === "ManageProblem" ? actor.isAdmin : ["ViewSite", "EditProblemData"].includes(_permission);
     } },
     problemAccess: { userHasPermission: async (actor, current, _permission, management, tx) => {
       assert.equal(current.ownerId, actor.id);

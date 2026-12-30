@@ -22,6 +22,9 @@ const { SubmissionDetailEntity } = require("./submission-detail.entity.ts");
 const { SubmissionResultHistoryEntity } = require("./submission-result-history.entity.ts");
 const { StatisticsOutboxEntity } = require("./statistics-outbox.entity.ts");
 const { StatisticsOutboxService } = require("./statistics-outbox.service.ts");
+const { ContestScoreRevisionService } = require("./contest-score-revision.service.ts");
+const { ContestScoreChangeEntity, ContestScoreRevisionEntity } = require("./contest-score-revision.entity.ts");
+const { ContestVirtualParticipationEntity } = require("../contest/contest-virtual-participation.entity.ts");
 const { UserEntity } = require("../user/user.entity.ts");
 const { UserService } = require("../user/user.service.ts");
 const { ProblemEntity } = require("../problem/problem.entity.ts");
@@ -49,6 +52,10 @@ test("fake retains evidence, updates statistics and resists judge races (real Ma
       status: { type: String }, score: { ...n, nullable: true }, timeUsed: { ...n, nullable: true }, memoryUsed: { ...n, nullable: true },
       totalOccupiedTime: { ...n, nullable: true }, result: { type: "json", nullable: true }, replacedAt: { type: Date }, replacedBy: { ...n, nullable: true } }],
     [StatisticsOutboxEntity, "outbox", { id: { ...n, primary: true, generated: true }, kind: { type: String }, targetId: n, submissions: n, accepted: n, createdAt: { type: Date } }],
+    [ContestScoreChangeEntity, "changes", { id: { ...n, primary: true, generated: true }, contestId: n, isVirtual: n, submitterId: { ...n, nullable:true } }],
+    [ContestScoreRevisionEntity, "revision", { contestId: { ...n, primary: true },
+      officialRevision: { ...n, default: 0 }, virtualRevision: { ...n, default: 0 } }],
+    [ContestVirtualParticipationEntity, "run", { id: { ...n, primary: true }, contestId: n, userId: n, startTime: { type: Date }, endTime: { type: Date } }],
     [TeamEntity, "team", { id: { ...n, primary: true }, ownerId: n, archived: { type: Boolean } }],
     [TeamMemberEntity, "member", { id: { ...n, primary: true }, teamId: n, userId: n, status: { type: String }, permissions: { type: "json" } }],
     [TeamResourceEntity, "resource", { id: { ...n, primary: true }, teamId: n, resourceId: n, kind: { type: String }, visibility: { type: String }, invitedUserIds: { type: "json" }, archived: { type: Boolean } }],
@@ -81,12 +88,14 @@ test("fake retains evidence, updates statistics and resists judge races (real Ma
     }});
     const events = [], audits = [], canceled = [], queued = [];
     Object.assign(svc, { connection: db, submissionRepository: subs, submissionDetailRepository: details, problemService, userService, lockService: locks,
-      submissionStatisticsService: stats, judgeGateway: { cancelTask: id => canceled.push(id) }, judgeQueueService: { enqueue: async (...args) => queued.push(args), notifyJobsAvailable() {} },
+      submissionStatisticsService: stats, judgeGateway: { notifyCancellation: id => canceled.push(id) }, judgeQueueService: { cancel: async (_id, tx) => assert.ok(tx.queryRunner.isTransactionActive), enqueue: async (...args) => queued.push(args), notifyJobsAvailable() {} },
       submissionProgressService: { emitSubmissionEvent: async (...args) => events.push(args) }, auditService: { log: async (...args) => audits.push(args) },
       configService: { config: { preference: { serverSideOnly: { dynamicTaskPriority: false } } } },
       problemTypeFactoryService: { type: () => ({ getTimeAndMemoryUsedFromFinishedSubmissionProgress: () => ({ timeUsed: 4, memoryUsed: 8 }) }) },
       metricSubmissionJudgeTime: { observe: () => {} }, problemDataVersionService: { current: async () => ({ id: 1 }), findById: async () => null },
-      statisticsOutboxService: Object.assign(Object.create(StatisticsOutboxService.prototype), { connection: db }),
+      statisticsOutboxService: Object.assign(Object.create(StatisticsOutboxService.prototype), {
+        connection: db, contestScores: new ContestScoreRevisionService(db)
+      }),
       userPrivilegeService: {
         userHasPrivilege: async (u, p) => !!u && (u.isAdmin || ["ViewContest", "ViewSubmission"].includes(p)),
         permissionDecision: async (u, p) => !!u && (u.isAdmin || p === "RejudgeSubmission") }
@@ -168,6 +177,7 @@ test("fake retains evidence, updates statistics and resists judge races (real Ma
     });
     await t.test("NOI/IOI/ACM scores become zero without polluting ordinary OJ counters", async () => {
       await reset(3, 2); const s = await create("Accepted", 7); await svc.fakeSubmission(s, 9);
+      assert.equal(await svc.statisticsOutboxService.contestScores.revision(7), "1");
       for (const rule of ["noi", "ioi", "acm"]) assert.equal(scoreContest(rule, start, [{ id: 1, weight: 1 }], await subs.findBy({ contestId: 7 }))[0].score, 0);
       assert.equal((await users.findOneBy({ id: 2 })).acceptedProblemCount, 1); assert.equal((await problems.findOneBy({ id: 1 })).acceptedSubmissionCount, 2);
       assert.equal((await users.findOneBy({ id: 2 })).submissionCount, 3);

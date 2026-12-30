@@ -15,6 +15,7 @@ LLMOJ's pages work with a keyboard alone, and screen readers are told what chang
 - **Your account menu** (your username at the top) opens while you Tab through its items.
 - **Narrow screens:** the **☰** button opens the site menu, and the focus moves into it. Escape closes it and returns to the button.
 - **Small icon buttons** (remove a filter, download, delete, rename) are reached with Tab and pressed with Enter or Space. Screen readers read their names.
+- **Activity calendar:** on a user's profile, Tab to the practice submission calendar and use **↑** / **↓** (previous / next day), **←** / **→** (previous / next week), **Home** (first day) and **End** (last day) to read each day's count.
 
 ## Signing in
 
@@ -38,6 +39,7 @@ While a submission is being judged, its page and the submission list update live
 - **The connection is back:** the notice disappears, and screen readers hear "Live updates resumed".
 - **Judging finishes while the page is open:** screen readers hear the result, for example "Judging finished: Accepted, score 100."
 - **Notifications** at the top right are read out too. Errors are read out at once.
+- **Contest pages:** if an account loses access to the current contest content or standings, what it may no longer see is cleared from the page at once.
 
 ## Phones and zoom
 

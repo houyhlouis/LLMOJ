@@ -3,6 +3,8 @@ import { Module, forwardRef } from "@nestjs/common";
 import { DiagnosticBundleService } from "./diagnostic-bundle.service";
 import { SiteManagementController } from "./site-management.controller";
 
+import { AiRolloutService } from "../ai/rollout/rollout.service";
+import { AiRolloutMonitor } from "../ai/rollout/monitor";
 import { SettingsModule } from "../settings/settings.module";
 import { AuthModule } from "../auth/auth.module";
 import { HealthModule } from "../health/health.module";
@@ -20,6 +22,6 @@ import { ProblemModule } from "../problem/problem.module";
     forwardRef(() => ProblemModule)
   ],
   controllers: [SiteManagementController],
-  providers: [DiagnosticBundleService]
+  providers: [DiagnosticBundleService, AiRolloutService, AiRolloutMonitor]
 })
 export class SiteManagementModule {}

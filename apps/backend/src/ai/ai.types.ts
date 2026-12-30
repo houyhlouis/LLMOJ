@@ -1,4 +1,4 @@
-import type { AiFailureObservation } from "@libreoj/judge-protocol";
+import type { AiFailureObservation, AiFiniteDomain } from "@libreoj/judge-protocol";
 
 export interface LlmConfiguration {
   type: "chat" | "responses" | "anthropic";
@@ -20,6 +20,8 @@ export interface AiConfiguration {
   llm: LlmConfiguration;
   search: SearchConfiguration;
   autoOnSave: boolean;
+  workflowLimits?: import("./model/limits").BudgetOverrides;
+  providerRetention?: import("./model/retention").Retention;
   modelPolicies?: import("./ai-model-policy").AiModelPolicies;
   sourcePolicy?: "optional" | "required" | "off";
   maxConcurrentJobs?: number;
@@ -58,6 +60,7 @@ export interface AiStatementText {
 export type AiRetryFrom = "validate-samples" | "std" | "replace-scoring" | "repair" | "regenerate";
 
 export class AiError extends Error {
+  retryAfterSeconds?: number;
   providerDiagnostics?: {
     httpStatus?: number;
     providerCode?: string;
@@ -70,6 +73,8 @@ export class AiError extends Error {
     providerMessageOmitted?: boolean;
   };
   candidateFailure?: boolean;
+  discoveredDomain?: AiFiniteDomain;
+  generatorFeedback?: string;
 
   // The kept observation of the run failure this is (see AiEvidenceService)
   observationId?: string;

@@ -107,7 +107,7 @@ function asCurrentRunner(run) {
 
 function methodOwners(name) {
   return Object.keys(CLASSES).filter(
-    key => name !== "constructor" && Object.prototype.hasOwnProperty.call(CLASSES[key].prototype, name)
+    key => name !== "constructor" && !(name in Object.prototype) && name in CLASSES[key].prototype
   );
 }
 
@@ -132,6 +132,7 @@ function combined(services, explicitParts = new Set()) {
   const workflow = services.workflow;
   workflow.manifests = {
     baseline: async () => "fixture",
+    async recordTranslation() {},
     async stage(job, problem, snapshot, _base, info, sources) {
       if (job.state.protocolExtraSourceFiles) await services.publisher.publishProtocolHeaders(job,problem,snapshot);
       for (const source of sources) {

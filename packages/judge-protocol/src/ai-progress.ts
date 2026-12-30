@@ -1,3 +1,5 @@
+import { parseAiJudgeTelemetry, type AiJudgeTelemetry } from "./ai-telemetry";
+import { validStorage, type AiStorage } from "./ai-transfer";
 import { parseAiReceiptCounts, type AiReceiptCounts } from "./ai-operation";
 
 // One operation can compile up to 15 programs and report another 12 phases. Keep
@@ -10,6 +12,8 @@ export interface AiProgressCounter {
   completed: number;
   total: number;
   receipts?: AiReceiptCounts;
+  storage?: AiStorage;
+  telemetry?: AiJudgeTelemetry;
 }
 
 /** Copy only the replaceable fields. In particular, never buffer a result or a reference to mutable receipts. */
@@ -17,6 +21,17 @@ export function aiProgressCounter(value: unknown): AiProgressCounter {
   const input = value as Partial<AiProgressCounter> | null;
   const count = (n?: number) => (typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : 0);
   const receipts = parseAiReceiptCounts(input?.receipts);
+  if (input?.storage && validStorage(input.storage)) {
+    const telemetry = parseAiJudgeTelemetry(input.telemetry);
+    if (telemetry)
+      return {
+        phase: "storage",
+        completed: input.storage.upload.requests + input.storage.download.requests,
+        total: 0,
+        storage: structuredClone(input.storage),
+        telemetry: { version: 1, attemptId: telemetry.attemptId, startedAt: telemetry.startedAt, series: [] }
+      };
+  }
   return {
     phase: typeof input?.phase === "string" ? input.phase.slice(0, 64) : "",
     completed: count(input?.completed),

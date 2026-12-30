@@ -3,19 +3,21 @@ import { InjectRepository, InjectDataSource } from "@nestjs/typeorm";
 
 import { Repository, DataSource, IsNull, EntityManager } from "typeorm";
 import { ValidationError } from "class-validator";
-import moment from "moment-timezone";
 
-import { SubmissionStatus } from "@libreoj/judge-protocol";
+import { JudgeTaskType, SubmissionStatus } from "@libreoj/judge-protocol";
 
 import { SubmissionContent } from "./submission-content.interface";
 import { submissionDisplayProgress } from "./submission-display-progress";
 
+import { ProgressRead, progressRows } from "./submission-progress-reader";
 import { SubmissionProgressService, SubmissionEventType } from "./submission-progress.service";
 
 import { SubmissionStatisticsService } from "./submission-statistics.service";
+import { admissionTransaction, SubmissionAdmissionMetrics } from "./submission-admission";
 import { SubmissionJudgingService } from "./submission-judging.service";
 
 import { SubmissionEntity } from "./submission.entity";
+import { Operation, saveOperation } from "./operation-receipt";
 import { hackTargetFingerprint } from "./submission-fingerprint";
 
 import { SubmissionDetailEntity } from "./submission-detail.entity";
@@ -30,8 +32,11 @@ import {
 } from "./dto";
 
 import { logger } from "../logger";
+import { activityDays } from "../user/activity-days";
+import { publishedGrades } from "../contest/contest-publication";
 import { UserEntity } from "../user/user.entity";
 import { ProblemEntity } from "../problem/problem.entity";
+import { readWithViewer } from "../problem/problem-access-read";
 import { JudgeQueueService } from "../judge/judge-queue.service";
 import { ProblemDataVersionService } from "../problem/problem-data-version.service";
 import { TestDataRetentionService } from "../problem/test-data-retention.service";
@@ -59,9 +64,24 @@ type ContestAdmission = Pick<
 >;
 
 type CreateSubmissionResult = [
-  fileUploadErrorOrRequest: "FILE_UUID_EXISTS" | "FILE_NOT_UPLOADED" | "FILE_TOO_LARGE" | SignedFileUploadRequestDto,
+  fileUploadErrorOrRequest:
+    "PROBLEM_ARCHIVED" | "FILE_UUID_EXISTS" | "FILE_NOT_UPLOADED" | "FILE_TOO_LARGE" | SignedFileUploadRequestDto,
   submission: SubmissionEntity
 ];
+
+const listColumns = [
+  "id",
+  "problemId",
+  "submitterId",
+  "isPublic",
+  "codeLanguage",
+  "answerSize",
+  "timeUsed",
+  "memoryUsed",
+  "score",
+  "status",
+  "submitTime"
+].map(column => `submission.${column}`);
 
 /**
  * Submissions: taking them (admission), reading and listing them, and the changes people make to them (publicness,
@@ -94,18 +114,63 @@ export class SubmissionService {
     private readonly problemDataVersionService: ProblemDataVersionService,
     private readonly statisticsOutboxService: StatisticsOutboxService,
     @Inject(forwardRef(() => TestDataRetentionService))
-    private readonly testDataRetentionService: TestDataRetentionService
+    private readonly testDataRetentionService: TestDataRetentionService,
+    private readonly admissionMetrics: SubmissionAdmissionMetrics
   ) {
-    this.auditService.registerObjectTypeQueryHandler(AuditLogObjectType.Submission, async submissionId => {
-      const submission = await this.findSubmissionById(submissionId);
-      return !submission ? null : await this.getSubmissionBasicMeta(submission);
+    this.auditService.registerObjectTypeQueryHandler(AuditLogObjectType.Submission, async (ids, locale, viewer) => {
+      if (!(await this.userPrivilegeService.userHasPrivilege(viewer, UserPrivilegeType.ViewSubmission)))
+        return new Map();
+      const query = this.submissionRepository
+        .createQueryBuilder("submission")
+        .select(listColumns)
+        .where("submission.id IN (:...ids)", { ids })
+        .andWhere(teamResourceVisibilitySql("problem", "submission.problemId", viewer));
+      // Contest feedback is filtered on its own pages. Never include a contestant's hidden grades here.
+      if (!viewer.isAdmin) {
+        query.andWhere("submission.contestId IS NULL");
+        if (
+          !(await this.userPrivilegeService.permissionDecision(viewer, UserPrivilegeType.ReadAnySubmissionCode, false))
+        ) {
+          const publicAllowed = await this.userPrivilegeService.permissionDecision(
+            viewer,
+            UserPrivilegeType.ReadAnySubmissionCode,
+            true
+          );
+          query.andWhere(
+            publicAllowed
+              ? "(submission.submitterId=:viewer OR submission.isPublic=1)"
+              : "submission.submitterId=:viewer",
+            { viewer: viewer.id }
+          );
+        }
+      }
+      const rows = await query.getMany();
+      return new Map(
+        await Promise.all(rows.map(async row => [row.id, await this.getSubmissionBasicMeta(row)] as const))
+      );
     });
   }
 
-  async findSubmissionById(submissionId: number): Promise<SubmissionEntity> {
-    return await this.submissionRepository.findOneBy({
-      id: submissionId
-    });
+  async findSubmissionById(submissionId: number, withProblem = false): Promise<SubmissionEntity> {
+    if (withProblem)
+      return await this.submissionRepository
+        .createQueryBuilder("submission")
+        .innerJoinAndSelect("submission.problem", "problem")
+        .where("submission.id = :submissionId", { submissionId })
+        .getOne();
+    const row = await this.submissionRepository.findOneBy({ id: submissionId });
+    if (row?.contestId) await publishedGrades(this.submissionRepository.manager, [row]);
+    return row;
+  }
+
+  /** Reread publicness and the current viewer without replacing a contest grade snapshot. */
+  async readForResponse(id: number, user: UserEntity) {
+    const query = this.submissionRepository
+      .createQueryBuilder("submission")
+      .innerJoinAndSelect("submission.problem", "problem")
+      .where("submission.id = :id", { id });
+    const submission = await readWithViewer(query, user, ["submission", "problem"]);
+    return submission ? { submission, problem: await submission.problem } : null;
   }
 
   async findSubmissionByTaskId(taskId: string): Promise<SubmissionEntity> {
@@ -114,10 +179,12 @@ export class SubmissionService {
     });
   }
 
-  async findSubmissionsByExistingIds(submissionIds: number[]): Promise<SubmissionEntity[]> {
+  async findSubmissionsByExistingIds(submissionIds: number[], progress?: ProgressRead): Promise<SubmissionEntity[]> {
     if (submissionIds.length === 0) return [];
     const uniqueIds = Array.from(new Set(submissionIds));
-    const records = await this.submissionRepository.findByIds(uniqueIds);
+    const records = progress
+      ? await progressRows(this.submissionRepository, uniqueIds, progress)
+      : await this.submissionRepository.findByIds(uniqueIds);
     const map = Object.fromEntries(records.map(record => [record.id, record]));
     return submissionIds.map(submissionId => map[submissionId]);
   }
@@ -135,6 +202,7 @@ export class SubmissionService {
   ): Promise<{ result: SubmissionEntity[]; hasSmallerId: boolean; hasLargerId: boolean }> {
     const queryBuilder = this.submissionRepository
       .createQueryBuilder("submission")
+      .select([...listColumns, "submission.taskId"])
       .andWhere("contestId IS NULL")
       .andWhere(teamResourceVisibilitySql("problem", "submission.problemId", currentUser));
 
@@ -186,9 +254,11 @@ export class SubmissionService {
       queryBuilder.orderBy("id", "DESC");
     }
 
-    queryBuilder.take(takeCount);
+    queryBuilder.take(takeCount + 1);
 
     const result = await queryBuilder.getMany();
+    const hasMore = result.length > takeCount;
+    if (hasMore) result.pop();
     if (reversed) result.reverse();
 
     if (result.length === 0)
@@ -198,22 +268,21 @@ export class SubmissionService {
         hasLargerId: false
       };
 
-    const largestId = result[0].id;
-    const smallestId = result[result.length - 1].id;
-    const [hasSmallerId, hasLargerId] = await Promise.all([
-      queryBuilderWithoutPagination
-        .clone()
+    // A lookahead answers the forward direction. Only bounded pages need a reverse probe.
+    const opposite =
+      (minId != null || maxId != null) &&
+      !!(await queryBuilderWithoutPagination
         .select("1")
-        .andWhere("id < :smallestId", { smallestId })
+        .andWhere(reversed ? "id < :boundary" : "id > :boundary", {
+          boundary: reversed ? result[result.length - 1].id : result[0].id
+        })
         .take(1)
-        .getRawOne(),
-      queryBuilderWithoutPagination.clone().select("1").andWhere("id > :largestId", { largestId }).take(1).getRawOne()
-    ]);
+        .getRawOne());
 
     return {
       result,
-      hasSmallerId: !!hasSmallerId,
-      hasLargerId: !!hasLargerId
+      hasSmallerId: reversed ? opposite : hasMore,
+      hasLargerId: reversed ? hasMore : opposite
     };
   }
 
@@ -245,60 +314,74 @@ export class SubmissionService {
     problem: ProblemEntity,
     content: SubmissionContent,
     uploadInfo: FileUploadInfoDto,
-    admitToContest?: (transaction: EntityManager, uploadStartedAt?: number) => Promise<ContestAdmission>
+    admitToContest?: (transaction: EntityManager, observedAt?: number) => Promise<ContestAdmission>,
+    operation?: Operation
   ): Promise<CreateSubmissionResult> {
+    if (problem.isArchived) return ["PROBLEM_ARCHIVED", null];
     const problemTypeService = this.problemTypeFactoryService.type(problem.type);
     let countChanges: number[] = [];
 
     const needsFile = problemTypeService.shouldUploadAnswerFile();
-    const uploadStartedAt = needsFile && admitToContest && uploadInfo?.uuid ? Date.now() : undefined;
-    const insert = (registerFile?: RegisterUpload<"FILE_TOO_LARGE">) =>
-      this.connection.transaction<CreateSubmissionResult>("READ COMMITTED", async transactionalEntityManager => {
-        // Admission precedes registration. The slot and language policy stay locked through commit.
-        const submission = new SubmissionEntity();
-        submission.isPublic = admitToContest ? false : problem.isPublic;
-        if (admitToContest)
-          Object.assign(submission, await admitToContest(transactionalEntityManager, uploadStartedAt));
-        const dataVersion = await this.submissionJudgingService.dataVersionToPin(problem, transactionalEntityManager);
-        let file: FileEntity = null;
-        if (registerFile) {
-          const result = await registerFile(transactionalEntityManager);
-          if (result instanceof FileEntity) file = result;
-          else return [result, null];
+    const insert = (registerFile?: RegisterUpload<"FILE_TOO_LARGE">, observedAt?: number) =>
+      admissionTransaction<CreateSubmissionResult>(
+        this.connection,
+        this.admissionMetrics,
+        async (transactionalEntityManager, afterCommit) => {
+          // Admission precedes registration. The slot and language policy stay locked through commit.
+          const submission = new SubmissionEntity();
+          submission.isPublic = admitToContest ? false : problem.isPublic;
+          if (admitToContest) Object.assign(submission, await admitToContest(transactionalEntityManager, observedAt));
+          const dataVersion = await this.submissionJudgingService.dataVersionToPin(problem, transactionalEntityManager);
+          let file: FileEntity = null;
+          if (registerFile) {
+            const result = await registerFile(transactionalEntityManager);
+            if (result instanceof FileEntity) file = result;
+            else return [result, null];
+          }
+
+          const pair = await problemTypeService.getCodeLanguageAndAnswerSizeFromSubmissionContentAndFile(content, file);
+          submission.codeLanguage = pair.language;
+          submission.answerSize = pair.answerSize;
+          submission.score = null;
+          submission.status = SubmissionStatus.Pending;
+          submission.submitTime ??= new Date(observedAt ?? Date.now());
+          submission.problemId = problem.id;
+          submission.submitterId = submitter.id;
+          submission.problemDataVersionId = dataVersion.id;
+          await transactionalEntityManager.save(submission);
+
+          const submissionDetail = new SubmissionDetailEntity();
+          submissionDetail.submissionId = submission.id;
+          submissionDetail.content = content;
+          // The sealed copy of the answer, not the upload
+          submissionDetail.fileUuid = file?.uuid;
+          submissionDetail.result = null;
+          await transactionalEntityManager.save(submissionDetail);
+          await saveOperation(transactionalEntityManager, operation, submission.id, submission.submitTime);
+
+          // The submission and its judge task are committed together, so a new submission is never left unjudged.
+          const countAdmission = await this.submissionJudgingService.queueJudgeTask(
+            submission,
+            false,
+            transactionalEntityManager,
+            undefined,
+            content
+          );
+          const changes = await this.statisticsOutboxService.record(transactionalEntityManager, null, submission);
+          afterCommit(() => {
+            countChanges = changes;
+            countAdmission?.();
+          });
+
+          return [null, submission];
         }
-
-        const pair = await problemTypeService.getCodeLanguageAndAnswerSizeFromSubmissionContentAndFile(content, file);
-        submission.codeLanguage = pair.language;
-        submission.answerSize = pair.answerSize;
-        submission.score = null;
-        submission.status = SubmissionStatus.Pending;
-        submission.submitTime ??= new Date();
-        submission.problemId = problem.id;
-        submission.submitterId = submitter.id;
-        submission.problemDataVersionId = dataVersion.id;
-        await transactionalEntityManager.save(submission);
-
-        const submissionDetail = new SubmissionDetailEntity();
-        submissionDetail.submissionId = submission.id;
-        submissionDetail.content = content;
-        // The sealed copy of the answer, not the upload
-        submissionDetail.fileUuid = file?.uuid;
-        submissionDetail.result = null;
-        await transactionalEntityManager.save(submissionDetail);
-
-        // The submission and its judge task are committed together, so a new submission is never left unjudged.
-        await this.submissionJudgingService.queueJudgeTask(submission, false, transactionalEntityManager);
-        countChanges = await this.statisticsOutboxService.record(transactionalEntityManager, null, submission);
-
-        return [null, submission];
-      });
+      );
 
     const checkSize = (size: number): "FILE_TOO_LARGE" | null =>
       size <= this.configService.config.resourceLimit.submissionFileSize ? null : "FILE_TOO_LARGE";
     let result: CreateSubmissionResult;
     if (!needsFile) result = await insert();
-    else if (admitToContest) result = await this.fileService.withPreparedUpload(uploadInfo, checkSize, insert);
-    else result = await insert(manager => this.fileService.processUploadRequest(uploadInfo, checkSize, manager));
+    else result = await this.fileService.withPreparedUpload(uploadInfo, checkSize, insert, "answer");
     const [, saved] = result;
     if (saved) {
       this.judgeQueueService.notifyJobsAvailable();
@@ -354,6 +437,7 @@ export class SubmissionService {
           "replacedAt"
         ]
       });
+      await publishedGrades(manager, [submission], detail, history);
       return { submission, detail, history };
     });
   }
@@ -363,50 +447,24 @@ export class SubmissionService {
     days: number,
     timezone: string,
     now: string
-  ): Promise<number[]> {
-    if (!moment.tz.zone(timezone)) timezone = "UTC";
-
-    const startDate = moment(now)
-      .tz(timezone)
-      .startOf("day")
-      .subtract(days - 1, "day");
-
-    const localTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    const getConvertTimezoneExpression = (valueToBeConverted: string) =>
-      timezone === localTimezone ? valueToBeConverted : `CONVERT_TZ(${valueToBeConverted}, :localTimezone, :timezone)`;
-    const queryResult: { submitDate: Date; count: string }[] = await this.submissionRepository
+  ): Promise<number[] | null> {
+    const calendar = activityDays(timezone, now, days);
+    if (!calendar) return null;
+    const rows = await this.submissionRepository
       .createQueryBuilder()
-      .select(`DATE(${getConvertTimezoneExpression("submitTime")})`, "submitDate")
+      .select(calendar.expression, "dayIndex")
       .addSelect("COUNT(*)", "count")
       .where("submitterId = :submitterId", { submitterId: user.id })
       .andWhere("contestId IS NULL")
-      .andWhere(`submitTime >= DATE_SUB(${getConvertTimezoneExpression(":now")}, INTERVAL :offsetDays DAY)`, {
-        now,
-        offsetDays: days - 1
-      })
-      .groupBy("submitDate")
-      .setParameters({
-        localTimezone,
-        timezone
-      })
-      .getRawMany();
-
-    // The database doesn't support timezone
-    if (queryResult.length === 1 && queryResult[0].submitDate === null) return new Array(days).fill(0);
-
-    const map = new Map(
-      queryResult.map(row => [
-        // Get the timestemp of result datetime
-        // 1. Get the date string of result datetime
-        // 2. Get the moment() object in requested timezone of the date
-        // 3. Get its timestamp
-        moment.tz(moment(row.submitDate).format("YYYY-MM-DD"), timezone).valueOf(),
-        Number(row.count)
-      ])
-    );
-
-    const result = [...new Array(days).keys()].map(i => map.get(startDate.clone().add(i, "day").valueOf()) || 0);
-
+      .andWhere("submitTime >= :firstDay AND submitTime < :afterLastDay", calendar.parameters)
+      .groupBy("dayIndex")
+      .getRawMany<{ dayIndex: number | string; count: string }>();
+    const result = new Array<number>(days).fill(0);
+    for (const row of rows) {
+      const index = Number(row.dayIndex);
+      if (row.dayIndex == null || !Number.isInteger(index) || index < 0 || index >= days) return null;
+      result[index] = Number(row.count);
+    }
     return result;
   }
 
@@ -431,11 +489,13 @@ export class SubmissionService {
       // Code, uploaded files, execution resources and original judge result remain intact.
       let countChanges: number[] = [];
       await this.connection.transaction("READ COMMITTED", async manager => {
+        if (oldSubmission.taskId)
+          await this.judgeQueueService.cancel(oldSubmission.taskId, manager, JudgeTaskType.Submission);
         await manager.save(lockedSubmission);
         countChanges = await this.statisticsOutboxService.record(manager, oldSubmission, lockedSubmission);
       });
       await this.submissionStatisticsService.onSubmissionUpdated(oldSubmission, lockedSubmission);
-      if (oldSubmission.taskId) await this.judgeGateway.cancelTask(oldSubmission.taskId);
+      if (oldSubmission.taskId) await this.judgeGateway.notifyCancellation(oldSubmission.taskId);
       await this.statisticsOutboxService.apply(countChanges);
       await this.auditService.log(actingUserId, "submission.fake", AuditLogObjectType.Submission, lockedSubmission.id, {
         previousStatus: oldSubmission.status,
@@ -452,8 +512,9 @@ export class SubmissionService {
     });
   }
 
-  async setSubmissionsPublic(problemId: number, isPublic: boolean): Promise<void> {
-    await this.submissionRepository.update({ problemId, contestId: IsNull() }, { isPublic });
+  async setSubmissionsPublic(problemId: number, isPublic: boolean, manager?: EntityManager): Promise<void> {
+    const repository = manager ? manager.getRepository(SubmissionEntity) : this.submissionRepository;
+    await repository.update({ problemId, contestId: IsNull() }, { isPublic });
   }
 
   async markSubmissionHacked(
@@ -501,18 +562,25 @@ export class SubmissionService {
       if (!submission) return;
 
       const { id, taskId } = submission;
+      const before = { ...submission, id };
       let countChanges: number[] = [];
       await this.connection.transaction("READ COMMITTED", async transactionalEntityManager => {
+        // record checks for a released verdict. TypeORM clears the ID on remove.
+        countChanges = await this.statisticsOutboxService.record(transactionalEntityManager, before, null);
         const submissionDetail = await this.getSubmissionDetail(submission);
         if (submissionDetail.fileUuid)
-          deleteFileActually = await this.fileService.deleteFile(submissionDetail.fileUuid, transactionalEntityManager);
+          deleteFileActually = await this.fileService.deleteFile(
+            submissionDetail.fileUuid,
+            transactionalEntityManager,
+            true
+          );
 
+        if (taskId) await this.judgeQueueService.cancel(taskId, transactionalEntityManager, JudgeTaskType.Submission);
         await transactionalEntityManager.remove(submission);
-        countChanges = await this.statisticsOutboxService.record(transactionalEntityManager, submission, null);
       });
-      await this.submissionStatisticsService.onSubmissionUpdated(submission, null);
+      await this.submissionStatisticsService.onSubmissionUpdated(before, null);
       if (taskId) {
-        await this.judgeGateway.cancelTask(taskId);
+        await this.judgeGateway.notifyCancellation(taskId);
         await this.submissionProgressService.emitSubmissionEvent(id, SubmissionEventType.Deleted);
       }
       await this.statisticsOutboxService.apply(countChanges);
@@ -576,7 +644,7 @@ export class SubmissionService {
   async getUserLatestSubmissionByProblems(
     user: UserEntity,
     problems: ProblemEntity[],
-    acceptedOnly?: boolean
+    acceptedOnly?: boolean | "preferAccepted"
   ): Promise<Map<number, SubmissionEntity>> {
     if (
       problems.length === 0 ||
@@ -584,20 +652,28 @@ export class SubmissionService {
     )
       return new Map();
 
-    const queryBuilder = this.submissionRepository
-      .createQueryBuilder()
-      .select("MAX(id)", "id")
-      .where("submitterId = :submitterId", { submitterId: user.id })
-      .andWhere("problemId IN (:...problemIds)", { problemIds: problems.map(problem => problem.id) })
-      .andWhere("contestId IS NULL")
-      .groupBy("problemId");
-    const queryResult: { id: string }[] = await (
-      acceptedOnly
-        ? queryBuilder.andWhere("status = :status", { status: SubmissionStatus.Accepted })
-        : queryBuilder.andWhere("status != :status", { status: SubmissionStatus.Pending })
-    ).getRawMany();
-    const submissionIds = queryResult.map(result => Number(result.id));
-    const submissions = await this.findSubmissionsByExistingIds(submissionIds);
+    const latest = this.submissionRepository
+      .createQueryBuilder("history")
+      .select(
+        acceptedOnly === "preferAccepted"
+          ? "COALESCE(MAX(CASE WHEN history.status = :accepted THEN history.id END), MAX(history.id))"
+          : "MAX(history.id)",
+        "id"
+      )
+      .where("history.submitterId = :submitterId", { submitterId: user.id })
+      .andWhere("history.problemId IN (:...problemIds)", { problemIds: problems.map(problem => problem.id) })
+      .andWhere("history.contestId IS NULL")
+      .andWhere(acceptedOnly === true ? "history.status = :accepted" : "history.status != :pending", {
+        accepted: SubmissionStatus.Accepted,
+        pending: SubmissionStatus.Pending
+      })
+      .groupBy("history.problemId");
+    const submissions = await this.submissionRepository
+      .createQueryBuilder("submission")
+      .select(listColumns)
+      .innerJoin(`(${latest.getQuery()})`, "chosen", "chosen.id = submission.id")
+      .setParameters(latest.getParameters())
+      .getMany();
     return new Map(submissions.map(submission => [submission.problemId, submission]));
   }
 
@@ -607,28 +683,6 @@ export class SubmissionService {
         problemId: problem.id
       })) !== 0
     );
-  }
-
-  /**
-   * Capture the tasks before their submissions are deleted. Cancel them only after the delete commits.
-   */
-  async onDeleteProblem(problemId: number, manager: EntityManager): Promise<() => Promise<void>> {
-    const pendingSubmissions = await manager
-      .getRepository(SubmissionEntity)
-      .createQueryBuilder()
-      .select()
-      .where("problemId = :problemId", { problemId })
-      .andWhere("contestId IS NULL")
-      .andWhere("taskId IS NOT NULL")
-      .getMany();
-    return async () => {
-      await Promise.all(
-        pendingSubmissions.map(async submission => {
-          await this.judgeGateway.cancelTask(submission.taskId);
-          await this.submissionProgressService.emitSubmissionEvent(submission.id, SubmissionEventType.Deleted);
-        })
-      );
-    };
   }
 
   /**

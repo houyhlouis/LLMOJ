@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef } from "react";
 
 export interface PollOptions {
-  /** Time from the end of one poll to the start of the next */
-  intervalMs: number;
+  /** Time from the end of one poll to the start of the next. `null` polls no more until `deps` change or it's asked to. */
+  intervalMs: number | null;
   /** The same in a hidden tab; `null` waits until the tab is shown again. By default 5 times `intervalMs`. */
   hiddenIntervalMs?: number | null;
 }
@@ -52,7 +52,7 @@ export function usePoll(
         void tick();
         return;
       }
-      const { intervalMs, hiddenIntervalMs = intervalMs * 5 } = optionsRef.current;
+      const { intervalMs, hiddenIntervalMs = intervalMs && intervalMs * 5 } = optionsRef.current;
       const delay = typeof document !== "undefined" && document.hidden ? hiddenIntervalMs : intervalMs;
       if (delay != null) timer = setTimeout(tick, delay);
     };

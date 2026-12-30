@@ -1,12 +1,14 @@
 import { AsyncLocalStorage } from "async_hooks";
 import { createHash, randomUUID } from "crypto";
 
+import { measure } from "./observability/trace";
 import { generateText as providerText } from "./ai-provider";
 import { currentAiRuntime, withAiPurpose } from "./ai-runtime";
 import { purposeOfStep } from "./ai-session";
 import { mergeStageUsage, startJobStage, workflowState, type AiStageAttempt } from "./ai-workflow-state";
 import type { AiJobEntity } from "./ai.entity";
 import { AiError, type AiConfiguration, type LlmConfiguration } from "./ai.types";
+import { retainedFieldRepair } from "./ai-plan-schema";
 import { dispatch, type AiModelOutput } from "./ai-model-dispatch";
 
 export type AiModelPurpose = "reasoning" | "schema_repair" | "metadata" | "compiler_fix";
@@ -95,9 +97,7 @@ export async function workflowText(
     model: selected.model,
     stageId: randomUUID(),
     generationId: randomUUID(),
-    requiredGenerationId: dispatchedStage.includes("field-repair")
-      ? job.state.planRepair?.repairGenerationId
-      : undefined,
+    requiredGenerationId: dispatchedStage.includes("field-repair") ? retainedFieldRepair(job.state) : undefined,
     output,
     bindIdentity: async (saved: import("./ai-runtime").AiResponseCheckpoint) => {
       if (!saved.stageId) return; // Historical handles remain unlinked.
@@ -137,7 +137,23 @@ export async function workflowText(
   const started = Date.now();
   try {
     const result = await dispatch.run(identity, () =>
-      withAiPurpose(usagePurpose, () => providerText(selected, system, prompt, image))
+      measure(
+        "generation",
+        {
+          logicalId: operationKey || identity.generationId,
+          role: dispatchedStage,
+          promptBytes: Buffer.byteLength(system) + Buffer.byteLength(prompt)
+        },
+        async span => {
+          const text = await withAiPurpose(usagePurpose, () => providerText(selected, system, prompt, image));
+          if (span) {
+            span.responseBytes = Buffer.byteLength(text);
+            if (resumption) span.reuse = "resumed";
+            if (stage?.retried) span.retry = 1;
+          }
+          return text;
+        }
+      )
     );
     if (stage) {
       stage.status = "completed";
@@ -190,7 +206,9 @@ export async function workflowSearch<T>(query: string, work: () => Promise<T>, r
   await coordinateModelResult(context.persist);
   try {
     const result = await dispatch.run({ stageId: stage.id, generationId: stage.id }, () =>
-      withAiPurpose(purpose, work)
+      measure("search", { role, logicalId: stage.operationKey || stage.id, retry: Number(!!previous) }, () =>
+        withAiPurpose(purpose, work)
+      )
     );
     stage.status = "completed";
     return result;

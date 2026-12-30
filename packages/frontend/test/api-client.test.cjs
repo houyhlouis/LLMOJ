@@ -2,13 +2,9 @@
 // dialog and sent once more; an ended session is forgotten; server errors quote the server's error ID; the session
 // travels in the Authorization header, or in the HttpOnly cookie on the API's own origin.
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const vm = require("node:vm");
 const { test } = require("node:test");
-const ts = require("typescript");
+const { apiClients } = require("./helpers/transport.cjs");
 
-const src = path.join(__dirname, "../src");
 // Objects made inside the VM have its prototypes; compare their JSON.
 const plain = value => JSON.parse(JSON.stringify(value));
 
@@ -19,42 +15,8 @@ function client(respond, { token = "key", window = { apiEndpoint: "/" }, locatio
     requests.push({ url, config });
     return await respond(requests.length, config);
   };
-  const modules = new Map();
-  function load(filename, dependencies) {
-    if (modules.has(filename)) return modules.get(filename);
-    const module = { exports: {} };
-    modules.set(filename, module.exports);
-    const code = ts.transpileModule(fs.readFileSync(filename, "utf8"), {
-      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true }
-    }).outputText;
-    vm.runInNewContext(code, {
-      module,
-      exports: module.exports,
-      console: { log() {}, error() {} },
-      window,
-      location,
-      require: name => {
-        if (name in dependencies) return dependencies[name];
-        const local = {
-          "./utils/reauthentication": "utils/reauthentication.ts",
-          "./utils/session": "utils/session.ts"
-        };
-        if (local[name]) return load(path.join(src, local[name]), { "@/appState": { appState } });
-        throw new Error(`Unexpected import ${name}`);
-      }
-    });
-    modules.set(filename, module.exports);
-    return module.exports;
-  }
-  const api = load(path.join(src, "api.ts"), {
-    axios: { default: axios, __esModule: true },
-    "./appState": { appState },
-    "./locales": { makeToBeLocalizedText: (id, parameters) => ({ id, parameters }) },
-    "./utils/proofOfWork": {},
-    "./api-generated": {}
-  });
-  const reauthentication = load(path.join(src, "utils/reauthentication.ts"), {});
-  return { api, appState, requests, reauthentication };
+  const { api, modules } = apiClients({ axios, appState, window, location });
+  return { api, appState, requests, reauthentication: modules["@/utils/reauthentication"] };
 }
 
 const refused = { status: 200, data: { error: "REAUTHENTICATION_REQUIRED" }, headers: {} };
@@ -129,7 +91,10 @@ test("the session travels in the Authorization header, or in the cookie that the
   const headers = async (token, window, location) => {
     const { api, requests } = client(() => ({ status: 200, data: {}, headers: {} }), { token, window, location });
     await api.createGetApi("homepage/getHomepage")();
-    return plain(requests[0].config.headers);
+    // On the API's origin the request also names itself
+    const { "X-Request-Id": id, ...headers } = plain(requests[0].config.headers);
+    assert.equal(/^[0-9a-f-]{36}$/.test(id ?? ""), "X-Session-Mode" in headers);
+    return headers;
   };
   const json = { "Content-Type": "application/json" };
   // On the API's origin the page says it keeps its session in the cookie; a marker never goes in a header

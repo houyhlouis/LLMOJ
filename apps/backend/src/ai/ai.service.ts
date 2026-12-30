@@ -18,6 +18,22 @@ import {
 } from "./ai-provider";
 import { SaveAiConfigurationDto, StartAiJobDto } from "./ai.dto";
 import { normalizeLlmConfiguration } from "./ai-validation";
+import { needsReview } from "./ai-candidate-comparisons";
+import { checkedSelection, withAttachment, sealAttachment } from "./ai-attachment-review";
+import { compileAiTask } from "./ai-task-definition";
+import { validateImage } from "./ai-import-fields";
+import { checkUrlSource, scopeDigest, type AuthoringInput } from "./ai-import-goals";
+import { authoringBudget, checkWorkflowBudget } from "./configuration/budget";
+import { jobRoute } from "./configuration/job";
+import { aiSite } from "./configuration/site";
+import { planAttempt } from "./ai-task-plan";
+import { aiJobFeatures } from "./ai-job-options";
+import { stageMaterial, openMaterial } from "./ai-import-material";
+import { packageStatement, deterministicStatement, type StructuredImport } from "./ai-import-extraction";
+import { checkedSnapshot, enabledUrlJudge, requireEnabledJudge, urlReview } from "./ai-url-material";
+import { UrlImportService } from "./url-import/url-import.service";
+import { UrlImportError } from "./url-import/types";
+
 import { aiImportPreflight } from "./ai-import-preflight";
 import { resolveAiImportType } from "./ai-import-type";
 
@@ -25,11 +41,16 @@ import { AiUsageService } from "./ai-usage.service";
 import { AiAdmissionService } from "./ai-admission.service";
 import { AiConfigurationService } from "./ai-configuration.service";
 import { AiJobCoordinator } from "./ai-job-coordinator.service";
+import { hydrateGraph } from "./graph/state";
 import { AiWorkflowService } from "./ai-workflow.service";
 import { AiEvidenceService } from "./ai-evidence.service";
 import { AiReplayService } from "./ai-replay.service";
+import { repairVisible } from "./ai-evidence-view";
 import { AiRepairState } from "./ai-repair";
-import { serializeAiJob, serializeAiJobs } from "./ai-job-serialization";
+import { serializeAiJob, serializeAiJobs, withholdJobData } from "./ai-job-serialization";
+
+import type { AiPolicy } from "../settings/ai-policy.service";
+import { ProblemTypeFactoryService } from "../problem-type/problem-type-factory.service";
 
 import { UserEntity } from "../user/user.entity";
 import { UserPrivilegeType } from "../user/user-privilege.service";
@@ -69,6 +90,10 @@ async function boundedDiagnosticCall<T>(userId: number, work: () => Promise<T>):
  */
 @Injectable()
 export class AiService {
+  @Inject(UrlImportService) private readonly urlImports: UrlImportService;
+
+  @Inject(ProblemTypeFactoryService) private readonly types: ProblemTypeFactoryService;
+
   @Inject(AiUsageService) private readonly usage: AiUsageService;
 
   @Inject(AiAdmissionService) private readonly admission: AiAdmissionService;
@@ -89,10 +114,7 @@ export class AiService {
   ) {}
 
   async prepareAttachment(user: UserEntity, value: { filename: string; size: number }) {
-    await this.coordinator.requirePrivilege(user, UserPrivilegeType.UseAi);
-    await this.coordinator.requirePrivilege(user, UserPrivilegeType.ImportProblem);
-    await this.coordinator.requirePrivilege(user, UserPrivilegeType.GenerateTestdata);
-    if (!(await this.problemAccess.userHasCreateProblemPermission(user))) throw new AiError("PERMISSION_DENIED");
+    await this.coordinator.scope(user, "import", { workflow: "draft_only", preparingAttachment: true });
     const signed = await this.files.prepareUploadRequest(value.size, size =>
       !Number.isSafeInteger(size) || size < 22 || size > 67108864 ? "ATTACHMENT_SIZE_LIMIT" : null
     );
@@ -108,7 +130,7 @@ export class AiService {
   }
 
   private async endpointPolicy(): Promise<AiEndpointPolicy> {
-    return (await this.endpointPolicies?.current()) ?? DEFAULT_AI_ENDPOINT_POLICY;
+    return (await this.endpointPolicies?.get()) ?? DEFAULT_AI_ENDPOINT_POLICY;
   }
 
   async getConfiguration(user: UserEntity) {
@@ -261,7 +283,7 @@ export class AiService {
       autoOnSave: false
     };
     await this.requireApprovedEndpoints(user, config);
-    await this.configuration.save(user.id, config);
+    const resetRoles = await this.configuration.save(user.id, config);
     await this.coordinator.recordAiAudit(user, "configuration.save", undefined, {
       llmType: config.llm.type,
       searchType: config.search.type,
@@ -269,6 +291,7 @@ export class AiService {
     });
     return {
       ...(await this.getConfiguration(user)),
+      resetRoles: resetRoles ?? [],
       ...(value.llm.maxTokens != null && value.llm.maxTokens !== llm.maxTokens
         ? { adjustments: { maxTokens: { requested: value.llm.maxTokens, applied: llm.maxTokens } } }
         : {})
@@ -355,50 +378,362 @@ export class AiService {
       order: { createdAt: "DESC" },
       take: 50
     });
+    const panels = await serializeAiJobs(user, jobs, {
+      workflow: this.workflow,
+      usage: this.usage,
+      evidence: this.evidence
+    });
+    const { paused } = await this.coordinator.policy();
+    // The history itself remains the owner's. Check current access once per distinct
+    // problem and permission set before returning any of its detailed panels.
+    const access = new Map<string, Promise<boolean | "progressOnly">>();
+    const eligible = await Promise.all(
+      jobs.map(job => {
+        const generation = compileAiTask(job.action, job.input).requiresGenerationRight;
+        const key =
+          job.action === "import" && job.input?.workflow === "draft_only"
+            ? job.id
+            : `${job.problemId}/${generation}/${!job.problemId && job.action === "import"}`;
+        if (!access.has(key))
+          access.set(
+            key,
+            this.coordinator.assertJobAccess(user, job, undefined, undefined, "progress").then(
+              permission => (permission === "progressOnly" ? permission : true),
+              error => {
+                if (error instanceof AiError && ["PERMISSION_DENIED", "NO_SUCH_PROBLEM"].includes(error.code))
+                  return false;
+                throw error;
+              }
+            )
+          );
+        return access.get(key);
+      })
+    );
+    const canRead = jobs.length && (await this.coordinator.canReadEvidence(user));
     return {
-      jobs: await serializeAiJobs(user, jobs, { workflow: this.workflow, usage: this.usage, evidence: this.evidence }),
-      paused: (await this.coordinator.policy()).paused
+      jobs: panels.map((panel, index) => {
+        if (!eligible[index] || !canRead) return withholdJobData(panel);
+        return eligible[index] === "progressOnly" ? { ...panel, retryOptions: [], repairRoles: [] } : panel;
+      }),
+      paused
     };
   }
 
-  private async validateStart(user: UserEntity, input: StartAiJobDto) {
-    await this.coordinator.requirePrivilege(user, UserPrivilegeType.UseAi);
-    if (["testdata", "all", "import"].includes(input.action))
-      await this.coordinator.requirePrivilege(user, UserPrivilegeType.GenerateTestdata);
-    if (input.action === "import") {
-      if (input.problemId != null) throw new AiError("INVALID_IMPORT_TARGET");
-      if (input.attachmentToken) await this.configuration.validateAttachmentToken(user, input.attachmentToken);
+  private async resolveMaterial(
+    user: UserEntity,
+    input: AuthoringInput,
+    authoring: boolean,
+    hold?: (uuid: string) => Promise<void>
+  ) {
+    const result: AuthoringInput & StructuredImport = { ...input };
+    delete result.nativeStatement;
+    delete result.urlMaterial;
+    delete result.problemUrl;
+    let digest: string;
+    let expires = Infinity;
+    if (input.materialHandle) {
+      if (input.action !== "import" || input.markdown != null || input.image != null || input.attachmentToken != null)
+        throw new AiError("INVALID_IMPORT_MATERIAL");
+      await this.coordinator.requirePrivilege(user, UserPrivilegeType.UseAi);
+      await this.coordinator.requirePrivilege(user, UserPrivilegeType.ImportProblem);
+      const { review, ...material } = await openMaterial(
+        this.files,
+        await this.configuration.loadKey(),
+        user.id,
+        input.materialHandle
+      );
+      if (material.urlMaterial) {
+        if (!authoring) throw new AiError("AI_SCOPE_CONFIRMATION_REQUIRED");
+        checkUrlSource(input, true);
+        requireEnabledJudge(material.urlMaterial.judge);
+        result.problemType = material.urlMaterial.statement.problemType;
+        result.communicationMode = material.urlMaterial.statement.communicationMode;
+      }
+      Object.assign(result, material);
+      digest = review;
+      // openMaterial authenticated the handle, including its original deadline.
+      expires = JSON.parse(Buffer.from(input.materialHandle.split(".")[0], "base64url").toString()).expires;
+    }
+    if (input.action === "import" && result.attachmentToken) {
+      await this.coordinator.requirePrivilege(user, UserPrivilegeType.UseAi);
       await this.coordinator.requirePrivilege(user, UserPrivilegeType.ImportProblem);
       if (!(await this.problemAccess.userHasCreateProblemPermission(user))) throw new AiError("PERMISSION_DENIED");
-      if (!input.markdown?.trim() && !input.image) throw new AiError("IMPORT_CONTENT_REQUIRED");
+      const upload = this.configuration.validateAttachmentToken(user, result.attachmentToken);
+      if (hold) await hold(upload.uuid);
+      else {
+        await this.files.previewAiUpload(upload.uuid, upload.expires);
+        expires = Math.min(expires, upload.expires);
+      }
+      if (result.markdown?.trim() || result.image) return { result, digest, expires };
+      result.nativeStatement = await withAttachment(this.files, upload, "package", async ({ original, review }) => {
+        if (digest && review.digest !== digest) throw new AiError("ATTACHMENT_REVIEW_CHANGED");
+        digest = review.digest;
+        return await packageStatement(original.path, this.types);
+      });
+      if (result.problemType && result.problemType !== result.nativeStatement.problemType)
+        throw new AiError("AI_PROBLEM_TYPE_MISMATCH");
+      result.problemType = result.nativeStatement.problemType;
+      if (result.communicationMode && result.communicationMode !== result.nativeStatement.communicationMode)
+        throw new AiError("INVALID_AI_PROTOCOL");
+      result.communicationMode = result.nativeStatement.communicationMode;
+      if (input.attachmentSelection) throw new AiError("INVALID_ATTACHMENT_SELECTION");
+    }
+    return { result, digest, expires };
+  }
+
+  private async validateStart(
+    user: UserEntity,
+    input: StartAiJobDto & StructuredImport,
+    preview = false,
+    policy?: AiPolicy,
+    pendingUrl = false
+  ) {
+    let problem: Awaited<ReturnType<AiJobCoordinator["editable"]>>;
+    await this.coordinator.requirePrivilege(user, UserPrivilegeType.UseAi);
+    if (
+      !preview &&
+      !input.stageMaterial &&
+      !input.materialHandle &&
+      compileAiTask(input.action, input).requiresGenerationRight
+    )
+      await this.coordinator.requirePrivilege(user, UserPrivilegeType.GenerateTestdata);
+    if (input.attachmentSelection !== undefined && (!input.attachmentToken || input.action !== "import"))
+      throw new AiError("INVALID_ATTACHMENT_SELECTION");
+    if (input.action === "import") {
+      if (input.problemId != null) throw new AiError("INVALID_IMPORT_TARGET");
+      await this.coordinator.requirePrivilege(user, UserPrivilegeType.ImportProblem);
+      if (!(await this.problemAccess.userHasCreateProblemPermission(user))) throw new AiError("PERMISSION_DENIED");
+      if (!input.markdown?.trim() && !input.image && !input.nativeStatement && !input.urlMaterial && !pendingUrl)
+        throw new AiError("IMPORT_CONTENT_REQUIRED");
       resolveAiImportType(input.markdown || "", undefined, input.problemType);
       if (input.communicationMode && input.problemType && input.problemType !== "Communication")
         throw new AiError("INVALID_AI_PROTOCOL");
+      if (input.image && (input.stageMaterial || input.materialHandle)) validateImage(input.image);
       if (input.image && !/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(input.image))
         throw new AiError("INVALID_IMAGE");
     } else {
       if (input.problemType || input.communicationMode) throw new AiError("INVALID_AI_PROTOCOL");
       if (!input.problemId) throw new AiError("NO_SUCH_PROBLEM");
-      await this.coordinator.editable(user, input.problemId);
+      problem = await this.coordinator.editable(user, input.problemId);
     }
-    const config = await this.configuration.config(user.id);
-    if (!config.llm.apiKey || !config.llm.model) throw new AiError("LLM_NOT_CONFIGURED");
-    return config;
+    const config = await this.configuration.config(user.id, undefined, true);
+    const task = compileAiTask(input.action, input, config);
+    if (!preview)
+      task.checkConfiguration(
+        input.action !== "import"
+          ? input.action !== "difficulty"
+          : task.actions.length > 1 || (!pendingUrl && !deterministicStatement(input))
+      );
+    const route = await jobRoute(
+      this.jobs?.manager,
+      user,
+      input.action,
+      problem?.type ?? input.problemType,
+      task.testdata
+    );
+    const snapshot = problem && (await this.workflow.problemSnapshot(problem));
+    const plan = planAttempt({
+      action: input.action,
+      pendingUrl,
+      config,
+      snapshot,
+      input: { ...input, engine: route.engine, authoring: 1, features: aiJobFeatures() }
+    });
+    // The reader resolves the protocol. Until then only the lower bound is unavoidable.
+    const run = authoringBudget(input.action, plan.task, plan.estimate, pendingUrl);
+    const limits = policy ?? (await this.coordinator.policy());
+    run(() => checkWorkflowBudget(input.action, task.testdata, limits, config.workflowLimits));
+    return { config, route, snapshot, plan, run };
+  }
+
+  async estimateAuthoring(user: UserEntity, input: AuthoringInput, signal?: AbortSignal) {
+    if (!user || (input.expectedOwnerId !== undefined && input.expectedOwnerId !== user.id))
+      throw new AiError("PERMISSION_DENIED");
+    if (input.problemUrl !== undefined && input.action !== "import") throw new AiError("INVALID_IMPORT_TARGET");
+    const limits = await this.coordinator.policy();
+    if (input.action === "import") {
+      const { view: result, config, route, run } = await this.importPlan(user, input, limits, signal);
+      const { engine } = route;
+      const materialHandle = result.materialHandle || input.materialHandle;
+      if (input.attachmentSelection) {
+        if (!result.attachmentReview) throw new AiError("INVALID_ATTACHMENT_SELECTION");
+        checkedSelection(result.attachmentReview, input.attachmentSelection);
+      }
+      return {
+        ...result,
+        engine,
+        limits,
+        materialHandle,
+        scopeDigest: run(() =>
+          scopeDigest(user.id, { ...input, materialHandle }, config, limits, route, result.urlReview?.statement)
+        )
+      };
+    }
+    const { config, route, snapshot, plan } = await this.validateStart(user, input, true, limits);
+    const { engine } = route;
+    const expectedRevision = snapshot.statementRevision;
+    if (input.expectedRevision && input.expectedRevision !== expectedRevision)
+      throw new AiError("PROBLEM_CHANGED_DURING_AI");
+    const { task, estimate, phases } = plan;
+    const summary = await this.coordinator.previewScope(user, input);
+    const gaps: string[] = [];
+    if (engine === "graph" && task.testdata && snapshot.type !== "Traditional")
+      gaps.push("UNSUPPORTED_AI_TASK_CONTRACT");
+    const optionalUnavailable = task.searchPolicy === "off" ? ["source"] : [];
+    if (task.actions.some(a => a.name === "tutorial") && !summary.unavailable.length) {
+      if (!task.testdata && !(await this.workflow.availableReference(input.problemId, snapshot)))
+        gaps.push("TUTORIAL_CORRECTION_UNAVAILABLE");
+      if (task.testdata && snapshot.isPublic && (needsReview(input, aiSite().preview) || route.review))
+        optionalUnavailable.push("tutorial");
+    }
+    const scope = {
+      ...summary,
+      actions: task.actions.map(a => a.name),
+      optionalUnavailable,
+      gaps
+    };
+    return {
+      scope,
+      engine,
+      limits,
+      expectedRevision,
+      phases,
+      estimatedGenerations: estimate,
+      searchPolicy: task.searchPolicy,
+      expectedCases: task.testdata ? task.count : 0,
+      scopeDigest: scopeDigest(user.id, { ...input, expectedRevision }, config, limits, route)
+    };
   }
 
   async importPreflight(user: UserEntity, input: StartAiJobDto) {
-    if (input.action !== "import") throw new AiError("INVALID_IMPORT_TARGET");
-    return aiImportPreflight(input, await this.validateStart(user, input));
+    return (await this.importPlan(user, input)).view;
   }
 
-  async start(user: UserEntity, input: StartAiJobDto) {
+  private async importPlan(user: UserEntity, input: AuthoringInput, limits?: AiPolicy, signal?: AbortSignal) {
+    if (input.action !== "import") throw new AiError("INVALID_IMPORT_TARGET");
+    const { problemUrl } = input;
+    if (problemUrl !== undefined) {
+      if (!limits || !input.stageMaterial) throw new AiError("INVALID_IMPORT_MATERIAL");
+      checkUrlSource(input, false);
+    }
+    const { result, digest, expires } = await this.resolveMaterial(user, input, !!limits);
+    if (problemUrl !== undefined) {
+      // previewScope reads the owner and grants in a transaction that ends before any network activity.
+      const permissions = await this.coordinator.previewScope(user, result);
+      if (permissions.unavailable.length) throw new AiError("PERMISSION_DENIED");
+      if (limits.paused) throw new AiError("AI_PAUSED");
+      const pending = await this.validateStart(user, result, false, limits, true);
+      await this.coordinator.checkNewJobCapacity(user.id, pending.plan.task.testdata);
+      const judge = enabledUrlJudge(problemUrl);
+      if (signal?.aborted) throw new UrlImportError("URL_TIMEOUT", "timeout");
+      const page = await this.urlImports.read(user.id, problemUrl, signal);
+      if (signal?.aborted) throw new UrlImportError("URL_TIMEOUT", "timeout");
+      // Validate the exact JSON representation the handle and the job will retain.
+      result.urlMaterial = checkedSnapshot(JSON.parse(JSON.stringify(page ?? null)));
+      if (result.urlMaterial.judge !== judge) throw new UrlImportError("URL_ID_MISMATCH", "identity");
+      result.problemType = result.urlMaterial.statement.problemType;
+      result.communicationMode = result.urlMaterial.statement.communicationMode;
+    }
+    const { config, route, plan, run } = await this.validateStart(user, result, false, limits);
+    const preview = aiImportPreflight(result, config, route.engine);
+    const scope =
+      input.stageMaterial || input.materialHandle ? await this.coordinator.previewScope(user, result) : undefined;
+    const { task } = plan;
+    const proposed = deterministicStatement(result);
+    const gaps: string[] = [];
+    if (
+      task.testdata &&
+      route.engine === "graph" &&
+      (result.problemType || proposed?.problemType || "Traditional") !== "Traditional"
+    )
+      gaps.push("UNSUPPORTED_AI_TASK_CONTRACT");
+    if (task.actions.some(a => a.name === "tutorial") && proposed?.judgeInfo.fileIo) gaps.push("UNVERIFIED_AI_FILE_IO");
+    const attachmentReview =
+      result.attachmentToken && !result.nativeStatement ? await this.reviewAttachment(user, result) : undefined;
+    if (attachmentReview && digest && attachmentReview.digest !== digest)
+      throw new AiError("ATTACHMENT_REVIEW_CHANGED");
+    const stage: Partial<Awaited<ReturnType<typeof stageMaterial>>> =
+      input.stageMaterial && !input.materialHandle
+        ? await stageMaterial(
+            this.files,
+            await this.configuration.loadKey(),
+            user.id,
+            result,
+            attachmentReview?.digest ?? digest
+          )
+        : {};
+    const deadline = Math.min(expires, stage.materialExpiresAt ? Date.parse(stage.materialExpiresAt) : Infinity);
+    const view = {
+      ...preview,
+      ...stage,
+      ...(result.urlMaterial && { urlReview: urlReview(result.urlMaterial) }),
+      ...(Number.isFinite(deadline) && { materialExpiresAt: new Date(deadline).toISOString() }),
+      attachmentReview,
+      scope: scope && {
+        ...scope,
+        actions: task.actions.map(a => a.name),
+        gaps,
+        ...(preview.searchPolicy === "off" ? { optionalUnavailable: ["source"] } : { optionalUnavailable: [] })
+      }
+    };
+    return { view, config, route, run };
+  }
+
+  private async reviewAttachment(user: UserEntity, input: StartAiJobDto) {
+    const attachment = this.configuration.validateAttachmentToken(user, input.attachmentToken);
+    const type = resolveAiImportType(input.markdown || "", undefined, input.problemType);
+    return await withAttachment(this.files, attachment, type, async ({ review }) => review);
+  }
+
+  async start(user: UserEntity, input: StartAiJobDto, confirmation?: "v2") {
+    if ("problemUrl" in input) throw new AiError("INVALID_IMPORT_MATERIAL");
     // Old browser tabs must not re-enable the removed automatic-on-save workflow.
     if (input.automatic) return { skipped: true };
-    await this.validateStart(user, input);
-    const job = await this.coordinator.enqueue(user, input);
-    await this.coordinator.recordAiAudit(user, "job.queue", job);
-    this.coordinator.wake();
-    return { job: serializeAiJob(job, this.workflow) };
+    const retry = input.action === "import" && input.operationId;
+    if (retry) {
+      await this.coordinator.requirePrivilege(user, UserPrivilegeType.UseAi);
+      await this.coordinator.requirePrivilege(user, UserPrivilegeType.ImportProblem);
+    }
+    let job = retry && (await this.coordinator.existingImport(user, input));
+    if (job?.state?.importOrigin && !confirmation) throw new AiError("AI_SCOPE_CONFIRMATION_REQUIRED");
+    if (!job) {
+      let hold: Awaited<ReturnType<FileService["holdAiUpload"]>>;
+      try {
+        const { result, digest } = await this.resolveMaterial(user, input, confirmation === "v2", async uuid => {
+          hold = await this.files.holdAiUpload(uuid);
+        });
+        if (result.urlMaterial && (!input.scopeDigest || !input.operationId || input.expectedOwnerId !== user.id))
+          throw new AiError("AI_SCOPE_CONFIRMATION_REQUIRED");
+        const { run } = await this.validateStart(user, result);
+        const attachment = result.action === "import" && result.attachmentToken && !result.nativeStatement;
+        if (attachment) {
+          const upload = this.configuration.validateAttachmentToken(user, result.attachmentToken);
+          const type = resolveAiImportType(result.markdown || "", undefined, result.problemType);
+          job = await withAttachment(this.files, upload, type, async ({ review, original }) => {
+            if (digest && review.digest !== digest) throw new AiError("ATTACHMENT_REVIEW_CHANGED");
+            const selection = checkedSelection(review, input.attachmentSelection);
+            const archive = await sealAttachment(this.files, original, hold.archive);
+            try {
+              return await run(() => this.coordinator.enqueue(user, result, selection, input, archive, hold));
+            } finally {
+              // An alias, a rollback or an uncertain commit may all leave a prepared copy.
+              // Registered objects survive this check.
+              await this.files.discardSealedUpload(archive);
+            }
+          });
+        } else
+          job = await run(() =>
+            this.coordinator.enqueue(user, result, input.attachmentSelection, input, undefined, hold)
+          );
+      } finally {
+        await hold?.release();
+      }
+      await this.coordinator.recordAiAudit(user, "job.queue", job);
+      this.coordinator.wake();
+    }
+    // An idempotent start may have found an already running job with completed data panels.
+    const panel = serializeAiJob(job, this.workflow);
+    return { job: job.problemId && !(await this.coordinator.canReadEvidence(user)) ? withholdJobData(panel) : panel };
   }
 
   async cancel(user: UserEntity, id: string) {
@@ -414,6 +749,7 @@ export class AiService {
     if (!job) throw new AiError("NO_SUCH_JOB");
     await this.coordinator.assertEvidenceAccess(user, job);
     if (!this.evidence) throw new AiError("EVIDENCE_UNAVAILABLE");
+    if (job.input?.engine === "graph") await hydrateGraph(job, this.jobs.manager.connection, this.files, true);
     return job;
   }
 
@@ -424,6 +760,7 @@ export class AiService {
   async failures(user: UserEntity, jobId: string) {
     const job = await this.evidenceJob(user, jobId);
     const failures = await this.evidence.list(job);
+    await this.coordinator.assertEvidenceAccess(user, job);
     if (!this.replays) return { failures };
     const problem = job.problemId ? await this.coordinator.editable(user, job.problemId) : null;
     return { failures: this.replays.annotate(job, problem?.type || null, failures) };
@@ -441,8 +778,19 @@ export class AiService {
   async repairChange(user: UserEntity, value: { jobId: string; round: number }) {
     const job = await this.evidenceJob(user, value.jobId);
     const revision = ((job.state.repair as AiRepairState)?.revisions || []).find(item => item.round === value.round);
+    if (revision && !repairVisible(revision, job.state)) throw new AiError("EVIDENCE_UNAVAILABLE");
     if (!revision?.diff) throw new AiError("NO_SUCH_REPAIR");
-    return { round: revision.round, role: revision.role, from: revision.from, to: revision.to, ...revision.diff };
+    const { text, added, removed, truncated } = revision.diff;
+    return {
+      round: revision.round,
+      role: revision.role,
+      from: revision.from,
+      to: revision.to,
+      text,
+      added,
+      removed,
+      truncated
+    };
   }
 
   /** A part of an artifact of a failed run, from `offset`. */
@@ -451,7 +799,9 @@ export class AiService {
     value: { jobId: string; id: string; role: "input" | "actual" | "expected" | "diagnostics"; offset?: number }
   ) {
     const job = await this.evidenceJob(user, value.jobId);
-    return await this.evidence.readArtifact(job, value.id, value.role, value.offset ?? 0);
+    const result = await this.evidence.readArtifact(job, value.id, value.role, value.offset ?? 0);
+    await this.coordinator.assertEvidenceAccess(user, job);
+    return result;
   }
 
   /** A short-lived link to download an artifact of a failed run. */
@@ -460,7 +810,9 @@ export class AiService {
     value: { jobId: string; id: string; role: "input" | "actual" | "expected" | "diagnostics" }
   ) {
     const job = await this.evidenceJob(user, value.jobId);
-    const url = await this.evidence.downloadLink(job, value.id, value.role);
+    const url = await this.evidence.downloadLink(job, value.id, value.role, () =>
+      this.coordinator.assertEvidenceAccess(user, job)
+    );
     await this.coordinator.recordAiAudit(user, "evidence.download", job, { observationId: value.id, role: value.role });
     return { url };
   }
@@ -475,10 +827,15 @@ export class AiService {
     const job = await this.jobs.findOneBy({ id, ownerId: user.id });
     if (!job) throw new AiError("NO_SUCH_JOB");
     if (job.status !== "completed" || !job.problemId) throw new AiError("JOB_NOT_COMPLETED");
-    const problem = await this.coordinator.editable(user, job.problemId);
-    const snapshot = await this.workflow.problemSnapshot(problem);
-    const state = this.workflow.tutorialCorrectionState(job, problem, snapshot);
-    await this.coordinator.requeue(user, job, () => state, ["completed"]);
+    await this.coordinator.requeue(
+      user,
+      job,
+      async (current, problem, manager, owner) => {
+        await this.coordinator.assertEvidenceRead(owner, manager);
+        return await this.workflow.tutorialCorrectionState(current, problem, manager);
+      },
+      ["completed"]
+    );
     await this.coordinator.recordAiAudit(user, "job.correct-tutorial", job);
     this.coordinator.wake();
     return {};
@@ -495,28 +852,27 @@ export class AiService {
     if (!job) throw new AiError("NO_SUCH_JOB");
     if (job.status !== "failed") throw new AiError("JOB_NOT_FAILED");
     if (job.problemId) await this.coordinator.editable(user, job.problemId);
-    if (["testdata", "all", "import"].includes(job.action))
+    if (compileAiTask(job.action, job.input).requiresGenerationRight)
       await this.coordinator.requirePrivilege(user, UserPrivilegeType.GenerateTestdata);
     return job;
   }
 
   async retryPreview(user: UserEntity, id: string, retryFrom?: AiRetryFrom, role?: string) {
     const job = await this.retryableJob(user, id);
-    return await this.coordinator.previewRequeue(user, job, async (current, problem, manager) =>
-      this.workflow.previewRetryState(
-        current,
-        retryFrom,
-        role,
-        problem ? await this.workflow.problemSnapshot(problem, manager) : undefined
-      )
-    );
+    return await this.coordinator.previewRequeue(user, job, async (current, problem, manager, owner) => {
+      if (retryFrom || current.state.tutorialCorrection) await this.coordinator.assertEvidenceRead(owner, manager);
+      return (await this.workflow.planRetry(current, problem, manager, retryFrom, role)).preview;
+    });
   }
 
   async retry(user: UserEntity, id: string, retryFrom?: AiRetryFrom, role?: string) {
     const job = await this.retryableJob(user, id);
     // An approved scoring change is recorded with what was approved
     const review = retryFrom === "replace-scoring" ? job.state.scoringReview : undefined;
-    await this.coordinator.requeue(user, job, () => this.workflow.retryState(job, retryFrom, role));
+    await this.coordinator.requeue(user, job, async (current, problem, manager, owner) => {
+      if (retryFrom || current.state.tutorialCorrection) await this.coordinator.assertEvidenceRead(owner, manager);
+      return (await this.workflow.planRetry(current, problem, manager, retryFrom, role)).state;
+    });
     await this.coordinator.recordAiAudit(user, "job.retry", job, {
       retryFrom: retryFrom || "default",
       ...(retryFrom === "repair" ? { role } : {}),

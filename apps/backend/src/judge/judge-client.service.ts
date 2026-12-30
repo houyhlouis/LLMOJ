@@ -28,6 +28,14 @@ const REDIS_KEY_JUDGE_CLIENT_SYSTEM_INFO = "judge-client-system-info:%s";
 const lastSeenKey = (id: number) => `judge-client-last-seen:${id}`;
 const revokedKey = (id: number) => `judge-client-session-revoked:${id}`;
 const REDIS_KEY_JUDGE_CLIENT_CAPABILITIES = "judge-client-capabilities:%d";
+const liveCapabilitiesKey = (id: number) => `judge-client-live-capabilities:${id}`;
+// Two missed 30-second renewal ticks. This timeout never extends a task lease.
+export const JUDGE_PRESENCE_MS = 60000;
+const refreshPresence = `
+  if redis.call("GET", KEYS[1]) == ARGV[1] then
+    redis.call("SET", KEYS[2], ARGV[2])
+  end
+`;
 
 // The judge clients' architectures are read again after this long
 const FLEET_ARCHITECTURES_CACHE = 10 * 1000;
@@ -74,20 +82,20 @@ export class JudgeClientService {
     showSensitive = false,
     showKey = showSensitive
   ): Promise<JudgeClientInfoDto> {
-    const capabilities = (await this.getJudgeClientCapabilities(judgeClient)) ?? undefined;
+    const { online, capabilities } = await this.displayState(judgeClient);
     return {
       id: judgeClient.id,
       name: judgeClient.name,
       key: showSensitive && showKey ? judgeClient.key : null,
       allowedHosts: !showSensitive ? null : judgeClient.allowedHosts,
-      online: await this.isJudgeClientOnline(judgeClient),
+      online,
       systemInfo: await this.getJudgeClientSystemInfo(judgeClient),
       draining: judgeClient.draining,
       runningTasks: await this.judgeJobRepository.countBy({
         judgeClientId: judgeClient.id,
         state: JudgeJobState.Leased
       }),
-      capabilities,
+      capabilities: capabilities ?? undefined,
       provenance: showSensitive ? workerProvenance(capabilities?.runtime?.judgeProgram) : undefined
     };
   }
@@ -122,6 +130,8 @@ export class JudgeClientService {
     await this.redis.del(
       REDIS_KEY_JUDGE_CLIENT_SESSION_ID.format(judgeClient.id),
       lastSeenKey(judgeClient.id),
+      REDIS_KEY_JUDGE_CLIENT_CAPABILITIES.format(judgeClient.id),
+      liveCapabilitiesKey(judgeClient.id),
       revokedKey(judgeClient.id)
     );
     await this.publishChange({ id: judgeClient.id, revoked: true });
@@ -146,7 +156,12 @@ export class JudgeClientService {
       revokedKey(judgeClient.id),
       "0",
       lastSeenKey(judgeClient.id),
-      String(Date.now())
+      JSON.stringify({ sessionId, seenAt: Date.now() }),
+      // Reset both views atomically, even if lease recovery fails immediately after registration.
+      REDIS_KEY_JUDGE_CLIENT_CAPABILITIES.format(judgeClient.id),
+      "null",
+      liveCapabilitiesKey(judgeClient.id),
+      JSON.stringify({ sessionId, capabilities: null })
     );
   }
 
@@ -174,13 +189,19 @@ export class JudgeClientService {
 
   async updateJudgeClientCapabilities(
     judgeClient: JudgeClientEntity,
-    capabilities: JudgeClientCapabilities
+    capabilities: JudgeClientCapabilities,
+    sessionId: string
   ): Promise<void> {
     await writeWithLockLeases(
       this.redis,
-      "set",
+      "session",
+      REDIS_KEY_JUDGE_CLIENT_SESSION_ID.format(judgeClient.id),
+      sessionId,
+      // Architecture discovery and the installer still read the last announcement as plain JSON.
       REDIS_KEY_JUDGE_CLIENT_CAPABILITIES.format(judgeClient.id),
-      JSON.stringify(capabilities)
+      JSON.stringify(capabilities),
+      liveCapabilitiesKey(judgeClient.id),
+      JSON.stringify({ sessionId, capabilities })
     );
   }
 
@@ -218,47 +239,71 @@ export class JudgeClientService {
   private samplingPresence = false;
 
   /** Last observed open connection, refreshed by the same timer that renews its task leases. */
-  async noteConnected(ids: number[]): Promise<void> {
-    if (!ids.length || this.samplingPresence) return;
+  async noteConnected(sessions: { id: number; sessionId: string }[]): Promise<void> {
+    if (!sessions.length || this.samplingPresence) return;
     this.samplingPresence = true;
     try {
-      const now = String(Date.now());
+      const seenAt = Date.now();
       const pipeline = this.redis.pipeline();
-      // A stale socket snapshot must not recreate a deleted machine's key.
-      for (const id of ids) pipeline.set(lastSeenKey(id), now, "XX");
+      for (const { id, sessionId } of sessions)
+        pipeline.eval(
+          refreshPresence,
+          2,
+          REDIS_KEY_JUDGE_CLIENT_SESSION_ID.format(id),
+          lastSeenKey(id),
+          sessionId,
+          JSON.stringify({ sessionId, seenAt })
+        );
       await pipeline.exec();
     } finally {
       this.samplingPresence = false;
     }
   }
 
-  /** Read one bounded batch, without accessing machine keys, allowed hosts, names or raw system info. */
+  /** Read the live state of machines eligible for new work without loading their authentication keys. */
+  async fleetStates() {
+    const clients = await this.judgeClientRepository.find({ select: ["id"], where: { draining: false } });
+    const states: Awaited<ReturnType<JudgeClientService["diagnosticStates"]>> = [];
+    for (let i = 0; i < clients.length; i += 100) {
+      // eslint-disable-next-line no-await-in-loop -- Bound the number of in-flight Redis reads.
+      states.push(...(await this.diagnosticStates(clients.slice(i, i + 100).map(c => c.id))));
+    }
+    return states;
+  }
+
+  /** One atomic read per client. A session ID on its own can outlive the backend holding the socket. */
   async diagnosticStates(ids: number[]) {
     const pipeline = this.redis.pipeline();
     for (const id of ids) {
-      pipeline.exists(REDIS_KEY_JUDGE_CLIENT_SESSION_ID.format(id));
-      pipeline.get(REDIS_KEY_JUDGE_CLIENT_CAPABILITIES.format(id));
-      pipeline.get(lastSeenKey(id));
-      pipeline.get(revokedKey(id));
+      pipeline.mget(
+        REDIS_KEY_JUDGE_CLIENT_SESSION_ID.format(id),
+        liveCapabilitiesKey(id),
+        lastSeenKey(id),
+        revokedKey(id)
+      );
     }
     const values = await pipeline.exec();
-    const at = (i: number) => (values[i][0] ? null : values[i][1]);
+    const now = Date.now();
     return ids.map((id, i) => {
-      let caps: JudgeClientCapabilities = null;
+      const [error, result] = values[i];
+      if (error || !Array.isArray(result)) return { id, online: null, capabilities: null, seenAt: null, revoked: null };
+      const [sessionId, announcement, presence, flag] = result;
+      const revoked = flag === "1" ? true : flag === "0" ? false : null;
+      let seenAt: number = null;
       try {
-        caps = JSON.parse(at(i * 4 + 1) as string);
+        const last = JSON.parse(presence);
+        seenAt = Number.isSafeInteger(last?.seenAt) ? last.seenAt : null;
+        if (sessionId && last?.sessionId === sessionId && seenAt && seenAt <= now && now - seenAt < JUDGE_PRESENCE_MS) {
+          const live = JSON.parse(announcement);
+          if (live?.sessionId === sessionId && live.capabilities !== undefined) {
+            const { capabilities }: { capabilities: JudgeClientCapabilities } = live;
+            return { id, online: !revoked, capabilities, seenAt, revoked };
+          }
+        }
       } catch {
-        // No valid announcement available.
+        // Missing, old or damaged records are not proof of a live session.
       }
-      const online = at(i * 4);
-      const revoked = at(i * 4 + 3);
-      return {
-        id,
-        online: online == null ? null : !!online,
-        capabilities: caps,
-        seenAt: Number(at(i * 4 + 2)) || null,
-        revoked: revoked == null ? null : revoked === "1"
-      };
+      return { id, online: false, capabilities: null, seenAt, revoked };
     });
   }
 
@@ -272,6 +317,14 @@ export class JudgeClientService {
   }
 
   async isJudgeClientOnline(judgeClient: JudgeClientEntity): Promise<boolean> {
-    return !!(await this.redis.get(REDIS_KEY_JUDGE_CLIENT_SESSION_ID.format(judgeClient.id)));
+    const [state] = await this.diagnosticStates([judgeClient.id]);
+    return !!state.online && state.revoked === false;
+  }
+
+  async displayState(judgeClient: JudgeClientEntity) {
+    const [state] = await this.diagnosticStates([judgeClient.id]);
+    const online = !!state.online && state.revoked === false;
+    // An offline machine's last build is still useful on the administrator's deployment page.
+    return { online, capabilities: online ? state.capabilities : await this.getJudgeClientCapabilities(judgeClient) };
   }
 }

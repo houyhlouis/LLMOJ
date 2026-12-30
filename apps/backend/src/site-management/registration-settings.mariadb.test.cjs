@@ -44,7 +44,9 @@ const deferred = () => {
 test(
   "registration policy persistence, authorization and atomic updates (real MariaDB)",
   {
-    skip: !process.env.LLMOJ_REGISTRATION_TEST_DATABASE && "needs LLMOJ_REGISTRATION_TEST_DATABASE for a disposable MariaDB socket",
+    skip:
+      !process.env.LLMOJ_REGISTRATION_TEST_DATABASE &&
+      "needs LLMOJ_REGISTRATION_TEST_DATABASE for a disposable MariaDB socket",
     timeout: 90000
   },
   async t => {
@@ -324,6 +326,54 @@ test(
           assert.equal((await records()).length, auditCount);
         } finally {
           await users.update(admin.id, { isAdmin: true });
+        }
+      });
+
+      await t.test("competing rollout saves admit one revision and one audit across connections", async () => {
+        const { AiRolloutService } = require("../ai/rollout/rollout.service.ts");
+        const { selectRoute } = require("../ai/rollout/policy.ts");
+        const { automaticIncident } = require("../ai/rollout/signals.ts");
+        const one = new AiRolloutService(db);
+        const second = await new DataSource({ ...db.options, synchronize: false }).initialize();
+        try {
+          const two = new AiRolloutService(second);
+          await assert.rejects(two.get({ ...reviewer, isAdmin: true }), error => error.getStatus() === 403);
+          const { revision, rules, paused, stopAgent, stopGraph } = await one.get(admin);
+          const rule = rules.find(r => r.work === "data");
+          Object.assign(rule, { enabled: true, administrators: { engine: "graph", agent: true } });
+          const change = { revision, rules, paused, stopAgent, stopGraph };
+          const saves = await Promise.allSettled([one, two].map(service => service.update(admin, change, request.ip)));
+          assert.equal(saves.filter(r => r.status === "fulfilled").length, 1);
+          assert.equal(saves.find(r => r.status === "rejected").reason.getStatus(), 409);
+          assert.equal(await audits.countBy({ action: "site.ai_rollout.update" }), 1);
+          assert.equal((await selectRoute(second.manager, admin, "testdata")).engine, "graph");
+          const latest = await two.get(admin);
+          const {confirmRoute} = require("../ai/rollout/policy.ts");
+          const staged = await selectRoute(second.manager,admin,"testdata");
+          const entered = Promise.withResolvers(), finish = Promise.withResolvers();
+          const stop = db.transaction(async m=>{
+            await automaticIncident(m, "publicationCheck");
+            entered.resolve();
+            await finish.promise;
+          });
+          await entered.promise;
+          const checking=Promise.withResolvers();
+          const admission=second.transaction("READ COMMITTED",async m=>{
+            checking.resolve();
+            await confirmRoute(m,admin,staged);
+          });
+          const rejected=assert.rejects(admission,/AI_SCOPE_CHANGED/);
+          await checking.promise;
+          finish.resolve();
+          await Promise.all([stop,rejected]);
+          assert.equal((await selectRoute(second.manager, admin, "testdata")).engine, "legacy");
+          await assert.rejects(
+            two.update(admin, { ...change, revision: latest.revision }, request.ip),
+            error => error.getStatus() === 409
+          );
+          assert.equal((await one.get(admin)).stops.length, 2);
+        } finally {
+          await second.destroy();
         }
       });
 

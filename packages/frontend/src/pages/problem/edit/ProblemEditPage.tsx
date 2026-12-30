@@ -1,26 +1,8 @@
 import AiProblemPanel from "@/pages/ai/AiProblemPanel";
-import React, { useEffect, useState, useRef } from "react";
-import {
-  Dropdown,
-  Grid,
-  Icon,
-  Header,
-  Menu,
-  Segment,
-  Popup,
-  Button,
-  Form,
-  Input,
-  TextArea,
-  Checkbox,
-  Radio,
-  Dimmer,
-  List,
-  Ref
-} from "semantic-ui-react";
-import TextAreaAutoSize from "react-textarea-autosize";
+import { aiCall, AiJobDetail, AiJobSummary, AiTranslationReview } from "@/pages/ai/api";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Button, Dropdown, Form, Grid, Header, Icon, Menu, Message, Popup, Segment } from "semantic-ui-react";
 import { v4 as uuid } from "uuid";
-import update from "immutability-helper";
 
 import style from "./ProblemEditPage.module.less";
 
@@ -29,29 +11,66 @@ import { Locale } from "@/interfaces/Locale";
 import localeMeta from "@/locales/meta";
 import { appState } from "@/appState";
 import toast from "@/utils/toast";
-import { useLocalizer, useConfirmNavigation, useAsyncCallbackPending, useNavigationChecked } from "@/utils/hooks";
+import { announce } from "@/utils/announce";
+import { isForgotten, newOperationId, tellsItsAge } from "@/utils/operationKey";
+import { describeFailure } from "@/utils/transport";
+import {
+  useLocalizer,
+  useConfirmNavigation,
+  useAsyncCallbackPending,
+  useDialog,
+  useNavigationChecked
+} from "@/utils/hooks";
 import { observer } from "mobx-react";
 import { defineRoute, RouteError } from "@/AppRouter";
 import { ProblemType } from "@/interfaces/ProblemType";
-import MarkdownContent from "@/markdown/MarkdownContent";
 import { getProblemIdString, getProblemUrl } from "../utils";
-import { useProblemViewMarkdownContentPatcher } from "../view/ProblemViewPage";
 import { makeToBeLocalizedText } from "@/locales";
 import { LocalizeTab } from "@/components/LocalizeTab";
-import { getMarkdownEditorFontClass } from "@/misc/fonts";
-import defaultSections from "./defaultSections";
-import { actsAsButton, keyboardMenu } from "@/utils/keyboard";
+import { DRAFT_RETENTION_DAYS, DraftSaveResult } from "@/utils/contestDrafts";
+import formatDateTime from "@/utils/formatDateTime";
+import ContentEditor from "./ContentEditor";
+import SampleEditor from "./SampleEditor";
+import StatementReviewDialog from "./StatementReviewDialog";
+import SuggestionReviewDialog from "./SuggestionReviewDialog";
+import {
+  addSample,
+  contentOf,
+  editStatement,
+  markSaved,
+  newStatement,
+  openLocale,
+  problemOf,
+  removedLocales,
+  sampleReferences,
+  savedForm,
+  SavedStatement,
+  Statement
+} from "./statement";
+import { compareStatements, Difference, mergeStatements, sameStatement } from "./statementReview";
+import {
+  CreationAttempt,
+  createStatementDraftWriter,
+  loadStatementDraft,
+  statementDraftOwner
+} from "./statementDrafts";
+import { applySuggestions, Suggestion, suggestionsFor } from "./suggestions";
 
 type Problem = ApiTypes.GetProblemResponseDto;
 
-async function fetchData(idType: "id" | "displayId", id: number): Promise<Problem> {
-  const { requestError, response } = await api.problem.getProblem({
-    [idType]: id,
+const allLocales = Object.keys(localeMeta) as Locale[];
+
+const requestProblem = (id: { id: number } | { displayId: number }) =>
+  api.problem.getProblem({
+    ...id,
     localizedContentsOfAllLocales: true,
     tagsOfLocale: appState.locale,
     samples: true,
     permissionOfCurrentUser: true
   });
+
+async function fetchData(id: { id: number } | { displayId: number }): Promise<Problem> {
+  const { requestError, response } = await requestProblem(id);
 
   if (requestError) throw new RouteError(requestError, { showRefresh: true, showBack: true });
   else if (response.error) throw new RouteError(makeToBeLocalizedText(`problem_edit.error.${response.error}`));
@@ -69,538 +88,45 @@ async function fetchDataAllProblemTags(): Promise<ApiTypes.LocalizedProblemTagDt
   return response.tags;
 }
 
-export interface LocalizedContentSection {
-  uuid: string;
-  sectionTitle: string;
-  type: "Text" | "Sample";
-  sampleId?: number;
-  text?: string;
+/** What a translation task proposes for text that was there before. Null: nothing. */
+async function requestTranslationReview(jobId: string): Promise<AiTranslationReview | null> {
+  const { translationReview } = await aiCall<AiJobDetail>("jobDetail", { id: jobId });
+  return translationReview?.changes.length ? translationReview : null;
 }
 
-interface LocalizedContent {
-  title: string;
-  contentSections: LocalizedContentSection[];
+const statementOf = (problem: Problem): SavedStatement => ({
+  revision: problem.statementRevision,
+  localizedContents: problem.localizedContentsOfAllLocales,
+  samples: problem.samples,
+  problemTagIds: problem.tagsOfLocale.map(problemTag => problemTag.id),
+  difficulty: problem.meta.difficulty ?? null,
+  originalProblem: problem.meta.originalProblem ?? ""
+});
+
+interface Editing {
+  /** The version that is being edited. The next save names it, and a review tells from it who changed what. */
+  base: SavedStatement;
+  statement: Statement;
+  /** A version saved by someone else since */
+  theirs: SavedStatement | null;
+  /** The draft it goes on with */
+  restored?: ReturnType<typeof loadStatementDraft>;
 }
 
-interface Sample {
-  uuid: string;
-  inputData: string;
-  outputData: string;
+/** Starts with the problem as it is, or goes on where this browser's draft stopped */
+function startEditing(opened: SavedStatement | null, draft: Editing["restored"]): Editing {
+  const statement = opened ? editStatement(opened) : newStatement(appState.locale);
+  const fresh = { base: opened ?? savedForm(statement), statement, theirs: null };
+  // An attempt that may have created the problem isn't settled by emptying the form
+  if (!draft || (!draft.attempt && sameStatement(savedForm(draft.statement), fresh.base))) return fresh;
+  const outdated = opened && !sameStatement(draft.base, opened);
+  return {
+    base: outdated ? draft.base : fresh.base,
+    statement: draft.statement,
+    theirs: outdated ? opened : null,
+    restored: draft
+  };
 }
-
-interface LocalizedContentEditorSectionProps {
-  problemId: number;
-
-  section: LocalizedContentSection;
-  samples: Sample[];
-
-  isPreview: boolean;
-  isFirst: boolean;
-  isLast: boolean;
-
-  onChangeSectionValue: (type: "sectionTitle" | "text", newValue: string) => void;
-  onChangeSectionType: (newType: "Text" | "Sample") => void;
-  onChangeSectionSampleId: (newSampleId: number) => void;
-  onChangeSampleData: (sampleId: number, type: "inputData" | "outputData", newData: string) => void;
-  onAddSectionBefore: () => void;
-  onAddSectionAfter: () => void;
-  onMoveSectionUp: () => void;
-  onMoveSectionDown: () => void;
-  onDeleteSection: () => void;
-}
-
-const LocalizedContentEditorSection: React.FC<LocalizedContentEditorSectionProps> = props => {
-  const _ = useLocalizer("problem_edit");
-
-  const [preview, setPreview] = useState(false);
-
-  const [refOptionsButton, setRefOptionsButton] = useState<HTMLElement>();
-
-  const problemViewMarkdownContentPatcher = useProblemViewMarkdownContentPatcher(props.problemId);
-
-  return (
-    <>
-      <Menu attached="top" className={style.toolbarMenu}>
-        <Menu.Item className={style.toolbarMenuInputItem}>
-          <Input
-            className={style.boldInput}
-            fluid
-            transparent
-            placeholder={_(".content_editor.section_title")}
-            value={props.section.sectionTitle}
-            onChange={(e, { value }) => props.onChangeSectionValue("sectionTitle", value)}
-          />
-        </Menu.Item>
-        <Menu.Menu position="right">
-          <Menu.Item>
-            <Checkbox
-              fitted
-              label={_(".content_editor.preview")}
-              checked={preview || props.isPreview}
-              disabled={props.isPreview}
-              onChange={(e, { checked }) => setPreview(checked)}
-            />
-          </Menu.Item>
-          {props.section.type === "Sample" && (
-            <Dropdown
-              item
-              value={props.section.sampleId}
-              options={[
-                ...props.samples.map((sample, id) => ({
-                  key: id,
-                  text: id + 1,
-                  value: id,
-                  onClick: () => props.onChangeSectionSampleId(id)
-                })),
-                {
-                  key: "new",
-                  text: (
-                    <>
-                      <Icon name="add" />
-                      {_(".content_editor.new_sample")}
-                    </>
-                  ),
-                  value: "new",
-                  onClick: () => props.onChangeSectionSampleId(null)
-                }
-              ]}
-            />
-          )}
-          <Dropdown
-            item
-            closeOnChange
-            value={props.section.type}
-            options={[
-              {
-                key: "Text",
-                text: (
-                  <>
-                    <Icon name="sticky note" />
-                    {_(".content_editor.section_type.text")}
-                  </>
-                ),
-                value: "Text",
-                onClick: () => props.section.type === "Text" || props.onChangeSectionType("Text")
-              },
-              {
-                key: "Sample",
-                text: (
-                  <>
-                    <Icon name="sticky note outline" />
-                    {_(".content_editor.section_type.sample")}
-                  </>
-                ),
-                value: "Sample",
-                onClick: () => props.section.type === "Sample" || props.onChangeSectionType("Sample")
-              }
-            ]}
-          />
-          <Dropdown
-            {...keyboardMenu}
-            aria-label={_("common.controls.add")}
-            item
-            closeOnChange
-            icon="add"
-            className={`icon ${style.toolbarMenuIconItem}`}
-          >
-            <Dropdown.Menu>
-              <Dropdown.Item
-                icon="arrow up"
-                text={_(".content_editor.add_section.before_this_section")}
-                onClick={() => props.onAddSectionBefore()}
-              />
-              <Dropdown.Item
-                icon="arrow down"
-                text={_(".content_editor.add_section.after_this_section")}
-                onClick={() => props.onAddSectionAfter()}
-              />
-            </Dropdown.Menu>
-          </Dropdown>
-          <Ref innerRef={setRefOptionsButton}>
-            <Dropdown
-              {...keyboardMenu}
-              aria-label={_("common.controls.more_actions")}
-              item
-              icon="bars"
-              className={`icon ${style.toolbarMenuIconItem}`}
-            >
-              <Dropdown.Menu>
-                <Dropdown.Item
-                  disabled={props.isFirst}
-                  icon="angle double up"
-                  text={_(".content_editor.section_options.move_up")}
-                  onClick={() => props.onMoveSectionUp()}
-                />
-                <Dropdown.Item
-                  disabled={props.isLast}
-                  icon="angle double down"
-                  text={_(".content_editor.section_options.move_down")}
-                  onClick={() => props.onMoveSectionDown()}
-                />
-                <Popup
-                  trigger={<Dropdown.Item icon="delete" text={_(".content_editor.section_options.delete")} />}
-                  context={refOptionsButton}
-                  content={
-                    <Button
-                      color="red"
-                      content={_(".content_editor.section_options.confirm_delete")}
-                      onClick={() => props.onDeleteSection()}
-                    />
-                  }
-                  on="click"
-                  position="bottom right"
-                />
-              </Dropdown.Menu>
-            </Dropdown>
-          </Ref>
-        </Menu.Menu>
-      </Menu>
-      <Segment attached="bottom" className={style.sectionSegment} data-type={props.section.type}>
-        {props.section.type === "Sample" ? (
-          <Grid columns="equal" className={style.sampleEditorGrid}>
-            <Grid.Row>
-              <Grid.Column>
-                <Form>
-                  <TextArea
-                    className="monospace"
-                    rows={4}
-                    value={props.samples[props.section.sampleId].inputData}
-                    placeholder={_(".content_editor.sample_input")}
-                    onChange={(e, { value }) =>
-                      props.onChangeSampleData(props.section.sampleId, "inputData", value as string)
-                    }
-                  />
-                </Form>
-              </Grid.Column>
-              <Grid.Column>
-                <Form>
-                  <TextArea
-                    className="monospace"
-                    rows={4}
-                    value={props.samples[props.section.sampleId].outputData}
-                    placeholder={_(".content_editor.sample_output")}
-                    onChange={(e, { value }) =>
-                      props.onChangeSampleData(props.section.sampleId, "outputData", value as string)
-                    }
-                  />
-                </Form>
-              </Grid.Column>
-            </Grid.Row>
-            <Grid.Row>
-              <Grid.Column>
-                {preview || props.isPreview ? (
-                  <Segment basic>
-                    <MarkdownContent content={props.section.text} patcher={problemViewMarkdownContentPatcher} />
-                  </Segment>
-                ) : (
-                  <Form>
-                    <TextArea
-                      className={getMarkdownEditorFontClass()}
-                      as={TextAreaAutoSize}
-                      minRows={6}
-                      maxRows={16}
-                      value={props.section.text}
-                      placeholder={_(".content_editor.sample_explanation")}
-                      onChange={(e, { value }) => props.onChangeSectionValue("text", value as string)}
-                    />
-                  </Form>
-                )}
-              </Grid.Column>
-            </Grid.Row>
-          </Grid>
-        ) : preview || props.isPreview ? (
-          <Segment basic>
-            <MarkdownContent content={props.section.text} patcher={problemViewMarkdownContentPatcher} />
-          </Segment>
-        ) : (
-          <Form>
-            <TextArea
-              className={getMarkdownEditorFontClass()}
-              as={TextAreaAutoSize}
-              minRows={6}
-              maxRows={16}
-              value={props.section.text}
-              placeholder={_(".content_editor.section_content")}
-              onChange={(e, { value }) => props.onChangeSectionValue("text", value as string)}
-            />
-          </Form>
-        )}
-      </Segment>
-    </>
-  );
-};
-
-interface LocalizedContentEditorProps {
-  problemId: number;
-
-  localizedContent: LocalizedContent;
-  samples: Sample[];
-
-  isOnly: boolean;
-  isDefault: boolean;
-  onMakeDefault: () => void;
-  onAddDefaultSections: () => void;
-  onDelete: () => void;
-
-  onChangeTitle: (newTitle: string) => void;
-
-  onChangeSectionValue: (index: number, type: "sectionTitle" | "text", newValue: string) => void;
-  onChangeSectionType: (index: number, newType: "Text" | "Sample") => void;
-  onChangeSectionSampleId: (index: number, newSampleId: number) => void;
-  onChangeSampleData: (sampleId: number, type: "inputData" | "outputData", newData: string) => void;
-  onAddSection: (index: number, type: "Text" | "Sample") => void;
-  onDeleteSection: (index: number) => void;
-  onMoveSection: (index: number, direction: "UP" | "DOWN") => void;
-}
-
-const LocalizedContentEditor: React.FC<LocalizedContentEditorProps> = props => {
-  const _ = useLocalizer("problem_edit");
-
-  const [preview, setPreview] = useState(false);
-
-  const [addDefaultSectionsPopupOpen, setAddDefaultSectionsPopupOpen] = useState(false);
-
-  return (
-    <>
-      <Menu attached="top" className={style.toolbarMenu}>
-        <Menu.Item className={style.toolbarMenuInputItem}>
-          <Input
-            className={style.boldInput}
-            fluid
-            transparent
-            placeholder={_(".content_editor.title")}
-            value={props.localizedContent.title}
-            onChange={(e, { value }) => props.onChangeTitle(value)}
-          />
-        </Menu.Item>
-        <Menu.Menu position="right">
-          <Menu.Item>
-            <Checkbox
-              label={_(".content_editor.preview_all")}
-              checked={preview}
-              onChange={(e, { checked }) => setPreview(checked)}
-            />
-          </Menu.Item>
-          {!props.isOnly && (
-            <>
-              <Menu.Item>
-                <Radio
-                  label={_(".content_editor.default")}
-                  checked={props.isDefault}
-                  onChange={(e, { checked }) => checked && props.onMakeDefault()}
-                />
-              </Menu.Item>
-            </>
-          )}
-          <Popup
-            trigger={
-              <Menu.Item {...actsAsButton} as="a" icon="file alternate outline" className={style.toolbarMenuIconItem} />
-            }
-            open={addDefaultSectionsPopupOpen}
-            onOpen={() => setAddDefaultSectionsPopupOpen(true)}
-            onClose={() => setAddDefaultSectionsPopupOpen(false)}
-            content={
-              <Button
-                color="green"
-                content={_(".content_editor.add_default_sections")}
-                onClick={() => {
-                  setAddDefaultSectionsPopupOpen(false);
-                  props.onAddDefaultSections();
-                }}
-              />
-            }
-            on="click"
-            position="top right"
-          />
-          {!props.isOnly && (
-            <>
-              <Popup
-                trigger={<Menu.Item {...actsAsButton} as="a" icon="delete" className={style.toolbarMenuIconItem} />}
-                content={
-                  <Button color="red" content={_(".content_editor.confirm_delete")} onClick={() => props.onDelete()} />
-                }
-                on="click"
-                position="top right"
-              />
-            </>
-          )}
-        </Menu.Menu>
-      </Menu>
-      {props.localizedContent.contentSections.map((section, index) => (
-        <LocalizedContentEditorSection
-          key={section.uuid}
-          problemId={props.problemId}
-          section={section}
-          samples={props.samples}
-          isPreview={preview}
-          isFirst={index === 0}
-          isLast={index === props.localizedContent.contentSections.length - 1}
-          onChangeSectionValue={(type, newValue) => props.onChangeSectionValue(index, type, newValue)}
-          onChangeSectionType={newType => props.onChangeSectionType(index, newType)}
-          onChangeSectionSampleId={newSampleId => props.onChangeSectionSampleId(index, newSampleId)}
-          onChangeSampleData={props.onChangeSampleData}
-          onAddSectionBefore={() => props.onAddSection(index, section.type)}
-          onAddSectionAfter={() => props.onAddSection(index + 1, section.type)}
-          onMoveSectionUp={() => props.onMoveSection(index, "UP")}
-          onMoveSectionDown={() => props.onMoveSection(index, "DOWN")}
-          onDeleteSection={() => props.onDeleteSection(index)}
-        />
-      ))}
-    </>
-  );
-};
-
-interface SampleEditorProps {
-  sampleId: number;
-  sample: Sample;
-  warningMessage: {
-    locale: Locale;
-    referenceCount: number;
-  }[];
-
-  isFirst: boolean;
-  isLast: boolean;
-
-  onChangeSampleData: (type: "inputData" | "outputData", newData: string) => void;
-  onAddSampleBefore: () => void;
-  onAddSampleAfter: () => void;
-  onMoveSampleUp: () => void;
-  onMoveSampleDown: () => void;
-  onDeleteSample: () => void;
-}
-
-const SampleEditor: React.FC<SampleEditorProps> = props => {
-  const _ = useLocalizer("problem_edit");
-
-  const refOptionsButton = useRef(null);
-
-  return (
-    <>
-      <Menu attached="top" className={style.toolbarMenu}>
-        <Menu.Item className={style.toolbarMenuInputItem}>
-          <Input
-            className={style.boldInput}
-            fluid
-            transparent
-            placeholder={_(".sample_editor.sample_id")}
-            value={props.sampleId == null ? "" : props.sampleId + 1}
-            readOnly
-          />
-        </Menu.Item>
-        <Menu.Menu position="right">
-          {props.warningMessage.length > 0 && (
-            <Popup
-              trigger={<Menu.Item icon="warning sign" className={style.toolbarMenuIconItem} />}
-              position="top right"
-              content={
-                <List bulleted className={style.sampleWarningMessage}>
-                  {props.warningMessage.map((warningMessage, index) => (
-                    <List.Item key={index}>
-                      {warningMessage.referenceCount === 0
-                        ? _(".sample_editor.warning.not_referenced", {
-                            language: localeMeta[warningMessage.locale].name
-                          })
-                        : _(".sample_editor.warning.multiple_references", {
-                            language: localeMeta[warningMessage.locale].name,
-                            referenceCount: warningMessage.referenceCount.toString()
-                          })}
-                    </List.Item>
-                  ))}
-                </List>
-              }
-            />
-          )}
-          <Dropdown
-            {...keyboardMenu}
-            aria-label={_("common.controls.add")}
-            item
-            closeOnChange
-            icon="add"
-            className={`icon ${style.toolbarMenuIconItem}`}
-          >
-            <Dropdown.Menu>
-              <Dropdown.Item
-                icon="arrow up"
-                text={_(".sample_editor.add_sample.before_this_sample")}
-                onClick={() => props.onAddSampleBefore()}
-              />
-              <Dropdown.Item
-                icon="arrow down"
-                text={_(".sample_editor.add_sample.after_this_sample")}
-                onClick={() => props.onAddSampleAfter()}
-              />
-            </Dropdown.Menu>
-          </Dropdown>
-          <Ref innerRef={refOptionsButton}>
-            <Dropdown
-              {...keyboardMenu}
-              aria-label={_("common.controls.more_actions")}
-              item
-              icon="bars"
-              className={`icon ${style.toolbarMenuIconItem}`}
-            >
-              <Dropdown.Menu>
-                <Dropdown.Item
-                  disabled={props.isFirst}
-                  icon="angle double up"
-                  text={_(".sample_editor.options.move_up")}
-                  onClick={() => props.onMoveSampleUp()}
-                />
-                <Dropdown.Item
-                  disabled={props.isLast}
-                  icon="angle double down"
-                  text={_(".sample_editor.options.move_down")}
-                  onClick={() => props.onMoveSampleDown()}
-                />
-                <Popup
-                  trigger={<Dropdown.Item icon="delete" text={_(".sample_editor.options.delete")} />}
-                  context={refOptionsButton}
-                  content={
-                    <Button
-                      color="red"
-                      content={_(".sample_editor.options.confirm_delete")}
-                      onClick={() => props.onDeleteSample()}
-                    />
-                  }
-                  on="click"
-                  position="bottom right"
-                />
-              </Dropdown.Menu>
-            </Dropdown>
-          </Ref>
-        </Menu.Menu>
-      </Menu>
-      <Segment attached="bottom" className={style.sectionSegment}>
-        <Grid columns="equal" className={style.sampleEditorGrid}>
-          <Grid.Row>
-            <Grid.Column>
-              <Form>
-                <TextArea
-                  className="monospace"
-                  rows={4}
-                  value={props.sample ? props.sample.inputData : ""}
-                  placeholder={_(".content_editor.sample_input")}
-                  onChange={(e, { value }) => props.onChangeSampleData("inputData", value as string)}
-                />
-              </Form>
-            </Grid.Column>
-            <Grid.Column>
-              <Form>
-                <TextArea
-                  className="monospace"
-                  rows={4}
-                  value={props.sample ? props.sample.outputData : ""}
-                  placeholder={_(".content_editor.sample_output")}
-                  onChange={(e, { value }) => props.onChangeSampleData("outputData", value as string)}
-                />
-              </Form>
-            </Grid.Column>
-          </Grid.Row>
-        </Grid>
-      </Segment>
-    </>
-  );
-};
 
 interface ProblemEditPageProps {
   idType?: "id" | "displayId";
@@ -608,6 +134,8 @@ interface ProblemEditPageProps {
   new?: boolean;
   allProblemTags: ApiTypes.LocalizedProblemTagDto[];
   requestedLocale?: Locale;
+  /** The translation task whose suggestions the page was opened for */
+  suggestionsOf?: string;
 }
 
 let ProblemEditPage: React.FC<ProblemEditPageProps> = props => {
@@ -620,146 +148,258 @@ let ProblemEditPage: React.FC<ProblemEditPageProps> = props => {
     appState.enterNewPage(props.new ? `${_(".title_new")}` : `${_(".title_edit")} ${idString}`, "problem_set");
   }, [appState.locale, props.new, props.problem]);
 
-  const [localizedContents, setLocalizedContents] = useState(
-    (() => {
-      const converted: Partial<Record<Locale, LocalizedContent>> = {};
-      if (!props.new) {
-        for (const content of props.problem.localizedContentsOfAllLocales) {
-          converted[content.locale] = {
-            title: content.title,
-            contentSections: content.contentSections.map(section => ({
-              uuid: uuid(),
-              ...section
-            }))
-          };
-        }
-      } else {
-        // For a new problem, use the user's preferred locale
-        converted[appState.locale] = {
-          title: "",
-          contentSections: defaultSections[appState.locale]
-        };
-      }
-      return converted;
-    })()
+  const problemId = props.problem?.meta.id;
+  const [opened] = useState(() => (props.new ? null : statementOf(props.problem)));
+  const [draftOwner] = useState(() => statementDraftOwner(problemId));
+  const [start] = useState(() => startEditing(opened, loadStatementDraft(draftOwner)));
+
+  const [base, setBase] = useState(start.base);
+  const [theirs, setTheirs] = useState(start.theirs);
+  const [newProblemType, setNewProblemType] = useState(
+    (start.restored?.type as ProblemType) ?? ProblemType.Traditional
   );
+  const [activeLocale, setActiveLocale] = useState(() => {
+    const locales = start.statement.contents.map(content => content.locale);
+    const wanted = [start.restored?.activeLocale, props.requestedLocale, appState.locale];
+    return wanted.find(locale => locales.includes(locale)) ?? locales[0];
+  });
+  const [statement, setStatement] = useState(() => openLocale(start.statement, activeLocale));
+  const form = useMemo(() => savedForm(statement), [statement]);
+  const references = useMemo(() => sampleReferences(statement), [statement]);
 
-  const [difficulty, setDifficulty] = useState<string>(props.problem?.meta.difficulty?.toString() ?? "");
-  const [originalProblem, setOriginalProblem] = useState(props.problem?.meta.originalProblem || "");
-  const [newProblemType, setNewProblemType] = useState(ProblemType.Traditional);
+  // What isn't saved yet
+  const modified = useMemo(() => !sameStatement(form, base), [form, base]);
+  // A page shown anew, e.g. in the site's other language, goes on with the draft
+  const [, setConfirmNavigation] = useConfirmNavigation(true);
+  useEffect(() => setConfirmNavigation(modified), [modified]);
 
-  const [modified, setModified] = useConfirmNavigation();
-  const modifiedRef = useRef(modified);
-  modifiedRef.current = modified;
-  const [pendingSubmit, onSubmit] = useAsyncCallbackPending(async () => {
-    if (
-      difficulty !== "" &&
-      (!Number.isInteger(Number(difficulty)) || Number(difficulty) < 0 || Number(difficulty) > 4000)
-    ) {
-      toast.error(
-        appState.locale === "zh_CN" ? "难度须为 0–4000 的整数。" : "Difficulty must be an integer from 0 to 4000."
-      );
-      return;
-    }
-    // Swap the default locale to the first of the array.
-    const localizedContentsPayload = Object.keys(localizedContents)
-      .map((locale: Locale, index, locales: Locale[]) => {
-        if (index === 0) return defaultLocale;
-        if (locale === defaultLocale) return locales[0];
-        return locale;
-      })
-      .map((locale): ApiTypes.ProblemLocalizedContentDto => ({
-        locale: locale,
-        title: localizedContents[locale].title,
-        contentSections: localizedContents[locale].contentSections.map(section =>
-          section.type === "Text"
-            ? {
-                sectionTitle: section.sectionTitle,
-                type: "Text",
-                text: section.text
-              }
-            : {
-                sectionTitle: section.sectionTitle,
-                type: "Sample",
-                sampleId: section.sampleId,
-                text: section.text
-              }
-        )
-      }));
+  // For callbacks that finish later
+  const now = useRef({ statement, base, modified });
+  now.current = { statement, base, modified };
 
-    if (!localizedContentsPayload.some(content => content.title.trim())) {
-      toast.error(
-        appState.locale === "zh_CN"
-          ? "请至少填写一种语言的题目标题。"
-          : "Enter a problem title in at least one language."
-      );
-      return;
-    }
-
-    // An untouched language tab is not another required translation. Keep any
-    // language with entered content, including drafts whose local title is empty.
-    const savedLocalizedContents = localizedContentsPayload.filter(
-      content =>
-        content.title.trim() ||
-        content.contentSections.some(
-          section =>
-            section.sectionTitle.trim() ||
-            section.text?.trim() ||
-            (section.type === "Sample" &&
-              (samples[section.sampleId]?.inputData || samples[section.sampleId]?.outputData))
-        )
+  // The draft in this browser
+  const [draftStatus, setDraftStatus] = useState<{ savedAt: number; restored?: boolean } | "not-kept" | "ended" | null>(
+    start.restored ? { savedAt: start.restored.savedAt, restored: true } : null
+  );
+  const draftWriter = useRef<ReturnType<typeof createStatementDraftWriter>>(null);
+  useEffect(() => {
+    const writer = createStatementDraftWriter(draftOwner, (result: DraftSaveResult) =>
+      setDraftStatus(result === "saved" ? { savedAt: Date.now() } : result === "removed" ? null : result)
     );
-    if (!savedLocalizedContents[0].title.trim()) {
-      const titledIndex = savedLocalizedContents.findIndex(content => content.title.trim());
-      savedLocalizedContents.unshift(...savedLocalizedContents.splice(titledIndex, 1));
+    draftWriter.current = writer;
+    return () => writer.close();
+  }, []);
+  /** Kept with the draft, so that a reload doesn't turn a repeated attempt into a second problem */
+  const [attempt, setAttempt] = useState<CreationAttempt>(start.restored?.attempt ?? null);
+  const kept = useRef(false);
+  const draft = { base, statement, activeLocale, ...(props.new ? { type: newProblemType, attempt } : {}) };
+  useEffect(() => {
+    // Opening the page or a language isn't a change
+    const restored = !kept.current && start.restored;
+    kept.current = true;
+    if (!modified && !attempt) discardDraft();
+    else if (!restored) draftWriter.current.keep(draft);
+  }, [form, base, activeLocale, newProblemType, attempt]);
+
+  function discardDraft() {
+    draftWriter.current.discard();
+    setDraftStatus(status => (status === "ended" ? status : null));
+  }
+
+  function startAnew() {
+    const { base, statement } = startEditing(opened, null);
+    setBase(base);
+    setTheirs(null);
+    setTakenOver(null);
+    setAttempt(null);
+    setStatement(openLocale(statement, activeLocale));
+  }
+
+  async function create(form: SavedStatement) {
+    // Nobody knows how old an attempt from an earlier version of this page is, and whether the server still knows it
+    if (attempt && !tellsItsAge(attempt.operationId)) {
+      setAttempt(null);
+      return void toast.error(describeFailure({ lost: "outdated", unconfirmed: false }));
     }
-
-    const samplesPayload = samples.map(sample => ({
-      inputData: sample.inputData,
-      outputData: sample.outputData
-    }));
-
-    if (props.new) {
-      const { requestError, response } = await api.problem.createProblem({
-        type: newProblemType,
-        statement: {
-          localizedContents: savedLocalizedContents,
-          samples: samplesPayload,
-          problemTagIds: tagIds,
-          difficulty: difficulty === "" ? null : Number(difficulty),
-          originalProblem
-        }
-      });
-
-      if (requestError) toast.error(requestError(_));
-      else if (response.error) {
-        toast.error(_(`.error.${response.error}`));
-      } else {
-        setModified(false);
-        navigation.navigate(getProblemUrl(response.id, { subRoute: "edit" }));
-      }
-    } else {
-      const { requestError, response } = await api.problem.updateStatement({
-        problemId: props.problem.meta.id,
-        localizedContents: savedLocalizedContents,
-        samples: samplesPayload,
-        problemTagIds: tagIds,
-        difficulty: difficulty === "" ? null : Number(difficulty),
-        originalProblem
-      });
-
-      if (requestError) toast.error(requestError(_));
-      else if (response.error) {
-        toast.error(_(`.error.${response.error}`));
-      } else {
-        toast.success(_(".submit_success"));
-        setModified(false);
-      }
+    // The problem may exist already if an answer got lost. The same request once more finds it, or creates it now.
+    const unanswered = !!attempt;
+    const request = attempt ?? { operationId: newOperationId(), type: newProblemType, statement: form };
+    setAttempt(request);
+    draftWriter.current.keep({ ...draft, attempt: request });
+    const { requestError, requestErrorStatus, response } = await api.problem.createProblem({
+      ...request,
+      type: request.type as ProblemType,
+      expectedOwnerId: appState.currentUser?.id
+    });
+    if (requestError || response.error) {
+      // A refusal, unlike a missing answer, says that this request created nothing. Whether an earlier one did, the
+      // server only knows once it has looked for that problem: other refusals, e.g. for lack of a right, may come before.
+      const isRefused = !!response || (requestErrorStatus >= 400 && requestErrorStatus < 500);
+      const hasLooked = response?.error === "NO_SUCH_PROBLEM_TAG";
+      // An attempt from weeks ago isn't sent again, as nobody can tell any more what came of it. The next one is new.
+      if (hasLooked || (isRefused && !unanswered) || isForgotten(request.operationId)) setAttempt(null);
+      return void toast.error(requestError ? requestError(_) : _(`.error.${response.error}`));
     }
+    if (response.operationId !== request.operationId) return void toast.error(_(".unconfirmed.incomplete"));
+    // What was entered after the request was made goes on as a draft of the new problem
+    if (!sameStatement(savedForm(now.current.statement), request.statement)) {
+      const writer = createStatementDraftWriter(statementDraftOwner(response.id), () => {});
+      writer.keep({
+        base: request.statement,
+        statement: markSaved(now.current.statement, request.statement),
+        activeLocale
+      });
+      writer.close();
+      if (attempt) toast.info(_(".unconfirmed.found"));
+    }
+    draftWriter.current.discard();
+    setConfirmNavigation(false);
+    return void navigation.navigate(getProblemUrl(response.id, { subRoute: "edit" }));
+  }
+
+  /** Someone saved another version meanwhile */
+  async function saveOnto(current: SavedStatement, sent: Statement, form: SavedStatement, from: SavedStatement) {
+    // Changed and changed back, or to the same as mine: there is nothing to ask
+    if (current.revision !== from.revision && !compareStatements(from, sent, current).length)
+      return save(sent, form, current);
+    setTheirs(current);
+    setReviewing(true);
+    return undefined;
+  }
+
+  async function save(sent: Statement, form: SavedStatement, from: SavedStatement): Promise<void> {
+    const { requestError, response } = await api.problem.updateStatement({
+      ...form,
+      problemId,
+      revision: from.revision,
+      removedLocales: removedLocales(sent)
+    });
+    if (requestError) return void toast.error(requestError(_));
+    const { error, current } = response;
+    // If the reply to an earlier attempt was lost, the version on the server may be this one
+    if (error === "STATEMENT_CHANGED" && current && !sameStatement(form, current))
+      return saveOnto(current, sent, form, from);
+    if (error && !current) return void toast.error(_(`.error.${error}`));
+    setBase({ ...form, revision: response.revision ?? current?.revision });
+    setTheirs(null);
+    setTakenOver(null);
+    setStatement(statement => markSaved(statement, form, sent));
+    toast.success(_(".submit_success"));
+    return undefined;
+  }
+
+  const [titledLocale, setTitledLocale] = useState<Locale>(null);
+  const [pendingSubmit, onSubmit] = useAsyncCallbackPending(async (sent: Statement) => {
+    const form = savedForm(sent);
+    const problem = problemOf(form);
+    if (problem?.kind === "untitled-default") {
+      setTitledLocale(problem.titled);
+      untitledDefaultDialog.open();
+    } else if (problem) toast.error(_(`.error.${problem.kind}`));
+    else if (props.new) await create(form);
+    // The draft of a problem that was created without this page knowing: the server can't tell a conflict from it
+    else if (!base.revision) await saveOnto(theirs, sent, form, base);
+    else await save(sent, form, base);
   });
 
+  const language = (locale: Locale) => locale && _(`language.${locale}`);
+  const untitledDefaultDialog = useDialog(
+    { size: "tiny", onClose: () => untitledDefaultDialog.close() },
+    () => <Header content={_(".untitled_default.header")} />,
+    () =>
+      _(".untitled_default.content", {
+        language: language(form.localizedContents[0]?.locale as Locale),
+        titled: language(titledLocale)
+      }),
+    () => (
+      <>
+        <Button content={_(".untitled_default.stay")} onClick={() => untitledDefaultDialog.close()} />
+        <Button
+          primary
+          content={_(".untitled_default.use_titled", { titled: language(titledLocale) })}
+          onClick={() => {
+            untitledDefaultDialog.close();
+            const sent = { ...statement, defaultLocale: titledLocale };
+            setStatement(sent);
+            void onSubmit(sent);
+          }}
+        />
+      </>
+    )
+  );
+
+  // An AI task has ended, and may have changed the statement or propose other wording for it
+  async function onAiCompleted({ id, action }: AiJobSummary) {
+    const review = action === "translate" ? await requestTranslationReview(id).catch(() => null) : null;
+    if (!now.current.modified) {
+      // The page is shown anew, with the version of the statement that the suggestions belong to
+      if (review) navigation.navigate({ pathname: window.location.pathname, query: { suggestions: id } });
+      else navigation.refresh();
+      return;
+    }
+    const { response } = await requestProblem({ id: problemId });
+    if (!response || response.error) return;
+    const current = statementOf(response);
+    if (sameStatement(current, now.current.base)) setBase(current);
+    else setTheirs(current);
+    if (review) setTranslation({ review });
+  }
+
+  const [reviewing, setReviewing] = useState(false);
+  /** Where the changes came from that are in the editor now and that the person hasn't saved yet */
+  const [takenOver, setTakenOver] = useState<"review" | "suggestions">(null);
+  useEffect(() => {
+    if (theirs) announce(_(".review.changed"));
+  }, [theirs]);
+  function onApplyReview(differences: Difference[], taken: ReadonlySet<string>) {
+    const merged = openLocale(mergeStatements(base, statement, theirs, differences, taken), activeLocale);
+    setStatement(merged);
+    setBase(theirs);
+    setTheirs(null);
+    setReviewing(false);
+    const same = sameStatement(savedForm(merged), theirs);
+    setTakenOver(same ? null : "review");
+    // Not a toast: on a phone that would cover the button it is about
+    if (same) toast.info(_(".review.same"));
+    else announce(_(".review.applied"));
+  }
+
+  // What a translation task proposes, once it's known
+  const [translation, setTranslation] = useState<{ loading?: true; failed?: string; review?: AiTranslationReview }>(
+    props.suggestionsOf ? { loading: true } : null
+  );
+  const [choosing, setChoosing] = useState(false);
+  async function loadSuggestions() {
+    setTranslation({ loading: true });
+    try {
+      const review = await requestTranslationReview(props.suggestionsOf);
+      setTranslation({ review });
+      setChoosing(!!review && base.revision === review.revision);
+    } catch (error) {
+      setTranslation({ failed: error.message });
+    }
+  }
+  useEffect(() => {
+    if (props.suggestionsOf) void loadSuggestions();
+  }, []);
+  const suggestions = useMemo(
+    () => (translation?.review ? suggestionsFor(statement, base, translation.review) : []),
+    [translation, statement, base]
+  );
+  const suggestedLanguage = translation?.review && _(`language.${translation.review.locale}`);
+  function onApplySuggestions(chosen: Suggestion[]) {
+    const locale = translation.review.locale as Locale;
+    setStatement(applySuggestions(statement, locale, chosen));
+    setActiveLocale(locale);
+    setTranslation(null);
+    setChoosing(false);
+    setTakenOver("suggestions");
+    announce(_(".suggestions.applied"));
+  }
+
   function onBackToProblem() {
-    setModified(false);
+    draftWriter.current.discard();
+    setConfirmNavigation(false);
 
     if (props.new) {
       navigation.navigate("/p");
@@ -775,364 +415,6 @@ let ProblemEditPage: React.FC<ProblemEditPageProps> = props => {
     }
   }
 
-  function onAddDefaultSectionsToLocale(locale: Locale) {
-    if (pendingSubmit) return;
-    setModified(true);
-
-    if (samples.length === 0) onAddSample();
-    setLocalizedContents(
-      update(localizedContents, {
-        [locale]: {
-          contentSections: {
-            $set: [
-              ...defaultSections[locale],
-              ...localizedContents[locale].contentSections.filter(
-                section => !(section.type === "Text" && !section.sectionTitle && !section.text)
-              )
-            ]
-          }
-        }
-      })
-    );
-  }
-
-  function onDeleteLocale(locale: Locale) {
-    if (pendingSubmit) return;
-    setModified(true);
-
-    const locales = Object.keys(localizedContents) as Locale[];
-
-    // Select first non-deleting locale as default
-    locales.some((nextLocale: Locale) => {
-      if (nextLocale !== locale) {
-        setDefaultLocale(nextLocale);
-        return true;
-      }
-    });
-
-    // Select the one next to the deleting as active
-    const deleteingIndex = locales.indexOf(locale);
-    if (deleteingIndex === locales.length - 1) {
-      setActiveLocale(locales[deleteingIndex - 1]);
-    } else {
-      setActiveLocale(locales[deleteingIndex + 1]);
-    }
-
-    setLocalizedContents(
-      update(localizedContents, {
-        $unset: [locale]
-      })
-    );
-  }
-
-  function onAddLocale(locale: Locale) {
-    if (pendingSubmit) return;
-    setModified(true);
-
-    setLocalizedContents(
-      update(localizedContents, {
-        [locale]: {
-          $set: {
-            title: "",
-            contentSections: [
-              {
-                uuid: uuid(),
-                sectionTitle: "",
-                type: "Text",
-                text: ""
-              }
-            ]
-          }
-        }
-      })
-    );
-
-    setActiveLocale(locale);
-  }
-
-  function onAddSample() {
-    if (pendingSubmit) return;
-    setModified(true);
-
-    setSamples(
-      update(samples, {
-        $push: [
-          {
-            uuid: uuid(),
-            inputData: "",
-            outputData: ""
-          }
-        ]
-      })
-    );
-  }
-
-  function ensureFirstNotReferencedSampleId(locale: Locale) {
-    const id = [...samples.keys()].find(
-      i => !localizedContents[locale].contentSections.some(section => section.sampleId === i)
-    );
-    if (id != null) return id;
-    onAddSample();
-    return samples.length; // This still references to the old "samples" array
-  }
-
-  function onAddSection(locale: Locale, index: number, type: "Text" | "Sample") {
-    if (pendingSubmit) return;
-    setModified(true);
-
-    setLocalizedContents(
-      update(localizedContents, {
-        [locale]: {
-          contentSections: {
-            $splice: [
-              [
-                index,
-                0,
-                {
-                  uuid: uuid(),
-                  sectionTitle: "",
-                  type,
-                  text: "",
-                  ...(type === "Sample" ? { sampleId: ensureFirstNotReferencedSampleId(locale) } : {})
-                }
-              ]
-            ]
-          }
-        }
-      })
-    );
-  }
-
-  function onMoveSection(locale: Locale, index: number, direction: "UP" | "DOWN") {
-    if (pendingSubmit) return;
-    setModified(true);
-
-    const section = localizedContents[locale].contentSections[index];
-    setLocalizedContents(
-      update(localizedContents, {
-        [locale]: {
-          contentSections: {
-            $splice: [
-              [index, 1],
-              [index + (direction === "UP" ? -1 : +1), 0, section]
-            ]
-          }
-        }
-      })
-    );
-  }
-
-  function onDeleteSection(locale: Locale, index: number) {
-    if (pendingSubmit) return;
-    setModified(true);
-
-    setLocalizedContents(
-      update(localizedContents, {
-        [locale]: {
-          contentSections: {
-            $splice: [[index, 1]]
-          }
-        }
-      })
-    );
-  }
-
-  function onChangeTitle(locale: Locale, title: string) {
-    if (pendingSubmit) return;
-    setModified(true);
-
-    setLocalizedContents(
-      update(localizedContents, {
-        [locale]: {
-          title: {
-            $set: title
-          }
-        }
-      })
-    );
-  }
-
-  // change title / text
-  function onChangeSectionValue(locale: Locale, index: number, type: "sectionTitle" | "text", newValue: string) {
-    if (pendingSubmit) return;
-    setModified(true);
-
-    setLocalizedContents(
-      update(localizedContents, {
-        [locale]: {
-          contentSections: {
-            [index]: {
-              [type]: { $set: newValue }
-            }
-          }
-        }
-      })
-    );
-  }
-
-  function onChangeSectionType(locale: Locale, index: number, newType: "Text" | "Sample") {
-    if (pendingSubmit) return;
-    setModified(true);
-
-    setLocalizedContents(
-      update(localizedContents, {
-        [locale]: {
-          contentSections: {
-            [index]: {
-              type: { $set: newType },
-              sampleId: newType === "Sample" ? { $set: ensureFirstNotReferencedSampleId(locale) } : {},
-              $unset: newType === "Text" ? ["sampleId"] : []
-            }
-          }
-        }
-      })
-    );
-  }
-
-  function onChangeSectionSampleId(locale: Locale, index: number, newSampleId: number) {
-    if (pendingSubmit) return;
-    setModified(true);
-
-    if (newSampleId == null) {
-      // Add new sample
-      newSampleId = samples.length;
-      onAddSample();
-    }
-
-    setLocalizedContents(
-      update(localizedContents, {
-        [locale]: {
-          contentSections: {
-            [index]: {
-              sampleId: { $set: newSampleId }
-            }
-          }
-        }
-      })
-    );
-  }
-
-  function onChangeSampleData(sampleId: number, type: "inputData" | "outputData", newData: string) {
-    if (pendingSubmit) return;
-    setModified(true);
-
-    setSamples(
-      update(samples, {
-        [sampleId]: {
-          [type]: { $set: newData }
-        }
-      })
-    );
-  }
-
-  function updateSampleIdReference(callback: (sampleId: number) => number) {
-    const spec: any = {};
-    Object.keys(localizedContents).forEach((locale: Locale) => {
-      spec[locale] = {
-        contentSections: localizedContents[locale].contentSections.map(section => {
-          if (section.type !== "Sample") return {};
-          const newSampleId = callback(section.sampleId);
-
-          // Not modified
-          if (newSampleId === section.sampleId) return {};
-
-          // Deleted
-          if (newSampleId == null)
-            return {
-              $unset: ["sampleId"],
-              type: { $set: "Text" }
-            };
-
-          // Modified
-          return {
-            sampleId: {
-              $set: callback(section.sampleId)
-            }
-          };
-        })
-      };
-    });
-    setLocalizedContents(update(localizedContents, spec));
-  }
-
-  function onAddSampleAt(index: number) {
-    if (pendingSubmit) return;
-    setModified(true);
-
-    setSamples(
-      update(samples, {
-        $splice: [
-          [
-            index,
-            0,
-            {
-              uuid: uuid(),
-              inputData: "",
-              outputData: ""
-            }
-          ]
-        ]
-      })
-    );
-
-    updateSampleIdReference(id => {
-      if (id >= index) return id + 1;
-      return id;
-    });
-  }
-
-  function onMoveSample(sampleId: number, direction: "UP" | "DOWN") {
-    if (pendingSubmit) return;
-    setModified(true);
-
-    const swappingSampleId = sampleId + (direction === "UP" ? -1 : +1);
-
-    updateSampleIdReference(id => {
-      if (id === sampleId) return swappingSampleId;
-      if (id === swappingSampleId) return sampleId;
-      return id;
-    });
-
-    setSamples(
-      samples.map((sample, id) => {
-        if (id === sampleId) return samples[swappingSampleId];
-        if (id === swappingSampleId) return samples[sampleId];
-        return sample;
-      })
-    );
-  }
-
-  function onDeleteSample(sampleId: number) {
-    if (pendingSubmit) return;
-    setModified(true);
-
-    updateSampleIdReference(id => {
-      if (id === sampleId) return null;
-      if (id > sampleId) return id - 1;
-      return id;
-    });
-
-    setSamples(samples.filter((sample, id) => id !== sampleId));
-  }
-
-  const [samples, setSamples] = useState<Sample[]>(
-    props.new
-      ? [{ uuid: uuid(), inputData: "", outputData: "" }]
-      : props.problem.samples.map(sample => ({
-          uuid: uuid(),
-          ...sample
-        }))
-  );
-
-  const [activeLocale, setActiveLocale] = useState(() => {
-    const locale = props.requestedLocale || appState.locale;
-    return locale in localizedContents ? locale : (Object.keys(localizedContents)[0] as Locale);
-  });
-
-  const [tagIds, setTagIds] = useState(
-    !props.problem ? [] : props.problem.tagsOfLocale.map(problemTag => problemTag.id)
-  );
-
   function searchTags(options: { text: string }[], query: string) {
     query = query.toLowerCase();
     const result = options
@@ -1144,14 +426,54 @@ let ProblemEditPage: React.FC<ProblemEditPageProps> = props => {
     ];
   }
 
-  const [defaultLocale, setDefaultLocale] = useState(
-    props.new ? appState.locale : (props.problem.meta.locales[0] as Locale)
-  );
+  const defaultLocale = form.localizedContents[0]?.locale ?? statement.defaultLocale;
+  function noteOf(locale: Locale) {
+    const content = contentOf(statement, locale);
+    const note = content?.removed
+      ? "removed"
+      : !form.localizedContents.some(kept => kept.locale === locale)
+        ? "empty"
+        : locale === defaultLocale && form.localizedContents.length > 1
+          ? "default"
+          : null;
+    return note && <span className={style.localeNote}>({_(`.content_editor.note_${note}`)})</span>;
+  }
 
   const haveSubmitPermission = props.new ? true : props.problem.permissionOfCurrentUser.includes("Modify");
 
+  const discardButton = (
+    <Popup
+      trigger={<Button type="button" basic compact size="mini" content={_(".draft.discard")} />}
+      content={<Button negative content={_(".draft.confirm_discard")} onClick={startAnew} />}
+      on="click"
+      position="bottom center"
+    />
+  );
+
   return (
     <>
+      {untitledDefaultDialog.element}
+      {theirs && (
+        <StatementReviewDialog
+          open={reviewing}
+          base={base}
+          mine={statement}
+          theirs={theirs}
+          tagName={id => props.allProblemTags.find(problemTag => problemTag.id === id)?.name ?? `#${id}`}
+          onApply={onApplyReview}
+          onClose={() => setReviewing(false)}
+        />
+      )}
+      {!theirs && suggestions?.length > 0 && (
+        <SuggestionReviewDialog
+          open={choosing}
+          locale={translation.review.locale}
+          language={suggestedLanguage}
+          suggestions={suggestions}
+          onApply={onApplySuggestions}
+          onClose={() => setChoosing(false)}
+        />
+      )}
       <Grid>
         <Grid.Row className={style.row}>
           <Grid.Column computer={11} tablet={10} mobile={16}>
@@ -1189,10 +511,99 @@ let ProblemEditPage: React.FC<ProblemEditPageProps> = props => {
                 on="click"
                 position="bottom center"
               />
-              <Button primary disabled={!haveSubmitPermission} loading={pendingSubmit} onClick={onSubmit}>
+              <Button
+                primary
+                disabled={!haveSubmitPermission}
+                loading={pendingSubmit}
+                onClick={() => onSubmit(statement)}
+              >
                 {haveSubmitPermission ? _(".submit") : _(".no_submit_permission")}
               </Button>
             </Header>
+            {theirs && (
+              <Message warning>
+                <p>{_(".review.changed")}</p>
+                <Button type="button" size="small" content={_(".review.open")} onClick={() => setReviewing(true)} />
+              </Message>
+            )}
+            {!theirs && takenOver && modified && <Message info content={_(`.${takenOver}.applied`)} />}
+            {attempt && !pendingSubmit && (
+              <Message warning>
+                <p>{_(".unconfirmed.attempt")}</p>
+                <Popup
+                  trigger={<Button type="button" size="small" content={_(".unconfirmed.forget")} />}
+                  content={
+                    <>
+                      <p>{_(".unconfirmed.forget_risk")}</p>
+                      <Button
+                        type="button"
+                        negative
+                        content={_(".unconfirmed.confirm_forget")}
+                        onClick={() => setAttempt(null)}
+                      />
+                    </>
+                  }
+                  on="click"
+                  position="bottom left"
+                />
+              </Message>
+            )}
+            {!theirs && translation && (
+              <Message
+                info={!translation.failed && !!suggestions}
+                warning={!suggestions}
+                negative={!!translation.failed}
+                onDismiss={() => setTranslation(null)}
+              >
+                <p role="status">
+                  {translation.loading
+                    ? _(".suggestions.loading")
+                    : translation.failed
+                      ? _(".suggestions.failed", { message: translation.failed })
+                      : !suggestions
+                        ? _(".suggestions.outdated")
+                        : suggestions.length
+                          ? _(".suggestions.available", {
+                              language: suggestedLanguage,
+                              count: String(suggestions.length)
+                            })
+                          : _(".suggestions.none")}
+                </p>
+                {translation.failed && props.suggestionsOf && (
+                  <Button
+                    type="button"
+                    size="small"
+                    content={_(".suggestions.retry")}
+                    onClick={() => void loadSuggestions()}
+                  />
+                )}
+                {suggestions?.length > 0 && (
+                  <Button
+                    type="button"
+                    size="small"
+                    content={_(".suggestions.open")}
+                    onClick={() => setChoosing(true)}
+                  />
+                )}
+              </Message>
+            )}
+            {draftStatus === "not-kept" || draftStatus === "ended" ? (
+              <Message warning size="small" content={_(`.draft.${draftStatus === "ended" ? "ended" : "not_kept"}`)} />
+            ) : (
+              // Always there, so that nothing moves while someone types
+              <div className={style.draftNotice}>
+                {draftStatus ? (
+                  <span title={_(".draft.rules", { days: String(DRAFT_RETENTION_DAYS) })}>
+                    {_(draftStatus.restored ? ".draft.restored" : ".draft.saved", {
+                      time: formatDateTime(draftStatus.savedAt)[1]
+                    })}
+                  </span>
+                ) : (
+                  _(modified ? ".draft.unsaved" : ".draft.none")
+                )}
+                {modified && discardButton}
+              </div>
+            )}
           </Grid.Column>
           <Grid.Column computer={5} tablet={6} mobile={16} className={style.desktopSampleHeader}>
             <Header icon="sticky note outline" className="withIcon" as="h1" content={_(".header_samples")} />
@@ -1203,63 +614,54 @@ let ProblemEditPage: React.FC<ProblemEditPageProps> = props => {
             <Form style={{ marginBottom: "1em" }}>
               <Form.Group widths="equal">
                 <Form.Input
-                  label={appState.locale === "zh_CN" ? "难度（Codeforces 标准）" : "Difficulty (Codeforces rating)"}
+                  label={_(".difficulty")}
                   type="number"
                   min={0}
                   max={4000}
                   step={100}
-                  value={difficulty}
-                  onChange={(_, data) => {
-                    setDifficulty(data.value);
-                    setModified(true);
-                  }}
+                  value={statement.difficulty}
+                  onChange={(e, { value }) => setStatement(current => ({ ...current, difficulty: value }))}
                 />
                 <Form.Input
-                  label={appState.locale === "zh_CN" ? "原题" : "Original problem"}
-                  placeholder={appState.locale === "zh_CN" ? "原题链接、编号或出处" : "URL, ID, or source"}
+                  label={_(".original_problem")}
+                  placeholder={_(".original_problem_placeholder")}
                   maxLength={2048}
-                  value={originalProblem}
-                  onChange={(_, data) => {
-                    setOriginalProblem(data.value);
-                    setModified(true);
-                  }}
+                  value={statement.originalProblem}
+                  onChange={(e, { value }) => setStatement(current => ({ ...current, originalProblem: value }))}
                 />
               </Form.Group>
             </Form>
             {!props.new && (
               <AiProblemPanel
-                problemId={props.problem.meta.id}
+                problemId={problemId}
                 problemType={props.problem.meta.type}
-                onCompleted={() => {
-                  if (!modifiedRef.current) navigation.refresh();
-                }}
+                unsaved={modified}
+                revision={base.revision}
+                onCompleted={job => void onAiCompleted(job)}
               />
             )}
             <LocalizeTab
-              locales={Object.keys(localizedContents) as Locale[]}
+              locales={allLocales}
               activeLocale={activeLocale}
-              item={locale => (
-                <LocalizedContentEditor
-                  problemId={props.problem?.meta?.id}
-                  localizedContent={localizedContents[locale]}
-                  samples={samples}
-                  isOnly={Object.keys(localizedContents).length === 1}
-                  isDefault={defaultLocale === locale}
-                  onMakeDefault={() => setDefaultLocale(locale)}
-                  onAddDefaultSections={() => onAddDefaultSectionsToLocale(locale)}
-                  onDelete={() => onDeleteLocale(locale)}
-                  onChangeTitle={title => onChangeTitle(locale, title)}
-                  onChangeSectionValue={(index, type, newValue) => onChangeSectionValue(locale, index, type, newValue)}
-                  onChangeSectionType={(index, newType) => onChangeSectionType(locale, index, newType)}
-                  onChangeSectionSampleId={(index, newSampleId) => onChangeSectionSampleId(locale, index, newSampleId)}
-                  onChangeSampleData={onChangeSampleData}
-                  onAddSection={(index, type) => onAddSection(locale, index, type)}
-                  onDeleteSection={index => onDeleteSection(locale, index)}
-                  onMoveSection={(index, direction) => onMoveSection(locale, index, direction)}
-                />
-              )}
-              onAddLocale={onAddLocale}
-              onSetActiveLocale={setActiveLocale}
+              note={noteOf}
+              item={locale => {
+                const content = contentOf(statement, locale);
+                return (
+                  content && (
+                    <ContentEditor
+                      problemId={problemId}
+                      statement={statement}
+                      content={content}
+                      isDefault={defaultLocale === locale}
+                      edit={setStatement}
+                    />
+                  )
+                );
+              }}
+              onSetActiveLocale={locale => {
+                setActiveLocale(locale);
+                setStatement(current => openLocale(current, locale));
+              }}
             />
           </Grid.Column>
           <Grid.Column computer={5} tablet={6} mobile={16}>
@@ -1269,51 +671,20 @@ let ProblemEditPage: React.FC<ProblemEditPageProps> = props => {
               as="h1"
               content={_(".header_samples")}
             />
-            {samples.length === 0 ? (
-              <Dimmer.Dimmable dimmed={true} className={style.noSampleDimmer}>
-                <SampleEditor
-                  sampleId={null}
-                  sample={null}
-                  warningMessage={[]}
-                  isFirst={null}
-                  isLast={null}
-                  onChangeSampleData={null}
-                  onMoveSampleUp={null}
-                  onMoveSampleDown={null}
-                  onAddSampleBefore={null}
-                  onAddSampleAfter={null}
-                  onDeleteSample={null}
-                />
-                <Dimmer active={true}>
-                  <Button primary onClick={() => onAddSample()}>
-                    {_(".sample_editor.add_sample_when_empty")}
-                  </Button>
-                </Dimmer>
-              </Dimmer.Dimmable>
+            {statement.samples.length === 0 ? (
+              <Segment placeholder textAlign="center" className={style.noSample}>
+                <Button primary onClick={() => setStatement(current => addSample(current))}>
+                  {_(".sample_editor.add_sample_when_empty")}
+                </Button>
+              </Segment>
             ) : (
-              samples.map((sample, sampleId) => (
+              statement.samples.map((sample, sampleId) => (
                 <SampleEditor
                   key={sample.uuid}
+                  statement={statement}
                   sampleId={sampleId}
-                  sample={sample}
-                  warningMessage={Object.keys(localizedContents)
-                    .map((locale: Locale) => {
-                      const referenceCount = localizedContents[locale].contentSections.filter(
-                        section => section.type === "Sample" && section.sampleId === sampleId
-                      ).length;
-
-                      if (referenceCount === 1) return null;
-                      return { locale, referenceCount };
-                    })
-                    .filter(x => x)}
-                  isFirst={sampleId === 0}
-                  isLast={sampleId === samples.length - 1}
-                  onChangeSampleData={(type, newData) => onChangeSampleData(sampleId, type, newData)}
-                  onMoveSampleUp={() => onMoveSample(sampleId, "UP")}
-                  onMoveSampleDown={() => onMoveSample(sampleId, "DOWN")}
-                  onAddSampleBefore={() => onAddSampleAt(sampleId)}
-                  onAddSampleAfter={() => onAddSampleAt(sampleId + 1)}
-                  onDeleteSample={() => onDeleteSample(sampleId)}
+                  references={references}
+                  edit={setStatement}
                 />
               ))
             )}
@@ -1322,15 +693,12 @@ let ProblemEditPage: React.FC<ProblemEditPageProps> = props => {
               search={searchTags}
               fluid
               multiple
-              value={tagIds}
+              value={statement.tagIds}
               placeholder={_(".tags_placeholder")}
               selection
               noResultsMessage={_(".no_addable_tags")}
               onChange={(e, { value }: { value: number[] }) => {
-                if (value.length <= 20) {
-                  setModified(true);
-                  setTagIds(value);
-                }
+                if (value.length <= 20) setStatement(current => ({ ...current, tagIds: value }));
               }}
               options={props.allProblemTags.map(problemTag => ({
                 key: problemTag.id,
@@ -1347,40 +715,33 @@ let ProblemEditPage: React.FC<ProblemEditPageProps> = props => {
 
 ProblemEditPage = observer(ProblemEditPage);
 
+const editRoute = (idType: "id" | "displayId") =>
+  defineRoute(async request => {
+    const id = parseInt(request.params[idType]);
+    const requestedLocale: Locale = request.query["locale"] in Locale && (request.query["locale"] as Locale);
+    const [problem, allProblemTags] = await Promise.all([
+      fetchData(idType === "id" ? { id } : { displayId: id }),
+      fetchDataAllProblemTags()
+    ]);
+
+    return (
+      <ProblemEditPage
+        key={uuid()}
+        idType={idType}
+        problem={problem}
+        allProblemTags={allProblemTags}
+        requestedLocale={requestedLocale}
+        suggestionsOf={request.query["suggestions"]}
+      />
+    );
+  });
+
 export default {
-  new: defineRoute(async request => {
+  new: defineRoute(async () => {
     const allProblemTags = await fetchDataAllProblemTags();
 
     return <ProblemEditPage key={uuid()} new={true} allProblemTags={allProblemTags} />;
   }),
-  byId: defineRoute(async request => {
-    const id = parseInt(request.params["id"]);
-    const requestedLocale: Locale = request.query["locale"] in Locale && (request.query["locale"] as Locale);
-    const [problem, allProblemTags] = await Promise.all([fetchData("id", id), fetchDataAllProblemTags()]);
-
-    return (
-      <ProblemEditPage
-        key={uuid()}
-        idType="id"
-        problem={problem}
-        allProblemTags={allProblemTags}
-        requestedLocale={requestedLocale}
-      />
-    );
-  }),
-  byDisplayId: defineRoute(async request => {
-    const displayId = parseInt(request.params["displayId"]);
-    const requestedLocale: Locale = request.query["locale"] in Locale && (request.query["locale"] as Locale);
-    const [problem, allProblemTags] = await Promise.all([fetchData("displayId", displayId), fetchDataAllProblemTags()]);
-
-    return (
-      <ProblemEditPage
-        key={uuid()}
-        idType="displayId"
-        problem={problem}
-        allProblemTags={allProblemTags}
-        requestedLocale={requestedLocale}
-      />
-    );
-  })
+  byId: editRoute("id"),
+  byDisplayId: editRoute("displayId")
 };

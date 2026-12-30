@@ -6,6 +6,8 @@ import { createGetApi, createPostApi } from "@/api";
 
 export const list = createGetApi<
   {
+    operationId?: string;
+    expectedOwnerId?: string;
     mine?: string;
     id?: string;
     problemId?: string;
@@ -27,7 +29,7 @@ export const list = createGetApi<
   void
 >("hack");
 export const listPost = createPostApi<ApiTypes.HackRequestDto, void>("hack/list", {});
-export const get = createPostApi<ApiTypes.HackRequestDto, void>("hack/get", {});
+export const get = createPostApi<ApiTypes.GetHackRequestDto, void>("hack/get", {});
 export const eligibility = createPostApi<ApiTypes.HackRequestDto, void>("hack/eligibility", {});
 export const create = createPostApi<ApiTypes.HackRequestDto, void>("hack/create", {});
 export const config = createPostApi<ApiTypes.HackRequestDto, void>("hack/config", {});

@@ -1,26 +1,35 @@
 import { Injectable, OnModuleInit, OnModuleDestroy } from "@nestjs/common";
 import { InjectDataSource } from "@nestjs/typeorm";
 
-import { DataSource, EntityManager, In, IsNull, Not } from "typeorm";
+import { DataSource, EntityManager, In } from "typeorm";
 
+import { restoreSnapshotPins } from "./active-task-file";
 import { DeferredFileDeletionEntity } from "./deferred-file-deletion.entity";
 import { ProblemDataVersionEntity } from "./problem-data-version.entity";
 import { ProblemDataVersionKeepEntity } from "./problem-data-version-keep.entity";
+import { lockProblemRow } from "./problem-row-lock";
 import { ProblemFileEntity } from "./problem-file.entity";
 import { ProblemEntity } from "./problem.entity";
 import type { TestDataAvailabilityDto } from "./dto/test-data-availability.dto";
 
 import { logger } from "../logger";
+import { FilePinEntity } from "../file/object-deletion.entity";
 import { FileEntity } from "../file/file.entity";
 import { FileService } from "../file/file.service";
 import { RedisService } from "../redis/redis.service";
 import { SubmissionEntity } from "../submission/submission.entity";
+import { SubmissionDetailEntity } from "../submission/submission-detail.entity";
+import { ContestProblemEntity } from "../contest/contest-problem.entity";
+import { TeamFileEntity } from "../team/team.entity";
 import { SubmissionResultHistoryEntity } from "../submission/submission-result-history.entity";
+import { ContestGradeReleaseEntity } from "../contest/contest-publication.entity";
 import { ContestRejudgeCandidateEntity } from "../contest/contest-rejudge-candidate.entity";
 import { ContestRejudgeItemEntity } from "../contest/contest-rejudge.entity";
 import { ContestEntity } from "../contest/contest.entity";
+import { transactionWithRetry } from "../database/transaction-retry";
+import { sqlIdEquals, sqlTextId } from "../database/database.utils";
 import { HackEntity } from "../hack/hack.entity";
-import { SelfEvalEntity, SelfEvalSetEntity } from "../self-eval/self-eval.entity";
+import { SelfEvalEntity } from "../self-eval/self-eval.entity";
 import { UserEntity } from "../user/user.entity";
 import { TestDataRetentionPolicyService } from "../settings/test-data-retention-policy.service";
 
@@ -145,7 +154,8 @@ export class TestDataRetentionService implements OnModuleInit, OnModuleDestroy {
     private readonly policyService: TestDataRetentionPolicyService
   ) {}
 
-  onModuleInit(): void {
+  async onModuleInit(): Promise<void> {
+    await restoreSnapshotPins(this.connection.manager);
     this.sweepTimer = setInterval(() => {
       this.sweepTurn().catch(e => logger.error(`Failed to delete removed test data files: ${e}`));
     }, SWEEP_INTERVAL);
@@ -167,24 +177,25 @@ export class TestDataRetentionService implements OnModuleInit, OnModuleDestroy {
     if (turn) await this.sweepDeferredFiles();
   }
 
-  /** The test data files that waiting hacks and self-evaluations were given, which they read when they run. */
-  private async waitingTaskFiles(manager: EntityManager): Promise<Map<string, Set<TestDataRetentionReasonKind>>> {
+  private async waitingTaskFiles(manager: EntityManager, uuids: string[]) {
     const files = new Map<string, Set<TestDataRetentionReasonKind>>();
-    const add = (snapshot: unknown, kind: TestDataRetentionReasonKind) => {
-      const testData = (snapshot as { testData?: unknown })?.testData;
-      if (!testData || typeof testData !== "object") return;
-      for (const uuid of Object.values(testData))
-        if (typeof uuid === "string") files.set(uuid, (files.get(uuid) ?? new Set()).add(kind));
-    };
-    const waiting = { taskId: Not(IsNull()) };
-    if (manager.connection.hasMetadata(HackEntity))
-      for (const hack of await manager.find(HackEntity, { where: waiting, select: ["id", "snapshot"] }))
-        add(hack.snapshot, TestDataRetentionReasonKind.WaitingHack);
+    // Ignore orphaned projections if an owner was removed by a cascade.
+    const queries: string[] = [];
+    const add = (table: string, kind: TestDataRetentionReasonKind) =>
+      queries.push(
+        `SELECT DISTINCT p.uuid, '${kind}' AS kind FROM active_task_file p JOIN ${table} t ON ${sqlIdEquals("t.taskId", "p.taskId")} WHERE p.uuid IN (?)`
+      );
+    if (manager.connection.hasMetadata(HackEntity)) add("hack", TestDataRetentionReasonKind.WaitingHack);
     if (manager.connection.hasMetadata(SelfEvalEntity)) {
-      for (const run of await manager.find(SelfEvalEntity, { where: waiting, select: ["id", "snapshot"] }))
-        add(run.snapshot, TestDataRetentionReasonKind.WaitingSelfEval);
-      for (const set of await manager.find(SelfEvalSetEntity, { where: waiting, select: ["scope", "snapshot"] }))
-        add(set.snapshot, TestDataRetentionReasonKind.WaitingSelfEval);
+      add("self_eval", TestDataRetentionReasonKind.WaitingSelfEval);
+      add("self_eval_set", TestDataRetentionReasonKind.WaitingSelfEval);
+    }
+    if (queries.length) {
+      const rows: { uuid: string; kind: TestDataRetentionReasonKind }[] = await manager.query(
+        queries.join(" UNION "),
+        queries.map(() => uuids)
+      );
+      for (const { uuid, kind } of rows) files.set(uuid, (files.get(uuid) ?? new Set()).add(kind));
     }
     return files;
   }
@@ -211,12 +222,31 @@ export class TestDataRetentionService implements OnModuleInit, OnModuleDestroy {
     const reused = new Set(
       (await manager.find(ProblemFileEntity, { where: { uuid: In(uuids) }, select: ["uuid"] })).map(file => file.uuid)
     );
+    // A full problem removal also retires answers and auxiliary files. Never remove storage still
+    // referenced by a surviving answer, team resource, or contest attachment.
+    if (manager.connection.hasMetadata(SubmissionDetailEntity))
+      for (const row of await manager.find(SubmissionDetailEntity, {
+        where: { fileUuid: In(uuids) },
+        select: ["fileUuid"]
+      }))
+        reused.add(row.fileUuid);
+    if (manager.connection.hasMetadata(TeamFileEntity))
+      for (const row of await manager.find(TeamFileEntity, { where: { uuid: In(uuids) }, select: ["uuid"] }))
+        reused.add(row.uuid);
+    if (manager.connection.hasMetadata(ContestProblemEntity)) {
+      const attachments: { uuid: string }[] = await manager.query(
+        `SELECT f.uuid FROM contest_problem p, JSON_TABLE(p.attachments, '$[*]' COLUMNS (uuid char(36) PATH '$.uuid')) f
+         WHERE ${sqlTextId("f.uuid")} IN (?)`,
+        [uuids]
+      );
+      for (const file of attachments) reused.add(file.uuid);
+    }
     // The data versions that use each file
     const uses: { id: number; problemId: number; version: number; uuid: string; filename: string }[] = (
       await manager.query(
         "SELECT v.id, v.problemId, v.version, t.uuid, t.filename FROM problem_data_version v, " +
           "JSON_TABLE(v.testData, '$[*]' COLUMNS (uuid char(36) PATH '$.uuid', filename varchar(256) PATH '$.filename')) t " +
-          "WHERE t.uuid IN (?)",
+          `WHERE ${sqlTextId("t.uuid")} IN (?)`,
         [uuids]
       )
     ).map((use: Record<string, unknown>) => ({
@@ -242,12 +272,16 @@ export class TestDataRetentionService implements OnModuleInit, OnModuleDestroy {
         for (const item of items) waiting.add(Number(item.dataVersionId));
       }
       if (manager.connection.hasMetadata(ContestRejudgeCandidateEntity)) {
+        // A large revert is already public while its old versions still live in private rows.
+        const retain = manager.connection.hasMetadata(ContestGradeReleaseEntity)
+          ? "(c.phase IN ('pending','applied') OR EXISTS (SELECT 1 FROM contest_grade_release a WHERE a.batchId=c.batchId))"
+          : "c.phase IN ('pending','applied')";
         const pins = await manager.query(
           "SELECT DISTINCT i.dataVersionId id FROM contest_rejudge_item i JOIN contest_rejudge_candidate c ON c.batchId=i.batchId " +
-            "WHERE c.phase IN ('pending','applied') AND i.dataVersionId IN (?) " +
+            `WHERE ${retain} AND i.dataVersionId IN (?) ` +
             "UNION SELECT DISTINCT CAST(JSON_VALUE(r.prior,'$.problemDataVersionId') AS SIGNED) id " +
             "FROM contest_rejudge_candidate_result r JOIN contest_rejudge_candidate c ON c.batchId=r.batchId " +
-            "WHERE c.phase IN ('pending','applied') AND CAST(JSON_VALUE(r.prior,'$.problemDataVersionId') AS SIGNED) IN (?)",
+            `WHERE ${retain} AND CAST(JSON_VALUE(r.prior,'$.problemDataVersionId') AS SIGNED) IN (?)`,
           [versionIds, versionIds]
         );
         for (const row of pins) waiting.add(Number(row.id));
@@ -290,7 +324,12 @@ export class TestDataRetentionService implements OnModuleInit, OnModuleDestroy {
       }))
         kept.set(keep.problemDataVersionId, keep);
     }
-    const waitingTasks = await this.waitingTaskFiles(manager);
+    const waitingTasks = await this.waitingTaskFiles(manager, uuids);
+    const pinned = new Set(
+      manager.connection.hasMetadata(FilePinEntity)
+        ? (await manager.find(FilePinEntity, { where: { uuid: In(uuids) }, select: ["uuid"] })).map(pin => pin.uuid)
+        : []
+    );
 
     return rows.map(row => {
       const removedAt = new Date(row.requestedAt).getTime();
@@ -310,6 +349,7 @@ export class TestDataRetentionService implements OnModuleInit, OnModuleDestroy {
       if (!sizes.has(row.uuid)) return decision;
 
       const reasons: TestDataRetentionReason[] = [];
+      if (pinned.has(row.uuid)) reasons.push({ kind: TestDataRetentionReasonKind.Kept });
       const keepUntil = (until: number, reason: Omit<TestDataRetentionReason, "until">) => {
         if (until > now) reasons.push({ ...reason, until: new Date(until) });
       };
@@ -348,7 +388,7 @@ export class TestDataRetentionService implements OnModuleInit, OnModuleDestroy {
   /**
    * Deletes the removed test data files nothing keeps any more, at most `SWEEP_BATCH`.
    *
-   * @return How many files were deleted.
+   * @return How many removals were requested. Physical outcomes are tracked separately.
    */
   async sweepDeferredFiles(now = Date.now()): Promise<number> {
     const due = new Date(now - DEFERRED_DELETION_GRACE);
@@ -398,7 +438,7 @@ export class TestDataRetentionService implements OnModuleInit, OnModuleDestroy {
       if (settled.length === 0) return;
       await manager.delete(DeferredFileDeletionEntity, { uuid: In(settled.map(file => file.uuid)) });
       const deleting = settled.filter(file => file.action === "Delete").map(file => file.uuid);
-      removeObjects = await this.fileService.deleteFile(deleting, manager);
+      removeObjects = await this.fileService.deleteFile(deleting, manager, true);
       deleted = deleting.length;
     });
     removeObjects?.().catch(e => logger.error(`Failed to remove deferred test data objects: ${e}`));
@@ -562,10 +602,12 @@ export class TestDataRetentionService implements OnModuleInit, OnModuleDestroy {
   /**
    * Keeps a data version's test data until it's released, whatever the policy.
    *
-   * @return `false` if some of it is already deleted.
+   * @return `false` if the problem or any of its files have already been deleted.
    */
-  async keep(version: ProblemDataVersionEntity, user: UserEntity): Promise<boolean> {
-    return await this.connection.transaction("READ COMMITTED", async manager => {
+  async keep(version: ProblemDataVersionEntity, user: UserEntity, transaction?: EntityManager): Promise<boolean> {
+    const save = async (manager: EntityManager) => {
+      // The delete dependency check holds the exclusive problem lock through the cascade.
+      if (!(await lockProblemRow(manager, version.problemId))) return false;
       const uuids = [...new Set(version.testData.map(file => file.uuid))];
       if (uuids.length > 0) {
         // A cleanup deleting them right now finishes first, and they're then found gone; a later one sees this keep
@@ -584,11 +626,14 @@ export class TestDataRetentionService implements OnModuleInit, OnModuleDestroy {
         .orIgnore()
         .execute();
       return true;
-    });
+    };
+    return transaction ? await save(transaction) : await transactionWithRetry(this.connection, "READ COMMITTED", save);
   }
 
   /** Lets the retention policy decide about a data version's test data again. */
-  async release(version: ProblemDataVersionEntity): Promise<void> {
-    await this.connection.getRepository(ProblemDataVersionKeepEntity).delete({ problemDataVersionId: version.id });
+  async release(version: ProblemDataVersionEntity, transaction?: EntityManager): Promise<void> {
+    await (transaction ?? this.connection)
+      .getRepository(ProblemDataVersionKeepEntity)
+      .delete({ problemDataVersionId: version.id });
   }
 }

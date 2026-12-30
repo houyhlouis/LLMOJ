@@ -2,6 +2,7 @@ import { TypeOrmModule } from "@nestjs/typeorm";
 
 import { QueryMetricsLogger, QUERY_TIMING_THRESHOLD_MS } from "./query-metrics";
 
+import { AiQuerySubscriber } from "../ai/observability/events";
 import { ConfigService } from "../config/config.service";
 import { LockLeaseSubscriber } from "../redis/lock-lease.subscriber";
 
@@ -27,7 +28,7 @@ export const databaseProviders = [
       password: configService.config.services.database.password,
       database: configService.config.services.database.database,
       entities: [`${__dirname}/../**/*.entity{.ts,.js}`],
-      subscribers: [LockLeaseSubscriber],
+      subscribers: [LockLeaseSubscriber, AiQuerySubscriber],
       logger: new QueryMetricsLogger(!!process.env.LIBREOJ_LOG_SQL),
       maxQueryExecutionTime: QUERY_TIMING_THRESHOLD_MS,
       synchronize: isSchemaSyncEnabled()

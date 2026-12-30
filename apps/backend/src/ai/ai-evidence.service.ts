@@ -8,6 +8,7 @@ import { DataSource, EntityManager, In, LessThan, Not } from "typeorm";
 
 import {
   AI_EVIDENCE_FILE,
+  aiCompilerDiagnostic,
   AiArtifactRef,
   AiArtifactRole,
   AiFailureKind,
@@ -17,11 +18,13 @@ import {
 } from "@libreoj/judge-protocol";
 
 import { AiEvidenceState, AiObservationEntity, StoredAiArtifact, StoredAiObservation } from "./ai-observation.entity";
+import { bindOrigin, EvidenceRequest, evidenceOrigin, protectedOrigin, protectedStatus } from "./ai-evidence-policy";
 import { AiJobEntity } from "./ai.entity";
 import { AiError } from "./ai.types";
 import type { AiReplayRecord } from "./ai-replay";
 
 import { logger } from "../logger";
+import { retryTransaction } from "../database/transaction-retry";
 import { FileService, MinioSignFor, TEMPORARY_OBJECT_PREFIX } from "../file/file.service";
 
 const OBJECT_PREFIX = `${TEMPORARY_OBJECT_PREFIX}ai-evidence/`;
@@ -60,6 +63,7 @@ export interface EvidenceSource {
 }
 
 export interface RecordOptions {
+  request?: EvidenceRequest;
   // The job's run that records it
   runToken?: string;
   // A failure the job went on after: not the one that ended its run
@@ -68,6 +72,7 @@ export interface RecordOptions {
 
 /** What the job's owner sees of an observation. */
 export type AiObservationView = Omit<StoredAiObservation, "attemptId"> & {
+  protected?: boolean;
   id: string;
   createdAt: Date;
   expiresAt: Date;
@@ -78,7 +83,7 @@ export type AiObservationView = Omit<StoredAiObservation, "attemptId"> & {
 
 export type AiFailureSummary = Pick<
   AiObservationView,
-  "id" | "kind" | "phase" | "role" | "candidate" | "subject" | "verdict" | "evidence" | "expiresAt"
+  "protected" | "id" | "kind" | "phase" | "role" | "candidate" | "subject" | "verdict" | "evidence" | "expiresAt"
 >;
 
 function stateOf(observation: AiFailureObservation, artifacts: StoredAiArtifact[]): AiEvidenceState {
@@ -111,7 +116,7 @@ export class AiEvidenceService {
    * nothing new. Returns the ID of the observation that ended the run.
    */
   async record(
-    job: Pick<AiJobEntity, "id">,
+    job: Pick<AiJobEntity, "id"> & Partial<Pick<AiJobEntity, "state">>,
     failure: AiRunFailure,
     source: EvidenceSource,
     options: RecordOptions = {}
@@ -127,11 +132,18 @@ export class AiEvidenceService {
     const rows: AiObservationEntity[] = [];
     for (const [index, observation] of failure.observations.entries()) {
       const id = ids[index];
+      const caseOrigin = bindOrigin(observation, failure, options.request, job.state?.problemHelpers);
       const artifacts: StoredAiArtifact[] = [];
       for (const artifact of observation.artifacts) {
         // eslint-disable-next-line no-await-in-loop -- One artifact at a time
         const missing = refusal || (await this.store(id, artifact, source));
-        artifacts.push({ ...artifact, stored: !missing, ...(missing ? { missing } : {}) });
+        artifacts.push({
+          ...artifact,
+          caseOrigin,
+          ...(caseOrigin === "protected_holdout" && { classification: "hidden-test" as const }),
+          stored: !missing,
+          ...(missing ? { missing } : {})
+        });
       }
       rows.push({
         id,
@@ -143,6 +155,10 @@ export class AiEvidenceService {
         bytes: artifacts.reduce((sum, artifact) => sum + (artifact.stored ? artifact.size : 0), 0),
         observation: {
           ...observation,
+          caseOrigin,
+          validationChecked: caseOrigin === "author_validation" ? true : undefined,
+          helperChecked: caseOrigin === "program_source" ? true : undefined,
+          ...(observation.difference ? { difference: { ...observation.difference, caseOrigin } } : {}),
           artifacts,
           origin: source.origin,
           operation: failure.operation,
@@ -156,7 +172,9 @@ export class AiEvidenceService {
       });
     }
     // Recorded at the same time elsewhere (e.g. by the cleanup of another backend): the same rows and objects
-    await this.repository.createQueryBuilder().insert().into(AiObservationEntity).values(rows).orIgnore().execute();
+    await retryTransaction(() =>
+      this.repository.createQueryBuilder().insert().into(AiObservationEntity).values(rows).orIgnore().execute()
+    );
     return ids[0];
   }
 
@@ -174,6 +192,7 @@ export class AiEvidenceService {
     const id = observationId(attemptId, 0);
     const now = new Date();
     const observation: StoredAiObservation = {
+      caseOrigin: "unknown",
       kind: observed.kind,
       fatal: true,
       phase: (observed.phase || "queued").slice(0, 64),
@@ -185,7 +204,7 @@ export class AiEvidenceService {
       attemptId,
       ...(options.context ? { context: options.context } : {})
     };
-    await this.repository
+    const insert = this.repository
       .createQueryBuilder()
       .insert()
       .into(AiObservationEntity)
@@ -201,8 +220,8 @@ export class AiEvidenceService {
         createdAt: now,
         expiresAt: new Date(+now + EVIDENCE_RETENTION)
       })
-      .orIgnore()
-      .execute();
+      .orIgnore();
+    await retryTransaction(() => insert.execute());
     return id;
   }
 
@@ -241,8 +260,8 @@ export class AiEvidenceService {
       } finally {
         await file.close();
       }
-    } catch (error) {
-      logger.error(`Failed to store the AI failure evidence ${artifact.name} of observation ${id}: ${error}`);
+    } catch {
+      logger.error(`Failed to store AI evidence of observation ${id}`);
       return "It couldn't be stored";
     } finally {
       await local?.done?.().catch(() => undefined);
@@ -311,9 +330,36 @@ export class AiEvidenceService {
   }
 
   private view(row: AiObservationEntity, job: AiJobEntity): AiObservationView {
+    if (protectedOrigin(evidenceOrigin(row.observation)))
+      return {
+        ...protectedStatus(row),
+        current: this.isCurrent(row, job),
+        origin:
+          row.observation.origin === "judge" || row.observation.origin === "local" ? row.observation.origin : "backend",
+        operation: row.observation.operation === "validate-reference" ? "validate-reference" : "generate"
+      };
     // The attempt ID is the judge task's or the runner's own; the owner sees the observation's
     const observation: Omit<StoredAiObservation, "attemptId"> & { attemptId?: string } = { ...row.observation };
     delete observation.attemptId;
+    delete observation.sourceHashes;
+    delete observation.generatorDraw;
+    if (observation.replays)
+      observation.replays = observation.replays.map(replay => {
+        if (replay.check !== "compile" || !replay.runs) return replay;
+        return {
+          ...replay,
+          runs: replay.runs.map(run => ({
+            ...run,
+            summary:
+              run.summary &&
+              aiCompilerDiagnostic(run.summary, {
+                extraSourceFiles: job.state?.protocolExtraSourceFiles,
+                graderCode: job.state?.graderCode,
+                privateProgram: job.state?.problemHelpers?.includes(observation.role)
+              })
+          }))
+        };
+      });
     return {
       ...observation,
       id: row.id,
@@ -348,18 +394,19 @@ export class AiEvidenceService {
     });
     for (const job of failed) {
       const row = rows.find(candidate => candidate.jobId === job.id && this.isCurrent(candidate, job));
-      if (row)
+      if (row) {
+        const { id, kind, phase, role, verdict, evidence, expiresAt, protected: withheld } = this.view(row, job);
         result.get(job.id).failure = {
-          id: row.id,
-          kind: row.kind,
-          phase: row.observation.phase,
-          role: row.observation.role,
-          candidate: row.observation.candidate,
-          subject: row.observation.subject,
-          verdict: row.observation.verdict,
-          evidence: row.evidence,
-          expiresAt: row.expiresAt
+          id,
+          kind,
+          phase,
+          role,
+          verdict,
+          evidence,
+          expiresAt,
+          ...(withheld ? { protected: true } : {})
         };
+      }
     }
     return result;
   }
@@ -368,6 +415,7 @@ export class AiEvidenceService {
   private async storedArtifact(job: AiJobEntity, id: string, role: AiArtifactRole) {
     const row = await this.repository.findOneBy({ id, jobId: job.id });
     if (!row) throw new AiError("NO_SUCH_OBSERVATION");
+    if (protectedOrigin(evidenceOrigin(row.observation))) throw new AiError("EVIDENCE_UNAVAILABLE");
     const artifact = row.observation.artifacts.find(candidate => candidate.role === role);
     if (!artifact) throw new AiError("NO_SUCH_OBSERVATION");
     if (!artifact.stored || row.evidence === "expired" || row.expiresAt <= new Date())
@@ -394,8 +442,9 @@ export class AiEvidenceService {
   }
 
   /** A short-lived link to download an artifact. */
-  async downloadLink(job: AiJobEntity, id: string, role: AiArtifactRole) {
+  async downloadLink(job: AiJobEntity, id: string, role: AiArtifactRole, authorize: () => Promise<void>) {
     const artifact = await this.storedArtifact(job, id, role);
+    await authorize();
     return await this.fileService.signDownloadLink({
       uuid: evidenceObject(id, role),
       downloadFilename: `ai-failure-${id.slice(0, 8)}-${role}${artifact.binary ? ".bin" : ".txt"}`,
@@ -407,7 +456,14 @@ export class AiEvidenceService {
   /** The text of a stored artifact, up to `limit` characters (e.g. a compiler's diagnostics for a repair). */
   async readText(jobId: string, id: string, role: AiArtifactRole, limit: number): Promise<string> {
     const row = await this.repository.findOneBy({ id, jobId });
-    const artifact = row?.observation.artifacts.find(candidate => candidate.role === role);
+    if (
+      !row ||
+      row.evidence === "expired" ||
+      row.expiresAt <= new Date() ||
+      protectedOrigin(evidenceOrigin(row.observation))
+    )
+      return null;
+    const artifact = row.observation.artifacts.find(candidate => candidate.role === role);
     if (!artifact?.stored) return null;
     const data = await this.fileService.readObjectRange(
       evidenceObject(id, role),

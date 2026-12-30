@@ -10,7 +10,7 @@ export const startVirtual = createPostApi<ApiTypes.StartVirtualRequestDto, ApiTy
   "contest/startVirtual",
   {}
 );
-export const save = createPostApi<ApiTypes.ContestRequestDto, void>("contest/save", {});
+export const save = createPostApi<ApiTypes.ContestSaveRequestDto, void>("contest/save", {});
 export const delete_ = createPostApi<ApiTypes.ContestRequestDto, void>("contest/delete", {});
 export const saveProblem = createPostApi<ApiTypes.ContestRequestDto, void>("contest/saveProblem", {});
 export const removeProblem = createPostApi<ApiTypes.ContestRequestDto, void>("contest/removeProblem", {});

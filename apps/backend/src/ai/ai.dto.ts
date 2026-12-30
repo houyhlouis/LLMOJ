@@ -1,5 +1,7 @@
 import {
+  Allow,
   IsString,
+  IsObject,
   IsArray,
   ArrayMaxSize,
   ArrayUnique,
@@ -11,6 +13,7 @@ import {
   IsBoolean,
   Length,
   ValidateNested,
+  ValidateIf,
   IsDefined,
   Matches
 } from "class-validator";
@@ -21,6 +24,9 @@ import { AI_PROGRAM_ROLE } from "@libreoj/judge-protocol";
 import { AiAction } from "./ai.entity";
 import { AiRetryFrom } from "./ai.types";
 import { MAX_CONFIGURED_OUTPUT_TOKENS } from "./ai-validation";
+
+import { CreateRequestDto } from "../common/create-request.dto";
+import { Locale } from "../common/locale.type";
 
 export class LlmConfigurationDto {
   @IsOptional() @IsIn(["off", "json_schema"]) structuredOutput?: "off" | "json_schema";
@@ -74,7 +80,14 @@ export class SaveAiConfigurationDto {
 
   @IsOptional() @IsBoolean() clearSearchKey?: boolean;
 }
-export class StartAiJobDto {
+export class AiAttachmentSelectionDto {
+  @IsString() digest: string;
+  @IsArray() @ArrayMaxSize(4096) @IsString({ each: true }) publicFileIds: string[];
+}
+
+export class StartAiJobDto extends CreateRequestDto {
+  @IsOptional() @IsIn(Object.values(Locale)) translationTarget?: Locale;
+  @IsOptional() @IsIn(["fill_missing", "review"]) translationMode?: "fill_missing" | "review";
   @IsOptional() @IsBoolean() candidatePreview?: boolean;
   @IsOptional()
   @IsArray()
@@ -84,8 +97,19 @@ export class StartAiJobDto {
   @Min(1, { each: true })
   candidateSubmissionIds?: number[];
 
-  @IsOptional() @IsIn(["default", "qualify_first", "metadata_only"]) workflow?:
-    "default" | "qualify_first" | "metadata_only";
+  @IsOptional() @IsString() @Length(1, 128) expectedRevision?: string;
+  @IsOptional() @IsString() @Matches(/^[a-f0-9]{64}$/) scopeDigest?: string;
+  @IsOptional() @IsBoolean() stageMaterial?: boolean;
+  @IsOptional() @IsString() @Length(1, 1024) materialHandle?: string;
+  @IsOptional()
+  @IsArray()
+  @ArrayUnique()
+  @IsIn(["tags", "difficulty", "translate", "source"], { each: true })
+  metadataSteps?: ("tags" | "difficulty" | "translate" | "source")[];
+  @IsOptional() @IsBoolean() skipTutorial?: boolean;
+
+  @IsOptional() @IsIn(["default", "qualify_first", "metadata_only", "draft_only"]) workflow?:
+    "default" | "qualify_first" | "metadata_only" | "draft_only";
   @IsOptional() @IsIn(["private", "summaries", "model_visible"]) corpusPolicy?:
     "private" | "summaries" | "model_visible";
 
@@ -95,6 +119,12 @@ export class StartAiJobDto {
   action: AiAction;
 
   @IsOptional() @IsString() @Length(1, 4096) attachmentToken?: string;
+
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => AiAttachmentSelectionDto)
+  attachmentSelection?: AiAttachmentSelectionDto;
 
   @IsOptional() @IsInt() @Min(5) @Max(1000) count?: number;
 
@@ -134,8 +164,14 @@ export class AiRetryJobDto extends AiJobIdDto {
 export class AiFailuresDto {
   @IsString() @Length(36, 36) jobId: string;
 }
+export class AiComparisonWaiverDto {
+  digest: string;
+  reason: string;
+}
 export class AiCandidateApprovalDto extends AiFailuresDto {
   @IsString() @Matches(/^[a-f0-9]{64}$/) digest: string;
+  // Validate the whole waiver with the locked outcome set so invalid requests get the candidate error code.
+  @Allow() waiver?: AiComparisonWaiverDto;
 }
 export class AiFailureArtifactDto extends AiFailuresDto {
   // The observation
@@ -174,6 +210,7 @@ export class AiJobSummaryQueryDto extends AiJobQueryDto {
   @IsOptional() @IsString() @Matches(/^[a-f0-9]{64}$/) ifVersion?: string;
 }
 export class AiJobDetailDto extends AiJobIdDto {
+  @ValidateIf((_object, value) => value !== undefined) @IsBoolean() includeSpans?: boolean;
   @IsOptional() @IsInt() @Min(1) ifRevision?: number;
 }
 

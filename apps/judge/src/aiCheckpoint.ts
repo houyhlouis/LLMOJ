@@ -77,7 +77,14 @@ async function readKept(filename: string, binding?: string): Promise<Buffer | nu
 }
 
 // Writes a kept file in one step: a reader sees all of it or none
-async function writeKept(directory: string, name: string, data: Buffer, mode: number, binding?: string) {
+async function writeKept(
+  directory: string,
+  name: string,
+  data: Buffer,
+  mode: number,
+  binding?: string,
+  isCanceled?: () => boolean
+) {
   if (binding && data.length > MAX_FILE) return;
   await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
   const temporary = path.join(directory, `.${name}.${crypto.randomUUID()}`);
@@ -86,7 +93,7 @@ async function writeKept(directory: string, name: string, data: Buffer, mode: nu
       mode,
       flag: "wx"
     });
-    await fs.promises.rename(temporary, path.join(directory, name));
+    if (!isCanceled?.()) await fs.promises.rename(temporary, path.join(directory, name));
   } finally {
     await fs.promises.rm(temporary, { force: true });
   }
@@ -143,14 +150,21 @@ export class JobBuilds {
     return binary;
   }
 
-  async keep(key: string, binary: Buffer) {
+  async keep(key: string, binary: Buffer, isCanceled?: () => boolean) {
     if (!KEY.test(key)) return;
     try {
       if (this.verified)
-        await writeKept(this.directory, `v2-${key}`, binary, 0o400, `build:v2:${this.jobId.toLowerCase()}:${key}`);
-      else await writeKept(this.directory, key, binary, 0o500);
-    } catch (error) {
-      winston.warn(`Couldn't keep an AI build: ${String(error?.message || error)}`);
+        await writeKept(
+          this.directory,
+          `v2-${key}`,
+          binary,
+          0o400,
+          `build:v2:${this.jobId.toLowerCase()}:${key}`,
+          isCanceled
+        );
+      else await writeKept(this.directory, key, binary, 0o500, undefined, isCanceled);
+    } catch {
+      winston.warn("Couldn't keep an AI build");
     }
   }
 }
@@ -185,16 +199,24 @@ export class GeneratorInputs {
     if (cohort) this.binding = `input:v3:${jobId.toLowerCase()}:${namespace}`;
   }
 
-  private name(role: string, subtask: number, caseIndex: number) {
+  private name(role: string, subtask: number, caseIndex: number, draw?: string) {
+    if (draw !== undefined && !/^[a-z]+-[0-7]$/.test(draw)) throw new Error("Invalid draw");
     if (!GENERATOR.test(role) || !Number.isSafeInteger(subtask) || !Number.isSafeInteger(caseIndex) || subtask < 0)
       throw new Error("Invalid generated input");
-    return `${role}-${subtask}-${caseIndex}.in`;
+    return `${role}-${subtask}-${caseIndex}${draw ? `-${draw}` : ""}.in`;
   }
 
-  async take(role: string, subtask: number, caseIndex: number): Promise<Buffer | null> {
-    const name = this.name(role, subtask, caseIndex);
+  async take(
+    role: string,
+    subtask: number,
+    caseIndex: number,
+    draw?: string,
+    confirmed?: (bytes: Buffer) => boolean
+  ): Promise<Buffer | null> {
+    const name = this.name(role, subtask, caseIndex, draw);
     const input = await readKept(path.join(this.directory, name), this.binding && `${this.binding}:${name}`);
     if (input) {
+      if (confirmed && !confirmed(input)) return null;
       this.reused++;
       // The job's directory is what's pruned
       await touch(path.dirname(this.directory));
@@ -202,8 +224,8 @@ export class GeneratorInputs {
     return input;
   }
 
-  async keep(role: string, subtask: number, caseIndex: number, input: Buffer) {
-    const name = this.name(role, subtask, caseIndex);
+  async keep(role: string, subtask: number, caseIndex: number, input: Buffer, draw?: string) {
+    const name = this.name(role, subtask, caseIndex, draw);
     try {
       const space = await (
         fs.promises as unknown as { statfs: (filename: string) => Promise<{ bavail: number; bsize: number }> }
@@ -221,8 +243,8 @@ export class GeneratorInputs {
       await writeKept(this.directory, name, input, 0o400, this.binding && `${this.binding}:${name}`);
       this.kept += bytes;
       await touch(path.dirname(this.directory));
-    } catch (error) {
-      winston.warn(`Couldn't keep a generated AI input: ${String(error?.message || error)}`);
+    } catch {
+      winston.warn("Couldn't keep a generated AI input");
     }
   }
 

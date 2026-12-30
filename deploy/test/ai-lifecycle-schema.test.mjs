@@ -15,6 +15,7 @@ const metadata = (present = false, corrupt = false) => ({ query: async sql => {
 } });
 
 test('all Part 38 changes are exact additive DDL and accept no removals or type substitutions', async () => {
+  assert(AI_LIFECYCLE_SQL.includes('ALTER TABLE `ai_response_checkpoint` ADD `pricing` longtext NULL'));
   assert.deepEqual(validateQueries(AI_LIFECYCLE_SQL), AI_LIFECYCLE_SQL);
   await validateAiLifecycleSchema(metadata(), AI_LIFECYCLE_SQL);
   await validateAiLifecycleSchema(metadata(true), []);
@@ -44,7 +45,7 @@ test('numeric defaults match the exact quoted MariaDB DDL, without accepting alt
 
 const changedMetadata = change => ({ query: async sql => change(sql, await metadata(true).query(sql)) });
 
-test('all 18 existing lifecycle columns still reject type, nullability, default, extra and comment drift', async () => {
+test('all 19 existing lifecycle columns still reject type, nullability, default, extra and comment drift', async () => {
   for (const [table, column] of AI_LIFECYCLE_COLUMNS) {
     const matching = (sql, row) => sql.includes('information_schema.COLUMNS') && sql.includes(`TABLE_NAME='${table}'`) && row.columnName === column;
     for (const change of [

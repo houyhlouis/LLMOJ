@@ -17,7 +17,7 @@ import {
 import { CurrentUser } from "../common/user.decorator";
 import { UserEntity } from "../user/user.entity";
 import { Locale } from "../common/locale.type";
-import { DiscussionPermissionType, DiscussionService } from "../discussion/discussion.service";
+import { DiscussionService } from "../discussion/discussion.service";
 import { UserService } from "../user/user.service";
 import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
 import { ProblemService } from "../problem/problem.service";
@@ -63,27 +63,22 @@ export class HomepageController {
         : (Object.keys(homepageSettings.annnouncements.items)[0] as Locale);
     const annnouncementIds = annnouncementsLocale ? homepageSettings.annnouncements.items[annnouncementsLocale] : [];
 
+    const [viewDiscussion, viewUsers, viewProblem] = await Promise.all(
+      [UserPrivilegeType.ViewDiscussion, UserPrivilegeType.ViewUsers, UserPrivilegeType.ViewProblem].map(permission =>
+        this.userPrivilegeService.userHasPrivilege(currentUser, permission)
+      )
+    );
     const [annnouncements, topUsers, latestUpdatedProblems] = await Promise.all([
-      this.discussionService.findDiscussionsByExistingIds(annnouncementIds).then(async discussions => {
-        const visible = await Promise.all(
-          discussions
-            .filter(x => x)
-            .map(async discussion =>
-              (await this.discussionService.userHasPermission(currentUser, discussion, DiscussionPermissionType.View))
-                ? await this.discussionService.getDiscussionMeta(discussion)
-                : null
-            )
-        );
-        return visible.filter(Boolean);
-      }),
-      this.homepageService
-        .getTopUsers()
-        .then(async users =>
-          (await this.userPrivilegeService.userHasPrivilege(currentUser, UserPrivilegeType.ViewUsers))
-            ? await Promise.all(users.map(user => this.userService.getUserMeta(user, currentUser)))
-            : []
-        ),
+      viewDiscussion
+        ? this.discussionService
+            .findVisibleDiscussionsByIds(currentUser, annnouncementIds)
+            .then(rows => Promise.all(rows.map(row => this.discussionService.getDiscussionMeta(row))))
+        : [],
+      viewUsers
+        ? this.homepageService.getTopUsers().then(users => this.userService.getRankedUserMetas(users, currentUser))
+        : [],
       (async () => {
+        if (!viewProblem) return [];
         const candidates = await this.homepageService.getLatestUpdatedProblems();
         const visible = await Promise.all(
           candidates.map(problem =>
@@ -91,25 +86,20 @@ export class HomepageController {
           )
         );
         const problems = candidates.filter((_, i) => visible[i]);
-        const acceptedSubmissions =
-          currentUser && (await this.submissionService.getUserLatestSubmissionByProblems(currentUser, problems, true));
-        const nonAcceptedSubmissions =
+        const [titles, latest] = await Promise.all([
+          this.problemService.getProblemLocalizedTitles(
+            problems,
+            problems.map(problem => (problem.locales.includes(request.locale) ? request.locale : problem.locales[0]))
+          ),
           currentUser &&
-          (await this.submissionService.getUserLatestSubmissionByProblems(
-            currentUser,
-            problems.filter(problem => !acceptedSubmissions.has(problem.id))
-          ));
+            this.submissionService.getUserLatestSubmissionByProblems(currentUser, problems, "preferAccepted")
+        ]);
         return await Promise.all(
-          problems.map(async problem => {
-            const submission =
-              currentUser && (acceptedSubmissions.get(problem.id) || nonAcceptedSubmissions.get(problem.id));
-
+          problems.map(async (problem, index) => {
+            const submission = currentUser && latest.get(problem.id);
             return <GetHomepageResponseProblemDto>{
               meta: await this.problemService.getProblemMeta(problem),
-              title: await this.problemService.getProblemLocalizedTitle(
-                problem,
-                problem.locales.includes(request.locale) ? request.locale : problem.locales[0]
-              ),
+              title: titles[index],
               submission: submission && (await this.submissionService.getSubmissionBasicMeta(submission))
             };
           })

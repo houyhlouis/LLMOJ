@@ -29,6 +29,12 @@ interface RedisWithLock extends Redis {
 
 const LOCK_RETRY_DELAY = 1000;
 const LOCK_MAX_RETRY = 30;
+export class LockContentionError extends Error {
+  constructor(readonly resource: string) {
+    super(`Retries limit exceeded while attempting to lock ${JSON.stringify(resource)}`);
+  }
+}
+
 type LockCommand = (action: "lock" | "refresh" | "check" | "unlock", ...ttl: number[]) => Promise<unknown>;
 
 @Injectable()
@@ -92,8 +98,7 @@ export class LockService implements OnModuleDestroy {
         assertLockLeasesHeld();
         sentAt = performance.now();
         if (await command("lock", LOCK_TTL)) break;
-        if (attempt === LOCK_MAX_RETRY)
-          throw new Error(`Retries limit exceeded while attempting to lock ${JSON.stringify(name)}`);
+        if (attempt === LOCK_MAX_RETRY) throw new LockContentionError(name);
         await delay(LOCK_RETRY_DELAY, undefined, { signal });
       }
       /* eslint-enable no-await-in-loop */
@@ -117,6 +122,11 @@ export class LockService implements OnModuleDestroy {
     } finally {
       this.active.delete(lease);
     }
+  }
+
+  /** Advisory only. An ordinary lock can change owners immediately after this check. */
+  async isLocked(name: string): Promise<boolean> {
+    return !!(await this.redis.exists(name));
   }
 
   /** Run a callback while its token owns the named key. */

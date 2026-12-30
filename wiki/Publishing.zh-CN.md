@@ -62,7 +62,7 @@ LLMOJ 不创建发布版本，也不使用版本标签。安装器和升级程�
 
 推送涉及安装器的改动之前，请在全新的 Ubuntu 服务器上测试两个安装器（`install.sh` 和 `install.zh-CN.sh`）：`all` 和 `web` 模式、自定义端口、默认和自定义 Docker 源、第一个管理员以及远程评测机。推送之后，请检查：
 
-1. 该提交已通过 CI：**Code**（它还会对解压后的源码包进行构建、类型检查和代码检查，并检查文档中写的协议版本与代码一致）、两种架构的 **Native**，以及改动了软件包清单、锁文件或依赖审计时的 **Dependencies**。只改动 Markdown 文档的推送会跳过 **Native**；需要时请手动运行 `ci.yml`（见[测试](../README-DEVELOPMENT.zh-CN.md#测试)）。
+1. 该提交已通过 CI：**Code**（它还会对解压后的源码包进行构建、类型检查和代码检查，并检查文档中写的协议版本与代码一致）、两种架构的 **Native**，以及改动了软件包清单、锁文件或依赖审计时的 **Dependencies**。只改动 Markdown 文档的推送会跳过 **Native**；需要时请手动运行 `ci.yml`（见[测试](../README-DEVELOPMENT.zh-CN.md#测试)）。手动运行 `ci.yml` 并传入 `-f baseline=COMMIT` 时，CI 运行 `judging-benchmark` 和 `ai-benchmark` 对比矩阵而不执行常规测试作业（见[容量](Capacity.zh-CN.md#两个版本的评测配对对比)与[AI 执行配对对比](Capacity.zh-CN.md#ai-执行配对对比)）。
 2. 已发布的 Wiki 一致：`python3 deploy/export-wiki.py --compare ~/llmoj-wiki` 的退出码为 0（不是 0 时请先发布页面）。
 
 ## 从源码包创建新仓库

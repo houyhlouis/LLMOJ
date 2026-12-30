@@ -6,7 +6,6 @@ import { ProblemService } from "../problem/problem.service";
 import { SettingsService } from "../settings/settings.service";
 import { UserService } from "../user/user.service";
 import { ConfigService } from "../config/config.service";
-import { UserEntity } from "../user/user.entity";
 import { ProblemEntity } from "../problem/problem.entity";
 
 @Injectable()
@@ -26,13 +25,11 @@ export class HomepageService {
     await this.settingsService.set(settings);
   }
 
-  async getTopUsers(): Promise<UserEntity[]> {
-    const [users] = await this.userService.getUserList(
+  async getTopUsers() {
+    return await this.userService.getTopUsers(
       this.configService.config.preference.misc.sortUserByRating ? "rating" : "acceptedProblemCount",
-      0,
       this.configService.config.preference.pagination.homepageUserList
     );
-    return users;
   }
 
   async getLatestUpdatedProblems(): Promise<ProblemEntity[]> {

@@ -37,6 +37,7 @@ import {
 import { getDiscussionDisplayTitle } from "../utils";
 import { AiTutorialStatus } from "@/pages/ai/AiTutorialBinding";
 import toast from "@/utils/toast";
+import { OperationKeys } from "@/utils/operationKey";
 import UserLink from "@/components/UserLink";
 import formatDateTime from "@/utils/formatDateTime";
 import UserAvatar from "@/components/UserAvatar";
@@ -883,17 +884,20 @@ let DiscussionViewPage: React.FC<DiscussionViewPageProps> = props => {
   }
 
   const [newReplyContent, setNewReplyContent] = useState("");
+  const [keys] = useState(() => new OperationKeys());
   async function onAddNewReply(content: string) {
+    const newReply = { discussionId: discussion.meta.id, content };
     const { requestError, response } = await api.discussion.createDiscussionReply({
-      discussionId: discussion.meta.id,
-      content: content
+      ...newReply,
+      ...keys.of(newReply)
     });
 
     if (requestError) toast.error(requestError(_));
     else if (response.error) toast.error(_(`.errors.${response.error}`));
     else {
+      keys.done();
       setItems(items => [
-        ...items,
+        ...items.filter(item => item.reply?.id !== response.reply.id),
         {
           type: "Reply",
           reply: response.reply

@@ -12,7 +12,6 @@ import {
   AI_EVIDENCE_LIMITS,
   AiArtifactRef,
   AiArtifactRole,
-  AiExecutionMeasure,
   AiExecutionProfile,
   AiFailureKind,
   AiFailureObservation,
@@ -66,6 +65,7 @@ async function readStart(data: EvidenceData, limit: number): Promise<{ bytes: Bu
  */
 export async function pinEvidence(error: unknown, directory: string) {
   const pin = async (details: FailureDetails) => {
+    if (details?.generatorDraw) return;
     for (const role of ROLES) {
       const value = details?.data?.[role];
       if (value && !Buffer.isBuffer(value) && path.resolve(value.path).startsWith(`${path.resolve(directory)}/`))
@@ -92,8 +92,6 @@ export interface EvidenceOptions {
   profile: AiExecutionProfile;
   // The builtin comparison, to show where outputs first differ; null with a custom checker
   comparison: AiOutputComparison | null;
-  // The latest run of each program, by role
-  measures?: Map<string, AiExecutionMeasure>;
 }
 
 function summaryOf(details: FailureDetails) {
@@ -134,10 +132,11 @@ export async function keepFailure(error: unknown, phase: string, options: Eviden
   };
   const observations: AiFailureObservation[] = [];
   for (const [index, item] of items.entries()) {
+    const caseOrigin = item.caseOrigin || "unknown";
     const artifacts: AiArtifactRef[] = [];
     const kept: Partial<Record<AiArtifactRole, Buffer>> = {};
     let evidenceError: string;
-    for (const role of keep ? ROLES : []) {
+    for (const role of keep && !item.generatorDraw ? ROLES : []) {
       const value = item.data?.[role];
       if (!value) continue;
       try {
@@ -158,7 +157,8 @@ export async function keepFailure(error: unknown, phase: string, options: Eviden
         artifacts.push({
           name,
           role,
-          classification: role === "diagnostics" ? "author-private" : item.classification || "author-private",
+          caseOrigin,
+          classification: caseOrigin === "protected_holdout" ? "hidden-test" : item.classification || "author-private",
           size: bytes.length,
           sha256: sha256(bytes),
           originalSize,
@@ -166,34 +166,41 @@ export async function keepFailure(error: unknown, phase: string, options: Eviden
           binary: preview.binary
         });
         if (bytes.length < originalSize) evidenceError = "Only the start of an artifact was kept: the evidence limit";
-      } catch (e) {
-        evidenceError = `An artifact couldn't be kept (${String(e?.code || e?.message || e).slice(0, 100)})`;
+      } catch {
+        evidenceError = "An artifact couldn't be kept";
       }
     }
     const difference =
       item.kind === "solver_disagreement" && kept.actual && kept.expected && options.comparison
         ? firstDifference(kept.actual, kept.expected, options.comparison)
         : null;
-    // A wrong output's run succeeded: its measurements are those of the program's latest run
-    const execution =
-      item.execution ||
-      (index === 0 && item.kind === "solver_disagreement" && item.role ? options.measures?.get(item.role) : undefined);
+    // No free-form diagnostic, even from an outer error wrapper, crosses
+    // the private stdin boundary. Coordinates are enough to replay the draw.
+    const summary =
+      item.kind === "generator_not_reproducible"
+        ? "The same case value run twice produced different bytes"
+        : "Generator execution failed";
+    const description = index === 0 ? message : summaryOf(item);
     observations.push({
+      caseOrigin,
       kind: item.kind || "infrastructure_error",
       fatal: index === 0,
       ...(item.relation ? { relation: item.relation } : {}),
       phase: (item.phase || main.phase).slice(0, 64),
       ...(item.role ? { role: item.role } : {}),
       ...(item.candidate ? { candidate: item.candidate } : {}),
-      ...(item.subject ? { subject: item.subject.slice(0, AI_EVIDENCE_LIMITS.label) } : {}),
+      ...(!item.generatorDraw && item.subject ? { subject: item.subject.slice(0, AI_EVIDENCE_LIMITS.label) } : {}),
       ...(item.subtask ? { subtask: item.subtask } : {}),
+      ...(item.generator && item.kind === "validator_rejection" && { generator: item.generator }),
+      ...(item.generatorDraw && { generatorDraw: item.generatorDraw }),
+      ...(item.selfEval && item.kind === "compile_error" && { selfEvalLink: true }),
       ...(item.scenarioIndex != null ? { scenarioIndex: item.scenarioIndex } : {}),
       ...(item.verdict ? { verdict: item.verdict } : {}),
       ...(item.expectedBasis ? { expectedBasis: item.expectedBasis } : {}),
-      ...(execution ? { execution } : {}),
-      ...(difference ? { difference } : {}),
+      ...(item.execution ? { execution: item.execution } : {}),
+      ...(difference ? { difference: { ...difference, caseOrigin } } : {}),
       ...(item.search ? { search: item.search } : {}),
-      summary: index === 0 ? message : summaryOf(item),
+      summary: item.generatorDraw ? summary : description,
       artifacts,
       ...(evidenceError ? { evidenceError } : {})
     });

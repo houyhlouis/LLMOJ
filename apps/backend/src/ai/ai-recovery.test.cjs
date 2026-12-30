@@ -118,10 +118,16 @@ test('old bound and published hashes resume after source-title snapshot expansio
       legacy.submittable = true;
       job.state.testdataPublishedSnapshotHash = svc.testdataFingerprint(legacy);
     }
-    const current = {...legacy, originalProblemTitle: 'Source display title added to commit snapshots'};
+    const current = {...legacy, statementRevision: '0.before', originalProblemTitle: 'Source display title added to commit snapshots'};
     const oldHash = published ? job.state.testdataPublishedSnapshotHash : job.state.testdataSnapshotHash;
     assert.equal(svc.testdataFingerprint(current), oldHash, 'the new display label cannot invalidate a durable checkpoint');
     assert.equal(svc.sampleIndependentFingerprint(current), svc.sampleIndependentFingerprint(legacy));
+    const corrected = {...current, statementRevision: "1.after", samples: [{inputData: "1", outputData: "2"}]};
+    assert.notEqual(svc.testdataFingerprint(current), svc.testdataFingerprint(corrected));
+    assert.equal(svc.sampleIndependentFingerprint(current), svc.sampleIndependentFingerprint(corrected));
+    const tutorialSnapshotHash = svc.problemSnapshotFingerprint({...legacy, originalProblemTitle: current.originalProblemTitle});
+    assert.equal(svc.tutorialFingerprint({tutorialSnapshotHash}, current), tutorialSnapshotHash);
+    assert.notEqual(svc.tutorialFingerprint({tutorialSnapshotHash}, {...current, statementRevision:"1.after"}),tutorialSnapshotHash);
     svc.model = async () => assert.fail('unchanged checkpoint must reuse its cached programs');
     let attempts = 0;
     svc.runSandbox = async () => {attempts++; throw new Error('LEGACY_PROGRAMS_REUSED');};
@@ -223,7 +229,7 @@ test("all-pipeline metadata and translation changes happen before generation fin
   job.action = "all";
   job.ownerId = 1;
   job.problemId = 8;
-  svc.config = async () => ({});
+  svc.config = async () => ({ llm: { type: "chat", model: "test" } });
   svc.assertJob = async () => ({ id: 1 });
   svc.editable = async () => ({ id: 8, type: "Traditional" });
   svc.snapshot = async () => structuredClone(snapshot);

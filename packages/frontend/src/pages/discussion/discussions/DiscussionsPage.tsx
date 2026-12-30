@@ -6,12 +6,13 @@ import { v4 as uuid } from "uuid";
 
 import style from "./DiscussionsPage.module.less";
 
+import { pageCursors, pageNeighbours, pageOf } from "@/utils/pageCursors";
 import { defineRoute, RouteError } from "@/AppRouter";
 import { appState } from "@/appState";
 import api from "@/api";
 import { useLocalizer, useScreenWidthWithin, useNavigationChecked, Link } from "@/utils/hooks";
 import UserSearch from "@/components/UserSearch";
-import { Pagination } from "@/components/Pagination";
+import { hasMorePages, Pagination } from "@/components/Pagination";
 import { getDiscussionDisplayTitle, getDiscussionUrl } from "../utils";
 import { getProblemDisplayName, getProblemUrl } from "@/pages/problem/utils";
 import UserLink from "@/components/UserLink";
@@ -143,12 +144,16 @@ function generateRequestFromSearchQuery(
 
 async function fetchData(
   searchQuery: DiscussionsPageSearchQuery,
-  currentPage: number
+  page?: number
 ): Promise<ApiTypes.QueryDiscussionsResponseDto> {
-  const { requestError, response } = await api.discussion.queryDiscussions(
-    generateRequestFromSearchQuery(searchQuery, currentPage)
-  );
+  const list = ["discussions", searchQuery];
+  const { requestError, response } = await api.discussion.queryDiscussions({
+    ...generateRequestFromSearchQuery(searchQuery, page),
+    ...pageCursors.at(list, page)
+  });
 
+  if (requestError || response.error) pageCursors.forget(list);
+  else pageCursors.learn(list, page, response);
   if (requestError) throw new RouteError(requestError, { showRefresh: true, showBack: true });
   else if (response.error) throw new RouteError(makeToBeLocalizedText(`discussions.error.${response.error}`));
 
@@ -277,19 +282,18 @@ let DiscussionsPage: React.FC<DiscussionsPageProps> = props => {
   }
   // End search
 
+  const pages = {
+    totalCount: props.response.count,
+    itemsPerPage: DISCUSSIONS_PER_PAGE,
+    neighbours: pageNeighbours(props.response, props.response.discussions)
+  };
   const getPagination = () =>
-    props.response.count <= DISCUSSIONS_PER_PAGE ? null : (
+    hasMorePages(pages) && (
       <Pagination
-        totalCount={props.response.count}
+        {...pages}
         currentPage={props.currentPage}
-        itemsPerPage={DISCUSSIONS_PER_PAGE}
         pageUrl={page => ({
-          query: Object.assign(
-            {
-              page: page.toString()
-            },
-            generateSearchQuery(props.searchQuery)
-          )
+          query: { ...(page ? { page: page.toString() } : {}), ...generateSearchQuery(props.searchQuery) }
         })}
       />
     );
@@ -596,7 +600,7 @@ let DiscussionsPage: React.FC<DiscussionsPageProps> = props => {
 DiscussionsPage = observer(DiscussionsPage);
 
 export default defineRoute(async request => {
-  const page = Math.max(1, parseInt(request.query.page) || 1);
+  const page = pageOf(request.query.page);
   const searchQuery = parseSearchQuery(request.query);
   if (searchQuery.type === "Solution" && !searchQuery.publisherId) {
     return redirect(
@@ -605,7 +609,7 @@ export default defineRoute(async request => {
   }
   const response = await fetchData(searchQuery, page);
 
-  return <DiscussionsPage key={uuid()} searchQuery={searchQuery} currentPage={page} response={response} />;
+  return <DiscussionsPage key={uuid()} searchQuery={searchQuery} currentPage={page ?? 1} response={response} />;
 });
 
 export const solutionsRoute = redirect(request => {

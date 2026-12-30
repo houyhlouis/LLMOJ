@@ -55,6 +55,33 @@ return {
     legacy: "旧版",
     legacy_notes: "该评测机运行的旧版本不会声明自身能力，因此只会收到提交。更新后才能评测 Hack 与自测。"
   },
+  capacity: {
+    header: "评测能力",
+    unknown: "暂时无法查看评测机状态。",
+    online: "{count} 台评测机在线",
+    checked: "上次检查：{time}",
+    none: "暂无兼容评测机",
+    bits: "{bits} 位",
+    protocol: "要求 {required}，在线：{online}",
+    shared: "多类任务可能共用评测机和槽位，请勿相加。",
+    advice: "请检查评测机连接、任务类型、架构和协议版本。",
+    columns: {
+      role: "任务类型",
+      target: "编译目标",
+      judges: "可用评测机",
+      slots: "共享槽位",
+      queued: "等待任务",
+      oldest: "最早等待时间",
+      protocols: "协议版本"
+    },
+    roles: {
+      Submission: "提交与重测",
+      Hack: "Hack",
+      SelfEvalPrepare: "准备自测",
+      SelfEval: "自测",
+      AiExecution: "AI 执行"
+    }
+  },
   queue: {
     header: "评测队列",
     waiting: "等待中：{count}",

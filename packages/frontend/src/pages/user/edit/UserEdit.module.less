@@ -52,7 +52,8 @@
   border-radius: 3px;
 }
 
-.avatarOptionList, .avatarInput {
+.avatarOptionList,
+.avatarInput {
   margin-left: auto !important;
   width: 240px;
 }
@@ -91,7 +92,9 @@
   resize: none !important;
 }
 
-.submit, .header:not(:first-child), .headerMargin {
+.submit,
+.header:not(:first-child),
+.headerMargin {
   margin-top: 22px !important;
 }
 
@@ -112,7 +115,8 @@
     margin-left: @margin !important;
   }
 
-  &:nth-last-child(1), &:nth-last-child(2) {
+  &:nth-last-child(1),
+  &:nth-last-child(2) {
     margin-bottom: 0 !important;
   }
 }
@@ -137,7 +141,8 @@
 }
 
 .localeSelect {
-  :global(.icon:not(.dropdown)), :global(.flag) {
+  :global(.icon:not(.dropdown)),
+  :global(.flag) {
     margin-right: 11px !important;
   }
 }
@@ -217,18 +222,42 @@
     margin-right: 10px;
 
     :global(.icon) {
-      &:global(.terminal)         { color: var(--theme-os-icon-light); }
-      &:global(.mobile.alternate) { color: var(--theme-os-icon-light); }
-      &:global(.tablet.alternate) { color: var(--theme-os-icon-light); }
-      &:global(.desktop)          { color: var(--theme-os-icon-light); }
-      &:global(.windows)          { color: rgba(0  , 173, 239     ); }
-      &:global(.apple)            { color: rgba(125, 125, 125     ); }
-      &:global(.ubuntu)           { color: rgba(221, 72 , 20      ); }
-      &:global(.centos)           { color: rgba(147, 33 , 120     ); }
-      &:global(.suse)             { color: rgba(115, 186, 37      ); }
-      &:global(.fedora)           { color: rgba(60 , 110, 180     ); }
-      &:global(.freebsd)          { color: rgba(176, 1  , 15      ); }
-      &:global(.linux)            { color: var(--theme-os-icon-heavy); }
+      &:global(.terminal) {
+        color: var(--theme-os-icon-light);
+      }
+      &:global(.mobile.alternate) {
+        color: var(--theme-os-icon-light);
+      }
+      &:global(.tablet.alternate) {
+        color: var(--theme-os-icon-light);
+      }
+      &:global(.desktop) {
+        color: var(--theme-os-icon-light);
+      }
+      &:global(.windows) {
+        color: rgba(0, 173, 239);
+      }
+      &:global(.apple) {
+        color: rgba(125, 125, 125);
+      }
+      &:global(.ubuntu) {
+        color: rgba(221, 72, 20);
+      }
+      &:global(.centos) {
+        color: rgba(147, 33, 120);
+      }
+      &:global(.suse) {
+        color: rgba(115, 186, 37);
+      }
+      &:global(.fedora) {
+        color: rgba(60, 110, 180);
+      }
+      &:global(.freebsd) {
+        color: rgba(176, 1, 15);
+      }
+      &:global(.linux) {
+        color: var(--theme-os-icon-heavy);
+      }
     }
   }
 
@@ -237,7 +266,8 @@
     line-height: 1.7;
 
     .browserAndOs {
-      .os, .browser {
+      .os,
+      .browser {
         font-weight: bold;
       }
 
@@ -248,7 +278,7 @@
         &::before {
           display: inline-block;
           white-space: pre;
-          content: "   /   "
+          content: "   /   ";
         }
       }
     }
@@ -276,18 +306,47 @@
     flex-grow: 1;
     display: flex;
 
-    :global(.input), input { width: 100% !important; }
+    :global(.input),
+    input {
+      width: 100% !important;
+    }
 
-    .inputActionQuery { width: 35% !important; }
+    .inputActionQuery {
+      width: 35% !important;
+    }
 
-    .inputIp { width: 25% !important; }
+    .inputIp {
+      width: 25% !important;
+    }
 
-    .inputObjectId { width: 20% !important; }
+    .inputObjectId {
+      width: 20% !important;
+    }
   }
 
   .filterButton {
     white-space: nowrap;
   }
+}
+
+.auditDates {
+  flex-wrap: wrap;
+}
+
+.auditDetailsButton {
+  margin-left: 10px !important;
+}
+
+// Two versions side by side, one below the other when there's no room
+.auditVersions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.auditVersion {
+  flex: 1 1 320px;
+  min-width: 0;
 }
 
 .auditLogs {
@@ -425,7 +484,8 @@
     }
   }
 
-  .notes, .sessionListItem .info {
+  .notes,
+  .sessionListItem .info {
     overflow-wrap: anywhere;
   }
 

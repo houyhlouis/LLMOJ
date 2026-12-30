@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "tables": {
+    "accounts": ["user","user_auth","user_information","user_migration_info","user_passkey","user_permission_rule","user_preference","user_privilege","user_two_factor","session_revocation","registration_application","registration_review","permission_for_group","permission_for_user","group","group_membership"],
+    "community": ["discussion","discussion_content","discussion_reaction","discussion_reply","discussion_reply_reaction","team","team_assignment","team_file","team_file_upload","team_invitation","team_member","team_member_group","team_resource","study_list","settings","audit_log","site_operation"],
+    "problems": ["problem","problem_active_data","problem_archive_plan","problem_archive_upload","problem_cleanup","problem_data_version","problem_data_version_keep","problem_file","problem_judge_info","problem_sample","problem_statement_revision","problem_tag","problem_tag_map","localized_content"],
+    "grading": ["submission","submission_detail","submission_operation","submission_result_history","submission_subtask_score","hack","hack_problem","self_eval","self_eval_quota","self_eval_set","judge_client","judge_job","judge_job_attempt","judge_runtime","statistics_outbox"],
+    "contests": ["contest","contest_clarification","contest_clarification_answer","contest_clarification_read","contest_grade_generation","contest_grade_delta","contest_grade_release","contest_problem","contest_rejudge_batch","contest_rejudge_candidate","contest_rejudge_candidate_result","contest_rejudge_item","contest_score_backfill","contest_score_change","contest_score_revision","contest_summary","contest_virtual_participation"],
+    "authoring": ["ai_candidate_score","ai_configuration","ai_execution","ai_generated_file","ai_job","ai_job_action","ai_job_event","ai_manifest_file","ai_observation","ai_reservation","ai_response_checkpoint","ai_testdata_manifest","ai_usage"],
+    "storage": ["file","active_task_file","deferred_file_deletion","file_pin","object_deletion"],
+    "receipts": ["ai_verification_receipt","ai_dataset_seed"],
+    "workspace": ["ai_session","ai_artifact","ai_operation","ai_operation_dependency"],
+    "accounting": ["ai_model_budget"]
+  },
+  "keys": [
+    {"file":"master.key","owners":["ai_configuration","ai_session"]},
+    {"file":"two-factor.key","owners":["user_two_factor"]},
+    {"file":"dataset-v1.key","owners":["ai_dataset_seed"]}
+  ],
+  "roots": [
+    {"name":"site","path":"config/","policy":"restore"},
+    {"name":"release","path":"deploy/","policy":"restore"},
+    {"name":"database","path":"data/mariadb/","policy":"restore"},
+    {"name":"sessions","path":"data/redis/","policy":"restore"},
+    {"name":"keys","path":"data/ai/","policy":"restore"},
+    {"name":"registered","path":"data/minio/<bucket>/<uuid>","owner":"file","policy":"restore"},
+    {"name":"candidate","path":"data/minio/<bucket>/<uuid>","owner":"ai_manifest_file","states":["staging","sealed","pending"],"policy":"restore"},
+    {"name":"installed","path":"data/minio/<bucket>/<uuid>","owner":"ai_manifest_file","states":["approved"],"policy":"restore"},
+    {"name":"workspace","path":"data/minio/<bucket>/<objectUuid>","owner":"ai_artifact","includes":["workspace","artifact","sealedContinuation","verificationInputs","verificationProof","protocolSnapshot"],"policy":"restore"},
+    {"name":"evidence","path":"temporary/ai-evidence/<id>/<role>","owner":"ai_observation","states":["stored","partial"],"policy":"restore"},
+    {"name":"execution","path":"temporary/ai-execution/<taskId>/","owner":"ai_execution","states":["Queued","Running","Complete"],"includes":["request","transfers","files","bundle","proof"],"policy":"restore"},
+    {"name":"discarded","path":"data/minio/<bucket>/<uuid>","owner":"ai_manifest_file","states":["discarded","stale","expired"],"policy":"disposable"},
+    {"name":"expiredEvidence","path":"temporary/ai-evidence/","owner":"ai_observation","states":["none","unavailable","expired"],"policy":"disposable"},
+    {"name":"abandoned","path":"temporary/ai-execution/","owner":"ai_execution","states":["Failed","Canceled"],"policy":"disposable"},
+    {"name":"import","path":"staging/<uuid>","owner":"ai_job","states":["queued","running","failed"],"policy":"restore"},
+    {"name":"archives","path":"data/backend-archives/","policy":"disposable"},
+    {"name":"upload","path":"staging/","includes":["legacyForms","teamChunks","archiveParts","unregisteredCopies"],"policy":"disposable"},
+    {"name":"local","path":"data/ai-generated/","policy":"disposable"},
+    {"name":"replay","path":"data/ai-sample-inputs/","policy":"disposable"},
+    {"name":"workers","path":"data/judge/","policy":"disposable"},
+    {"name":"temp","path":"data/tmp/","policy":"disposable"},
+    {"name":"cache","path":"data/nginx/","policy":"disposable"}
+  ]
+}

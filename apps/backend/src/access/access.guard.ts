@@ -1,5 +1,15 @@
-import { CanActivate, ExecutionContext, ForbiddenException, Injectable } from "@nestjs/common";
+import {
+  CanActivate,
+  ExecutionContext,
+  ForbiddenException,
+  HttpException,
+  HttpStatus,
+  Injectable
+} from "@nestjs/common";
 
+import { defaultUserPermissions } from "./permission-catalog";
+
+import { operationOwnerChanged } from "../common/operation-owner";
 import { UserPrivilegeService, UserPrivilegeType as P } from "../user/user-privilege.service";
 
 /** Capabilities constrain routes; domain services still enforce object ownership and visibility. */
@@ -17,9 +27,31 @@ export class AccessGuard implements CanActivate {
       .replace(/^\/?api\//i, "")
       .replace(/^\/+|\/+$/g, "")
       .toLowerCase();
+    // Stop before even the site privilege lookup. A stale tab gets the same reply for a
+    // missing session, a different account or one without permission to view the site.
+    if (
+      [
+        "problem/createproblem",
+        "submission/submit",
+        "submission/getsubmissionreceipt",
+        "contest/submit",
+        "hack/create",
+        "hack/rejudge",
+        "selfeval/create"
+      ].includes(path) &&
+      operationOwnerChanged(user, (path === "contest/submit" ? req.body?.data : req.body)?.expectedOwnerId)
+    )
+      throw new HttpException({ error: "OPERATION_OWNER_CHANGED" }, HttpStatus.OK);
     // Health checks answer monitors on private sites too.
     if (/^(auth|proofofwork|captcha|judge|health)\//.test(path)) return true;
-    if (!(await this.privileges.userHasPrivilege(user, P.ViewSite))) throw new ForbiddenException();
+    const board = ["contest/detail", "contest/ranklist", "contest/export"].includes(path);
+    // With ViewSite enabled by default only an explicit deny can restrict
+    // a signed-in user. The board checks again after refreshing the viewer.
+    const siteAccess =
+      board && user && typeof req.session.siteDenied === "boolean" && defaultUserPermissions.has(P.ViewSite)
+        ? user.isAdmin || !req.session.siteDenied
+        : await this.privileges.userHasPrivilege(user, P.ViewSite);
+    if (!siteAccess) throw new ForbiddenException();
     const [area, action] = path.split("/");
     const map: Record<string, P> = {
       "problem/createproblem": P.CreateProblem,
@@ -27,6 +59,7 @@ export class AccessGuard implements CanActivate {
       "discussion/creatediscussionreply": P.ReplyDiscussion,
       "discussion/togglereaction": P.ReactDiscussion,
       "submission/submit": P.SubmitProblem,
+      "submission/getsubmissionreceipt": P.ViewSubmission,
       "submission/preparefileupload": P.SubmitProblem,
       "submission/querysubmission": P.ViewSubmission,
       "submission/getsubmissiondetail": P.ViewSubmission,
@@ -56,8 +89,18 @@ export class AccessGuard implements CanActivate {
       permission = req.body?.type === "TestData" ? P.ReadProblemData : P.DownloadProblemAttachments;
     if (permission === P.ReadProblemData) {
       if (!(await this.privileges.permissionDecision(user, permission, true))) throw new ForbiddenException();
-    } else if (permission && !(await this.privileges.userHasPrivilege(user, permission)))
-      throw new ForbiddenException();
+    } else if (permission && !(await this.privileges.userHasPrivilege(user, permission))) {
+      // A keyed submit may only recover a receipt after submission rights are revoked.
+      // SubmissionOperationService requires SubmitProblem again before every new admission.
+      const operationId =
+        path === "submission/submit"
+          ? req.body?.operationId
+          : path === "contest/submit"
+            ? req.body?.data?.operationId
+            : undefined;
+      if (!user || typeof operationId !== "string" || !(await this.privileges.userHasPrivilege(user, P.ViewSubmission)))
+        throw new ForbiddenException();
+    }
     return true;
   }
 }

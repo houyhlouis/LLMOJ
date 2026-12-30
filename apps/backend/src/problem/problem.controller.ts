@@ -1,5 +1,7 @@
-import { Controller, Post, Body, BadRequestException, ForbiddenException } from "@nestjs/common";
+import { Controller, Req, Post, Body, BadRequestException, ForbiddenException } from "@nestjs/common";
 import { ApiOperation, ApiBearerAuth, ApiTags } from "@nestjs/swagger";
+
+import { DataSource, In } from "typeorm";
 
 import { SubmissionStatus } from "@libreoj/judge-protocol";
 
@@ -13,13 +15,17 @@ import {
 import { ProblemArchiveService } from "./problem-archive.service";
 import { ImportTestDataZipRequestDto, ImportTestDataZipResponseDto } from "./dto/import-test-data-zip.dto";
 
+import { lockProblemRow } from "./problem-row-lock";
 import { ProblemFileType } from "./problem-file.entity";
 
-import { ProblemEntity } from "./problem.entity";
+import { publicJudgeSettings } from "./problem-public-settings";
+import { ProblemEntity, ProblemType } from "./problem.entity";
 
-import { ProblemService } from "./problem.service";
+import { ProblemLifecycleService } from "./problem-lifecycle.service";
+import { MissingStatementTag, ProblemService } from "./problem.service";
 import { ProblemAccessService, ProblemPermissionType, ProblemPermissionLevel } from "./problem-access.service";
 import { ProblemFileService } from "./problem-file.service";
+import { ProblemTagEntity } from "./problem-tag.entity";
 import { ProblemTagService } from "./problem-tag.service";
 import { ProblemLockService } from "./problem-lock.service";
 import { ProblemDataVersionService } from "./problem-data-version.service";
@@ -83,7 +89,6 @@ import {
   GetAllProblemTagsOfAllLocalesResponseError,
   DeleteProblemRequestDto,
   DeleteProblemResponseDto,
-  DeleteProblemResponseError,
   ChangeProblemTypeRequestDto,
   ChangeProblemTypeResponseDto,
   SetTestDataKeptRequestDto,
@@ -92,12 +97,18 @@ import {
   ChangeProblemTypeResponseError
 } from "./dto";
 
-import { ProofOfWork } from "../proof-of-work/proof-of-work.decorator";
+import { operationOwnerChanged } from "../common/operation-owner";
+import { RequestWithSession } from "../auth/auth.middleware";
+import { LockService } from "../redis/lock.service";
+import { admitOperation, requestDigest, saveOperation, receiptFields } from "../submission/operation-receipt";
+import { ProofOfWorkGuard } from "../proof-of-work/proof-of-work.guard";
+import { ProofOfWork, ProofOfWorkContract } from "../proof-of-work/proof-of-work.decorator";
 import { ProofOfWorkAction } from "../proof-of-work/proof-of-work-action.enum";
 
 import { ConfigService } from "../config/config.service";
 import { UserService } from "../user/user.service";
 import { GroupService } from "../group/group.service";
+import { transactionWithRetry } from "../database/transaction-retry";
 import { MinioSignFor, FileService } from "../file/file.service";
 import { CurrentUser } from "../common/user.decorator";
 import { UserEntity } from "../user/user.entity";
@@ -132,7 +143,11 @@ export class ProblemController {
     private readonly discussionService: DiscussionService,
     private readonly problemDataVersions: ProblemDataVersionService,
     private readonly testDataRetention: TestDataRetentionService,
-    private readonly archivePlans: ProblemArchivePlanService
+    private readonly archivePlans: ProblemArchivePlanService,
+    private readonly lifecycle: ProblemLifecycleService,
+    private readonly db: DataSource,
+    private readonly locks: LockService,
+    private readonly proof: ProofOfWorkGuard
   ) {}
 
   @Post("queryProblemSet")
@@ -159,7 +174,11 @@ export class ProblemController {
 
     // A non-privileged user could query problems owned by ieself, even use the "nonpublic" filter
     // This will NOT be reported as true in "permissions"
-    if ((request.ownerId || request.nonpublic) && !hasPrivilege && (!currentUser || currentUser.id !== request.ownerId))
+    if (
+      (request.ownerId || request.nonpublic || request.archived) &&
+      !hasPrivilege &&
+      (!currentUser || currentUser.id !== request.ownerId)
+    )
       return {
         error: QueryProblemSetResponseError.PERMISSION_DENIED
       };
@@ -178,7 +197,8 @@ export class ProblemController {
       request.skipCount,
       request.takeCount,
       request.difficultyMin,
-      request.difficultyMax
+      request.difficultyMax,
+      request.archived ?? false
     );
 
     if (request.keyword && request.keywordMatchesId) {
@@ -194,6 +214,8 @@ export class ProblemController {
             : null;
         if (
           problem &&
+          !!problem.isArchived === !!request.archived &&
+          (!request.archived || !request.ownerId || problem.ownerId === request.ownerId) &&
           (request.difficultyMin == null ||
             (problem.difficulty != null && problem.difficulty >= request.difficultyMin)) &&
           (request.difficultyMax == null ||
@@ -206,22 +228,17 @@ export class ProblemController {
       }
     }
 
-    const [acceptedSubmissions, nonAcceptedSubmissions] = await Promise.all([
-      !request.titleOnly &&
-        currentUser &&
-        this.submissionService.getUserLatestSubmissionByProblems(currentUser, problems, true),
-      !request.titleOnly &&
-        currentUser &&
-        this.submissionService.getUserLatestSubmissionByProblems(currentUser, problems)
-    ]);
+    const includeSubmissions = !request.titleOnly && currentUser;
 
     // Titles, tags and their names are read for the whole page at once
     const titleLocales = problems.map(problem =>
       problem.locales.includes(request.locale) ? request.locale : problem.locales[0]
     );
-    const [titles, problemTags] = await Promise.all([
+    const [titles, problemTags, latest] = await Promise.all([
       this.problemService.getProblemLocalizedTitles(problems, titleLocales),
-      !request.titleOnly && this.problemTags.getProblemTagsByProblems(problems)
+      !request.titleOnly && this.problemTags.getProblemTagsByProblems(problems),
+      includeSubmissions &&
+        this.submissionService.getUserLatestSubmissionByProblems(currentUser, problems, "preferAccepted")
     ]);
     const tagList = problemTags
       ? [...new Map([...problemTags.values()].flat().map(tag => [tag.id, tag])).values()]
@@ -239,9 +256,9 @@ export class ProblemController {
           tags: !request.titleOnly && problemTags.get(problem.id).map(tag => localizedTags.get(tag.id)),
           resultLocale: titleLocales[index],
           submission:
-            !request.titleOnly &&
-            currentUser &&
-            (acceptedSubmissions.get(problem.id) || nonAcceptedSubmissions.get(problem.id))
+            includeSubmissions &&
+            latest.get(problem.id) &&
+            (await this.submissionService.getSubmissionBasicMeta(latest.get(problem.id)))
         }))
       ),
       permissions: !request.titleOnly && {
@@ -252,7 +269,8 @@ export class ProblemController {
           await this.userPrivilegeService.userHasPrivilege(currentUser, UserPrivilegeType.ManageProblem)
         ),
         filterByOwner: hasPrivilege,
-        filterNonpublic: hasPrivilege
+        filterNonpublic: hasPrivilege,
+        filterArchived: hasPrivilege
       },
       filterTags:
         !request.titleOnly &&
@@ -265,7 +283,7 @@ export class ProblemController {
     };
   }
 
-  @ProofOfWork(ProofOfWorkAction.CreateProblem)
+  @ProofOfWorkContract(ProofOfWorkAction.CreateProblem)
   @Post("createProblem")
   @ApiBearerAuth()
   @ApiOperation({
@@ -273,33 +291,77 @@ export class ProblemController {
   })
   async createProblem(
     @CurrentUser() currentUser: UserEntity,
-    @Body() request: CreateProblemRequestDto
+    @Body() request: CreateProblemRequestDto,
+    @Req() req: RequestWithSession
   ): Promise<CreateProblemResponseDto> {
+    if (operationOwnerChanged(currentUser, request.expectedOwnerId))
+      return { error: CreateProblemResponseError.OPERATION_OWNER_CHANGED };
     if (!(await this.problemAccess.userHasCreateProblemPermission(currentUser)))
-      return {
-        error: CreateProblemResponseError.PERMISSION_DENIED
-      };
-
-    const problemTags = await this.problemTags.findProblemTagsByExistingIds(request.statement.problemTagIds);
-    if (problemTags.some(problemTag => problemTag == null))
-      return {
-        error: CreateProblemResponseError.NO_SUCH_PROBLEM_TAG
-      };
-
-    const problem = await this.problemService.createProblem(currentUser, request.type, request.statement, problemTags);
-    if (!problem)
-      return {
-        error: CreateProblemResponseError.FAILED
-      };
-
-    await this.auditService.log("problem.create", AuditLogObjectType.Problem, problem.id, {
-      type: request.type,
-      statement: request.statement
+      return { error: CreateProblemResponseError.PERMISSION_DENIED };
+    const response = await admitOperation(this.db, this.locks, currentUser, request, {
+      scope: ["problem-create"],
+      socket: req.socket,
+      digest: () => requestDigest(request),
+      replay: async receipt => {
+        const visible = await transactionWithRetry(this.db, "SERIALIZABLE", manager =>
+          this.problemAccess.lockAndCheckPermission(
+            manager,
+            receipt.id,
+            currentUser.id,
+            ProblemPermissionType.View,
+            "pessimistic_read"
+          )
+        );
+        if (!visible) throw new ForbiddenException();
+        return receipt;
+      },
+      create: async operation => {
+        if (!(await this.proof.verify(req, ProofOfWorkAction.CreateProblem))) throw new ForbiddenException();
+        let acceptedAt: Date;
+        try {
+          const problem = await this.problemService.createProblem(
+            currentUser,
+            request.type,
+            request.statement,
+            [],
+            async (created, manager, statement, afterCommit) => {
+              const timestamp = new Date();
+              await saveOperation(manager, operation, created.id, timestamp);
+              afterCommit(() => {
+                acceptedAt = timestamp;
+              });
+              await this.auditService.logInTransaction(
+                manager,
+                currentUser.id,
+                "problem.create",
+                { type: request.type, statement },
+                { type: AuditLogObjectType.Problem, id: created.id }
+              );
+            },
+            async manager => {
+              const actor = await manager.findOne(UserEntity, {
+                where: { id: currentUser.id },
+                lock: { mode: "pessimistic_read" }
+              });
+              if (
+                !actor ||
+                !(await this.userPrivilegeService.userHasPrivilege(actor, UserPrivilegeType.ViewSite, manager)) ||
+                !(await this.userPrivilegeService.userHasPrivilege(actor, UserPrivilegeType.ViewProblem, manager)) ||
+                !(await this.userPrivilegeService.userHasPrivilege(actor, UserPrivilegeType.CreateProblem, manager)) ||
+                !(await this.problemAccess.userHasCreateProblemPermission(actor, manager))
+              )
+                throw new ForbiddenException();
+            }
+          );
+          return { id: problem.id, ...receiptFields(operation, acceptedAt) };
+        } catch (error) {
+          if (error instanceof MissingStatementTag) return { error: CreateProblemResponseError.NO_SUCH_PROBLEM_TAG };
+          throw error;
+        }
+      }
     });
-
-    return {
-      id: problem.id
-    };
+    if ("error" in response) return { error: CreateProblemResponseError[response.error] };
+    return response;
   }
 
   @Post("updateStatement")
@@ -322,52 +384,61 @@ export class ProblemController {
         error: UpdateProblemStatementResponseError.PERMISSION_DENIED
       };
 
-    const problemTags = await this.problemTags.findProblemTagsByExistingIds(request.problemTagIds);
-    if (problemTags.some(problemTag => problemTag == null))
-      return {
-        error: UpdateProblemStatementResponseError.NO_SUCH_PROBLEM_TAG
+    return await this.problemService.updateProblemStatement(problem, request, currentUser);
+  }
+
+  private async readEditor(user: UserEntity, request: GetProblemRequestDto) {
+    return await transactionWithRetry(this.db, "REPEATABLE READ", async manager => {
+      const problem = await manager.findOneBy(
+        ProblemEntity,
+        request.id ? { id: request.id } : { displayId: request.displayId }
+      );
+      if (
+        !problem ||
+        !(await this.problemAccess.userHasPermission(user, problem, ProblemPermissionType.View, undefined, manager))
+      )
+        return { problem };
+      const { current } = await this.problemService.readStatement(manager, problem);
+      const result: GetProblemResponseDto = {
+        meta: await this.problemService.getProblemMeta(problem, request.statistics),
+        statementRevision: current.revision,
+        localizedContentsOfAllLocales: current.localizedContents
       };
-
-    // For audit logging
-    const oldStatement = {
-      localizedContents: await this.problemService.getProblemAllLocalizedContents(problem),
-      problemTagIds: await this.problemTags.getProblemTagIdsByProblem(problem),
-      samples: await this.problemService.getProblemSamples(problem)
-    };
-
-    const success = await this.problemService.updateProblemStatement(
-      problem,
-      request,
-      problemTags,
-      async (manager, currentProblem) => {
-        if (
-          !(await this.problemAccess.userHasPermission(
-            currentUser,
-            currentProblem,
-            ProblemPermissionType.Modify,
-            undefined,
-            manager
-          ))
-        )
-          throw new ForbiddenException();
+      if (request.samples) result.samples = current.samples;
+      if (request.localizedContentsOfLocale) {
+        const content =
+          current.localizedContents.find(x => x.locale === request.localizedContentsOfLocale) ??
+          current.localizedContents[0];
+        result.localizedContentsOfLocale = request.localizedContentsTitleOnly
+          ? { ...content, contentSections: null }
+          : content;
       }
-    );
-
-    if (!success)
-      return {
-        error: UpdateProblemStatementResponseError.FAILED
-      };
-
-    await this.auditService.log("problem.update_statement", AuditLogObjectType.Problem, problem.id, {
-      oldStatement,
-      newStatement: {
-        localizedContents: request.localizedContents,
-        problemTagIds: request.problemTagIds,
-        samples: request.samples
+      if (request.tagsOfLocale || request.tagsOfAllLocales) {
+        const tags = current.problemTagIds.length
+          ? await manager.findBy(ProblemTagEntity, { id: In(current.problemTagIds) })
+          : [];
+        const named = await Promise.all(
+          tags
+            .sort((a, b) => a.id - b.id)
+            .map(async tag => ({
+              tag,
+              names: await this.problemTags.getProblemTagAllLocalizedNames(tag, manager)
+            }))
+        );
+        if (request.tagsOfLocale)
+          result.tagsOfLocale = named.map(({ tag, names }) => {
+            const nameLocale = tag.locales.includes(request.tagsOfLocale) ? request.tagsOfLocale : tag.locales[0];
+            return { id: tag.id, color: tag.color, nameLocale, name: names[nameLocale] };
+          });
+        if (request.tagsOfAllLocales)
+          result.tagsOfAllLocales = named.map(({ tag, names }) => ({
+            id: tag.id,
+            color: tag.color,
+            localizedNames: Object.entries(names).map(([locale, name]) => ({ locale: locale as Locale, name }))
+          }));
       }
+      return { problem, result };
     });
-
-    return {};
   }
 
   @Post("getProblem")
@@ -382,7 +453,12 @@ export class ProblemController {
     @Body() request: GetProblemRequestDto
   ): Promise<GetProblemResponseDto> {
     let problem: ProblemEntity;
-    if (request.id) problem = await this.problemService.findProblemById(request.id);
+    const editor =
+      request.localizedContentsOfAllLocales && (request.id || request.displayId)
+        ? await this.readEditor(currentUser, request)
+        : undefined;
+    if (editor) problem = editor.problem;
+    else if (request.id) problem = await this.problemService.findProblemById(request.id);
     else if (request.displayId) problem = await this.problemService.findProblemByDisplayId(request.displayId);
 
     if (!problem)
@@ -390,27 +466,22 @@ export class ProblemController {
         error: GetProblemResponseError.NO_SUCH_PROBLEM
       };
 
-    if (!(await this.problemAccess.userHasPermission(currentUser, problem, ProblemPermissionType.View)))
+    if (
+      editor
+        ? !editor.result
+        : !(await this.problemAccess.userHasPermission(currentUser, problem, ProblemPermissionType.View))
+    )
       return {
         error: GetProblemResponseError.PERMISSION_DENIED
       };
 
-    const result: GetProblemResponseDto = {
+    const result: GetProblemResponseDto = editor?.result ?? {
       meta: await this.problemService.getProblemMeta(problem, request.statistics)
     };
 
     const promises: Promise<unknown>[] = [];
 
-    if (request.owner) {
-      promises.push(
-        this.userService
-          .findUserById(problem.ownerId)
-          .then(owner => this.userService.getUserMeta(owner, currentUser))
-          .then(owner => (result.owner = owner))
-      );
-    }
-
-    if (request.localizedContentsOfLocale != null) {
+    if (!editor && request.localizedContentsOfLocale != null) {
       const resultLocale = problem.locales.includes(request.localizedContentsOfLocale)
         ? request.localizedContentsOfLocale
         : problem.locales[0];
@@ -435,15 +506,7 @@ export class ProblemController {
       }
     }
 
-    if (request.localizedContentsOfAllLocales) {
-      promises.push(
-        this.problemService
-          .getProblemAllLocalizedContents(problem)
-          .then(localizedContentsOfAllLocales => (result.localizedContentsOfAllLocales = localizedContentsOfAllLocales))
-      );
-    }
-
-    if (request.tagsOfLocale) {
+    if (!editor && request.tagsOfLocale) {
       promises.push(
         this.problemTags
           .getProblemTagsByProblem(problem)
@@ -456,7 +519,7 @@ export class ProblemController {
       );
     }
 
-    if (request.tagsOfAllLocales) {
+    if (!editor && request.tagsOfAllLocales) {
       promises.push(
         this.problemTags
           .getProblemTagsByProblem(problem)
@@ -479,14 +542,11 @@ export class ProblemController {
       );
     }
 
-    if (request.samples) {
+    if (!editor && request.samples) {
       promises.push(this.problemService.getProblemSamples(problem).then(samples => (result.samples = samples)));
     }
 
-    if (
-      request.testData &&
-      !(await this.userPrivilegeService.permissionDecision(currentUser, UserPrivilegeType.ReadProblemData, true))
-    )
+    if (request.testData && !(await this.problemAccess.canReadTestData(currentUser, problem)))
       return { error: GetProblemResponseError.PERMISSION_DENIED };
     if (request.judgeInfo) {
       const settings = await this.problemService.getProblemJudgeSettings(
@@ -518,47 +578,6 @@ export class ProblemController {
       );
     }
 
-    if (request.discussionCount)
-      promises.push(
-        this.discussionService
-          .getDiscussionCountOfProblem(currentUser, problem, DiscussionType.Discussion)
-          .then(discussionCount => (result.discussionCount = discussionCount)),
-        this.discussionService
-          .getDiscussionCountOfProblem(currentUser, problem, DiscussionType.Solution)
-          .then(solutionCount => (result.solutionCount = solutionCount))
-      );
-
-    if (request.permissionOfCurrentUser) {
-      promises.push(
-        this.problemAccess
-          .getUserPermissions(currentUser, problem)
-          .then(permissions => (result.permissionOfCurrentUser = permissions))
-      );
-    }
-
-    if (request.permissions) {
-      promises.push(
-        (async () => {
-          const [userPermissions, groupPermissions] = await this.problemService.getProblemPermissions(problem);
-
-          result.permissions = {
-            userPermissions: await Promise.all(
-              userPermissions.map(async ([user, permissionLevel]) => ({
-                user: await this.userService.getUserMeta(user, currentUser),
-                permissionLevel
-              }))
-            ),
-            groupPermissions: await Promise.all(
-              groupPermissions.map(async ([group, permissionLevel]) => ({
-                group: await this.groupService.getGroupMeta(group),
-                permissionLevel
-              }))
-            )
-          };
-        })()
-      );
-    }
-
     if (request.lastSubmissionAndLastAcceptedSubmission) {
       promises.push(
         (async () => {
@@ -585,8 +604,87 @@ export class ProblemController {
       );
     }
 
-    await Promise.all(promises);
+    const [owner, permissions] = await Promise.all([
+      request.owner ? this.userService.findUserById(problem.ownerId) : null,
+      request.permissions ? this.problemService.getProblemPermissions(problem) : null,
+      Promise.all(promises)
+    ]);
+    if (
+      !(await this.problemAccess.userHasPermission(
+        currentUser,
+        problem,
+        ProblemPermissionType.View,
+        undefined,
+        "response"
+      )) ||
+      (request.additionalFiles &&
+        !(await this.userPrivilegeService.userHasPrivilege(currentUser, UserPrivilegeType.DownloadProblemAttachments)))
+    )
+      return { error: GetProblemResponseError.PERMISSION_DENIED };
+    if (
+      request.lastSubmissionAndLastAcceptedSubmission &&
+      !(await this.userPrivilegeService.userHasPrivilege(currentUser, UserPrivilegeType.ViewSubmission))
+    )
+      result.lastSubmission = {};
+    if ((request.judgeInfo || request.testData) && !(await this.problemAccess.canReadTestData(currentUser, problem))) {
+      if (request.testData) return { error: GetProblemResponseError.PERMISSION_DENIED };
+      const headers =
+        result.meta.type === ProblemType.Communication &&
+        (await this.userPrivilegeService.userHasPrivilege(currentUser, UserPrivilegeType.DownloadProblemAttachments))
+          ? (await this.problemFiles.listProblemFiles(problem, ProblemFileType.AdditionalFile)).map(
+              file => file.filename
+            )
+          : [];
+      result.judgeInfo = publicJudgeSettings(result.judgeInfo, new Set(headers), result.meta.type);
+      delete result.judgeInfoRevision;
+    }
 
+    // These projections use the same renewed role, rules and membership as the data decision.
+    const projections: Promise<unknown>[] = [];
+    if (owner) projections.push(this.userService.getUserMeta(owner, currentUser).then(meta => (result.owner = meta)));
+
+    if (request.discussionCount)
+      projections.push(
+        this.discussionService
+          .getDiscussionCountOfProblem(currentUser, problem, DiscussionType.Discussion)
+          .then(discussionCount => (result.discussionCount = discussionCount)),
+        this.discussionService
+          .getDiscussionCountOfProblem(currentUser, problem, DiscussionType.Solution)
+          .then(solutionCount => (result.solutionCount = solutionCount))
+      );
+
+    if (request.permissionOfCurrentUser) {
+      projections.push(
+        this.problemAccess
+          .getUserPermissions(currentUser, problem)
+          .then(rights => (result.permissionOfCurrentUser = rights))
+      );
+    }
+
+    if (permissions) {
+      projections.push(
+        (async () => {
+          const [userPermissions, groupPermissions] = permissions;
+
+          result.permissions = {
+            userPermissions: await Promise.all(
+              userPermissions.map(async ([user, permissionLevel]) => ({
+                user: await this.userService.getUserMeta(user, currentUser),
+                permissionLevel
+              }))
+            ),
+            groupPermissions: await Promise.all(
+              groupPermissions.map(async ([group, permissionLevel]) => ({
+                group: await this.groupService.getGroupMeta(group),
+                permissionLevel
+              }))
+            )
+          };
+        })()
+      );
+    }
+
+    await Promise.all(projections);
     return result;
   }
 
@@ -599,21 +697,20 @@ export class ProblemController {
     @CurrentUser() currentUser: UserEntity,
     @Body() request: SetProblemPermissionsRequestDto
   ): Promise<SetProblemPermissionsResponseDto> {
-    if (!currentUser)
-      return {
-        error: SetProblemPermissionsResponseError.PERMISSION_DENIED
-      };
+    if (!currentUser) return { error: SetProblemPermissionsResponseError.PERMISSION_DENIED };
+
+    const missing = { error: SetProblemPermissionsResponseError.NO_SUCH_PROBLEM, errorObjectId: request.problemId };
+    // Unauthorized callers never take the lock
+    const current = await this.problemService.findProblemById(request.problemId);
+    if (!current) return missing;
+    if (!(await this.problemAccess.userHasPermission(currentUser, current, ProblemPermissionType.ManagePermission)))
+      return { error: SetProblemPermissionsResponseError.PERMISSION_DENIED };
 
     return await this.problemLocks.lockProblemById<SetProblemPermissionsResponseDto>(
       request.problemId,
       "Read",
       async problem => {
-        if (!problem)
-          return {
-            error: SetProblemPermissionsResponseError.NO_SUCH_PROBLEM,
-            errorObjectId: request.problemId
-          };
-
+        if (!problem) return missing;
         if (!(await this.problemAccess.userHasPermission(currentUser, problem, ProblemPermissionType.ManagePermission)))
           return {
             error: SetProblemPermissionsResponseError.PERMISSION_DENIED
@@ -651,7 +748,8 @@ export class ProblemController {
 
         const oldPermissions = await this.problemService.getProblemPermissionsWithId(problem);
 
-        await this.problemService.setProblemPermissions(problem, userPermissions, groupPermissions);
+        if (!(await this.problemService.setProblemPermissions(problem, currentUser, userPermissions, groupPermissions)))
+          return { error: SetProblemPermissionsResponseError.PERMISSION_DENIED };
 
         await this.auditService.log("problem.set_permissions", AuditLogObjectType.Problem, problem.id, {
           oldPermissions: {
@@ -696,26 +794,26 @@ export class ProblemController {
         error: SetProblemDisplayIdResponseError.PERMISSION_DENIED
       };
 
-    if (problem.isPublic && !request.displayId) {
-      return {
-        error: SetProblemDisplayIdResponseError.PUBLIC_PROBLEM_MUST_HAVE_DISPLAY_ID
-      };
-    }
-
-    const oldDisplayId = problem.displayId;
-    if (oldDisplayId === request.displayId) return {};
-
-    if (!(await this.problemService.setProblemDisplayId(problem, request.displayId)))
-      return {
-        error: SetProblemDisplayIdResponseError.DUPLICATE_DISPLAY_ID
-      };
-
-    await this.auditService.log("problem.set_display_id", AuditLogObjectType.Problem, problem.id, {
-      oldDisplayId,
-      newDisplayId: request.displayId
+    return await transactionWithRetry(this.db, "SERIALIZABLE", async manager => {
+      const current = await lockProblemRow(manager, problem.id, "pessimistic_write");
+      if (!current) return { error: SetProblemDisplayIdResponseError.NO_SUCH_PROBLEM };
+      if (!(await this.problemAccess.canManageVisibility(manager, current, currentUser)))
+        return { error: SetProblemDisplayIdResponseError.PERMISSION_DENIED };
+      if (current.isPublic && !request.displayId)
+        return { error: SetProblemDisplayIdResponseError.PUBLIC_PROBLEM_MUST_HAVE_DISPLAY_ID };
+      const oldDisplayId = current.displayId;
+      if (oldDisplayId === request.displayId) return {};
+      if (!(await this.problemService.setProblemDisplayId(current, request.displayId, manager)))
+        return { error: SetProblemDisplayIdResponseError.DUPLICATE_DISPLAY_ID };
+      await this.auditService.logInTransaction(
+        manager,
+        currentUser.id,
+        "problem.set_display_id",
+        { oldDisplayId, newDisplayId: current.displayId },
+        { type: AuditLogObjectType.Problem, id: current.id }
+      );
+      return {};
     });
-
-    return {};
   }
 
   @Post("setProblemPublic")
@@ -744,17 +842,23 @@ export class ProblemController {
         error: SetProblemPublicResponseError.PERMISSION_DENIED
       };
 
-    if (problem.isPublic === request.isPublic) return {};
-
-    await this.problemService.setProblemPublic(problem, request.isPublic);
-
-    await this.auditService.log(
-      request.isPublic ? "problem.set_public" : "problem.set_non_public",
-      AuditLogObjectType.Problem,
-      problem.id
-    );
-
-    return {};
+    return await transactionWithRetry(this.db, "SERIALIZABLE", async manager => {
+      const current = await lockProblemRow(manager, problem.id, "pessimistic_write");
+      if (!current) return { error: SetProblemPublicResponseError.NO_SUCH_PROBLEM };
+      if (!(await this.problemAccess.canManageVisibility(manager, current, currentUser)))
+        return { error: SetProblemPublicResponseError.PERMISSION_DENIED };
+      if (!current.displayId) return { error: SetProblemPublicResponseError.NO_DISPLAY_ID };
+      if (current.isPublic === request.isPublic) return {};
+      await this.problemService.setProblemPublic(current, request.isPublic, manager);
+      await this.auditService.logInTransaction(
+        manager,
+        currentUser.id,
+        request.isPublic ? "problem.set_public" : "problem.set_non_public",
+        null,
+        { type: AuditLogObjectType.Problem, id: current.id }
+      );
+      return {};
+    });
   }
 
   @ProofOfWork(ProofOfWorkAction.AddProblemFile)
@@ -888,16 +992,31 @@ export class ProblemController {
     const version = await this.problemDataVersions.findByNumber(problem.id, request.version);
     if (!version) return { error: SetTestDataKeptResponseError.NO_SUCH_DATA_VERSION };
 
-    if (request.keep) {
-      if (!(await this.testDataRetention.keep(version, currentUser)))
-        return { error: SetTestDataKeptResponseError.TEST_DATA_DELETED };
-    } else await this.testDataRetention.release(version);
-    await this.auditService.log(
-      request.keep ? "problem.keep_test_data" : "problem.release_test_data",
-      AuditLogObjectType.Problem,
-      problem.id,
-      { version: version.version }
-    );
+    const error = await transactionWithRetry(this.db, "READ COMMITTED", async manager => {
+      if (
+        !(await this.problemAccess.lockAndCheckPermission(
+          manager,
+          problem.id,
+          currentUser.id,
+          ProblemPermissionType.Modify,
+          "pessimistic_read"
+        ))
+      )
+        return SetTestDataKeptResponseError.PERMISSION_DENIED;
+      if (request.keep) {
+        if (!(await this.testDataRetention.keep(version, currentUser, manager)))
+          return SetTestDataKeptResponseError.TEST_DATA_DELETED;
+      } else await this.testDataRetention.release(version, manager);
+      await this.auditService.logInTransaction(
+        manager,
+        currentUser.id,
+        request.keep ? "problem.keep_test_data" : "problem.release_test_data",
+        { version: version.version },
+        { type: AuditLogObjectType.Problem, id: problem.id }
+      );
+      return null;
+    });
+    if (error) return { error };
     return { testData: (await this.testDataRetention.describeAvailability([version.id])).get(version.id) };
   }
 
@@ -922,6 +1041,22 @@ export class ProblemController {
       };
 
     const problemFiles = await this.problemFiles.listProblemFiles(problem, request.type);
+    if (
+      !(await this.problemAccess.userHasPermission(
+        currentUser,
+        problem,
+        ProblemPermissionType.View,
+        undefined,
+        "response"
+      ))
+    )
+      return { error: DownloadProblemFilesResponseError.PERMISSION_DENIED };
+    const allowed =
+      request.type === ProblemFileType.TestData
+        ? await this.problemAccess.canReadTestData(currentUser, problem)
+        : request.type === ProblemFileType.AdditionalFile &&
+          (await this.userPrivilegeService.userHasPrivilege(currentUser, UserPrivilegeType.DownloadProblemAttachments));
+    if (!allowed) return { error: DownloadProblemFilesResponseError.PERMISSION_DENIED };
     const downloadList = problemFiles.filter(
       problemFile => request.filenameList.length === 0 || request.filenameList.includes(problemFile.filename)
     );
@@ -969,6 +1104,20 @@ export class ProblemController {
       this.problemService.getProblemSamples(problem),
       this.problemService.getProblemPreprocessedJudgeInfo(problem)
     ]);
+    if (
+      !(await this.problemAccess.userHasPermission(
+        currentUser,
+        problem,
+        ProblemPermissionType.View,
+        undefined,
+        "response"
+      ))
+    )
+      return { error: DownloadProblemStatementResponseError.PERMISSION_DENIED };
+    const attachmentsAllowed = await this.userPrivilegeService.userHasPrivilege(
+      currentUser,
+      UserPrivilegeType.DownloadProblemAttachments
+    );
     const statement = buildStatement({
       locale: request.locale,
       contentLocale: locale,
@@ -979,7 +1128,7 @@ export class ProblemController {
       source: problem.originalProblem,
       sections,
       samples,
-      files
+      files: attachmentsAllowed ? files : []
     });
     return {
       filename: `${safeFileName(statement.title, statementLabels(request.locale).untitled)}.md`,
@@ -1062,7 +1211,12 @@ export class ProblemController {
             where: { id: currentUser.id },
             lock: { mode: "pessimistic_read" }
           }));
-        if (!actor) throw new ForbiddenException();
+        if (
+          !actor ||
+          !(await this.userPrivilegeService.userHasPrivilege(actor, UserPrivilegeType.ViewSite, manager)) ||
+          !(await this.userPrivilegeService.userHasPrivilege(actor, UserPrivilegeType.EditProblemData, manager))
+        )
+          throw new ForbiddenException();
         const manage = await this.userPrivilegeService.userHasPrivilege(
           actor,
           UserPrivilegeType.ManageProblem,
@@ -1118,27 +1272,31 @@ export class ProblemController {
     @CurrentUser() currentUser: UserEntity,
     @Body() request: CreateProblemTagRequestDto
   ): Promise<CreateProblemTagResponseDto> {
-    if (
-      !(await this.userPrivilegeService.permissionDecision(
-        currentUser,
-        UserPrivilegeType.ManageProblemTags,
-        await this.userPrivilegeService.userHasPrivilege(currentUser, UserPrivilegeType.ManageProblem)
-      ))
-    )
+    if (!(await this.problemAccess.canManageTags(currentUser)))
       return {
         error: CreateProblemTagResponseError.PERMISSION_DENIED
       };
 
-    const problemTag = await this.problemTags.createProblemTag(
-      request.localizedNames.map(({ locale, name }) => [locale, name]),
-      request.color
-    );
-
-    await this.auditService.log("problem_tag.create", AuditLogObjectType.ProblemTag, problemTag.id);
-
-    return {
-      id: problemTag.id
-    };
+    return await transactionWithRetry(this.db, "SERIALIZABLE", async manager => {
+      if (!(await this.problemAccess.lockAndCheckTagManagement(manager, currentUser.id)))
+        return { error: CreateProblemTagResponseError.PERMISSION_DENIED };
+      const tag = await this.problemTags.createProblemTag(
+        request.localizedNames.map(({ locale, name }) => [locale, name]),
+        request.color,
+        manager
+      );
+      await this.auditService.logInTransaction(
+        manager,
+        currentUser.id,
+        "problem_tag.create",
+        {},
+        {
+          type: AuditLogObjectType.ProblemTag,
+          id: tag.id
+        }
+      );
+      return { id: tag.id };
+    });
   }
 
   @Post("getProblemTagDetail")
@@ -1173,36 +1331,35 @@ export class ProblemController {
     @CurrentUser() currentUser: UserEntity,
     @Body() request: UpdateProblemTagRequestDto
   ): Promise<UpdateProblemTagResponseDto> {
-    if (
-      !(await this.userPrivilegeService.permissionDecision(
-        currentUser,
-        UserPrivilegeType.ManageProblemTags,
-        await this.userPrivilegeService.userHasPrivilege(currentUser, UserPrivilegeType.ManageProblem)
-      ))
-    )
+    if (!(await this.problemAccess.canManageTags(currentUser)))
       return {
         error: UpdateProblemTagResponseError.PERMISSION_DENIED
       };
 
-    const problemTag = await this.problemTags.findProblemTagById(request.id);
-    if (!problemTag)
-      return {
-        error: UpdateProblemTagResponseError.NO_SUCH_PROBLEM_TAG
-      };
-
-    const oldLocalizedNames = await this.problemTags.getProblemTagAllLocalizedNames(problemTag);
-    const oldColor = problemTag.color;
-
-    const localizedNameTuples: [Locale, string][] = request.localizedNames.map(({ locale, name }) => [locale, name]);
-    await this.problemTags.updateProblemTag(problemTag, localizedNameTuples, request.color);
-
-    await this.auditService.log("problem_tag.update", AuditLogObjectType.ProblemTag, problemTag.id, {
-      oldLocalizedNames,
-      oldColor,
-      newLocalizedNames: Object.fromEntries(localizedNameTuples),
-      newColor: request.color
+    const result = await transactionWithRetry(this.db, "SERIALIZABLE", async manager => {
+      const tag = await manager.findOne(ProblemTagEntity, {
+        where: { id: request.id },
+        lock: { mode: "pessimistic_write" }
+      });
+      if (!tag) return { error: UpdateProblemTagResponseError.NO_SUCH_PROBLEM_TAG };
+      if (!(await this.problemAccess.lockAndCheckTagManagement(manager, currentUser.id)))
+        return { error: UpdateProblemTagResponseError.PERMISSION_DENIED };
+      const oldLocalizedNames = await this.problemTags.getProblemTagAllLocalizedNames(tag, manager);
+      const oldColor = tag.color;
+      const previous = { ...tag };
+      const names: [Locale, string][] = request.localizedNames.map(({ locale, name }) => [locale, name]);
+      await this.problemTags.updateProblemTag(tag, names, request.color, manager);
+      await this.auditService.logInTransaction(
+        manager,
+        currentUser.id,
+        "problem_tag.update",
+        { oldLocalizedNames, oldColor, newLocalizedNames: Object.fromEntries(names), newColor: request.color },
+        { type: AuditLogObjectType.ProblemTag, id: tag.id }
+      );
+      return { invalidate: [previous, tag] };
     });
-
+    if (result.error) return { error: result.error };
+    await this.problemTags.invalidateProblemTagCaches(result.invalidate);
     return {};
   }
 
@@ -1215,13 +1372,7 @@ export class ProblemController {
     @CurrentUser() currentUser: UserEntity,
     @Body() request: DeleteProblemTagRequestDto
   ): Promise<DeleteProblemTagResponseDto> {
-    if (
-      !(await this.userPrivilegeService.permissionDecision(
-        currentUser,
-        UserPrivilegeType.ManageProblemTags,
-        await this.userPrivilegeService.userHasPrivilege(currentUser, UserPrivilegeType.ManageProblem)
-      ))
-    )
+    if (!(await this.problemAccess.canManageTags(currentUser)))
       return {
         error: DeleteProblemTagResponseError.PERMISSION_DENIED
       };
@@ -1232,14 +1383,8 @@ export class ProblemController {
         error: DeleteProblemTagResponseError.NO_SUCH_PROBLEM_TAG
       };
 
-    const localizedNames = await this.problemTags.getProblemTagAllLocalizedNames(problemTag);
-
-    await this.problemTags.deleteProblemTag(problemTag);
-
-    await this.auditService.log("problem_tag.delete", AuditLogObjectType.ProblemTag, problemTag.id, {
-      localizedNames,
-      color: problemTag.color
-    });
+    if (!(await this.problemService.removeTagMembershipsAndDelete(problemTag.id, currentUser.id)))
+      return { error: DeleteProblemTagResponseError.PERMISSION_DENIED };
 
     return {};
   }
@@ -1282,56 +1427,40 @@ export class ProblemController {
     };
   }
 
+  @Post("getProblemDeletionSummary")
+  @ApiBearerAuth()
+  async getProblemDeletionSummary(
+    @CurrentUser() currentUser: UserEntity,
+    @Body() request: DeleteProblemRequestDto
+  ): Promise<DeleteProblemResponseDto> {
+    return await this.lifecycle.manage(currentUser, request.problemId, "summary");
+  }
+
+  @Post("archiveProblem")
+  @ApiBearerAuth()
+  async archiveProblem(
+    @CurrentUser() currentUser: UserEntity,
+    @Body() request: DeleteProblemRequestDto
+  ): Promise<DeleteProblemResponseDto> {
+    return await this.lifecycle.manage(currentUser, request.problemId, "archive");
+  }
+
+  @Post("restoreProblem")
+  @ApiBearerAuth()
+  async restoreProblem(
+    @CurrentUser() currentUser: UserEntity,
+    @Body() request: DeleteProblemRequestDto
+  ): Promise<DeleteProblemResponseDto> {
+    return await this.lifecycle.manage(currentUser, request.problemId, "restore");
+  }
+
   @Post("deleteProblem")
   @ApiBearerAuth()
-  @ApiOperation({
-    summary: "Delete a problem and everything related."
-  })
   async deleteProblem(
     @CurrentUser() currentUser: UserEntity,
     @Body() request: DeleteProblemRequestDto
   ): Promise<DeleteProblemResponseDto> {
-    const problem = await this.problemService.findProblemById(request.problemId);
-
-    if (!problem)
-      return {
-        error: DeleteProblemResponseError.NO_SUCH_PROBLEM
-      };
-
-    if (!(await this.problemAccess.userHasPermission(currentUser, problem, ProblemPermissionType.Delete)))
-      return {
-        error: DeleteProblemResponseError.PERMISSION_DENIED
-      };
-
-    // Lock the problem after permission check to avoid DDoS attacks.
-    return await this.problemLocks.lockProblemById<DeleteProblemResponseDto>(
-      request.problemId,
-      "Write",
-      // eslint-disable-next-line @typescript-eslint/no-shadow
-      async problem => {
-        if (!problem)
-          return {
-            error: DeleteProblemResponseError.NO_SUCH_PROBLEM
-          };
-
-        const statement = {
-          judgeInfo: await this.problemService.getProblemJudgeInfo(problem),
-          localizedContents: await this.problemService.getProblemAllLocalizedContents(problem),
-          samples: await this.problemService.getProblemSamples(problem)
-        };
-
-        await this.problemService.deleteProblem(problem);
-
-        await this.auditService.log("problem.delete", AuditLogObjectType.Problem, problem.id, {
-          type: problem.type,
-          isPublic: problem.isPublic,
-          displayId: problem.displayId,
-          statement
-        });
-
-        return {};
-      }
-    );
+    return await this.lifecycle.manage(currentUser, request.problemId, "delete");
   }
 
   @Post("changeProblemType")

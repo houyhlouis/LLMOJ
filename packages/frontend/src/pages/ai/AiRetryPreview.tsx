@@ -1,16 +1,19 @@
 import React, { useEffect, useState } from "react";
 import { Button, List, Loader, Message, Modal } from "semantic-ui-react";
 
-import { aiCall, aiText } from "./api";
+import { aiCall, aiText, stepText } from "./api";
+import { AiEstimate, AiEstimateView } from "./AiEstimate";
 
 interface RetryPreview {
   repeats: { step: string; reason: string }[];
   reuses: { step: string }[];
-  newGenerations: { min: number; max: number };
+  newGenerations: AiEstimate;
 }
 
 const reasons: Record<string, [string, string]> = {
   owner_requested: ["你选择了重做这一步", "you chose to redo it"],
+  optional: ["可能需要", "it may be needed"],
+  existing_author_source: ["作者已填写来源", "the author named the source"],
   missing_artifact: ["还没有可用的结果", "it has no accepted result yet"],
   unverified_dependencies: ["无法确认它依赖的程序未变", "its dependencies can't be confirmed unchanged"],
   verify_runtime: ["需要在评测机上重新检查编译", "the compile is rechecked on the judge"],
@@ -39,7 +42,6 @@ export const AiRetryPreview: React.FC<{
       .then(setPreview)
       .catch(e => setError(e.message));
   }, [jobId, JSON.stringify(body)]);
-  const generations = preview?.newGenerations;
   return (
     <Modal open size="small" onClose={onCancel}>
       <Modal.Header>{aiText("重试", "Retry")}</Modal.Header>
@@ -48,23 +50,14 @@ export const AiRetryPreview: React.FC<{
         {!preview && !error && <Loader active inline="centered" />}
         {preview && (
           <>
-            <p>
-              <strong>
-                {generations.min === generations.max
-                  ? aiText(`需要模型生成 ${generations.min} 次。`, `New model generations: ${generations.min}.`)
-                  : aiText(
-                      `需要模型生成 ${generations.min}–${generations.max} 次。`,
-                      `New model generations: ${generations.min}–${generations.max}.`
-                    )}
-              </strong>
-            </p>
+            <AiEstimateView estimate={preview.newGenerations} />
             {preview.repeats.length > 0 && (
               <>
                 <p>{aiText("将重新执行：", "These steps run again:")}</p>
                 <List bulleted>
                   {preview.repeats.map((r, i) => (
                     <List.Item key={i}>
-                      {r.step}: {reasons[r.reason] ? aiText(...reasons[r.reason]) : r.reason}
+                      {stepText(r.step)}: {reasons[r.reason] ? aiText(...reasons[r.reason]) : r.reason}
                     </List.Item>
                   ))}
                 </List>
@@ -73,7 +66,7 @@ export const AiRetryPreview: React.FC<{
             {preview.reuses.length > 0 && (
               <p>
                 {aiText("将直接复用：", "Reused as they are: ")}
-                {preview.reuses.map(r => r.step).join(", ")}
+                {preview.reuses.map(r => stepText(r.step)).join(", ")}
               </p>
             )}
             <p>

@@ -4,10 +4,11 @@ import type { AiRunnerCapabilities, AiTaskContract } from "@libreoj/judge-protoc
 
 import type { AiUsageRecord, RetainedStageUsage } from "./ai-runtime";
 
+import { compileAiTask } from "./ai-task-definition";
 import type { AiAction, AiJobEntity } from "./ai.entity";
 import type { AiPlanIssue } from "./ai-testdata-quality";
 
-export type AiWorkflowOption = "default" | "qualify_first" | "metadata_only";
+export type AiWorkflowOption = "default" | "qualify_first" | "metadata_only" | "draft_only";
 export type AiCorpusPolicy = "private" | "summaries" | "model_visible";
 export type AiBlockingReason =
   | { kind: "needs_configuration"; required: AiTaskContract; available: AiRunnerCapabilities[]; missing: string[] }
@@ -23,7 +24,8 @@ export type AiBlockingReason =
   | {
       kind: "candidate_baseline";
       candidate: string;
-      corpus: "public_example" | "author_validation";
+      corpus: "public_example" | "author_validation" | "protected_holdout";
+      validationChecked?: true;
       sample?: string;
       reason: string;
     }
@@ -94,7 +96,8 @@ export interface AiWorkflowState {
   provenance: { status: "verified" | "unverified" | "not_attempted"; reason?: string };
   corpus: {
     id: string;
-    class: "public_example" | "author_validation" | "sealed_final";
+    class: "public_example" | "author_validation" | "sealed_final" | "protected_holdout";
+    validationChecked?: true;
     modelAccess: AiCorpusPolicy;
     inputBytes?: number;
     outputBytes?: number;
@@ -108,7 +111,7 @@ export interface AiWorkflowState {
     source: string;
     qualification?: string;
   }[];
-  compiled: Record<string, { source: string; interface?: string; profiles: string; at: string }>;
+  compiled: Record<string, { source: string; interface?: string; profiles: string; at: string; receiptId?: string }>;
   regressions: {
     observationId: string;
     role: string;
@@ -203,14 +206,5 @@ export function tallyWorkflowRequest(state: Record<string, unknown>, record: AiU
 }
 
 export function workflowActions(action: AiAction, option: AiWorkflowOption): AiAction[] {
-  if (option === "metadata_only")
-    return [...(action === "import" ? ["import" as const] : []), "source", "translate", "tags", "difficulty"];
-  if (action === "all" || action === "import")
-    return [
-      ...(action === "import" ? ["import" as const] : []),
-      ...(option === "qualify_first"
-        ? (["testdata", "source", "translate", "tags", "tutorial", "difficulty"] as AiAction[])
-        : (["source", "translate", "tags", "difficulty", "tutorial", "testdata"] as AiAction[]))
-    ];
-  return action === "metadata" ? ["source", "translate", "tags", "difficulty"] : [action];
+  return compileAiTask(action, { workflow: option }).actions.map(step => step.name);
 }

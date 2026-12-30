@@ -7,10 +7,10 @@
 **Study lists** (in the top bar) are your own lists of problems to work through. They're private: nobody else can open them, administrators included. Teams have assignments for sharing work with members instead (see [Teams](Teams.md)).
 
 - A list has a title (up to 160 characters), a description in Markdown, and up to 1,000 problems. Each problem can have a section heading (up to 120 characters) and a note (up to 10,000 characters), and appears once.
-- You can add only problems you can open. If you later lose access to one, it stays in the list but shows as unavailable.
+- You can add only problems you can open. Saving rechecks fresh visibility grants for newly added problems in bulk (revoked or unavailable additions return HTTP 400). Archived problems cannot be added, and existing archived entries are hidden from the list and its counts while their notes and original positions stay saved on the server. If you later lose access to one, it stays in the list but shows as unavailable.
 - Each problem shows your latest accepted submission outside contests, as in the problem set.
 - **Star** a list to mark it; **archive** one you've finished to keep it out of the default view. Search finds lists by title.
-- If the same list was saved elsewhere since you opened it (in another tab, say), saving is refused: reload it and make your change again.
+- If the same list was saved elsewhere since you opened it (in another tab, say) — or a hidden problem in it was archived, restored or deleted — saving is refused (HTTP 409): reload it and make your change again.
 
 Study lists need the **Manage own private study lists** permission, which every signed-in user has by default (see [Permissions](Permissions.md)).
 
@@ -43,3 +43,5 @@ A discussion's **Permissions** can share it with users and groups, with read or 
 - Delete spam rather than hiding it; hide replies you want to review first.
 - Moderation actions (publishing, hiding, deleting) are recorded in the audit log.
 - To stop one user from posting, set **Deny** on **Create discussions and tutorials** and **Reply to discussions** for them; to stop them from seeing discussions at all, **Deny** on **View discussions and tutorials**.
+- Discussions are paged on `discussion/queryDiscussion` by either `skipCount` or opaque cursors (`nextCursor` / `previousCursor`), ordered by latest activity and descending ID; reset when filters, sort or account change (see [Using the API](API.md#cursors-alongside-offsets)).
+- Creating a discussion (`discussion/createDiscussion`) or reply (`discussion/createDiscussionReply`) accepts optional `operationId` and `expectedOwnerId` so a lost response can be retried safely within 30 days (see [Creating discussions, replies, contests, teams and AI jobs once](API.md#creating-discussions-replies-contests-teams-and-ai-jobs-once)).

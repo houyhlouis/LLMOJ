@@ -3,7 +3,7 @@ import { observer } from "mobx-react";
 import { Button, Header, Icon, Message, Popup, Segment } from "semantic-ui-react";
 import { appState } from "@/appState";
 import { defineRoute } from "@/AppRouter";
-import { Link } from "@/utils/hooks";
+import { Link, useOperation, usePoll } from "@/utils/hooks";
 import formatFileSize from "@/utils/formatFileSize";
 import { dateText, errorText, hackApi, HackRecord, problemUrl, statusText, submissionUrl, tr } from "./api";
 import HackTestcase from "./HackTestcase";
@@ -16,6 +16,7 @@ const HackPage = observer(function HackPage({ initial, embedded }: { initial: Ha
     [confirmOpen, setConfirmOpen] = useState(false);
   const active = useRef(true),
     refreshGeneration = useRef(0);
+  const run = useOperation();
   useEffect(() => {
     active.current = true;
     return () => {
@@ -25,36 +26,25 @@ const HackPage = observer(function HackPage({ initial, embedded }: { initial: Ha
   useEffect(() => {
     if (!embedded) appState.enterNewPage(`${tr("Hack 记录", "Hack")} #${record.id}`, "hacks");
   }, [appState.locale, record.id, embedded]);
-  async function refresh() {
+  async function refresh(signal?: AbortSignal) {
     const generation = ++refreshGeneration.current;
     try {
-      const result = await hackApi("get", { id: record.id });
+      const result = await hackApi("get", { id: record.id }, { signal });
       if (active.current && generation === refreshGeneration.current) {
         setRecord(result);
         setError("");
       }
     } catch (e) {
-      if (active.current && generation === refreshGeneration.current) setError(errorText(e));
+      if (active.current && generation === refreshGeneration.current && !signal?.aborted) setError(errorText(e));
     }
   }
-  useEffect(() => {
-    if (record.status !== "Pending" && record.status !== "Running") return;
-    let live = true,
-      refreshing = false;
-    const interval = setInterval(async () => {
-      if (!live || refreshing) return;
-      refreshing = true;
-      try {
-        await refresh();
-      } finally {
-        refreshing = false;
-      }
-    }, 3000);
-    return () => {
-      live = false;
-      clearInterval(interval);
-    };
-  }, [record.id, record.status]);
+  usePoll(
+    async (signal, first) => {
+      if (!first) await refresh(signal);
+    },
+    [record.id, record.status],
+    { intervalMs: record.status === "Pending" || record.status === "Running" ? 3000 : null }
+  );
   return (
     <>
       {!embedded && (
@@ -142,7 +132,7 @@ const HackPage = observer(function HackPage({ initial, embedded }: { initial: Ha
                   setBusy(true);
                   setError("");
                   try {
-                    await hackApi("rejudge", { id: record.id });
+                    await run({ id: record.id }, request => hackApi("rejudge", request));
                     if (active.current) await refresh();
                   } catch (e) {
                     if (active.current) setError(errorText(e));

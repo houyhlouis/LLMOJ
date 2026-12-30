@@ -75,6 +75,20 @@ test("ambiguous sets and exact totals survive display truncation", () => {
   assert.deepEqual(r.ambiguous, [{input:"amb.in",candidates:["amb.ans","amb.out"]}]);
 });
 
+test("the settings preview uses exact automatic weights and reports a decimal total for invalid drafts", () => {
+  const info = {
+    ...types.type("Traditional").getDefaultJudgeInfo(),
+    subtasks: [{ scoringType: "Sum", testcases: [99.9, undefined].map((points, i) => ({
+      inputFile: i + ".in", outputFile: i + ".out", points
+    })) }]
+  };
+  const names = ["0.in", "0.out", "1.in", "1.out"];
+  assert.deepEqual(report("Traditional", info, names).subtasks[0].testcases.map(c => c.points), [99.9, 0.1]);
+  info.subtasks[0].testcases[0].points = 0.1;
+  info.subtasks[0].testcases[1].points = 0.2;
+  assert.equal(report("Traditional", info, names).subtasks[0].testcasePointsTotal, 0.3);
+});
+
 test("an old browser ZIP export opens, the review preserves its mapping and omits archive metadata", async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "zip-plan-"));
   t.after(() => fs.rm(dir, {recursive:true, force:true}));
@@ -143,4 +157,20 @@ test("malformed draft weights retain diagnostics and return finite numbers after
         assert(Number.isFinite(value), "a draft returned " + JSON.stringify(value));
     }
   }
+});
+
+test("1,000-case archive preflight resolves all inputs and answers independently of file order", {timeout:10000}, t=>{
+  const {ProblemArchivePlanService}=require("./problem-archive-plan.service.ts");
+  const service=Object.assign(Object.create(ProblemArchivePlanService.prototype),{types, config:judgeTypes().config});
+  const info=types.type("Traditional").getDefaultJudgeInfo();
+  const data={problem:{id:1,type:"Traditional"},files:[],unlimited:true,revision:"base",settings:{judgeInfo:info,submittable:true}};
+  const names=Array.from({length:1000},(_,i)=>[i+1+".in",i+1+".out"]).flat();
+  const rows=files(names).map(f=>({...f,archivePath:f.filename}));
+  const start=performance.now();
+  const proposal=service.proposal(data,{files:rows.reverse(),skippedFiles:[]},false);
+  assert.equal(proposal.pairs.pairs.length,1000);
+  for(const [i,pair] of proposal.pairs.pairs.entries())
+    assert.deepEqual(pair,{inputFile:i+1+".in",outputFile:i+1+".out"});
+  assert.equal(proposal.pairs.ambiguous.length,0);
+  t.diagnostic(JSON.stringify({cases:1000,files:rows.length,ms:performance.now()-start,reportBytes:Buffer.byteLength(JSON.stringify(proposal.report))}));
 });

@@ -1,5 +1,5 @@
 // Run with: node --test packages/frontend/test/ai-import-form.test.cjs
-// Roadmap 2026-12-01 F29: the import form's sources are explicit (a statement file, typed notes, a photo, an archive),
+// F29: the import form's sources are explicit (a statement file, typed notes, a photo, an archive),
 // a replacement that can't be used doesn't take away the last usable one, and the request has exactly what is shown.
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
@@ -12,7 +12,7 @@ class FakeFile {
   }
 }
 
-function importForm({ uploads = [], started = [] } = {}) {
+function importForm({ uploads = [], started = [], judges = [] } = {}) {
   const readings = [];
   const h = componentHarness("pages/ai/AiImportPage.tsx", {
     component: "AiImportPage",
@@ -31,17 +31,31 @@ function importForm({ uploads = [], started = [] } = {}) {
       },
       "./api": {
         aiText: (zh, en) => en,
-        aiCall: async (action, body) => {
-          started.push({ action, body });
-          return {};
-        },
         uploadAiAttachment: async file => {
           uploads.push(file.name);
           return `token-of-${file.name}`;
         }
       },
       "./AiJobs": { __esModule: true, default: { name: "AiJobs" } },
-      "@/utils/hooks": { Link: { name: "Link" } }
+      "./AiAuthoringFields": { __esModule: true, default: { name: "AiAuthoringFields" } },
+      "./AiAuthoringReview": { __esModule: true, default: { name: "AiAuthoringReview" } },
+      "./AiStartOptions": { defaultStartOptions: {}, labelledBy: id => ({ id }) },
+      // What becomes of the material has browser tests (ai-import-browser.test.cjs)
+      "./authoring": {
+        METADATA_STEPS: ["source", "translate", "tags", "difficulty"],
+        authoringFields: () => ({}),
+        useAuthoring: () => ({
+          ...{ view: null, phase: "", error: null, discard() {} },
+          preview: async body => started.push({ body })
+        })
+      },
+      // Its texts have tests of their own (ai-url-import.test.cjs)
+      "./urlImport": {
+        judgeNames: () => "AtCoder",
+        urlExample: () => "https://judge.example/1",
+        urlJudges: () => judges
+      },
+      "@/utils/hooks": { Link: { name: "Link" }, useNavigationChecked: () => ({ navigate() {} }) }
     }
   });
   const control = id => h.find("Form.Input", props => props.id === id);
@@ -51,12 +65,13 @@ function importForm({ uploads = [], started = [] } = {}) {
   };
   const textarea = () => h.find("Form.TextArea");
   const inputList = () => h.all(node => node.type?.name === "InputList")[0].props;
-  const error = () => h.all(node => node.type?.name === "Message" && node.props.negative)[0]?.props.children;
+  const error = () => h.all(node => node.type?.name === "Message" && node.props.negative)[0]?.props.content;
   const start = () => h.all(node => node.type?.name === "Button" && node.props.primary)[0];
   return { h, choose, textarea, inputList, error, start, readings, uploads, started };
 }
 
-const textFile = (name, text) => Object.assign(new FakeFile([], name, { type: "text/markdown", size: text.length }), { text });
+const textFile = (name, text) =>
+  Object.assign(new FakeFile([], name, { type: "text/markdown", size: text.length }), { text });
 const photo = name => Object.assign(new FakeFile([], name, { type: "image/jpeg", size: 2000 }), {});
 const zip = (name, size = 1000) => new FakeFile([], name, { type: "application/zip", size });
 
@@ -72,7 +87,7 @@ test("F29: a photo replaces the statement a text file gave, so its stale file-I/
   await form.start().props.onClick();
   await form.h.settle();
   const { body } = form.started[0];
-  assert.equal(body.markdown, "");
+  assert.equal(body.markdown, undefined);
   assert.equal(body.image, "data:image/jpeg;base64,AAAA");
 });
 
@@ -175,4 +190,57 @@ test("F29: choosing nothing keeps everything, and the start button needs a state
   await form.h.settle();
   await form.choose("ai-import-statement", photo("statement.jpg"));
   assert.equal(form.start().props.disabled, false, "a photo alone is a statement");
+});
+
+const sources = form => form.h.all(node => node.type === "input" && node.props.name === "ai-source");
+const pick = async (form, index) => {
+  sources(form)[index].props.onChange();
+  await form.h.settle();
+};
+
+test("a link is sent only when it's asked for, and nothing of the other sources goes with it", async () => {
+  const form = importForm({ judges: ["atcoder"] });
+  form.textarea().props.onChange({}, { value: "A statement of my own" });
+  await form.choose("ai-import-statement", photo("page.jpg"));
+  await form.choose("ai-import-attachment", zip("files.zip"));
+  assert.equal(sources(form).length, 3);
+  await pick(form, 1);
+  const field = () => form.h.find("Form.Input", props => props.id === "ai-import-url").props;
+  assert.equal(form.start().props.disabled, true, "nothing to check yet");
+  for (const value of ["http://judge.example/1", "judge.example/1", "https://"]) {
+    field().onChange({}, { value });
+    await form.h.settle();
+    assert.equal(form.start().props.disabled, true, value);
+  }
+  field().onChange({}, { value: " https://judge.example/1 " });
+  await form.h.settle();
+  assert.deepEqual(form.started, [], "writing and pasting make no request");
+  form.start().props.onClick();
+  await form.h.settle();
+  assert.deepEqual(plain(form.started), [{ body: { problemUrl: "https://judge.example/1" } }]);
+  assert.deepEqual(form.uploads, []);
+  // The other source is still what it was
+  await pick(form, 0);
+  assert.equal(form.textarea().props.value, "A statement of my own");
+  assert.equal(form.inputList().photo.name, "page.jpg");
+  assert.equal(form.started.length, 1);
+});
+
+test("the keyboard's Enter asks for the preview of a link, once", async () => {
+  const form = importForm({ judges: ["atcoder"] });
+  await pick(form, 1);
+  const field = () => form.h.find("Form.Input", props => props.id === "ai-import-url").props;
+  field().onKeyDown({ key: "Enter" });
+  field().onChange({}, { value: "https://judge.example/1" });
+  await form.h.settle();
+  field().onKeyDown({ key: "a" });
+  assert.deepEqual(form.started, []);
+  field().onKeyDown({ key: "Enter" });
+  field().onKeyDown({ key: "Enter" });
+  await form.h.settle();
+  assert.equal(form.started.length, 1);
+});
+
+test("a site that has enabled no judge doesn't offer links", async () => {
+  assert.equal(sources(importForm()).length, 2);
 });

@@ -25,8 +25,8 @@ vm.runInNewContext(
     `export class Gateway {
       async skippedArchitectures(state: any) ${methodBody("skippedArchitectures")}
       async releaseForClient(client: any, state: any, taskId: string, release: any) ${methodBody("releaseForClient")}
-      async tryAssign(client: any, state: any, threadId: number) ${methodBody("tryAssign")}
-      async claimOptions(state: any, active: any[]) ${methodBody("claimOptions")}
+      async tryAssign(client: any, state: any, threadId: number, lease: any, capabilities: any) ${methodBody("tryAssign")}
+      async claimOptions(state: any, active: any) ${methodBody("claimOptions")}
       async onConsumeTask(client: any, threadId: number) ${methodBody("onConsumeTask")}
       onTaskAcknowledged(client: any, state: any, assignment: any) ${methodBody("onTaskAcknowledged")}
       onCancelTask(taskId: string) ${methodBody("onCancelTask")}
@@ -44,9 +44,13 @@ vm.runInNewContext(
       return { unref() {} };
     },
     JudgeJobAttemptOutcome: { Disconnected: "Disconnected", Abandoned: "Abandoned" },
+    AbortController,
+    AbortSignal,
     LEGACY_TASK_TYPES: ["Submission"],
-    JudgeTaskPriorityType: { LiveContest: 0 },
+    judgeTaskPriorityTypeOf: Math.round, nextJudgePoll: () => Date.now() + 5000,
     JudgeTaskType: require("@libreoj/judge-protocol").JudgeTaskType,
+    judgeWorkClass: require("@libreoj/judge-protocol").judgeWorkClass,
+    backgroundLimit: () => 1,
     // AI runs and architectures are covered by judge-gateway-scope.test.cjs
     aiExecutionLimit: () => 0,
     C_ARCHITECTURES: ["64", "32"],
@@ -86,8 +90,8 @@ function fixture() {
   });
   const oldSocket = socket("old");
   const healthySocket = socket("healthy");
-  const oldState = { judgeClient: { id: 1, name: "old" }, assignedTasks: new Map(), claimFinished: Promise.resolve(), pendingReleases: new Map() };
-  const healthyState = { judgeClient: { id: 2, name: "healthy" }, assignedTasks: new Map(), claimFinished: Promise.resolve(), pendingReleases: new Map() };
+  const oldState = { judgeClient: { id: 1, name: "old" }, assignedTasks: new Map(), claimFinished: Promise.resolve(), preparing: new Map(), empty: new Map(), pendingReleases: new Map() };
+  const healthyState = { judgeClient: { id: 2, name: "healthy" }, assignedTasks: new Map(), claimFinished: Promise.resolve(), preparing: new Map(), empty: new Map(), pendingReleases: new Map() };
   gateway.mapSessionIdToJudgeClient = new Map([
     [oldSocket.id, oldState],
     [healthySocket.id, healthyState]
@@ -99,9 +103,11 @@ function fixture() {
   let fence = 0;
   let waits = 0;
   gateway.judgeQueueService = {
-    claim: async owner => {
+    prepare: async ({ job, fence }) => ({ task: job, fence }),
+    ownsLease: async () => true,
+    select: async owner => {
       claims.push(owner);
-      return { task, fence: ++fence };
+      return { job: task, owner, fence: ++fence };
     },
     waitForJobs: async () => {
       waits++;
@@ -127,10 +133,10 @@ function fixture() {
 function loseConnectionAfterClaim(fixture) {
   let checks = 0;
   fixture.gateway.checkConnection = async client => client === fixture.healthySocket || ++checks === 1;
-  const { claim } = fixture.gateway.judgeQueueService;
-  fixture.gateway.judgeQueueService.claim = async owner => {
+  const { select } = fixture.gateway.judgeQueueService;
+  fixture.gateway.judgeQueueService.select = async owner => {
     fixture.gateway.mapSessionIdToJudgeClient.delete(fixture.oldSocket.id);
-    return await claim(owner);
+    return await select(owner);
   };
 }
 
@@ -204,9 +210,9 @@ test("a release interleaving preserves the healthy consumer's cancellation route
 
 test("an empty queue waits for jobs and subsequently dispatches a task normally", async () => {
   const f = fixture();
-  const { claim } = f.gateway.judgeQueueService;
-  f.gateway.judgeQueueService.claim = async owner =>
-    f.claims.length === 0 ? (f.claims.push(owner), null) : await claim(owner);
+  const { select } = f.gateway.judgeQueueService;
+  f.gateway.judgeQueueService.select = async owner =>
+    f.claims.length === 0 ? (f.claims.push(owner), null) : await select(owner);
   await f.gateway.onConsumeTask(f.oldSocket, 0);
   assert.equal(f.claims.length, 2);
   assert.equal(f.waits(), 1);
@@ -233,7 +239,7 @@ test("a failed release propagates its error without recording invalid socket own
 test("an initially invalid connection does not claim a task", async () => {
   const f = fixture();
   f.gateway.checkConnection = async () => false;
-  f.gateway.judgeQueueService.claim = async () => assert.fail("invalid socket must not claim");
+  f.gateway.judgeQueueService.select = async () => assert.fail("invalid socket must not claim");
   await f.gateway.onConsumeTask(f.oldSocket, 0);
   assert.equal(f.gateway.mapTaskIdToSocket.size, 0);
   assert.deepEqual(f.events, []);
@@ -244,7 +250,7 @@ test("an unknown session and an unknown cancellation task are ignored", async ()
   const f = fixture();
   f.gateway.mapSessionIdToJudgeClient.delete(f.oldSocket.id);
   f.gateway.checkConnection = async () => assert.fail("unknown session must be ignored");
-  f.gateway.judgeQueueService.claim = async () => assert.fail("unknown session must not claim");
+  f.gateway.judgeQueueService.select = async () => assert.fail("unknown session must not claim");
   await f.gateway.onConsumeTask(f.oldSocket, 0);
   f.gateway.onCancelTask("not-owned");
   assert.equal(f.gateway.mapTaskIdToSocket.size, 0);

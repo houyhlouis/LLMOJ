@@ -27,6 +27,7 @@ import HackAction from "@/pages/hack/HackAction";
 import SubmissionReferenceButton from "@/pages/hack/SubmissionReferenceButton";
 import LiveUpdateStatus from "@/components/LiveUpdateStatus";
 import { announce } from "@/utils/announce";
+import { roundedScore, roundPoints } from "@judge-protocol/point-allocation";
 import { actsAsButton } from "@/utils/keyboard";
 
 async function fetchData(submissionId: number) {
@@ -145,8 +146,8 @@ function parseProgress<T extends TestcaseResultCommon>(
     let finishedCount = 0;
     statusText = status;
     if (Array.isArray(progress.subtasks)) {
+      score = roundedScore(progress.subtasks.map(subtask => subtask.score));
       for (const subtask of progress.subtasks) {
-        score += subtask.score;
         for (const testcase of subtask.testcases) {
           totalCount++;
           if (!testcase.running && !testcase.waiting) finishedCount++;
@@ -178,7 +179,7 @@ function parseProgress<T extends TestcaseResultCommon>(
     pending,
     status,
     statusText,
-    score: Math.round(score),
+    score,
     timeUsed,
     memoryUsed
   };
@@ -379,11 +380,7 @@ let SubmissionPage: React.FC<SubmissionPageProps> = props => {
     }
   });
 
-  function round(x?: number) {
-    x = x || 0;
-    const s = x.toFixed(1);
-    return s.endsWith(".0") ? s.slice(0, -2) : s;
-  }
+  const round = (points?: number) => String(roundPoints(points || 0, 1));
 
   const hideTimeMemory = props.ProblemTypeSubmissionView?.config?.hideTimeMemory;
 

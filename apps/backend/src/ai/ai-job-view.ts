@@ -2,6 +2,7 @@ import { randomUUID } from "crypto";
 
 import { jobMetrics } from "./ai-job-metrics";
 import type { AiJobEntity } from "./ai.entity";
+import type { Publication } from "./ai-publication";
 import type { AiBlockingReason, AiStageAttempt as WorkflowStage } from "./ai-workflow-state";
 
 import { backendBinding } from "../health/release-provenance";
@@ -104,8 +105,32 @@ export function stageKind(step: string): AiStageKind {
   if (/^import/.test(step)) return "import";
   return "other";
 }
+const newerJudge = "This task needs a newer judge.";
 export function attention(job: Pick<AiJobEntity, "status" | "error" | "projection">): AiAttention | null {
-  if (job.projection?.attention) return job.projection.attention;
+  if (job.projection?.attention) {
+    const { code, retryable } = job.projection.attention;
+    if (code === "needs_configuration" && job.projection.attention.message === newerJudge)
+      return { code, message: newerJudge, retryable: false };
+    const known: AiAttentionCode[] = [
+      "needs_configuration",
+      "plan_repair",
+      "plan_feasibility",
+      "interface_mismatch",
+      "provenance_policy",
+      "baseline_challenge",
+      "alternative_timeout",
+      "source_unverified",
+      "scoring_review",
+      "provider_request_failed",
+      "provider_recovery",
+      "provider_accounting_unknown",
+      "qualification_failed",
+      "permission_changed",
+      "job_failed"
+    ];
+    if (known.includes(code))
+      return { code, retryable: retryable === true, message: "Review the job status and available evidence." };
+  }
   if (job.status !== "failed") return null;
   const code = (job.error || "").split(":")[0];
   const reasons: Record<string, [AiAttentionCode, string, boolean]> = {
@@ -142,6 +167,11 @@ export function attention(job: Pick<AiJobEntity, "status" | "error" | "projectio
       false
     ],
     RESPONSE_RECOVERY_INTERRUPTED: ["provider_recovery", "Resume polling the existing provider response.", true],
+    DATABASE_CONFLICT_UNCERTAIN: [
+      "provider_accounting_unknown",
+      "A database conflict interrupted recording. Usage and remote outcome are unknown.",
+      false
+    ],
     PROVIDER_ACKNOWLEDGEMENT_UNKNOWN: [
       "provider_accounting_unknown",
       "The provider acknowledgement was lost; usage and remote outcome are unknown.",
@@ -150,7 +180,7 @@ export function attention(job: Pick<AiJobEntity, "status" | "error" | "projectio
     PERMISSION_DENIED: ["permission_changed", "Current permissions do not authorize this job.", false],
     AI_CAPABILITY_UNSUPPORTED: [
       "needs_configuration",
-      "The task requires a capability unavailable on this deployment.",
+      "No compatible judge is available. Connect a judge that supports the required checks or upgrade it.",
       false
     ],
     LLM_NOT_CONFIGURED: ["needs_configuration", "Configure the model provider before retrying.", false],
@@ -174,7 +204,13 @@ export function workflowAttention(reason?: AiBlockingReason): AiAttention | null
   const values: Record<AiBlockingReason["kind"], AiAttention> = {
     needs_configuration: {
       code: "needs_configuration",
-      message: "The task requires unavailable runner or scoring capabilities.",
+      message:
+        reason.kind === "needs_configuration" &&
+        reason.missing?.some(
+          key => key === "smallGeneratorSearch:1" || key === "searchBatches:1" || key === "targetMeanings:1"
+        )
+          ? newerJudge
+          : "The task requires unavailable runner or scoring capabilities.",
       retryable: false
     },
     plan_schema: {
@@ -220,7 +256,10 @@ export function workflowAttention(reason?: AiBlockingReason): AiAttention | null
     };
   return values[reason.kind];
 }
-export function projectJob<T extends Pick<AiJobEntity, "state" | "input" | "status">>(job: T): AiJobProjection {
+export function projectJob<T extends Pick<AiJobEntity, "state" | "input" | "status">>(
+  job: T,
+  publication?: Publication
+): AiJobProjection {
   const state = job.state || {};
   const result = state.generated;
   const projection: AiJobProjection = {
@@ -230,7 +269,8 @@ export function projectJob<T extends Pick<AiJobEntity, "state" | "input" | "stat
     planned: state.caseAllocation?.count ?? null,
     generated: result?.count ?? state.caseProgress?.generated ?? null,
     qualified: result?.count ?? state.caseProgress?.qualified ?? null,
-    activated: result?.count ?? null,
+    // A workflow checkpoint precedes installation. Only the live reader can attribute active cases.
+    activated: publication ? publication.activated : state.testdataManifestId || job.input?.candidatePreview ? 0 : null,
     rejectedPlans: state.planRejections || 0,
     provenance:
       state.workflow?.provenance?.status ||
@@ -244,7 +284,7 @@ export function projectJob<T extends Pick<AiJobEntity, "state" | "input" | "stat
   if (state.attention && typeof state.attention.code === "string" && typeof state.attention.message === "string")
     projection.attention = {
       code: state.attention.code.slice(0, 80),
-      message: state.attention.message.slice(0, 300),
+      message: "Review the job status and available evidence.",
       retryable: state.attention.retryable === true
     };
   else {
@@ -373,9 +413,11 @@ export function queueStage(job: Pick<AiJobEntity, "attempt" | "timeline">) {
 
 export function jobSummary(
   job: AiJobEntity,
-  problem: { id: number; displayId: number | null; title: string | null } | null
+  problem: { id: number; displayId: number | null; title: string | null } | null,
+  progressOnly = false
 ) {
   const blocking = attention(job);
+  if (progressOnly && blocking) blocking.retryable = false;
   const active = ["queued", "running"].includes(job.status);
   return {
     id: job.id,
@@ -394,7 +436,11 @@ export function jobSummary(
         : null
     },
     attention: blocking,
-    relevantAction: { kind: active ? "cancel" : blocking?.retryable ? "retry" : "details", jobId: job.id },
+    relevantAction: {
+      kind: active && !progressOnly ? "cancel" : blocking?.retryable ? "retry" : "details",
+      jobId: job.id
+    },
+    createdAt: job.createdAt,
     updatedAt: job.updatedAt,
     revision: job.revision || 1
   };

@@ -31,6 +31,15 @@ function commitFixture(service, job, problem, snapshot, update = async () => ({a
   service.privileges ||= {};
   service.privileges.userHasPrivilege ||= async (_user, _privilege, transaction) => {assert.equal(transaction, manager); return true;};
   service.problems ||= {};
+  service.problems.applyStatement ||= async (transaction,current,edit,actorId,sourceTitle) => {
+    assert.equal(transaction, manager);
+    assert.equal(actorId, job.ownerId);
+    assert.equal(edit.revision,snapshot.statementRevision);
+    const {localizedContents,problemTagIds,revision,...data}=edit;
+    if(sourceTitle!==undefined) data.originalProblemTitle=sourceTitle;
+    await manager.update(ProblemEntity,current.id,data);
+    return {revision:"updated"};
+  };
   service.problems.userHasPermission ||= async (_user, _problem, _permission, _fallback, transaction) => {assert.equal(transaction, manager); return true;};
   service.db = {transaction: async (isolation, run) => {
     assert.equal(isolation, 'SERIALIZABLE');

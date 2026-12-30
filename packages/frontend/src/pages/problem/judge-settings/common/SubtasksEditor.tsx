@@ -8,11 +8,12 @@ import style from "./SubtasksEditor.module.less";
 
 import { useLocalizer, useDialog, useScreenWidthWithin } from "@/utils/hooks";
 import TestDataFileSelector from "./TestDataFileSelector";
+import WeightInput from "./WeightInput";
 import { JudgeInfoProcessor, EditorComponentProps } from "./interface";
 import { detectTestcases, sortByFilename } from "./detect-testcases";
 import AmbiguousTestcases from "./AmbiguousTestcases";
 import { matchFilenames } from "./match-filenames";
-import { allocationProblem, dropLoneWeight } from "./allocation";
+import { allocationProblem, defaultWeight, dropLoneWeight, parseWeight } from "./allocation";
 import { actsAsButton, keyboardMenu } from "@/utils/keyboard";
 import { TestcaseFilePair } from "@judge-protocol/testcase-pairing";
 
@@ -179,17 +180,12 @@ let SubtaskEditorTastcaseItem: React.FC<SubtaskEditorTastcaseItemProps> = props 
         attached
       >
         <Menu.Item className={style.itemTestcaseScore}>
-          <Input
-            transparent
+          <WeightInput
             // The only test case takes the whole score of its subtask
             placeholder={props.testcaseCount === 1 ? 100 : props.defaultPercentagePoints}
-            value={props.testcaseCount === 1 || props.testcase.points == null ? "" : props.testcase.points}
+            value={props.testcaseCount === 1 ? null : props.testcase.points}
             disabled={props.testcaseCount === 1}
-            icon="percent"
-            onChange={(e, { value }) =>
-              (value === "" || (Number.isSafeInteger(Number(value)) && Number(value) >= 0 && Number(value) <= 100)) &&
-              props.onUpdate({ points: value === "" ? null : Number(value) })
-            }
+            onChange={points => props.onUpdate({ points })}
           />
         </Menu.Item>
         {props.options.enableOutputFile ? (
@@ -314,15 +310,7 @@ let SubtaskEditor: React.FC<SubtaskEditorProps> = props => {
 
   const refOptionsButton = useRef(null);
 
-  const sumSpecfiedPercentagePoints = props.subtask.testcases
-    .map(testcase => testcase.points)
-    .filter(x => x != null)
-    .reduce((sum, x) => sum + x, 0);
-  const countUnspecfiedPercentagePoints = props.subtask.testcases.filter(testcase => testcase.points == null).length;
-  const defaultPercentagePoints =
-    (sumSpecfiedPercentagePoints > 100
-      ? 0
-      : Math.round((100 - sumSpecfiedPercentagePoints) / countUnspecfiedPercentagePoints)) || 0;
+  const defaultPercentagePoints = defaultWeight(props.subtask.testcases);
 
   const [autoAddTestcaseRegexForInput, setAutoAddTestcaseRegexForInput] = useState("");
   const [autoAddTestcaseRegexForOutput, setAutoAddTestcaseRegexForOutput] = useState("");
@@ -717,16 +705,10 @@ let SubtaskEditor: React.FC<SubtaskEditorProps> = props => {
           )}
           {props.subtaskCount > 1 && (
             <Menu.Item className={style.itemSubtaskScore}>
-              <Input
-                transparent
+              <WeightInput
                 placeholder={props.defaultPercentagePoints}
-                value={props.subtask.points == null ? "" : props.subtask.points}
-                icon="percent"
-                onChange={(e, { value }) =>
-                  (value === "" ||
-                    (Number.isSafeInteger(Number(value)) && Number(value) >= 0 && Number(value) <= 100)) &&
-                  props.onUpdate({ points: value === "" ? null : Number(value) })
-                }
+                value={props.subtask.points}
+                onChange={points => props.onUpdate({ points })}
               />
             </Menu.Item>
           )}
@@ -916,15 +898,7 @@ let SubtasksEditor: React.FC<SubtasksEditorProps> = props => {
   );
 
   // For manual subtask editor
-  const sumSpecfiedPercentagePoints = (judgeInfo.subtasks || [])
-    .map(subtask => subtask.points)
-    .filter(x => x != null)
-    .reduce((sum, x) => sum + x, 0);
-  const countUnspecfiedPercentagePoints = (judgeInfo.subtasks || []).filter(subtask => subtask.points == null).length;
-  const defaultPercentagePoints =
-    (sumSpecfiedPercentagePoints > 100
-      ? 0
-      : Math.round((100 - sumSpecfiedPercentagePoints) / countUnspecfiedPercentagePoints)) || 0;
+  const defaultPercentagePoints = defaultWeight(judgeInfo.subtasks || []);
 
   const allocation = allocationProblem(judgeInfo.subtasks || []);
 
@@ -1200,7 +1174,7 @@ const judgeInfoProcessor: JudgeInfoProcessor<JudgeInfoWithSubtasks, SubtasksEdit
                 uuid: uuid(),
                 scoringType:
                   rawSubtask.scoringType in SubtaskScoringType ? rawSubtask.scoringType : SubtaskScoringType.Sum,
-                points: Number.isSafeInteger(rawSubtask.points) && raw.subtasks.length > 1 ? rawSubtask.points : null,
+                points: parseWeight(rawSubtask.points, raw.subtasks),
                 timeLimit:
                   options.enableTimeMemoryLimit && Number.isSafeInteger(rawSubtask.timeLimit)
                     ? rawSubtask.timeLimit
@@ -1231,10 +1205,7 @@ const judgeInfoProcessor: JudgeInfoProcessor<JudgeInfoWithSubtasks, SubtasksEdit
                           options.enableUserOutputFilename && typeof rawTestcase.userOutputFilename === "string"
                             ? rawTestcase.userOutputFilename
                             : "",
-                        points:
-                          Number.isSafeInteger(rawTestcase.points) && rawSubtask.testcases.length > 1
-                            ? rawTestcase.points
-                            : null,
+                        points: parseWeight(rawTestcase.points, rawSubtask.testcases),
                         timeLimit:
                           options.enableTimeMemoryLimit && Number.isSafeInteger(rawTestcase.timeLimit)
                             ? rawTestcase.timeLimit

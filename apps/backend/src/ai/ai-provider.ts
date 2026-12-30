@@ -4,7 +4,9 @@ import { promises as dns } from "dns";
 import { isIP } from "net";
 
 import { currentModelDispatch, structuredOutputBody } from "./ai-model-dispatch";
-import { safeHttpError, safeMcpError } from "./ai-search-diagnostics";
+import { searchSessions } from "./ai-search-session";
+import { inspectProviderData, checkLiveBinding } from "./ai-source-safety";
+import { safeHttpError } from "./ai-search-diagnostics";
 
 import { AiError, LlmConfiguration, SearchConfiguration } from "./ai.types";
 
@@ -12,19 +14,40 @@ import {
   meterProviderRequest,
   AiRequestMetadata,
   currentAiRuntime,
+  withAiRuntime,
   awaitAiActive,
   aiCancellationError,
+  isBillableRequest,
   estimateTokens,
   IMAGE_TOKEN_ESTIMATE
 } from "./ai-runtime";
 import { recoverableResponse, responsesRecoveryEnabled } from "./ai-responses";
 import { validateLlmConfiguration } from "./ai-validation";
+import { boundedModel, workflowRequest } from "./configuration/budget";
+import { taskRequest } from "./model/budget";
+import { rejectCredential } from "./model/provider-evidence";
+import { stricterRetention, requireRetention } from "./model/retention";
 
 import { isPublicAddress } from "../common/public-address";
 
 export { isPublicAddress };
 
+export interface ProviderStream {
+  write(chunk: Buffer): void;
+  finish(): ProviderResponse;
+  json(text: string): ProviderResponse;
+}
+
+interface ProviderTransport {
+  method?: "DELETE";
+  validate?: (response: ProviderResponse) => void;
+  stream?: ProviderStream;
+  postStarted: boolean;
+  beforeSend?: (payload: unknown) => Promise<void>;
+}
+
 export interface ProviderUsage {
+  total_tokens?: unknown;
   input_tokens?: unknown;
   prompt_tokens?: unknown;
   output_tokens?: unknown;
@@ -35,9 +58,13 @@ export interface ProviderUsage {
   completion_tokens_details?: { reasoning_tokens?: unknown };
   prompt_cache_hit_tokens?: unknown;
   cache_read_input_tokens?: unknown;
+  cache_creation_input_tokens?: unknown;
+  prompt_cache_miss_tokens?: unknown;
   credits?: unknown;
 }
 export interface ProviderResponse {
+  model?: string;
+  system_fingerprint?: string;
   id?: string;
   object?: string;
   status?: string;
@@ -101,11 +128,10 @@ export function validateBaseUrl(value: string): URL {
   return url;
 }
 
-/** Both non-streaming blank-line keepalives and SSE comments are valid provider traffic. */
-export function parseProviderResponse(text: string, contentType: string): ProviderResponse | null {
-  if (!contentType.toLowerCase().includes("text/event-stream")) return text.trim() ? JSON.parse(text) : null;
-  const events = text
-    .split(/\r?\n\r?\n/)
+function decodedEvents(text: string) {
+  return text
+    .replace(/\r\n?/g, "\n")
+    .split(/\n\n/)
     .map(event => {
       const lines = event.split(/\r?\n/);
       const data = lines
@@ -124,6 +150,12 @@ export function parseProviderResponse(text: string, contentType: string): Provid
       return { type, value };
     })
     .filter(Boolean);
+}
+
+/** Both non-streaming blank-line keepalives and SSE comments are valid provider traffic. */
+export function parseProviderResponse(text: string, contentType: string): ProviderResponse | null {
+  if (!contentType.toLowerCase().includes("text/event-stream")) return text.trim() ? JSON.parse(text) : null;
+  const events = decodedEvents(text);
   const terminal = events
     .filter(event => ["response.completed", "response.incomplete", "response.failed"].includes(event.type))
     .pop();
@@ -137,12 +169,26 @@ export function parseProviderResponse(text: string, contentType: string): Provid
   return events.filter(event => event.value.jsonrpc === "2.0" && event.value.id != null).pop()?.value || null;
 }
 
+function dispatch<T>(send: (resolve: (value: T) => void, reject: (reason: unknown) => void) => void): Promise<T> {
+  const start = currentAiRuntime()?.startProviderRequest;
+  if (!start) return new Promise<T>(send);
+  // Only request construction and req.end() run under the fence. Once handed off,
+  // the response still owns settlement even if releasing the read lock fails.
+  return new Promise<T>((resolve, reject) => {
+    start(() => resolve(new Promise<T>(send))).catch(reject);
+  });
+}
+
 async function rawProviderRequest(
   urlText: string,
   headers: Record<string, string>,
   body: unknown,
-  timeout: number
+  timeout: number,
+  onSent: () => void,
+  transport?: ProviderTransport,
+  billable = false
 ): Promise<{ data: ProviderResponse | null; headers: http.IncomingHttpHeaders }> {
+  const stream = transport?.stream;
   const signal = currentAiRuntime()?.signal;
   if (signal?.aborted) throw aiCancellationError(signal);
   const url = new URL(urlText);
@@ -164,14 +210,23 @@ async function rawProviderRequest(
   if (context?.checkEndpoint) await context.checkEndpoint(url, privateDestination);
   else if (privateDestination && !isAllowedPrivateHost(url) && !(await context?.allowPrivateNetwork?.()))
     throw new AiError("PRIVATE_ENDPOINT_BLOCKED");
+  if (billable) await context?.checkActive?.();
+  if (billable || context?.jobId) await checkLiveBinding();
+  if (billable) {
+    await transport?.beforeSend?.(body);
+    await taskRequest.getStore()?.recheck?.();
+  }
   if (signal?.aborted) throw aiCancellationError(signal);
   const data = body === undefined ? null : JSON.stringify(body);
-  return await new Promise((resolve, reject) => {
+  return await dispatch((resolve, reject) => {
+    if (signal?.aborted) throw aiCancellationError(signal);
     const req = (url.protocol === "https:" ? https : http).request(
       url,
       {
         signal,
-        method: data === null ? "GET" : "POST",
+        // A pooled connection can outlive the address set approved for this request.
+        agent: false,
+        method: transport?.method ?? (data === null ? "GET" : "POST"),
         headers: {
           Accept: "application/json",
           ...headers,
@@ -191,24 +246,47 @@ async function rawProviderRequest(
       response => {
         let size = 0;
         const chunks: Buffer[] = [];
+        const contentType = response.headers["content-type"] || "";
+        const ok = response.statusCode >= 200 && response.statusCode < 300;
+        const streaming = ok && stream && contentType.toLowerCase().includes("text/event-stream");
+        let failed = false;
         response.on("data", (chunk: Buffer) => {
+          if (failed) return;
           size += chunk.length;
-          if (size > 16 * 1024 * 1024) req.destroy(new AiError("PROVIDER_RESPONSE_TOO_LARGE"));
-          else chunks.push(chunk);
+          try {
+            if (size > 16 * 1024 * 1024) throw new AiError("PROVIDER_RESPONSE_TOO_LARGE");
+            if (streaming) stream.write(chunk);
+            else chunks.push(chunk);
+          } catch (error) {
+            failed = true;
+            const failure = error instanceof AiError ? error : new AiError("INVALID_PROVIDER_RESPONSE");
+            reject(failure);
+            req.destroy(failure);
+          }
         });
         response.on("error", () =>
           reject(signal?.aborted ? aiCancellationError(signal) : new AiError("PROVIDER_NETWORK_ERROR"))
         );
         response.on("end", () => {
-          if (response.statusCode < 200 || response.statusCode >= 300) {
+          if (failed) return;
+          if (!ok) {
             const secrets = Object.values(headers)
               .flatMap(value => [value, value.replace(/^Bearer\s+/i, "")])
               .concat(typeof body === "object" && body ? [(body as Record<string, unknown>).api_key as string] : []);
             const error = safeHttpError(
               response.statusCode,
-              response.headers["x-request-id"] || response.headers["request-id"],
+              transport ? undefined : response.headers["x-request-id"] || response.headers["request-id"],
               secrets
             );
+            const retry = response.headers["retry-after"]?.trim();
+            if (response.statusCode === 429 && retry) {
+              const seconds = /^\d+$/.test(retry)
+                ? Number(retry)
+                : retry.endsWith(" GMT")
+                  ? Math.max(0, Math.ceil((Date.parse(retry) - Date.now()) / 1000))
+                  : NaN;
+              if (Number.isSafeInteger(seconds)) error.retryAfterSeconds = seconds;
+            }
             const identifier = (value: unknown) =>
               typeof value === "string" &&
               /^[A-Za-z0-9_.:-]{1,128}$/.test(value) &&
@@ -217,7 +295,8 @@ async function rawProviderRequest(
                 : undefined;
             let providerCode: string;
             try {
-              providerCode = identifier(JSON.parse(Buffer.concat(chunks).toString("utf8"))?.error?.code);
+              if (!transport)
+                providerCode = identifier(JSON.parse(Buffer.concat(chunks).toString("utf8"))?.error?.code);
             } catch {
               /* Untrusted provider text is not retained. */
             }
@@ -240,9 +319,16 @@ async function rawProviderRequest(
             reject(error);
             return;
           }
-          const text = Buffer.concat(chunks).toString("utf8");
           try {
-            const parsed = parseProviderResponse(text, response.headers["content-type"] || "");
+            const parsed = streaming
+              ? stream.finish()
+              : stream
+                ? stream.json(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)))
+                : parseProviderResponse(Buffer.concat(chunks).toString("utf8"), contentType);
+            const key = headers.Authorization?.replace(/^Bearer /i, "") || headers["x-api-key"];
+            if (!transport?.validate) rejectCredential(parsed, key);
+            inspectProviderData(parsed, key, headers["Mcp-Session-Id"]);
+            transport?.validate?.(parsed);
             resolve({ data: parsed, headers: response.headers });
           } catch (error) {
             reject(error instanceof AiError ? error : new AiError("INVALID_PROVIDER_RESPONSE"));
@@ -261,7 +347,13 @@ async function rawProviderRequest(
             : new AiError("PROVIDER_NETWORK_ERROR")
       )
     );
-    if (data !== null) req.write(data);
+    onSent();
+    if (data !== null) {
+      if (transport) transport.postStarted = true;
+      const task = taskRequest.getStore();
+      if (task && billable) task.sent = true;
+      req.write(data);
+    }
     req.end();
   });
 }
@@ -276,8 +368,17 @@ export async function providerRequest(
   headers: Record<string, string>,
   body?: unknown,
   timeout?: number,
-  metadata?: AiRequestMetadata
+  metadata?: AiRequestMetadata,
+  transport?: ProviderTransport
 ): Promise<{ data: ProviderResponse | null; headers: http.IncomingHttpHeaders }> {
+  const runtime = currentAiRuntime();
+  if (runtime?.jobId && metadata && (isBillableRequest(metadata) || metadata.operation === "responses.poll")) {
+    const request = workflowRequest(runtime.ownerId, runtime.jobId, metadata, body);
+    if (request)
+      return await taskRequest.run(request, () =>
+        providerRequest(urlText, headers, body, timeout, { ...metadata, generationId: request.generationId }, transport)
+      );
+  }
   return await meterProviderRequest(
     metadata
       ? {
@@ -287,7 +388,16 @@ export async function providerRequest(
             : {})
         }
       : metadata,
-    () => rawProviderRequest(urlText, headers, body, timeout ?? 300000)
+    onSent =>
+      rawProviderRequest(
+        urlText,
+        headers,
+        body,
+        timeout ?? 300000,
+        onSent,
+        transport,
+        !!metadata && isBillableRequest(metadata)
+      )
   );
 }
 
@@ -313,6 +423,7 @@ export async function listModels(config: LlmConfiguration): Promise<string[]> {
       model: config.model,
       operation: "models"
     });
+    rejectCredential(data, config.apiKey);
     if (!Array.isArray(data?.data)) throw new AiError("MODEL_DISCOVERY_UNSUPPORTED");
     for (const model of data.data) if (typeof model.id === "string") result.push(model.id);
     if (config.type !== "anthropic" || !data.has_more || !data.last_id) break;
@@ -320,27 +431,12 @@ export async function listModels(config: LlmConfiguration): Promise<string[]> {
   }
   return [...new Set(result)].sort();
 }
-export async function generateText(
-  config: LlmConfiguration,
-  system: string,
-  prompt: string,
-  image?: string
-): Promise<string> {
-  if (!config.model) throw new AiError("MODEL_NOT_CONFIGURED");
-  validateLlmConfiguration(config);
-  const headers = authorization(config);
+function providerParameters(config: LlmConfiguration) {
   const effort = config.reasoning?.trim();
   const maxTokens = config.maxTokens || 16384;
-  let body: Record<string, unknown>;
-  let path: string;
+  const body: Record<string, unknown> = { model: config.model };
   if (config.type === "anthropic") {
-    const content: Record<string, unknown>[] = [{ type: "text", text: prompt }];
-    if (image) {
-      const match = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=]+)$/.exec(image);
-      if (!match) throw new AiError("INVALID_IMAGE");
-      content.push({ type: "image", source: { type: "base64", media_type: match[1], data: match[2] } });
-    }
-    body = { model: config.model, max_tokens: maxTokens, system, messages: [{ role: "user", content }] };
+    body.max_tokens = maxTokens;
     if (effort && effort !== "none") {
       if (/^\d+$/.test(effort)) {
         const budget = Number(effort);
@@ -351,38 +447,11 @@ export async function generateText(
         body.output_config = { effort };
       }
     }
-    path = "messages";
   } else if (config.type === "responses") {
-    body = {
-      model: config.model,
-      instructions: system,
-      store: false,
-      max_output_tokens: maxTokens,
-      input: [
-        {
-          role: "user",
-          content: [{ type: "input_text", text: prompt }, ...(image ? [{ type: "input_image", image_url: image }] : [])]
-        }
-      ]
-    };
+    body.store = false;
+    body.max_output_tokens = maxTokens;
     if (effort) body.reasoning = { effort };
-    path = "responses";
   } else {
-    body = {
-      model: config.model,
-      messages: [
-        { role: "system", content: system },
-        {
-          role: "user",
-          content: image
-            ? [
-                { type: "text", text: prompt },
-                { type: "image_url", image_url: { url: image } }
-              ]
-            : prompt
-        }
-      ]
-    };
     // Reasoning models use max_completion_tokens; classic compatible services use max_tokens.
     const openai = new URL(config.baseUrl).hostname === "api.openai.com";
     body[openai ? "max_completion_tokens" : "max_tokens"] = maxTokens;
@@ -392,48 +461,144 @@ export async function generateText(
         body.thinking = { type: effort === "none" ? "disabled" : "enabled" };
         if (effort !== "none") body.reasoning_effort = effort;
       } else if (host.endsWith("dashscope.aliyuncs.com")) {
-        body.enable_thinking = effort !== "none";
-        if (/^\d+$/.test(effort)) body.thinking_budget = Number(effort);
+        body.enable_thinking = effort !== "none" && Number(effort) !== 0;
+        if (body.enable_thinking && /^\d+$/.test(effort)) body.thinking_budget = Number(effort);
       } else if (host === "openrouter.ai") {
         body.reasoning = effort === "none" ? { enabled: false } : { effort };
       } else body.reasoning_effort = effort;
     }
-    path = "chat/completions";
   }
-  Object.assign(body, structuredOutputBody(config, currentModelDispatch()?.output));
+  return body;
+}
+
+export function modelParameters(config: LlmConfiguration) {
+  return providerParameters(boundedModel(config));
+}
+
+export async function requestGeneration(
+  config: LlmConfiguration,
+  body: Record<string, unknown>,
+  reserveTokens: number,
+  options: {
+    background: boolean;
+    stream?: ProviderStream;
+    continuation?: boolean;
+    probeBackground?: (step: "background" | "retrieval" | "cancellation", ok: boolean) => void;
+  }
+) {
+  if (options.background && !responsesRecoveryEnabled(config)) throw new AiError("PROVIDER_RETENTION_DENIED");
+  rejectCredential(body, config.apiKey);
+  const headers = authorization(config);
+  const path =
+    config.type === "anthropic" ? "messages" : config.type === "responses" ? "responses" : "chat/completions";
+  const url = endpoint(config.baseUrl, path);
+  const transport: ProviderTransport = {
+    validate: response => rejectCredential(response, config.apiKey),
+    stream: options.stream,
+    postStarted: false,
+    beforeSend: async payload => {
+      const current = stricterRetention((await currentAiRuntime()?.retention?.()) ?? "background");
+      requireRetention(body, current, options.background, options.continuation);
+      if (config.type === "chat" && current !== "background" && (payload as { store?: boolean }).store !== false)
+        throw new AiError("PROVIDER_RETENTION_DENIED");
+    }
+  };
+  return await recoverableResponse(
+    config,
+    body,
+    async (suffix, payload, operation, identity) => {
+      const result = await providerRequest(
+        url + suffix,
+        options.stream && payload?.stream ? { ...headers, Accept: "text/event-stream" } : headers,
+        payload,
+        operation === "responses.poll" ? 30000 : 1800000,
+        {
+          target: "llm",
+          provider: config.type,
+          host: new URL(config.baseUrl).hostname,
+          model: config.model,
+          operation,
+          ...identity,
+          ...(operation === "generate" ? { reserveTokens } : {})
+        },
+        suffix
+          ? {
+              ...transport,
+              validate: data => {
+                rejectCredential(data, config.apiKey);
+                if (data?.id !== suffix.split("/")[1]) throw new AiError("INVALID_PROVIDER_RESPONSE");
+              }
+            }
+          : transport
+      );
+      return result.data;
+    },
+    {
+      background: options.background,
+      continuation: options.continuation,
+      postStarted: () => transport.postStarted,
+      reportUnknown: !!options.stream,
+      probeBackground: options.probeBackground
+    }
+  );
+}
+
+export async function generateText(
+  config: LlmConfiguration,
+  system: string,
+  prompt: string,
+  image?: string
+): Promise<string> {
+  if (!config.model) throw new AiError("MODEL_NOT_CONFIGURED");
+  validateLlmConfiguration(config);
+  config = boundedModel(config);
+  const maxTokens = config.maxTokens || 16384;
+  // Jobs without an operation key hash JSON.stringify(body). Keep the original
+  // insertion order, including the position of the optional reasoning fields.
+  const parameters = providerParameters(config);
+  const body: Record<string, unknown> = { model: config.model };
+  if (config.type === "anthropic") {
+    const content: Record<string, unknown>[] = [{ type: "text", text: prompt }];
+    if (image) {
+      const match = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=]+)$/.exec(image);
+      if (!match) throw new AiError("INVALID_IMAGE");
+      content.push({ type: "image", source: { type: "base64", media_type: match[1], data: match[2] } });
+    }
+    body.max_tokens = maxTokens;
+    body.system = system;
+    body.messages = [{ role: "user", content }];
+  } else if (config.type === "responses") {
+    body.instructions = system;
+    body.store = false;
+    body.max_output_tokens = maxTokens;
+    body.input = [
+      {
+        role: "user",
+        content: [{ type: "input_text", text: prompt }, ...(image ? [{ type: "input_image", image_url: image }] : [])]
+      }
+    ];
+  } else {
+    body.messages = [
+      { role: "system", content: system },
+      {
+        role: "user",
+        content: image
+          ? [
+              { type: "text", text: prompt },
+              { type: "image_url", image_url: { url: image } }
+            ]
+          : prompt
+      }
+    ];
+  }
+  Object.assign(body, parameters, structuredOutputBody(config, currentModelDispatch()?.output));
   // High-effort generations can run beyond the old five-minute deadline. Search/model discovery keep their shorter limits.
   const reserveTokens =
     maxTokens + estimateTokens(system) + estimateTokens(prompt) + (image ? IMAGE_TOKEN_ESTIMATE : 0);
-  // The generation and the polls recovering its response are one logical generation, for one purpose fixed now
-  // (review Part IV, W01)
-  const request = async (
-    suffix: string,
-    payload: unknown,
-    operation: string,
-    identity: {
-      generationId?: string;
-      purpose?: string;
-      requestAttempt: number;
-    }
-  ) => {
-    const result = await providerRequest(
-      endpoint(config.baseUrl, path) + suffix,
-      headers,
-      payload,
-      operation === "responses.poll" ? 30000 : 1800000,
-      {
-        target: "llm",
-        provider: config.type,
-        host: new URL(config.baseUrl).hostname,
-        model: config.model,
-        operation,
-        ...identity,
-        ...(operation === "generate" ? { reserveTokens } : {})
-      }
-    );
-    return result.data;
-  };
-  const data = await recoverableResponse(config, body, request, { background: responsesRecoveryEnabled(config) });
+  const retention = stricterRetention((await currentAiRuntime()?.retention?.()) ?? "background");
+  const data = await requestGeneration(config, body, reserveTokens, {
+    background: retention === "background" && responsesRecoveryEnabled(config)
+  });
   let text: string;
   if (config.type === "anthropic") {
     if (data?.stop_reason === "max_tokens") throw new AiError("MODEL_OUTPUT_TRUNCATED");
@@ -458,6 +623,8 @@ export async function generateText(
     text = data?.choices?.[0]?.message?.content;
   }
   if (typeof text !== "string" || !text.trim()) throw new AiError("EMPTY_MODEL_OUTPUT");
+  rejectCredential(text, config.apiKey);
+  inspectProviderData(text, config.apiKey);
   return text;
 }
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Legacy model callers validate different JSON schemas after parsing; retain this compatibility boundary.
@@ -467,72 +634,86 @@ export function parseModelJson(text: string): any {
     .replace(/^```(?:json)?\s*/i, "")
     .replace(/\s*```$/, "");
   try {
-    return JSON.parse(cleaned);
-  } catch {
+    const value = JSON.parse(cleaned);
+    inspectProviderData(value);
+    return value;
+  } catch (error) {
+    if (error instanceof AiError) throw error;
     throw new AiError("INVALID_MODEL_JSON");
   }
 }
 export async function searchWeb(config: SearchConfiguration, query: string): Promise<string> {
   if (!config.apiKey) throw new AiError("SEARCH_NOT_CONFIGURED");
-  if (config.type === "tavily") {
-    const { data } = await providerRequest(
-      endpoint(config.baseUrl, "search"),
-      { Authorization: `Bearer ${config.apiKey}` },
-      {
-        query: query.slice(0, 400),
-        max_results: 5,
-        search_depth: "advanced",
-        include_answer: false,
-        include_usage: true
-      },
-      60000,
-      { target: "search", provider: "tavily", host: new URL(config.baseUrl).hostname, operation: "search" }
-    );
-    if (!Array.isArray(data?.results)) throw new AiError("INVALID_SEARCH_RESPONSE");
-    return JSON.stringify(
-      data.results.map(x => ({ title: x.title, url: x.url, content: String(x.content).slice(0, 6000) }))
-    );
-  }
+  const context = currentAiRuntime();
   const url = validateBaseUrl(config.baseUrl);
+  const check = async () => {
+    await context?.checkActive?.();
+    await checkLiveBinding();
+    await context?.checkEndpoint?.(url, false);
+    if (context?.signal?.aborted) throw aiCancellationError(context.signal);
+  };
+  const owner = context?.ownerId;
+  const endpointCheck = context?.checkEndpoint;
+  const independent = !!taskRequest.getStore() || !context?.jobId;
+  if (config.type === "tavily")
+    return await searchSessions.query(owner, config, query, {
+      check,
+      independent,
+      direct: async () => {
+        const { data } = await providerRequest(
+          endpoint(config.baseUrl, "search"),
+          { Authorization: `Bearer ${config.apiKey}` },
+          {
+            query: query.slice(0, 400),
+            max_results: 5,
+            search_depth: "advanced",
+            include_answer: false,
+            include_usage: true
+          },
+          60000,
+          { target: "search", provider: "tavily", host: new URL(config.baseUrl).hostname, operation: "search" }
+        );
+        if (!Array.isArray(data?.results)) throw new AiError("INVALID_SEARCH_RESPONSE");
+        return JSON.stringify(
+          data.results.map(x => ({ title: x.title, url: x.url, content: String(x.content).slice(0, 6000) }))
+        );
+      }
+    });
   // Tavily's hosted MCP authenticates via its documented query parameter; never return it to clients.
   if (url.hostname === "mcp.tavily.com") url.searchParams.set("tavilyApiKey", config.apiKey);
   const headers: Record<string, string> = {
     Authorization: `Bearer ${config.apiKey}`,
     Accept: "application/json, text/event-stream"
   };
-  let nextId = 0;
-  const rpc = async (method: string, params: unknown, notification = false) => {
-    const response = await providerRequest(
-      url.toString(),
-      headers,
-      { jsonrpc: "2.0", ...(notification ? {} : { id: ++nextId }), method, params },
-      60000,
-      { target: "search", provider: "mcp", host: url.hostname, operation: method }
-    );
-    if (response.headers["mcp-session-id"]) headers["Mcp-Session-Id"] = String(response.headers["mcp-session-id"]);
-    if (response.data?.error) throw safeMcpError(response.data.error);
-    return response.data?.result;
-  };
-  const initialized = await rpc("initialize", {
-    protocolVersion: "2025-03-26",
-    capabilities: {},
-    clientInfo: { name: "LLMOJ", version: "1.0" }
+
+  const sessionHeaders = (id?: string, version?: string) => ({
+    ...headers,
+    ...(id ? { "Mcp-Session-Id": id } : {}),
+    ...(version ? { "MCP-Protocol-Version": version } : {})
   });
-  headers["MCP-Protocol-Version"] = initialized?.protocolVersion || "2025-03-26";
-  await rpc("notifications/initialized", {}, true);
-  const available = await rpc("tools/list", {});
-  const tool = config.tool
-    ? available?.tools?.find(x => x.name === config.tool)
-    : available?.tools?.find(x => /search/i.test(x.name));
-  if (!tool) throw new AiError("MCP_SEARCH_TOOL_NOT_FOUND");
-  const properties = tool.inputSchema?.properties || {};
-  const queryKey =
-    "query" in properties ? "query" : "search_query" in properties ? "search_query" : "q" in properties ? "q" : "query";
-  const args: Record<string, unknown> = { [queryKey]: query.slice(0, 400) };
-  if ("max_results" in properties) args.max_results = 5;
-  const result = await rpc("tools/call", { name: tool.name, arguments: args });
-  if (result?.isError) throw new AiError("MCP_SEARCH_FAILED");
-  return JSON.stringify(result?.content || result).slice(0, 40000);
+  return await searchSessions.query(owner, config, query, {
+    check,
+    independent,
+    rpc: async (body, id, version) => {
+      const response = await providerRequest(url.toString(), sessionHeaders(id, version), body, 60000, {
+        target: "search",
+        provider: "mcp",
+        host: url.hostname,
+        operation: String(body.method)
+      });
+      const session = response.headers["mcp-session-id"];
+      if (session) inspectProviderData(session, config.apiKey);
+      return { data: response.data, session: session ? String(session) : undefined };
+    },
+    close: async (id, version) => {
+      await withAiRuntime({ ownerId: owner, checkEndpoint: endpointCheck, record: async () => undefined }, () =>
+        providerRequest(url.toString(), sessionHeaders(id, version), undefined, 3000, undefined, {
+          method: "DELETE",
+          postStarted: false
+        })
+      );
+    }
+  });
 }
 
 /** Only known background-cancellation capabilities are used; compatible APIs may not implement this operation. */
@@ -549,8 +730,14 @@ export async function cancelProviderResponse(
     authorization(config),
     {},
     30000,
-    identity
+    identity,
+    {
+      postStarted: false,
+      validate: result => {
+        rejectCredential(result, config.apiKey);
+        if (result?.id !== responseId) throw new AiError("INVALID_PROVIDER_RESPONSE");
+      }
+    }
   );
-  if (data?.id !== responseId) throw new AiError("INVALID_PROVIDER_RESPONSE");
   return data;
 }

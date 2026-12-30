@@ -1,4 +1,4 @@
-import React, { useState, useRef, PropsWithChildren } from "react";
+import React, { useEffect, useState, useRef, PropsWithChildren } from "react";
 import { Search } from "semantic-ui-react";
 import { useDebouncedCallback } from "use-debounce";
 
@@ -12,7 +12,8 @@ interface PreviewSearchProps<T> {
   placeholder: string;
   noResultsMessage: string;
   onGetResultKey: (result: T) => React.Key;
-  onSearch: (input: string) => Promise<T[]>;
+  /** `signal` is aborted when another search takes its place */
+  onSearch: (input: string, signal: AbortSignal) => Promise<T[]>;
   onRenderResult: (result: T) => React.ReactNode;
   onResultSelect: (item: T) => void;
   onEnterPress?: (searchKeyword: string) => void;
@@ -22,24 +23,23 @@ const PreviewSearch = <T extends {}>(props: PropsWithChildren<PreviewSearchProps
   const [searchKeyword, setSearchKeyword] = useState("");
   const [results, setResults] = useState<T[]>([]);
   const [pending, setPending] = useState(false);
-  const refInput = useRef("");
+  const search = useRef<AbortController>(null);
+  useEffect(() => () => search.current?.abort(), []);
   const onSearch = useDebouncedCallback(async (input: string) => {
     input = input.trim();
-
-    setPending(true);
-    refInput.current = input;
+    search.current?.abort();
 
     if (!input) {
       setPending(false);
       return;
     }
 
-    const results = await props.onSearch(input);
+    setPending(true);
+    const { signal } = (search.current = new AbortController());
+    const results = await props.onSearch(input, signal);
 
-    if (refInput.current !== input) {
-      // Still pending
-      return;
-    }
+    // Still pending: another search took its place
+    if (signal.aborted) return;
 
     setResults(results || []);
     setHideResults(false);

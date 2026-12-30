@@ -25,6 +25,9 @@ export class JudgeClientCapabilitiesDto {
   @ApiProperty()
   aiExecutionSlots: number;
 
+  @ApiProperty({ required: false, description: "Version of the worker's memory reservations and scheduling metrics" })
+  executionScheduling?: number;
+
   @ApiProperty({
     type: JudgeRuntimeDto,
     required: false,

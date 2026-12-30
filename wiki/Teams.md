@@ -22,7 +22,7 @@ Members can leave a team; the owner must first transfer ownership to another mem
 
 ## Members, groups and permissions
 
-The members page has search, group and status filters, batch approval and removal, blocking, notes and batch group changes. Team notes appear in assignment results and exports; they don't change anyone's username.
+The members page searches, filters and pages on the server: `team/members` accepts `page` (default 1), `pageSize` (1–100, default 30), `search` (up to 200 characters, trimmed, case-insensitive literal substring match against usernames and nicknames, plus notes for member managers), `status` (`all`, `active`, `pending` or `blocked`), `group` (numeric group ID or `"none"` for ungrouped), and optional `userIds` (1–1,000 distinct positive integers, such as an assignment's `assignedUserIds`, omitting unknown, nonmember and hidden users before intersecting with the other filters). A decimal `search`, with or without `#` (such as `"31"` or `"#31"`), also matches that exact `id` on `team/get` or `userId` on `team/members` and `team/assignment`, placing a visible exact match first (including in `ids`) while keeping literal text matching and all other filters. Responses return `total` (matching records) and `memberTotal` (all visible records before filtering), plus independent group paging (`groupPage`, `groupPageSize` 1–200, `groupTotal`, `groups`). Member managers who pass `ids: true` also receive up to 1,000 matching `userId`s across pages (if `total > ids.length`, narrow the filters first). Batch approval and removal, blocking, notes and batch group changes work on top of these filters. Team notes appear in assignment results and exports; they don't change anyone's username.
 
 The owner, or a user with the site-wide **Manage all teams and private resources** permission, grants these team permissions:
 
@@ -40,11 +40,13 @@ Member managers can't grant themselves permissions or transfer ownership.
 
 On the site's **Permissions** page, **View teams**, **Create teams** and **Manage all teams and private resources** are separate. Viewing lets users use their own teams and join by ID; it never shows other teams. Viewing and creating are allowed by default; managing all teams is off by default and gives access to every team's private resources. Team permissions apply only inside the team: they don't make anyone a site administrator or lift a site-wide ban on access, submitting, discussing or entering contests.
 
+Creating a team (`team/create`) also accepts optional `operationId` and `expectedOwnerId` so a lost response can be retried safely within 30 days (see [Using the API](API.md#creating-discussions-replies-contests-teams-and-ai-jobs-once)).
+
 Member managers can create, rename and archive groups and move members between them. Unless the group choice is locked, members can pick their own group.
 
 ## Problems, contests and discussions
 
-In a team's **Problems**, create a blank problem, or copy one you can edit. A copy includes the statement in every language, samples, judge settings, test data and attachments; the original isn't changed. Team problems are edited with the usual problem and file editors, and members submit on the usual problem page.
+In a team's **Problems**, create a blank problem, or copy one you can edit. A copy includes the statement in every language, samples, judge settings, test data, attachments, the private test-data mark (treated as private if unclassified or containing managed test-data names; copying only ever sets this mark, never removes it) and the record of AI-generated protected files; the original isn't changed. Copying also needs permission to modify the source problem and read its test data (an explicit `ReadProblemData` denial blocks it at commit). Team problems are edited with the usual problem and file editors, and members submit on the usual problem page.
 
 Team contests can use NOI / OI, IOI, ICPC or Strict IOI rules, and are internal, public or by invitation:
 - **Internal:** members only.
@@ -59,11 +61,11 @@ Team problems and discussions get their access from the team. The old per-proble
 
 **Hidden replies.** When the site makes new replies hidden until approved (`discussionReplyDefaultPublic: false`, see [Backend configuration](Backend-Configuration.md)), a reply in a team discussion is seen only by its author and by the team's moderators until one of them approves it: members with the **Discussions** permission, the owner, users with **Manage all teams and private resources**, and members who may moderate discussions site-wide. A site-wide deny of moderating discussions or their replies still applies to them. Approving a reply (or hiding it again) publishes it to the team's members only; it never makes the discussion visible outside the team. In an archived team or discussion, moderators can still read hidden replies but nobody can approve or hide them until it's restored.
 
-Problems, contests, discussions and assignments can be archived and restored. Archived items are hidden from ordinary members; managers restore them through **Show archived**. A whole team can be archived with all its content, and its owner or a site-wide team manager can restore it.
+Problems, contests, discussions and assignments can be archived and restored. Archived items are hidden from ordinary members; managers restore them through **Show archived**. A whole team can be archived with all its content, and its owner or a site-wide team manager can restore it. Problems archived through the problem page are also hidden from team resource listings and cannot be added to team assignments. On the team overview (`team/get`), all five resource lists (`problems`, `contests`, `discussions`, `assignments`, `files`) are paged and searched on the server (30 items per page, returning `resourceTotals` per kind), with independent group paging (`groupPage`, `groupPageSize` 1–200, `groupTotal`). Selecting a specific `resource` or entering `search` hides archived items by default unless `archived: true` is passed by someone with permission; unfiltered legacy requests still include permitted archived items.
 
 ## Study lists and assignments
 
-Build an ordered list of problems, with sections and a note for each problem. Without a deadline it's a study list; with one it's an assignment. Assign it to members, groups or the whole team. The results show each member's best score per problem and their total, and can be exported as CSV.
+Build an ordered list of problems, with sections and a note for each problem. Without a deadline it's a study list; with one it's an assignment. Assign it to members, groups or the whole team. The results (`team/assignment`) are searched and paged on the server (`page`, `pageSize` 1–100, default 30, `search` by username or nickname, returning `total` ordered by membership ID), showing each member's best score per problem and their total. Exporting as CSV (`team/exportAssignment`) always includes all authorized assigned members regardless of the viewed page.
 
 Results follow the site's permissions, as the submission list does. Without the permission to view submissions, an assignment shows no results, in its export too. A problem you can't view shows as unavailable, without its title or results, and doesn't count towards totals. In the team's problem, contest and discussion lists, items you can't open show **Unavailable to you** instead of their titles: being in a team never lifts a site-wide denial.
 

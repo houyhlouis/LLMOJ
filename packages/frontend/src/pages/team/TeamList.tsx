@@ -4,6 +4,7 @@ import { Button, Form, Header, Icon, Label, Loader, Message, Modal, Segment, Tab
 import { appState } from "@/appState";
 import { Link, useNavigationChecked } from "@/utils/hooks";
 import { joinPolicyText, policyOptions, teamApi, tr } from "./api";
+import { OperationKeys } from "@/utils/operationKey";
 import style from "./TeamPage.module.less";
 
 export default observer(function TeamList() {
@@ -99,10 +100,13 @@ export default observer(function TeamList() {
       else setRevision(value => value + 1);
     });
   }
+  const [keys] = useState(() => new OperationKeys());
   async function create() {
     const isCurrent = captureSession();
     await action(async () => {
-      const result = await teamApi("create", { name, description, joinPolicy: policy });
+      const newTeam = { name, description, joinPolicy: policy };
+      const result = await teamApi("create", { ...newTeam, ...keys.of(newTeam) });
+      keys.done();
       if (isCurrent()) await nav.navigate("/teams/" + result.teamId);
     });
   }

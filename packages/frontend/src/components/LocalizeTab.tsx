@@ -6,19 +6,54 @@ import { Locale } from "@/interfaces/Locale";
 import { Dropdown, Flag, Menu, Tab } from "semantic-ui-react";
 import localeMeta from "@/locales/meta";
 import { useLocalizer } from "@/utils/hooks";
-import { keyboardMenu } from "@/utils/keyboard";
+import { actsAsButton, keyboardMenu } from "@/utils/keyboard";
 
 interface LocalizeTabProps {
   className?: string;
   locales: Locale[];
   activeLocale: Locale;
   item: (locale: Locale, isDefault: boolean, isOnly: boolean) => React.ReactNode;
-  onAddLocale: (locale: Locale) => void;
+  /** Shown after the language's name */
+  note?: (locale: Locale) => React.ReactNode;
+  /** Without it, `locales` are all there are */
+  onAddLocale?: (locale: Locale) => void;
   onSetActiveLocale: (locale: Locale) => void;
 }
 
 export const LocalizeTab: React.FC<LocalizeTabProps> = props => {
   const _ = useLocalizer("language");
+
+  const missing = (Object.keys(localeMeta) as Locale[]).filter(locale => !props.locales.includes(locale));
+  const addTab = {
+    menuItem: (
+      <Dropdown
+        {...keyboardMenu}
+        aria-label={_("common.controls.add")}
+        key="add"
+        item
+        icon="add"
+        // Fix Semantic UI attempts to pass a active={false} to this menu item
+        active=""
+        disabled={missing.length === 0}
+        className={`icon ${style.toolbarMenuIconItem}`}
+      >
+        <Dropdown.Menu>
+          {missing.map(locale => (
+            <Dropdown.Item
+              key={locale}
+              flag={localeMeta[locale].flag}
+              text={_(`.${locale}`)}
+              onClick={() => props.onAddLocale(locale)}
+            />
+          ))}
+        </Dropdown.Menu>
+      </Dropdown>
+    ),
+    pane: {
+      key: "add",
+      content: null
+    }
+  };
 
   return (
     <Tab
@@ -31,9 +66,10 @@ export const LocalizeTab: React.FC<LocalizeTabProps> = props => {
       panes={[
         ...props.locales.map((locale, i) => ({
           menuItem: (
-            <Menu.Item key={locale}>
+            <Menu.Item key={locale} {...actsAsButton} aria-pressed={locale === props.activeLocale}>
               <Flag name={localeMeta[locale].flag as any} />
               {_(`.${locale}`)}
+              {props.note?.(locale)}
             </Menu.Item>
           ),
           pane: {
@@ -42,38 +78,7 @@ export const LocalizeTab: React.FC<LocalizeTabProps> = props => {
             content: props.item(locale, i === 0, props.locales.length === 1)
           }
         })),
-        {
-          menuItem: (
-            <Dropdown
-              {...keyboardMenu}
-              aria-label={_("common.controls.add")}
-              key="add"
-              item
-              icon="add"
-              // Fix Semantic UI attempts to pass a active={false} to this menu item
-              active=""
-              disabled={props.locales.length === Object.keys(localeMeta).length}
-              className={`icon ${style.toolbarMenuIconItem}`}
-            >
-              <Dropdown.Menu>
-                {Object.keys(localeMeta)
-                  .filter((locale: Locale) => !props.locales.includes(locale))
-                  .map((locale: Locale) => (
-                    <Dropdown.Item
-                      key={locale}
-                      flag={localeMeta[locale].flag}
-                      text={_(`.${locale}`)}
-                      onClick={() => props.onAddLocale(locale)}
-                    />
-                  ))}
-              </Dropdown.Menu>
-            </Dropdown>
-          ),
-          pane: {
-            key: "add",
-            content: null
-          }
-        }
+        ...(props.onAddLocale ? [addTab] : [])
       ]}
       renderActiveOnly={false}
     />

@@ -1,0 +1,218 @@
+import { standardSectionId, statementTemplate, StandardSectionId } from "@libreoj/judge-protocol";
+
+import { normalizeAiMarkdown } from "./ai-content";
+import { AiError } from "./ai.types";
+
+import { Locale } from "../common/locale.type";
+import type { ProblemLocalizedContentDto as Content, ProblemContentSectionDto as Section } from "../problem/dto";
+import { ProblemContentSectionType as Kind } from "../problem/problem-content.interface";
+
+type TranslationState = "absent" | "untouched" | "partial" | "complete";
+type Change = { field: "title" | "sectionTitle" | "text"; sectionIndex?: number; current: string; proposed: string };
+export type TranslationReview = { locale: Locale; revision: string; state: TranslationState; changes: Change[] };
+type Key = Exclude<StandardSectionId, "sample"> | `sample:${number}`;
+type Plan = {
+  source: Content;
+  target?: Content;
+  locale: Locale;
+  state: TranslationState;
+  fields: Key[];
+  title: boolean;
+  review: boolean;
+  sampleCount: number;
+};
+
+function key(section: Section): Key | undefined {
+  if (section.type === Kind.Sample) return `sample:${section.sampleId}`;
+  const id = standardSectionId(section.sectionTitle);
+  return id === "sample" ? undefined : id;
+}
+
+function slots(content: Content) {
+  const result = new Map<Key, number>();
+  content?.contentSections.forEach((section, index) => {
+    const id = key(section);
+    if (id) result.set(id, result.has(id) ? -1 : index);
+  });
+  return result;
+}
+
+function outline(content: Content, count: number) {
+  if (content.title.trim() || content.contentSections.some(section => section.text?.trim())) return false;
+  if (!content.contentSections.length) return true;
+  const template = statementTemplate(content.locale, count);
+  return (
+    content.contentSections.length === template.length &&
+    content.contentSections.every(
+      (section, i) =>
+        section.type === template[i].type &&
+        section.sectionTitle === template[i].sectionTitle &&
+        section.sampleId === template[i].sampleId
+    )
+  );
+}
+
+/** Match editable fragments by meaning, never by the position of a free-form section. */
+export function translationPlan(
+  contents: Content[],
+  sampleCount: number,
+  requested?: Locale,
+  review = false
+): Plan | undefined {
+  const candidates = contents.filter(content => content.locale !== requested);
+  const score = (content: Content) =>
+    Number(!!content.title.trim()) * 1000 + content.contentSections.filter(section => !!section.text?.trim()).length;
+  const source = candidates.sort((a, b) => score(b) - score(a))[0];
+  if (!source || !score(source)) return undefined;
+  const locale = source.locale === Locale.zh_CN ? Locale.en_US : Locale.zh_CN;
+  const target = contents.find(content => content.locale === locale);
+  const existing = slots(target);
+  const available = [...slots(source)]
+    .filter(([, index]) => index >= 0 && source.contentSections[index].text?.trim())
+    .map(([id]) => id)
+    .filter(id => existing.get(id) !== -1);
+  // A new outline has a description slot for free-form rules. Never guess
+  // which authored custom section on the other side would correspond to them.
+  if (
+    (!target || outline(target, sampleCount)) &&
+    !available.includes("description") &&
+    source.contentSections.some(section => section.type === Kind.Text && !key(section) && section.text?.trim())
+  )
+    available.push("description");
+  const missing = available.filter(id => !target?.contentSections[existing.get(id)]?.text?.trim());
+  const needsTitle = !!source.title.trim() && !target?.title.trim();
+  const state = !target
+    ? "absent"
+    : outline(target, sampleCount)
+      ? "untouched"
+      : needsTitle || missing.length
+        ? "partial"
+        : "complete";
+  if (!review && state === "complete") return undefined;
+  const fields = review ? available : missing;
+  const title = review ? !!source.title.trim() : needsTitle;
+  if (!fields.length && !title) return undefined;
+  return { source, target, locale, state, fields, title, review, sampleCount };
+}
+
+export function translationPrompt(plan: Plan, data: string) {
+  const requested = [...(plan.title ? ["title"] : []), ...plan.fields];
+  return `Translate the statement into ${plan.locale}, preserving all real rules, math, constraints and sample meaning. Translate only these fields: ${JSON.stringify(requested)}. Return JSON {"locale":"${plan.locale}","title":"...","description":"...","input":"...","output":"...","limitsAndHints":"...","sampleExplanations":[{"sampleId":0,"text":"..."}]}. Omit unrequested fields. If description is requested, include the task rules from custom sections there. Use zero-based sampleId and put each requested sample explanation only in sampleExplanations. Do not repeat sample data. Never invent headings, contentSections, metadata or missing rules.\n${data}`;
+}
+
+function invalid(): never {
+  throw new AiError("INVALID_AI_TRANSLATION");
+}
+function fragment(value: unknown, limit = 500000) {
+  if (value === undefined) return "";
+  if (typeof value !== "string" || value.length > limit) invalid();
+  const text = normalizeAiMarkdown(value).trim();
+  if (text.length > limit) invalid();
+  return text;
+}
+
+function decode(plan: Plan, value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) invalid();
+  const reply = value as Record<string, unknown>;
+  if (
+    reply.locale !== plan.locale ||
+    Object.keys(reply).some(
+      field =>
+        !["locale", "title", "description", "input", "output", "limitsAndHints", "sampleExplanations"].includes(field)
+    )
+  )
+    invalid();
+  const texts = new Map<Key, string>();
+  for (const field of ["description", "input", "output", "limitsAndHints"] as const)
+    texts.set(field, fragment(reply[field]));
+  if (reply.sampleExplanations !== undefined) {
+    if (!Array.isArray(reply.sampleExplanations) || reply.sampleExplanations.length > 100) invalid();
+    for (const item of reply.sampleExplanations) {
+      if (
+        !Number.isInteger(item?.sampleId) ||
+        Object.keys(item).some(name => name !== "sampleId" && name !== "text") ||
+        item.sampleId < 0 ||
+        item.sampleId >= plan.sampleCount ||
+        (item.text === undefined && !plan.fields.includes(`sample:${item.sampleId}`)) ||
+        texts.has(`sample:${item.sampleId}`)
+      )
+        invalid();
+      texts.set(`sample:${item.sampleId}`, fragment(item.text));
+    }
+  }
+  const title = fragment(reply.title, 120);
+  // Check the response before merging. A saved draft or a suggestion for a
+  // different field cannot satisfy a missing translation.
+  if ((plan.title && !title) || plan.fields.some(field => !texts.get(field)))
+    throw new AiError("MODEL_OUTPUT_INCOMPLETE");
+  return { title, texts };
+}
+
+export function translateFragments(plan: Plan, value: unknown) {
+  const { title, texts } = decode(plan, value);
+  const { target, locale, review } = plan;
+  const content: Content = {
+    locale,
+    title: target?.title ?? "",
+    contentSections: target?.contentSections.map(section => ({ ...section })) ?? []
+  };
+  const changes: Change[] = [];
+  if (title && title !== content.title) {
+    if (plan.title && !review && !content.title.trim()) content.title = title;
+    else if (review || content.title.trim()) changes.push({ field: "title", current: content.title, proposed: title });
+  }
+  if (!target && !review && !content.title.trim()) invalid();
+  const template = statementTemplate(locale, plan.sampleCount);
+  const ordered = template.map(item => (item.id === "sample" ? (`sample:${item.sampleId}` as const) : item.id));
+  const originalSlots = slots(content);
+  for (const [position, item] of template.entries()) {
+    const id = ordered[position];
+    if (originalSlots.has(id) || review) continue;
+    if (target && (!plan.fields.includes(id) || !texts.get(id))) continue;
+    const section: Section =
+      item.id === "sample"
+        ? { type: Kind.Sample, sampleId: item.sampleId, sectionTitle: item.sectionTitle, text: "" }
+        : { type: Kind.Text, sectionTitle: item.sectionTitle, text: "" };
+    const next = content.contentSections.findIndex(saved => ordered.indexOf(key(saved)) > position);
+    content.contentSections.splice(next < 0 ? content.contentSections.length : next, 0, section);
+  }
+  const indices = slots(content);
+  for (const [id, proposed] of texts) {
+    const sectionIndex = indices.get(id);
+    if (!(sectionIndex >= 0) || !proposed) continue;
+    const section = content.contentSections[sectionIndex];
+    const current = section.text ?? "";
+    if (proposed === current) continue;
+    if (!review && plan.fields.includes(id) && !current.trim()) section.text = proposed;
+    else if (originalSlots.has(id) && (current.trim() || review))
+      changes.push({ field: "text", sectionIndex, current, proposed });
+  }
+  if (
+    content.contentSections.filter(x => x.type === Kind.Text).length > 20 ||
+    content.contentSections.filter(x => x.type === Kind.Sample).length > 100
+  )
+    invalid();
+  const changed = !review && JSON.stringify(content) !== JSON.stringify(target);
+  return { content, changes, changed };
+}
+
+/** Only allow inserts and fills of empty slots. Existing headings, sample links and ordering stay authoritative. */
+export function preservesAuthoredContent(previous: Content | undefined, next: Content): boolean {
+  if (!previous) return true;
+  if (previous.locale !== next.locale || (previous.title.trim() && previous.title !== next.title)) return false;
+  const existing = slots(previous);
+  let index = 0;
+  for (const section of next.contentSections) {
+    const prior = previous.contentSections[index];
+    if (
+      prior &&
+      prior.type === section.type &&
+      prior.sectionTitle === section.sectionTitle &&
+      prior.sampleId === section.sampleId &&
+      (!prior.text?.trim() || prior.text === section.text)
+    ) {
+      index++;
+    } else if (!key(section) || existing.has(key(section))) return false;
+  }
+  return index === previous.contentSections.length;
+}

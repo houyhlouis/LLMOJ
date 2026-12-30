@@ -2,7 +2,7 @@ import { Body, Controller, Get, Post, Query } from "@nestjs/common";
 import { ApiBearerAuth, ApiTags } from "@nestjs/swagger";
 
 import { HackService } from "./hack.service";
-import { HackRequestDto } from "./hack-request.dto";
+import { GetHackRequestDto, HackRequestDto } from "./hack-request.dto";
 
 import { CurrentUser } from "../common/user.decorator";
 import { UserEntity } from "../user/user.entity";
@@ -21,7 +21,7 @@ export class HackController {
     return this.service.list(user, request);
   }
 
-  @Post("get") get(@CurrentUser() user: UserEntity, @Body() request: HackRequestDto) {
+  @Post("get") get(@CurrentUser() user: UserEntity, @Body() request: GetHackRequestDto) {
     return this.service.get(user, request.id);
   }
 
@@ -49,6 +49,6 @@ export class HackController {
   }
 
   @Post("rejudge") rejudge(@CurrentUser() user: UserEntity, @Body() request: HackRequestDto) {
-    return this.service.rejudge(user, request.id);
+    return this.service.rejudge(user, request.id, request);
   }
 }

@@ -1,5 +1,5 @@
 import toposort from "toposort";
-import { allocatedPoints, allocationError } from "@libreoj/judge-protocol";
+import { allocationError, stopsGroup, submissionSamples, submissionScorer } from "@libreoj/judge-protocol";
 import winston from "winston";
 
 import { TestcaseResources, testcaseResources } from "./testcaseResources";
@@ -80,21 +80,14 @@ export async function runCommonTask<
 }) {
   const { judgeInfo } = task.extraInfo;
 
-  // An empty editor row is not a runnable sample: EOF can make an otherwise valid
-  // contestant allocate from an unread value. Keep legitimate empty-input examples.
-  const samples = (task.extraInfo.samples || []).filter(
-    sample =>
-      sample &&
-      (sample.inputFileUuid ||
-        sample.outputFileUuid ||
-        (typeof sample.inputData === "string" && sample.inputData.trim()) ||
-        (typeof sample.outputData === "string" && sample.outputData.trim()))
+  const samples = submissionSamples(
+    task.extraInfo.samples,
+    judgeInfo.runSamples,
+    task.extraInfo.submissionContent?.skipSamples
   );
-
-  const subtaskFullScores = allocatedPoints(judgeInfo.subtasks);
-
-  const runSamples = !!(judgeInfo.runSamples && samples.length > 0 && !task.extraInfo.submissionContent.skipSamples);
-  task.events.startedRunning(runSamples ? samples.length : 0, subtaskFullScores);
+  const scorer = submissionScorer(judgeInfo.subtasks);
+  task.events.startedRunning(samples.length, scorer.fullScores);
+  let aborted = false;
 
   const runTestcaseQueued = async (
     sampleId: number,
@@ -105,14 +98,11 @@ export async function runCommonTask<
   ) => {
     const isSample = sampleId != null;
 
-    const existingResult = isSample
-      ? await task.events.sampleTestcaseWillEnqueue(sampleId, sample, extraParameters)
-      : await task.events.testcaseWillEnqueue(subtaskIndex, testcaseIndex, extraParameters);
-
-    const resources = testcaseResources(judgeInfo, testcase, isSample ? undefined : judgeInfo.subtasks[subtaskIndex]);
-    const result =
-      existingResult ||
-      (await runTaskQueued({ memory: resources.peakMemory }, async (taskWorkingDirectory, disposer) => {
+    const execute = () => {
+      if (aborted) return null;
+      const resources = testcaseResources(judgeInfo, testcase, isSample ? undefined : judgeInfo.subtasks[subtaskIndex]);
+      return runTaskQueued({ memory: resources.peakMemory }, async (taskWorkingDirectory, disposer) => {
+        if (aborted) return null;
         if (isSample) {
           winston.verbose(`Running sample testcase ${sampleId}`);
           task.events.sampleTestcaseRunning(sampleId);
@@ -134,14 +124,18 @@ export async function runCommonTask<
           resources,
           disposer
         );
-      }));
+      });
+    };
+    const result = isSample
+      ? await task.events.runSampleOnce(sampleId, sample, extraParameters, execute)
+      : await task.events.runTestcaseOnce(subtaskIndex, testcaseIndex, extraParameters, execute);
 
     if (isSample) {
       task.events.sampleTestcaseFinished(sampleId, sample, result);
-      winston.verbose(`Finished sample testcase ${sampleId}: ${JSON.stringify(result)}`);
+      winston.verbose(`Finished sample testcase ${sampleId}`);
     } else {
       task.events.testcaseFinished(subtaskIndex, testcaseIndex, result);
-      winston.verbose(`Finished testcase ${subtaskIndex}.${testcaseIndex}: ${JSON.stringify(result)}`);
+      winston.verbose(`Finished testcase ${subtaskIndex}.${testcaseIndex}`);
     }
 
     return result;
@@ -151,7 +145,7 @@ export async function runCommonTask<
 
   // Run samples first
   let samplesFailed = false;
-  if (runSamples) {
+  if (samples.length) {
     for (const i of samples.keys()) {
       if (samplesFailed) {
         task.events.sampleTestcaseFinished(i, samples[i], null);
@@ -167,61 +161,40 @@ export async function runCommonTask<
     }
   }
 
-  const subtaskOrder = getSubtaskOrder(judgeInfo);
-  const subtaskScores: number[] = new Array(subtaskOrder.length);
-  let totalScore = 0;
-  for (const subtaskIndex of subtaskOrder) {
+  for (const subtaskIndex of getSubtaskOrder(judgeInfo)) {
     const subtask = judgeInfo.subtasks[subtaskIndex];
     const scoringType = subtask.scoringType ?? "Sum";
 
     // If samples failed, skip all subtasks
     // If any of a subtask's dependencies failed, skip it
-    if (
-      samplesFailed ||
-      (Array.isArray(subtask.dependencies) && subtask.dependencies.some(i => subtaskScores[i] === 0))
-    ) {
-      // Skip
-      task.events.subtaskScoreUpdated(subtaskIndex, 0);
+    if (samplesFailed || !scorer.enabled(subtaskIndex)) {
+      task.events.subtaskScoreUpdated(subtaskIndex, scorer.record(subtaskIndex, null).score);
       for (const i of subtask.testcases.keys()) {
         task.events.testcaseFinished(subtaskIndex, i, null);
       }
-      subtaskScores[subtaskIndex] = 0;
       continue;
     }
 
-    const points = allocatedPoints(subtask.testcases);
-    const normalizedTestcases = subtask.testcases.map((testcase, i) => ({ ...testcase, points: points[i] }));
-
-    let subtaskScore = 0;
-    if (scoringType !== "Sum") subtaskScore = 100;
-
     let results: TestcaseResult[];
     if (scoringType === "Sum") {
-      results = await Promise.all(
-        normalizedTestcases.map(async (testcase, i) => {
-          const result = await runTestcaseQueued(null, null, subtaskIndex, i, testcase);
-          subtaskScore += (result.score * normalizedTestcases[i].points) / 100;
-          task.events.subtaskScoreUpdated(subtaskIndex, subtaskScore);
-          return result;
-        })
-      );
+      const runs = subtask.testcases.map((testcase, i) => runTestcaseQueued(null, null, subtaskIndex, i, testcase));
+      try {
+        results = await Promise.all(runs);
+      } catch (error) {
+        // Stop queued cases and keep the binaries until all running cases settle.
+        aborted = true;
+        await Promise.allSettled(runs);
+        throw error;
+      }
     } else {
       results = [];
-      for (const i of normalizedTestcases.keys()) {
-        const testcase = normalizedTestcases[i];
-
-        if (subtaskScore === 0) {
-          task.events.testcaseFinished(subtaskIndex, i, null);
-        } else {
-          const result = await runTestcaseQueued(null, null, subtaskIndex, i, testcase);
-          if (subtask.allOrNothing)
-            subtaskScore = result.status === "Accepted" && result.score === 100 ? subtaskScore : 0;
-          else if (scoringType === "GroupMin") subtaskScore = Math.min(subtaskScore, result.score);
-          else subtaskScore = (subtaskScore * result.score) / 100;
-          task.events.subtaskScoreUpdated(subtaskIndex, subtaskScore);
-          results.push(result);
-        }
+      for (const [i, testcase] of subtask.testcases.entries()) {
+        const result = await runTestcaseQueued(null, null, subtaskIndex, i, testcase);
+        results.push(result);
+        if (stopsGroup(subtask, result)) break;
       }
+      for (let i = results.length; i < subtask.testcases.length; i++)
+        task.events.testcaseFinished(subtaskIndex, i, null);
     }
 
     if (firstNonAcceptedStatus === null) {
@@ -233,12 +206,10 @@ export async function runCommonTask<
       }
     }
 
-    subtaskScores[subtaskIndex] = subtaskScore;
-    totalScore += (subtaskScore * subtaskFullScores[subtaskIndex]) / 100;
+    task.events.subtaskScoreUpdated(subtaskIndex, scorer.record(subtaskIndex, results).score);
   }
 
-  // Dependencies, group early exit and progress retain fractional credit. Round the final submission total once.
-  const roundedScore = totalScore > 100 ? 100 : Math.round(totalScore);
+  const roundedScore = scorer.finish().score;
   if (firstNonAcceptedStatus === null && roundedScore !== 100) {
     // This shouldn't happen
     throw new Error("Couldn't determine submission result status");

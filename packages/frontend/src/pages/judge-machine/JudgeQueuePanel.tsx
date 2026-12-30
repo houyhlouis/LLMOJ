@@ -63,42 +63,44 @@ const JudgeQueuePanel: React.FC<JudgeQueuePanelProps> = props => {
               {_(".empty")}
             </Segment>
           ) : (
-            <Table compact>
-              <Table.Header>
-                <Table.Row>
-                  <Table.HeaderCell className={style.nowrap}>{_(".state")}</Table.HeaderCell>
-                  <Table.HeaderCell>{_(".type")}</Table.HeaderCell>
-                  <Table.HeaderCell>{_(".task")}</Table.HeaderCell>
-                  <Table.HeaderCell>{_(".judge_machine")}</Table.HeaderCell>
-                  <Table.HeaderCell title={_(".sent_notes")}>{_(".sent")}</Table.HeaderCell>
-                  <Table.HeaderCell title={_(".interrupted_notes")}>{_(".interrupted")}</Table.HeaderCell>
-                  <Table.HeaderCell className={style.nowrap}>{_(".created")}</Table.HeaderCell>
-                  <Table.HeaderCell>{_(".last_error")}</Table.HeaderCell>
-                </Table.Row>
-              </Table.Header>
-              <Table.Body>
-                {status.jobs.map(job => (
-                  <Table.Row key={job.taskId}>
-                    <Table.Cell className={style.nowrap}>
-                      <Label size="small" color={STATE_COLORS[job.state]} content={_(`.states.${job.state}`)} />
-                    </Table.Cell>
-                    <Table.Cell>{_(`.types.${job.type}`)}</Table.Cell>
-                    <Table.Cell title={job.taskId}>
-                      <code>{job.taskId.slice(0, 8)}</code>
-                    </Table.Cell>
-                    <Table.Cell>{judgeClientName(job.judgeClientId)}</Table.Cell>
-                    <Table.Cell>{job.fence}</Table.Cell>
-                    <Table.Cell>{job.unfinishedLeases + job.preparationFailures || ""}</Table.Cell>
-                    <Table.Cell className={style.nowrap} title={formatDateTime(job.createdAt)[1]}>
-                      {formatDateTime(job.createdAt)[0]}
-                    </Table.Cell>
-                    <Table.Cell className={style.lastError} title={job.lastError}>
-                      {job.lastError}
-                    </Table.Cell>
+            <div className={style.tableScroll} tabIndex={0} role="region" aria-label={_(".header")}>
+              <Table compact unstackable>
+                <Table.Header>
+                  <Table.Row>
+                    <Table.HeaderCell className={style.nowrap}>{_(".state")}</Table.HeaderCell>
+                    <Table.HeaderCell>{_(".type")}</Table.HeaderCell>
+                    <Table.HeaderCell>{_(".task")}</Table.HeaderCell>
+                    <Table.HeaderCell>{_(".judge_machine")}</Table.HeaderCell>
+                    <Table.HeaderCell title={_(".sent_notes")}>{_(".sent")}</Table.HeaderCell>
+                    <Table.HeaderCell title={_(".interrupted_notes")}>{_(".interrupted")}</Table.HeaderCell>
+                    <Table.HeaderCell className={style.nowrap}>{_(".created")}</Table.HeaderCell>
+                    <Table.HeaderCell>{_(".last_error")}</Table.HeaderCell>
                   </Table.Row>
-                ))}
-              </Table.Body>
-            </Table>
+                </Table.Header>
+                <Table.Body>
+                  {status.jobs.map(job => (
+                    <Table.Row key={job.taskId}>
+                      <Table.Cell className={style.nowrap}>
+                        <Label size="small" color={STATE_COLORS[job.state]} content={_(`.states.${job.state}`)} />
+                      </Table.Cell>
+                      <Table.Cell>{_(`.types.${job.type}`)}</Table.Cell>
+                      <Table.Cell title={job.taskId}>
+                        <code>{job.taskId.slice(0, 8)}</code>
+                      </Table.Cell>
+                      <Table.Cell>{judgeClientName(job.judgeClientId)}</Table.Cell>
+                      <Table.Cell>{job.fence}</Table.Cell>
+                      <Table.Cell>{job.unfinishedLeases + job.preparationFailures || ""}</Table.Cell>
+                      <Table.Cell className={style.nowrap} title={formatDateTime(job.createdAt)[1]}>
+                        {formatDateTime(job.createdAt)[0]}
+                      </Table.Cell>
+                      <Table.Cell className={style.lastError} title={job.lastError}>
+                        {job.lastError}
+                      </Table.Cell>
+                    </Table.Row>
+                  ))}
+                </Table.Body>
+              </Table>
+            </div>
           )}
           <p className={style.queueNotes}>{_(".notes")}</p>
         </>

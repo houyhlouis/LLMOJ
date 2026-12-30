@@ -374,10 +374,7 @@ let AppLayout: React.FC<React.PropsWithChildren> = props => {
                 {Object.keys(localeMeta).map((locale: Locale) => (
                   <Dropdown.Item
                     key={locale}
-                    onClick={() => {
-                      appState.localLocale = locale;
-                      navigation.refresh();
-                    }}
+                    onClick={() => navigation.reload(() => (appState.localLocale = locale))}
                     flag={localeMeta[locale].flag}
                     text={localeMeta[locale].name}
                     value={locale}

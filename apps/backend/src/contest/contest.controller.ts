@@ -1,4 +1,4 @@
-import { Body, Controller, Post } from "@nestjs/common";
+import { BadRequestException, Body, Controller, Post, Req } from "@nestjs/common";
 import { ApiBearerAuth, ApiTags } from "@nestjs/swagger";
 
 import { ContestService } from "./contest.service";
@@ -22,12 +22,14 @@ import {
   RejudgePageDto,
   StartRejudgeDto
 } from "./contest-rejudge.dto";
-import { ContestRequestDto } from "./contest-request.dto";
+import { ContestRequestDto, ContestSaveRequestDto } from "./contest-request.dto";
 import { StartVirtualRequestDto, StartVirtualResponseDto } from "./contest-virtual.dto";
 
 import { CurrentUser } from "../common/user.decorator";
 import { UserEntity } from "../user/user.entity";
-import { ProofOfWork } from "../proof-of-work/proof-of-work.decorator";
+import { RequestWithSession } from "../auth/auth.middleware";
+import { SubmissionOperationService } from "../submission/submission-operation.service";
+import { ProofOfWork, ProofOfWorkContract } from "../proof-of-work/proof-of-work.decorator";
 import { ProofOfWorkAction } from "../proof-of-work/proof-of-work-action.enum";
 
 @ApiTags("Contest")
@@ -40,11 +42,12 @@ export class ContestController {
     private readonly contestSubmissions: ContestSubmissionService,
     private readonly statements: ContestStatementService,
     private readonly rejudges: ContestRejudgeService,
-    private readonly clarificationService: ContestClarificationService
+    private readonly clarificationService: ContestClarificationService,
+    private readonly operations: SubmissionOperationService
   ) {}
 
   @Post("list") list(@CurrentUser() u: UserEntity, @Body() r: ContestRequestDto) {
-    return this.service.list(u, r.page);
+    return this.service.list(u, r.page, r.cursor);
   }
 
   @Post("detail") detail(@CurrentUser() u: UserEntity, @Body() r: ContestRequestDto) {
@@ -59,8 +62,12 @@ export class ContestController {
     return await this.service.startVirtual(user, request.id);
   }
 
-  @Post("save") save(@CurrentUser() u: UserEntity, @Body() r: ContestRequestDto) {
-    return this.service.save(u, r.id, r.data ?? {});
+  @Post("save") save(@CurrentUser() u: UserEntity, @Body() r: ContestSaveRequestDto) {
+    return this.service.save(u, r.id, {
+      ...r.data,
+      operationId: r.operationId ?? r.data?.operationId,
+      expectedOwnerId: r.expectedOwnerId ?? r.data?.expectedOwnerId
+    });
   }
 
   @Post("delete") delete(@CurrentUser() u: UserEntity, @Body() r: ContestRequestDto) {
@@ -101,10 +108,13 @@ export class ContestController {
     return this.contestProblems.download(u, r.id, r.problemId, r.data?.filename);
   }
 
-  @ProofOfWork(ProofOfWorkAction.SubmitProblem)
+  @ProofOfWorkContract(ProofOfWorkAction.SubmitProblem)
   @Post("submit")
-  submit(@CurrentUser() u: UserEntity, @Body() r: ContestRequestDto) {
-    return this.contestSubmissions.submit(u, r.id, r.problemId, r.data ?? {});
+  submit(@CurrentUser() u: UserEntity, @Body() r: ContestRequestDto, @Req() req: RequestWithSession) {
+    if (r.id == null || r.problemId == null) throw new BadRequestException();
+    return this.operations.admit(u, { contestId: r.id, problemId: r.problemId }, r.data ?? {}, req, operation =>
+      this.contestSubmissions.submit(u, r.id, r.problemId, r.data ?? {}, false, operation)
+    );
   }
 
   @ProofOfWork(ProofOfWorkAction.PrepareSubmissionFileUpload)
@@ -122,7 +132,7 @@ export class ContestController {
   }
 
   @Post("ranklist") ranklist(@CurrentUser() u: UserEntity, @Body() r: ContestRequestDto) {
-    return this.service.ranklist(u, r.id, r.data?.virtual === true);
+    return this.service.ranklist(u, r.id, r.data?.virtual === true, r.page, r.pageSize);
   }
 
   @Post("export") export(@CurrentUser() u: UserEntity, @Body() r: ContestRequestDto) {

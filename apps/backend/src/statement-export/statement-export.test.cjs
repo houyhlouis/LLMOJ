@@ -717,3 +717,24 @@ test("contest labels and times", () => {
     offset: "UTC+00:00"
   });
 });
+
+test("simultaneous PDF downloads share one render per locale", {timeout:45000},async t=>{
+  StatementPdfService.workerPreload=workerHook();
+  const service=new StatementPdfService();
+  try {
+    const start=performance.now();
+    const books=[smallBook("Addition"),{...smallBook("加法"),locale:"zh_CN"}];
+    const work=Array.from({length:64},(_,i)=>service.render(books[i%2]));
+    assert.equal(service.inFlight.size,2);
+    const results=await Promise.all(work);
+    assert.notEqual(results[0],results[1]);
+    for(const [i,result] of results.entries()){
+      assert.equal(result,results[i%2]);
+      assert.equal(result.pdf.subarray(0,5).toString(),"%PDF-");
+    }
+    assert.equal(service.inFlight.size,0);
+    t.diagnostic(JSON.stringify({simultaneous:results.length,renders:2,pdfBytes:results.slice(0,2).map(r=>r.pdf.length),ms:performance.now()-start}));
+  } finally {
+    await service.onModuleDestroy();
+  }
+});

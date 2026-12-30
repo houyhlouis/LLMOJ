@@ -3,7 +3,7 @@ import { ApiOperation, ApiBearerAuth, ApiTags } from "@nestjs/swagger";
 
 import { SubmissionStatus } from "@libreoj/judge-protocol";
 
-import { withoutTestData } from "./submission-redaction";
+import { canViewSubmissionEvidence, withoutTestData } from "./submission-redaction";
 import { submissionDisplayProgress } from "./submission-display-progress";
 import { SubmissionStatisticsService } from "./submission-statistics.service";
 
@@ -11,11 +11,13 @@ import { SubmissionProgressService } from "./submission-progress.service";
 
 import { SubmissionProgressGateway, SubmissionProgressSubscriptionType } from "./submission-progress.gateway";
 
+import { submissionReceipt, SubmissionOperationService } from "./submission-operation.service";
 import { SubmissionService } from "./submission.service";
 import { SubmissionAccessService, SubmissionPermissionType } from "./submission-access.service";
 import { SubmissionJudgingService } from "./submission-judging.service";
 
 import {
+  GetSubmissionReceiptRequestDto,
   SubmitRequestDto,
   SubmitResponseDto,
   SubmitResponseError,
@@ -50,15 +52,14 @@ import {
   PrepareSubmissionFileUploadRequestDto
 } from "./dto";
 
-import { Captcha } from "../captcha/captcha.decorator";
+import { CaptchaContract } from "../captcha/captcha.decorator";
 import { CaptchaAction } from "../captcha/captcha-action.enum";
-import { ProofOfWork } from "../proof-of-work/proof-of-work.decorator";
+import { ProofOfWork, ProofOfWorkContract } from "../proof-of-work/proof-of-work.decorator";
 import { ProofOfWorkAction } from "../proof-of-work/proof-of-work-action.enum";
 
 import { RequestWithSession } from "../auth/auth.middleware";
 
 import { CurrentUser } from "../common/user.decorator";
-import { candidateMode } from "../contest/contest-rejudge-candidate.entity";
 import { UserEntity } from "../user/user.entity";
 import { ProblemService } from "../problem/problem.service";
 import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-access.service";
@@ -89,7 +90,8 @@ export class SubmissionController {
     private readonly auditService: AuditService,
     private readonly fileService: FileService,
     private readonly submissionAccessService: SubmissionAccessService,
-    private readonly submissionJudgingService: SubmissionJudgingService
+    private readonly submissionJudgingService: SubmissionJudgingService,
+    private readonly operations: SubmissionOperationService
   ) {}
 
   private async withSubmittableProblem(
@@ -98,19 +100,27 @@ export class SubmissionController {
     callback: (problem: ProblemEntity) => Promise<SubmitResponseDto>
   ): Promise<SubmitResponseDto> {
     if (!currentUser) return { error: SubmitResponseError.PERMISSION_DENIED };
+    // Unauthorized callers never take the lock
+    const current = await this.problemService.findProblemById(problemId);
+    if (!current) return { error: SubmitResponseError.NO_SUCH_PROBLEM };
+    if (!(await this.problemAccess.userHasPermission(currentUser, current, ProblemPermissionType.View)))
+      return { error: SubmitResponseError.PERMISSION_DENIED };
 
-    return await this.problemLocks.lockProblemById<SubmitResponseDto>(problemId, "Read", async problem => {
-      if (!problem) return { error: SubmitResponseError.NO_SUCH_PROBLEM };
+    return await this.problemLocks.lockProblemById<SubmitResponseDto>(
+      problemId,
+      "Read",
+      async problem => {
+        if (!problem) return { error: SubmitResponseError.NO_SUCH_PROBLEM };
+        if (!(await this.problemAccess.userHasPermission(currentUser, problem, ProblemPermissionType.View)))
+          return { error: SubmitResponseError.PERMISSION_DENIED };
 
-      // TODO: add "submit" permission
-      if (!(await this.problemAccess.userHasPermission(currentUser, problem, ProblemPermissionType.View))) {
-        return { error: SubmitResponseError.PERMISSION_DENIED };
-      }
-
-      const [, submittable] = await this.problemService.getProblemJudgeInfo(problem);
-      if (!submittable) return { error: SubmitResponseError.PERMISSION_DENIED };
-      return await callback(problem);
-    });
+        if (problem.isArchived) return { error: SubmitResponseError.PROBLEM_ARCHIVED };
+        const [, submittable] = await this.problemService.getProblemJudgeInfo(problem);
+        if (!submittable) return { error: SubmitResponseError.PERMISSION_DENIED };
+        return await callback(problem);
+      },
+      currentUser
+    );
   }
 
   @ApiOperation({ summary: "Prepare an answer-file upload for a submission." })
@@ -130,37 +140,51 @@ export class SubmissionController {
     });
   }
 
-  @Captcha(CaptchaAction.SubmitProblem)
-  @ProofOfWork(ProofOfWorkAction.SubmitProblem)
+  @Post("getSubmissionReceipt")
+  @ApiBearerAuth()
+  async getSubmissionReceipt(
+    @CurrentUser() user: UserEntity,
+    @Body() request: GetSubmissionReceiptRequestDto
+  ): Promise<SubmitResponseDto> {
+    return await this.operations.lookup(user, request);
+  }
+
+  @CaptchaContract(CaptchaAction.SubmitProblem)
+  @ProofOfWorkContract(ProofOfWorkAction.SubmitProblem)
   @ApiOperation({
     summary: "Submit code to a problem."
   })
   @ApiBearerAuth()
   @Post("submit")
-  async submit(@CurrentUser() currentUser: UserEntity, @Body() request: SubmitRequestDto): Promise<SubmitResponseDto> {
-    return await this.withSubmittableProblem(currentUser, request.problemId, async problem => {
-      const validationErrors = await this.submissionService.validateSubmissionContent(problem, request.content);
-      if (validationErrors.length > 0) throw new BadRequestException(validationErrors);
+  async submit(
+    @CurrentUser() currentUser: UserEntity,
+    @Body() request: SubmitRequestDto,
+    @Req() req: RequestWithSession
+  ): Promise<SubmitResponseDto> {
+    return await this.operations.admit(currentUser, { problemId: request.problemId }, request, req, operation =>
+      this.withSubmittableProblem(currentUser, request.problemId, async problem => {
+        const validationErrors = await this.submissionService.validateSubmissionContent(problem, request.content);
+        if (validationErrors.length > 0) throw new BadRequestException(validationErrors);
 
-      const [fileErrorOrUploadRequest, submission] = await this.submissionService.createSubmission(
-        currentUser,
-        problem,
-        request.content,
-        request.uploadInfo
-      );
+        const [fileErrorOrUploadRequest, submission] = await this.submissionService.createSubmission(
+          currentUser,
+          problem,
+          request.content,
+          request.uploadInfo,
+          undefined,
+          operation
+        );
 
-      if (typeof fileErrorOrUploadRequest === "string")
-        return {
-          error: fileErrorOrUploadRequest as SubmitResponseError
-        };
-      else if (fileErrorOrUploadRequest)
-        throw new BadRequestException("File uploads must be prepared before submitting");
+        if (typeof fileErrorOrUploadRequest === "string")
+          return {
+            error: fileErrorOrUploadRequest as SubmitResponseError
+          };
+        else if (fileErrorOrUploadRequest)
+          throw new BadRequestException("File uploads must be prepared before submitting");
 
-      // Submitted successfully
-      return {
-        submissionId: submission.id
-      };
-    });
+        return submissionReceipt(submission, operation);
+      })
+    );
   }
 
   @ApiOperation({
@@ -216,45 +240,28 @@ export class SubmissionController {
       currentUser
     );
 
-    const submissionMetas: SubmissionMetaDto[] = new Array(queryResult.result.length);
-    const [problems, submitters] = await Promise.all([
-      this.problemService.findProblemsByExistingIds(queryResult.result.map(submission => submission.problemId)),
-      this.userService.findUsersByExistingIds(queryResult.result.map(submission => submission.submitterId))
+    const pending = queryResult.result.filter(submission => submission.status === SubmissionStatus.Pending);
+    const pendingSubmissionIds = pending.map(submission => submission.id);
+    const [problems, submitters, progress] = await Promise.all([
+      this.problemService.findProblemsByExistingIds(
+        queryResult.result.map(submission => submission.problemId),
+        { fields: "meta" }
+      ),
+      this.userService.findUsersByExistingIds(queryResult.result.map(submission => submission.submitterId)),
+      pending.length ? this.submissionProgressService.getPendingSubmissionProgressTypes(pending) : null
     ]);
-    const pendingSubmissionIds: number[] = [];
-    await Promise.all(
-      queryResult.result.map(async (_, i) => {
-        const submission = queryResult.result[i];
-        const titleLocale = problems[i].locales.includes(request.locale) ? request.locale : problems[i].locales[0];
-
-        submissionMetas[i] = {
-          id: submission.id,
-          isPublic: submission.isPublic,
-          codeLanguage: submission.codeLanguage,
-          answerSize: submission.answerSize,
-          score: submission.score,
-          status: submission.status,
-          submitTime: submission.submitTime,
-          problem: await this.problemService.getProblemMeta(problems[i]),
-          problemTitle: await this.problemService.getProblemLocalizedTitle(problems[i], titleLocale),
-          submitter: await this.userService.getUserMeta(submitters[i], currentUser),
-          timeUsed: submission.timeUsed,
-          memoryUsed: submission.memoryUsed
-        };
-
-        // For progress reporting
-        const progress =
-          submission.status === SubmissionStatus.Pending &&
-          (await this.submissionProgressService.getPendingSubmissionProgress(submission.id));
-
-        if (progress) {
-          submissionMetas[i].progressType = progress.progressType;
-        }
-
-        if (submission.status === SubmissionStatus.Pending) {
-          pendingSubmissionIds.push(submission.id);
-        }
-      })
+    const titles = await this.problemService.getProblemLocalizedTitles(
+      problems,
+      problems.map(problem => (problem.locales.includes(request.locale) ? request.locale : problem.locales[0]))
+    );
+    const submissionMetas: SubmissionMetaDto[] = await Promise.all(
+      queryResult.result.map(async (submission, i) => ({
+        ...(await this.submissionService.getSubmissionBasicMeta(submission)),
+        problem: await this.problemService.getProblemMeta(problems[i]),
+        problemTitle: titles[i],
+        submitter: await this.userService.getUserMeta(submitters[i], currentUser),
+        progressType: progress?.get(submission.id)
+      }))
     );
 
     return {
@@ -273,6 +280,22 @@ export class SubmissionController {
     };
   }
 
+  private async responseAccess(currentUser: UserEntity, id: number) {
+    const current = await this.submissionService.readForResponse(id, currentUser);
+    if (
+      !current ||
+      !(await this.userPrivilegeService.userHasPrivilege(currentUser, UserPrivilegeType.ViewSite)) ||
+      !(await this.submissionAccessService.userHasPermission(
+        currentUser,
+        current.submission,
+        SubmissionPermissionType.View,
+        current.problem
+      ))
+    )
+      return null;
+    return current;
+  }
+
   @ApiOperation({
     summary: "Get the meta, content and result of a submission."
   })
@@ -283,110 +306,86 @@ export class SubmissionController {
     @Body() request: GetSubmissionDetailRequestDto,
     @Req() req: RequestWithSession
   ): Promise<GetSubmissionDetailResponseDto> {
-    let submission = await this.submissionService.findSubmissionById(Number(request.submissionId));
-    if (!submission)
-      return {
-        error: GetSubmissionDetailResponseError.NO_SUCH_SUBMISSION
-      };
+    let submission = await this.submissionService.findSubmissionById(Number(request.submissionId), true);
+    if (!submission) return { error: GetSubmissionDetailResponseError.NO_SUCH_SUBMISSION };
 
-    const [problem, hasPrivilege] = await Promise.all([
-      this.problemService.findProblemById(submission.problemId),
-      this.userPrivilegeService.userHasPrivilege(currentUser, UserPrivilegeType.ManageProblem)
-    ]);
-
+    const initialProblem = await submission.problem;
     if (
       !(await this.submissionAccessService.userHasPermission(
         currentUser,
         submission,
         SubmissionPermissionType.View,
-        problem,
-        hasPrivilege
+        initialProblem
       ))
     )
-      return {
-        error: GetSubmissionDetailResponseError.PERMISSION_DENIED
-      };
-    const reviewingContest = submission.contestId != null && candidateMode();
+      return { error: GetSubmissionDetailResponseError.PERMISSION_DENIED };
+    const reviewingContest = submission.contestId != null;
     const snapshot = reviewingContest ? await this.submissionService.contestGradeSnapshot(submission) : null;
     if (reviewingContest && !snapshot) return { error: GetSubmissionDetailResponseError.NO_SUCH_SUBMISSION };
     if (snapshot) submission = snapshot.submission;
-    const titleLocale = problem.locales.includes(request.locale) ? request.locale : problem.locales[0];
+    const titleLocale = initialProblem.locales.includes(request.locale) ? request.locale : initialProblem.locales[0];
     const pending = submission.status === SubmissionStatus.Pending;
+    // Avoid loading the private history for ordinary viewers. This only selects
+    // what to fetch. The response below uses current permissions for every field.
+    const history = async () => {
+      if (
+        !(await this.submissionAccessService.userHasPermission(
+          currentUser,
+          submission,
+          SubmissionPermissionType.Rejudge,
+          initialProblem
+        )) ||
+        !(await canViewSubmissionEvidence(this.problemAccess, currentUser, initialProblem))
+      )
+        return null;
+      const [dataVersion, earlierResults, judgeRuntime] = await Promise.all([
+        this.submissionService.getSubmissionDataVersion(submission, initialProblem),
+        this.submissionService.getEarlierResults(submission, snapshot?.history),
+        this.submissionService.getSubmissionJudgeRuntime(submission)
+      ]);
+      return { dataVersion, earlierResults, judgeRuntime };
+    };
+    const [submitter, submissionDetail, progress, problemTitle, loadedHistory] = await Promise.all([
+      this.userService.findUserById(submission.submitterId),
+      snapshot ? snapshot.detail : this.submissionService.getSubmissionDetail(submission),
+      pending && this.submissionProgressService.getPendingSubmissionProgress(submission.id),
+      this.problemService.getProblemLocalizedTitle(initialProblem, titleLocale),
+      history()
+    ]);
 
+    const current = await this.responseAccess(currentUser, submission.id);
+    if (!current) return { error: GetSubmissionDetailResponseError.PERMISSION_DENIED };
+    const { problem } = current;
+    const allowed = (type: SubmissionPermissionType) =>
+      this.submissionAccessService.userHasPermission(currentUser, current.submission, type, problem);
     const [
-      submitter,
-      submissionDetail,
-      progress,
+      canReadTestData,
       permissionRejudge,
       permissionCancel,
       permissionSetPublic,
       permissionDelete,
       permissionFake
     ] = await Promise.all([
-      this.userService.findUserById(submission.submitterId),
-      snapshot ? snapshot.detail : this.submissionService.getSubmissionDetail(submission),
-      pending && this.submissionProgressService.getPendingSubmissionProgress(submission.id),
-      this.submissionAccessService.userHasPermission(
-        currentUser,
-        submission,
-        SubmissionPermissionType.Rejudge,
-        problem,
-        hasPrivilege
-      ),
-      this.submissionAccessService.userHasPermission(
-        currentUser,
-        submission,
-        SubmissionPermissionType.Cancel,
-        problem,
-        hasPrivilege
-      ),
-      this.submissionAccessService.userHasPermission(
-        currentUser,
-        submission,
-        SubmissionPermissionType.ManagePublicness,
-        problem,
-        hasPrivilege
-      ),
-      this.submissionAccessService.userHasPermission(
-        currentUser,
-        submission,
-        SubmissionPermissionType.Delete,
-        problem,
-        hasPrivilege
-      ),
-      this.submissionAccessService.userHasPermission(
-        currentUser,
-        submission,
-        SubmissionPermissionType.Fake,
-        problem,
-        hasPrivilege
-      )
+      canViewSubmissionEvidence(this.problemAccess, currentUser, problem),
+      allowed(SubmissionPermissionType.Rejudge),
+      allowed(SubmissionPermissionType.Cancel),
+      allowed(SubmissionPermissionType.ManagePublicness),
+      allowed(SubmissionPermissionType.Delete),
+      allowed(SubmissionPermissionType.Fake)
     ]);
-
-    const canReadTestData = await this.userPrivilegeService.permissionDecision(
-      currentUser,
-      UserPrivilegeType.ReadProblemData,
-      true
-    );
     const displayedProgress = submissionDisplayProgress(submission, progress || submissionDetail.result);
-    const [dataVersion, earlierResults, judgeRuntime] = permissionRejudge
-      ? await Promise.all([
-          this.submissionService.getSubmissionDataVersion(submission, problem),
-          this.submissionService.getEarlierResults(submission, snapshot?.history),
-          this.submissionService.getSubmissionJudgeRuntime(submission)
-        ])
-      : [null, null, null];
+    const evidence = permissionRejudge && canReadTestData ? loadedHistory : null;
     return {
       meta: {
         id: submission.id,
-        isPublic: submission.isPublic,
+        isPublic: current.submission.isPublic,
         codeLanguage: submission.codeLanguage,
         answerSize: submission.answerSize,
         score: submission.score,
         status: submission.status,
         submitTime: submission.submitTime,
         problem: await this.problemService.getProblemMeta(problem),
-        problemTitle: await this.problemService.getProblemLocalizedTitle(problem, titleLocale),
+        problemTitle,
         submitter: await this.userService.getUserMeta(submitter, currentUser),
         timeUsed: submission.timeUsed,
         memoryUsed: submission.memoryUsed
@@ -408,9 +407,9 @@ export class SubmissionController {
       permissionSetPublic,
       permissionDelete,
       permissionFake,
-      dataVersion: dataVersion ?? undefined,
-      judgeRuntime: judgeRuntime ?? undefined,
-      earlierResults: earlierResults ?? undefined
+      dataVersion: evidence?.dataVersion ?? undefined,
+      judgeRuntime: evidence?.judgeRuntime ?? undefined,
+      earlierResults: evidence?.earlierResults ?? undefined
     };
   }
 
@@ -435,6 +434,8 @@ export class SubmissionController {
       };
 
     const submissionDetail = await this.submissionService.getSubmissionDetail(submission);
+    if (!(await this.responseAccess(currentUser, submission.id)))
+      return { error: DownloadSubmissionFileResponseError.PERMISSION_DENIED };
     if (!submissionDetail.fileUuid)
       return {
         error: DownloadSubmissionFileResponseError.NO_SUCH_FILE

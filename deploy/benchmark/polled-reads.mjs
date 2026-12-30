@@ -95,6 +95,12 @@ async function measure(workload, before, maria, directory = repository, seed = 0
     // Cache serialized size after its first observation so timing does not charge repeated JSON encoding.
     const sizes = new Map();
     runner.query = async (sql, params = [], structured = false) => {
+      // Preserve transaction latency without counting control statements as SELECT results.
+      if (!/^SELECT /i.test(sql)) {
+        if (maria) return query(sql, params, structured);
+        if (sql === 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ') return;
+        return sqlite.exec(sql === 'START TRANSACTION' ? 'BEGIN' : sql);
+      }
       const start = stream?.bytesRead;
       const cpu = process.cpuUsage();
       const records = maria ? await query(sql, params) :
@@ -111,24 +117,25 @@ async function measure(workload, before, maria, directory = repository, seed = 0
     const actor = workload.startsWith('own') ? { id: 42 } : null;
     const access = {
       get: async () => ({ contest, manager: false, now: +timestamp(3500) }),
+      board: async (actor, _id, snapshot) => ({ actor, view: { snapshot }, contest, manager: false, now: +timestamp(3500), wallNow: +timestamp(3500) }),
       canSeeOwnResults: async user => !!user, scoreboard: async () => 'hidden',
       virtualStartReason: async () => 'NOT_ENDED', canSubmit: async () => false
     };
-    const repository = runner.manager.getRepository(AiJobEntity);
-    const coordinator = new AiJobCoordinator(ds, repository);
+    const jobs = runner.manager.getRepository(AiJobEntity);
+    const coordinator = new AiJobCoordinator(ds, jobs);
     const scores = new ContestScoreService(runner.manager);
     scores.scoreRevisions = { revision: async () => { revisionReads++; return '1'; } };
     const overview = new ContestService(runner.manager, access, scores, { problemList: async () => problems });
     const poll = async () => {
       if (workload === 'ai') {
-        const candidates = before ? await repository.find({ where: { status: 'queued' }, order: { createdAt: 'ASC' }, take: 1000 })
+        const candidates = before ? await jobs.find({ where: { status: 'queued' }, order: { createdAt: 'ASC' }, take: 1000 })
           : await coordinator.queuedCandidates();
-        const lease = before ? await repository.findOneBy({ id: '0' }) : await coordinator.runLease('0');
+        const lease = before ? await jobs.findOneBy({ id: '0' }) : await coordinator.runLease('0');
         assert.equal(candidates.length, 199);
         assert.equal(lease.runToken, 'running');
       } else {
         if (workload.endsWith('cold')) scores.scoreCache = undefined;
-        if (before && directory === repository) {
+        if (before && path.resolve(directory) === path.resolve(repository)) {
           // At 7227420 every overview paid for a full scoreboard, then looked up the viewer in it.
           const all = await scores.contestScores(contest, problems);
           overview.scores = { contestScores: async () => all.filter(row => row.userId === actor?.id) };

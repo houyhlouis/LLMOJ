@@ -8,6 +8,11 @@ String.prototype.format ||= function (...args) { return require("node:util").for
 const { DataSource, EntitySchema } = require("typeorm"), acl = require("./team-access.ts");
 const { TeamService } = require("./team.service.ts"), { TeamEntity, TeamMemberEntity, TeamResourceEntity, TeamAssignmentEntity, TeamFileEntity } = require("./team.entity.ts");
 const { ProblemEntity } = require("../problem/problem.entity.ts"), { ProblemPermissionType } = require("../problem/problem-access.service.ts");
+const { ProblemStatementRevisionEntity } = require("../problem/problem-statement-revision.entity.ts");
+const { ProblemSampleEntity } = require("../problem/problem-sample.entity.ts");
+const { LocalizedContentEntity, LocalizedContentType } = require("../localized-content/localized-content.entity.ts");
+const { AuditLogEntity } = require("../audit/audit-log.entity.ts");
+const { AuditService } = require("../audit/audit.service.ts");
 const { bareProblemServices } = require("../problem/problem-test-services.cjs");
 const { ProblemController } = require("../problem/problem.controller.ts"), { ProblemJudgeInfoEntity } = require("../problem/problem-judge-info.entity.ts"), { ProblemFileEntity, ProblemFileType } = require("../problem/problem-file.entity.ts");
 const { DiscussionEntity } = require("../discussion/discussion.entity.ts"), { DiscussionService, DiscussionPermissionType } = require("../discussion/discussion.service.ts");
@@ -28,16 +33,20 @@ test("team direct links, list counts, archival, disqualified work and removal re
     [UserPermissionRuleEntity, "permission_rule", { userId: { ...n, primary: true }, permission: { ...str, primary: true }, allowed: flag }],
     [UserPrivilegeEntity, "privilege", { userId: { ...n, primary: true }, privilegeType: { ...str, primary: true } }],
     [TeamEntity, "team", { id: { ...n, primary: true }, ownerId: n, archived: flag, permissionGroupId: n }],
-    [TeamMemberEntity, "member", { id: { ...n, primary: true }, teamId: n, userId: n, status: str, permissions: json, groupId: { ...n, nullable: true } }],
+    [TeamMemberEntity, "member", { id: { ...n, primary: true }, teamId: n, userId: n, status: str, note:{...str,default:""}, permissions: json, groupId: { ...n, nullable: true } }],
     [TeamResourceEntity, "resource", { id: { ...n, primary: true }, teamId: n, resourceId: n, kind: str, visibility: str, invitedUserIds: json, archived: flag }],
-    [ProblemEntity, "problem", { id: { ...n, primary: true }, ownerId: n, isPublic: flag, displayId: { ...n, nullable: true }, difficulty: n, locales: json, type: str }],
+    [ProblemEntity, "problem", { id: { ...n, primary: true }, ownerId: n, isPublic: flag, isArchived: { ...flag, default: false }, displayId: { ...n, nullable: true }, difficulty: n, locales: json, type: str, publicTime: {type:Date, nullable:true}, originalProblem:{...str,nullable:true},originalProblemTitle:{...str,nullable:true}, submissionCount:{...n,default:0},acceptedSubmissionCount:{...n,default:0} }],
+    [ProblemStatementRevisionEntity,"revision",{problemId:{...n,primary:true},revision:{type:"bigint"},digest:str,updatedAt:{type:Date}}],
+    [ProblemSampleEntity,"sample",{problemId:{...n,primary:true},data:json}],
+    [LocalizedContentEntity,"content",{objectId:{...n,primary:true},type:{...str,primary:true},locale:{...str,primary:true},data:{type:"text"}}],
+    [AuditLogEntity,"audit_log",{id:{...n,primary:true,generated:true},userId:n,ip:str,time:{type:Date},action:str,firstObjectType:str,firstObjectId:n,details:json}],
     [ProblemJudgeInfoEntity, "judge_info", { problemId: { ...n, primary: true }, judgeInfo: json, submittable: flag }],
     [ProblemFileEntity, "problem_file", { problemId: { ...n, primary: true }, type: { ...str, primary: true }, filename: { ...str, primary: true }, uuid: str }],
     [DiscussionEntity, "discussion", { id: { ...n, primary: true }, publisherId: n, problemId: { ...n, nullable: true }, isPublic: flag, type: str, title: str, sortTime: { type: Date }, publishTime: { type: Date }, editTime: { type: Date, nullable: true }, replyCount: n }],
     [DiscussionContentEntity, "discussion_content", { discussionId: { ...n, primary: true }, content: str }],
     [DiscussionReplyEntity, "reply", { id: { ...n, primary: true, generated: true }, discussionId: n, publisherId: n, content: str, isPublic: flag, publishTime: { type: Date }, editTime: { type: Date, nullable: true } }],
     [ContestEntity, "contest", { id: { ...n, primary: true }, ownerId: n, adminIds: json, isPublic: flag, startTime: { type: Date }, endTime: { type: Date } }],
-    [SubmissionEntity, "submission", { id: { ...n, primary: true }, problemId: n, submitterId: n, contestId: { ...n, nullable: true }, isPublic: flag, status: str, codeLanguage: str, score: n, submitTime: { type: Date } }],
+    [SubmissionEntity, "submission", { id: { ...n, primary: true }, problemId: n, submitterId: n, contestId: { ...n, nullable: true }, isPublic: flag, status: str, codeLanguage: str, score: n, taskId:{...str,nullable:true},timeUsed:{...n,nullable:true},memoryUsed:{...n,nullable:true},answerSize:{...n,nullable:true}, submitTime: { type: Date } }],
     [TeamAssignmentEntity, "assignment", { id: { ...n, primary: true }, teamId: n, archived: flag, assignedUserIds: json, assignedGroupIds: json, items: json, deadline: { type: Date } }],
     [TeamFileEntity, "file", { id: { ...n, primary: true }, teamId: n, archived: flag, uuid: str, name: str }],
     [GroupEntity, "group", { id: { ...n, primary: true }, name: str, memberCount: n }]
@@ -72,7 +81,13 @@ test("team direct links, list counts, archival, disqualified work and removal re
       }
       return true;
     }, permissionDecision: async (_u, p, fallback) => !denied.has(p) && fallback };
-    const problems = bareProblemServices(); Object.assign(problems, { connection: db, problemRepository: db.getRepository(ProblemEntity), userPrivilegeService: privileges, permissionService: { userOrItsGroupsHavePermission: async () => true }, getProblemLocalizedTitle: async p => "Problem " + p.id });
+    const problems = bareProblemServices(); Object.assign(problems, { connection: db, problemRepository: db.getRepository(ProblemEntity), userPrivilegeService: privileges, permissionService: { userOrItsGroupsHavePermission: async () => true }, getProblemLocalizedTitles: async rows => rows.map(p => "Problem " + p.id), getProblemLocalizedTitle: async p => "Problem " + p.id });
+    const originalProblemBuilder = problems.problemRepository.createQueryBuilder.bind(problems.problemRepository);
+    problems.problemRepository.createQueryBuilder = (...args) => {
+      const query = originalProblemBuilder(...args), andWhere = query.andWhere.bind(query);
+      query.andWhere = (sql,...params) => andWhere(typeof sql === "string" ? sql.replace(/\bteam_resource\b/g, "`"+prefix+"resource`") : sql,...params);
+      return query;
+    };
     const discussionRepository = db.getRepository(DiscussionEntity);
     const originalDiscussionBuilder = discussionRepository.createQueryBuilder.bind(discussionRepository);
     discussionRepository.createQueryBuilder = (...args) => {
@@ -111,6 +126,9 @@ test("team direct links, list counts, archival, disqualified work and removal re
     });
     await t.test("list predicates apply before counting and cannot be bypassed through legacy OR branches", async () => {
       const [p, pc] = await problems.queryProblemsAndCount(former, true, null, [], 2, false, 0, 20); assert.deepEqual(p.map(x => x.id), [2]); assert.equal(pc, 1);
+      await db.getRepository(ProblemEntity).update(2, { isArchived: true });
+      assert.deepEqual(await problems.queryProblemsAndCount(former, true, null, [], 2, false, 0, 20), [[], 0]);
+      await db.getRepository(ProblemEntity).update(2, { isArchived: false });
       const [d, dc] = await discussions.queryDiscussionsAndCount(former, true, null, -2, 2, false, 0, 20); assert.deepEqual(d.map(x => x.id), [12]); assert.equal(dc, 1);
       assert.deepEqual((await submissions.querySubmissions(null, 2, null, null, null, null, false, 20, former)).result.map(s => s.id), [32]);
       for (const restrictManagement of [false, true]) {
@@ -208,9 +226,14 @@ test("team direct links, list counts, archival, disqualified work and removal re
       await db.getRepository(TeamResourceEntity).save(resource(5, "problem", 3));
       await db.getRepository(ProblemJudgeInfoEntity).save({ problemId: 3, judgeInfo: { timeLimit: 1 }, submittable: true });
       await db.getRepository(ProblemFileEntity).save({ problemId: 3, type: ProblemFileType.TestData, filename: "original.in", uuid: "preserved-evidence" });
-      Object.assign(problems, { problemJudgeInfoRepository: db.getRepository(ProblemJudgeInfoEntity), problemFileRepository: db.getRepository(ProblemFileEntity),
-        findProblemTagsByExistingIds: async () => [], getProblemAllLocalizedContents: async () => [{ locale: "zh_CN", title: "original", contentSections: [] }],
-        getProblemTagIdsByProblem: async () => [], getProblemSamples: async () => [],
+      await db.getRepository(LocalizedContentEntity).save([
+        {objectId:3,type:LocalizedContentType.ProblemTitle,locale:"zh_CN",data:"original"},
+        {objectId:3,type:LocalizedContentType.ProblemContent,locale:"zh_CN",data:"[]"}
+      ]);
+      await db.getRepository(ProblemSampleEntity).save({problemId:3,data:[]});
+      await db.getRepository(ProblemStatementRevisionEntity).save({problemId:3,revision:"7",digest:"0".repeat(64),updatedAt:new Date()});
+      Object.assign(problems, { auditService:new AuditService(db.getRepository(AuditLogEntity)),problemJudgeInfoRepository: db.getRepository(ProblemJudgeInfoEntity), problemFileRepository: db.getRepository(ProblemFileEntity),
+        findProblemTagsByExistingIds: async () => [], getProblemTagIdsByProblem: async () => [],
         problemTypeFactoryService: { type: () => ({ validateAndFilterJudgeInfo: () => {}, getDefaultJudgeInfo: () => ({}) }) },
         redisService: { generationCache: { invalidate: async () => {} } }, submissionService: submissions,
         lockService: { lockReadWrite: async (_key, _kind, callback) => callback(), lock: async (_key, callback) => callback() },
@@ -234,7 +257,15 @@ test("team direct links, list counts, archival, disqualified work and removal re
             const request = method === "updateProblemStatement"
               ? { problemId: 3, problemTagIds: [], samples: [], localizedContents: [{ locale: "zh_CN", title: "changed", contentSections: [] }] }
               : { problemId: 3, judgeInfo: { timeLimit: 999 }, submittable: false };
-            await assert.rejects(controller[endpoint](editor, request), error => error.getStatus?.() === 403);
+            const image = async () => ({
+              statement:await problems.readStatement(db.manager,await db.getRepository(ProblemEntity).findOneByOrFail({id:3})),
+              audit:await db.getRepository(AuditLogEntity).find({order:{id:"ASC"}})
+            });
+            const before=await image();
+            if(endpoint==="updateStatement")
+              assert.deepEqual(await controller.updateStatement(editor,request),{error:"PERMISSION_DENIED"});
+            else await assert.rejects(controller.updateProblemJudgeInfo(editor, request), error => error.getStatus?.() === 403);
+            assert.deepEqual(await image(),before,"statement, revision row and audit stay unchanged");
             assert(revoked, "access changed between HTTP precheck and transaction authorization");
             const stored = await db.getRepository(ProblemJudgeInfoEntity).findOneBy({ problemId: 3 });
             assert.deepEqual(stored.judgeInfo, { timeLimit: 1 });
@@ -254,6 +285,20 @@ test("team direct links, list counts, archival, disqualified work and removal re
         assert.equal((await problems.findProblemById(3)).type, "Traditional");
       }
       await restore();
+      for (const right of ["EditProblemData", "ViewSite"]) {
+        denied.add(right);
+        try {
+          const stale = await problems.findProblemById(3);
+          for (const mutate of [
+            () => controller.updateProblemJudgeInfo(editor, {problemId:3,judgeInfo:{timeLimit:9},submittable:false}),
+            () => problems.addProblemFile(stale, ProblemFileType.TestData, {uuid:"unregistered",size:10}, "new.in", true, editor),
+            () => problems.removeProblemFiles(stale, ProblemFileType.TestData, ["original.in"], editor),
+            () => problems.renameProblemFile(stale, ProblemFileType.TestData, "original.in", "renamed.in", editor)
+          ]) await assert.rejects(mutate(), error => error.getStatus?.() === 403, right);
+          assert.equal((await db.getRepository(ProblemFileEntity).findOneByOrFail({ problemId: 3, filename: "original.in" })).uuid, "preserved-evidence");
+          assert.equal((await db.getRepository(ProblemJudgeInfoEntity).findOneByOrFail({ problemId: 3 })).judgeInfo.timeLimit, 1);
+        } finally { denied.delete(right); }
+      }
       const saved = await controller.updateProblemJudgeInfo(editor, { problemId: 3, judgeInfo: { timeLimit: 2 }, submittable: true });
       assert.equal(typeof saved.judgeInfoRevision, "string");
       assert.deepEqual((await db.getRepository(ProblemJudgeInfoEntity).findOneBy({ problemId: 3 })).judgeInfo, { timeLimit: 2 });

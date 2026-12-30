@@ -1,8 +1,13 @@
 import { AsyncLocalStorage } from "async_hooks";
 import { createHash } from "crypto";
 
+import { prices, usageSnapshot, requestAccounting, type Accounting } from "./observability/accounting";
+import { measure } from "./observability/trace";
 import { AiError } from "./ai.types";
 import type { ProviderResponse } from "./ai-provider";
+
+import { conflictPlace, isDuplicateEntry, isTransactionConflict } from "../database/transaction-retry";
+import { logger } from "../logger";
 
 /** MariaDB advisory locks are server-wide, so isolate independent application databases. */
 export function aiWorkerLockName(database?: unknown): string {
@@ -15,6 +20,8 @@ export interface AiRequestMetadata {
   provider: string;
   host: string;
   model?: string;
+  /** Snapshot from generation intent. An unpriced historical handle stays unpriced. */
+  price?: ReturnType<typeof prices>;
   operation: string;
   /** The most tokens a billable request can use: its output limit plus an upper estimate of its input. */
   reserveTokens?: number;
@@ -27,6 +34,8 @@ export interface AiRequestMetadata {
   stageId?: string;
   /** Internal credential/account binding; never stored in usage rows or returned by APIs. */
   accountBinding?: string;
+  /** Internal journal identity for a recoverable background POST. */
+  backgroundRequestHash?: string;
 }
 /** Model generations and searches; polls, model listings and MCP handshakes aren't billed by providers. */
 export function isBillableRequest(metadata: Pick<AiRequestMetadata, "target" | "operation">): boolean {
@@ -53,6 +62,7 @@ export interface AiAdmission {
   release(): void;
 }
 export interface AiUsageRecord extends Omit<AiRequestMetadata, "reserveTokens"> {
+  accounting?: Accounting;
   diagnostics?: AiError["providerDiagnostics"];
   success: boolean;
   errorCode: string | null;
@@ -77,6 +87,7 @@ export interface AiResponseCheckpoint {
   requestAttempts?: number;
   stageId?: string;
   bindingHash?: string;
+  pricing?: { model: string; price: AiRequestMetadata["price"] };
   lifecycle?: "prepared" | "dispatching" | "pending" | "terminal" | "legacy";
   terminalStatus?: string;
 }
@@ -89,9 +100,21 @@ export interface RetainedStageUsage {
   output: number | null;
 }
 export interface AiRuntimeContext {
+  modelPolicy?: (
+    task: import("./model/limits").TaskClass,
+    role: import("./model/settings").Role
+  ) => Promise<import("./model/settings").ModelPolicy>;
+  retention?: () => Promise<import("./model/settings").Retention>;
+  invalidateProof?: (binding: string, proofId: string) => Promise<void>;
+  reserveAuthors?: (
+    run: import("./operation/job-lock").JobRun,
+    requests: import("./model/author-wave").AuthorReservation[]
+  ) => Promise<() => Promise<void>>;
+  reserveTools?: (request: import("./model/budget").BudgetRequest, count: number) => Promise<void>;
   recoverStageUsage?: (stageId: string) => Promise<RetainedStageUsage | undefined>;
   ownerId: number;
   jobId?: string;
+  runToken?: string;
   signal?: AbortSignal;
   /** Whether the owner may reach private and local provider addresses not listed in HYHOJ_AI_PRIVATE_HOSTS. */
   allowPrivateNetwork?: () => Promise<boolean>;
@@ -107,6 +130,9 @@ export interface AiRuntimeContext {
   purpose?: () => string | undefined;
   stageId?: () => string | undefined;
   checkActive?: () => Promise<void>;
+  /** Order the synchronous handoff to HTTP against a job cancellation. Never await the response here. */
+  startProviderRequest?: (start: () => void) => Promise<void>;
+  onRequestSent?: () => void;
   loadResponse?: (requestHash: string) => Promise<AiResponseCheckpoint | null>;
   claimResponse?: (
     requestHash: string,
@@ -134,8 +160,40 @@ export function currentAiPurpose(): string | undefined {
 export function currentAiRuntime() {
   return runtime.getStore();
 }
+
+/** Only fixed SQL labels and our own call site can cross the worker's error boundary. */
+export function databaseConflictCode(error: unknown, sent: boolean, jobId = currentAiRuntime()?.jobId) {
+  const result = sent ? "DATABASE_CONFLICT_UNCERTAIN" : "DATABASE_CONFLICT";
+  if (error instanceof AiError && error.code === "DATABASE_CONFLICT_UNCERTAIN") return error.code;
+  if (error instanceof AiError && error.code === "DATABASE_CONFLICT") return result;
+  if (!isTransactionConflict(error) && !isDuplicateEntry(error)) return undefined;
+  const failure = error as { query?: string; driverError?: { errno?: number }; errno?: number };
+  const errno = failure.driverError?.errno ?? failure.errno;
+  const code = [1020, 1062, 1205, 1213].includes(errno) ? errno : "conflict";
+  const sql = typeof failure.query === "string" ? failure.query : "";
+  const verb = /^(SELECT|UPDATE|INSERT|DELETE|COMMIT)\b/i.exec(sql)?.[1] ?? "transaction";
+  const table =
+    /\b(?:FROM|UPDATE|INTO)\s+`?(ai_(?:job|operation|operation_dependency|session|artifact|response_checkpoint|model_budget|reservation|usage|job_event|execution|verification_receipt|observation)|judge_job|file_pin|file|user)\b/i.exec(
+      sql
+    )?.[1];
+  logger.error(
+    `AI database conflict (${code}) for ${jobId ?? "request"} at ${conflictPlace(error) ?? "worker"} [${verb} ${table ?? "unknown"}]`
+  );
+  return result;
+}
+
+/** Convert refresh failures at their source. A generic abort supplied by a caller
+ * remains an explicit cancellation, while database failures can never become one. */
+export function renewalError(error: unknown, sent = false) {
+  return error instanceof AiError
+    ? error
+    : new AiError(databaseConflictCode(error, sent) ?? "OPERATION_RENEWAL_FAILED");
+}
 export function aiCancellationError(signal: AbortSignal): AiError {
-  return signal.reason instanceof AiError ? signal.reason : new AiError("JOB_CANCELLED");
+  const { reason } = signal;
+  if (reason instanceof AiError) return reason;
+  if (reason instanceof Error && reason.name === "TimeoutError") return new AiError("OPERATION_DEADLINE");
+  return new AiError("JOB_CANCELLED");
 }
 /** Race only read-only waits; side-effecting operations must finish their own cleanup. */
 export function awaitAiActive<T>(work: Promise<T>, signal = currentAiRuntime()?.signal): Promise<T> {
@@ -172,34 +230,22 @@ export async function waitForAiDelay(milliseconds: number): Promise<void> {
     clearTimeout(timer);
   }
 }
-function number(value: unknown, integer = true): number | null {
-  return typeof value === "number" &&
-    Number.isFinite(value) &&
-    value >= 0 &&
-    value <= Number.MAX_SAFE_INTEGER &&
-    (!integer || Number.isInteger(value))
-    ? value
-    : null;
-}
-/** Provider-reported values only. Missing usage is unknown, never an estimated zero. */
-export function extractUsage(data: ProviderResponse) {
-  // eslint-disable-next-line no-underscore-dangle -- MCP defines the wire field as _meta.
-  const usage = data?.usage || data?.result?.usage || data?.result?._meta?.usage;
+/** Poll snapshots are differenced in the owner transaction before settlement. */
+export function extractUsage(data: ProviderResponse, provider: string) {
+  const { reported: raw, normalized } = usageSnapshot(data, provider);
   const values = {
-    inputTokens: number(usage?.input_tokens ?? usage?.prompt_tokens),
-    outputTokens: number(usage?.output_tokens ?? usage?.completion_tokens),
-    cachedTokens: number(
-      usage?.input_tokens_details?.cached_tokens ??
-        usage?.prompt_tokens_details?.cached_tokens ??
-        usage?.prompt_cache_hit_tokens ??
-        usage?.cache_read_input_tokens
-    ),
-    reasoningTokens: number(
-      usage?.output_tokens_details?.reasoning_tokens ?? usage?.completion_tokens_details?.reasoning_tokens
-    ),
-    searchCredits: number(usage?.credits, false)
+    inputTokens: normalized.input,
+    outputTokens: normalized.output,
+    cachedTokens: normalized.read,
+    reasoningTokens: normalized.reasoning,
+    searchCredits: normalized.credits
   };
-  return { ...values, usageReported: Object.values(values).some(value => value !== null) };
+  return {
+    ...values,
+    usageReported:
+      Object.values(values).some(value => value !== null) ||
+      (provider === "anthropic" && (raw.cache_creation_input_tokens != null || raw.input_tokens != null))
+  };
 }
 function responseFailure(data: ProviderResponse): string | null {
   if (data?.error || data?.result?.isError) return "PROVIDER_REPORTED_ERROR";
@@ -214,38 +260,81 @@ function responseFailure(data: ProviderResponse): string | null {
 }
 export async function meterProviderRequest<T extends { data: ProviderResponse }>(
   metadata: AiRequestMetadata | undefined,
-  work: () => Promise<T>
+  work: (onSent: () => void) => Promise<T>
 ): Promise<T> {
   const context = runtime.getStore();
-  if (!context || !metadata) return await work();
+  if (!context || !metadata) return await work(() => undefined);
   const captured = {
     ...metadata,
+    ...(metadata.target === "search" && { price: prices("") }),
     purpose: (metadata.purpose === undefined ? currentAiPurpose() : metadata.purpose)?.slice(0, 20),
     stageId: metadata.stageId === undefined ? context.stageId?.() : metadata.stageId
   };
   await context.checkActive?.();
-  const admission = await context.admit?.(captured);
+  const admission = await measure(
+    "providerAdmission",
+    { cause: "provider" },
+    async () => await context.admit?.(captured)
+  );
+  // Polls and cancellations can settle an earlier generation. MCP setup
+  // and model discovery have no charge to recover.
+  const billable = isBillableRequest(metadata);
+  const settlesGeneration =
+    metadata.target === "llm" && ["responses.poll", "responses.cancel"].includes(metadata.operation);
+  let sent = false;
+  const onSent = () => {
+    if (!billable && !settlesGeneration) return;
+    sent = true;
+    context.onRequestSent?.();
+  };
   try {
     const request = { ...captured };
     delete request.reserveTokens;
+    delete request.price;
     const start = Date.now();
     let result: T;
     let failure: unknown;
     try {
-      result = await work();
+      const kind =
+        metadata.target === "search"
+          ? billable
+            ? "searchCall"
+            : "searchSetup"
+          : metadata.operation === "responses.poll"
+            ? "poll"
+            : metadata.operation === "responses.cancel"
+              ? "cancel"
+              : "post";
+      result = await measure(
+        kind,
+        {
+          ...(metadata.generationId ? { logicalId: metadata.generationId } : {}),
+          ...(metadata.target === "search" ? { role: metadata.operation } : {}),
+          ...(metadata.requestAttempt ? { attempt: metadata.requestAttempt } : {})
+        },
+        async span => {
+          const reply = await work(onSent);
+          if (!sent) onSent();
+          if (span && responseFailure(reply?.data)) span.outcome = "error";
+          return reply;
+        }
+      );
     } catch (error) {
       failure = error;
     }
     const errorCode = failure
       ? failure instanceof AiError
-        ? failure.code
+        ? (databaseConflictCode(failure, sent) ?? failure.code)
         : "PROVIDER_NETWORK_ERROR"
       : metadata.operation === "responses.cancel" && result?.data?.status === "cancelled"
         ? null
         : responseFailure(result?.data);
     const response = result?.data;
     const responseObject =
-      typeof response?.id === "string" && /^[A-Za-z0-9_-]{1,255}$/.test(response.id) && response?.object === "response";
+      metadata.provider === "responses" &&
+      typeof response?.id === "string" &&
+      /^[A-Za-z0-9_-]{1,255}$/.test(response.id) &&
+      (response?.object === "response" || !!metadata.backgroundRequestHash);
     await context.record(
       {
         ...request,
@@ -256,7 +345,8 @@ export async function meterProviderRequest<T extends { data: ProviderResponse }>
           ? { diagnostics: failure.providerDiagnostics }
           : {}),
         elapsedMs: Math.max(0, Date.now() - start),
-        ...extractUsage(response),
+        ...extractUsage(response, metadata.provider),
+        accounting: requestAccounting(response, captured),
         completedResponse: responseObject
           ? ["completed", "incomplete", "failed", "cancelled"].includes(response.status)
           : !["queued", "in_progress"].includes(response?.status),
@@ -268,6 +358,10 @@ export async function meterProviderRequest<T extends { data: ProviderResponse }>
     );
     if (failure) throw failure;
     return result;
+  } catch (error) {
+    // Settlement can fail for a sent request or for a local preflight refusal.
+    if (sent && databaseConflictCode(error, true)) throw new AiError("DATABASE_CONFLICT_UNCERTAIN");
+    throw error;
   } finally {
     admission?.release();
   }

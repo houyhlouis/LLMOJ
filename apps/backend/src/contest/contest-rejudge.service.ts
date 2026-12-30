@@ -15,6 +15,11 @@ import { DataSource, EntityManager, In } from "typeorm";
 
 import { SubmissionStatus } from "@libreoj/judge-protocol";
 
+import { copyReviewedGrades, prepareDeltas, publishGrades, verifiedDeltas } from "./contest-candidate-publication";
+import { candidateOwnerIds } from "./contest-candidate-owners";
+import { gradesUnchanged, invalidateGrades, observeGrades } from "./contest-grade-generation";
+import { reviewBaseline } from "./contest-review-baseline";
+import { ContestGradeReleaseEntity as Release } from "./contest-publication.entity";
 import { ContestAccessService } from "./contest-access.service";
 import { ContestRejudgeCandidateEntity as Candidate, candidateMode } from "./contest-rejudge-candidate.entity";
 import { CandidateSummary, candidateConflict, ContestRejudgeCandidates } from "./contest-rejudge-candidate";
@@ -27,8 +32,11 @@ import {
   RejudgeItemStatus
 } from "./contest-rejudge.entity";
 
+import { AccessTransaction, accessLock, accessManager } from "../access/access-transaction";
 import { AuditLogEntity } from "../audit/audit-log.entity";
 import { getCurrentRequest } from "../auth/auth.middleware";
+import { sqlIdEquals, sqlTextId } from "../database/database.utils";
+import { isTransactionConflict, transactionWithRetry } from "../database/transaction-retry";
 import { logger } from "../logger";
 import { UserEntity } from "../user/user.entity";
 import { SubmissionEntity } from "../submission/submission.entity";
@@ -44,6 +52,7 @@ const WINDOW = 8;
 const TICK_MS = 1000;
 const LEASE_SECONDS = 30;
 const RETENTION_DAYS = 30;
+const DECISION_ATTEMPTS = 3;
 const counts = () => ({ total: 0, queued: 0, dispatched: 0, done: 0, skipped: 0, failed: 0 });
 const denied = () =>
   new ForbiddenException({ error: "PERMISSION_DENIED", message: "Contest rejudge permission required" });
@@ -88,12 +97,12 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
       });
   }
 
-  private async authorize(userId: number, id: number, tx?: EntityManager, exclusive = false) {
+  private async authorize(userId: number, id: number, tx?: AccessTransaction, exclusive = false) {
     if (!userId) throw denied();
-    const manager = tx ?? this.db.manager;
+    const manager = accessManager(tx) ?? this.db.manager;
     const actor = await manager.findOne(UserEntity, {
       where: { id: userId },
-      ...(tx ? { lock: { mode: "pessimistic_read" as const } } : {})
+      ...accessLock(tx)
     });
     if (!actor) throw denied();
     if (
@@ -142,11 +151,12 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
         "(b.state = 'running' OR EXISTS (SELECT 1 FROM contest_rejudge_item i WHERE i.batchId=b.id AND i.status='dispatched'))"
       )
       .getOne();
-    if (active)
+    const release = active ? null : await manager.findOneBy(Release, { contestId });
+    if (active || release)
       throw new ConflictException({
         error: "REJUDGE_IN_PROGRESS",
         message: "A contest rejudge is already running",
-        batchId: active.id
+        batchId: active?.id ?? release.batchId
       });
   }
 
@@ -175,8 +185,30 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
     problemIds?: number[],
     mode: "candidate" | "official" = "official"
   ) {
+    // Reject unauthorized requests before acquiring locks on every selected problem.
+    await this.authorize(user?.id, contestId);
     const selection = problemIds ? [...new Set(problemIds)].sort((a, b) => a - b) : null;
+    const generation = mode === "candidate" && candidateMode() ? await observeGrades(this.db, contestId) : undefined;
+    const prepared =
+      generation &&
+      (await this.db.transaction("REPEATABLE READ", async manager => {
+        if (await manager.existsBy(Release, { contestId })) return null;
+        return await reviewBaseline(manager, contestId);
+      }));
     const create = async (manager: EntityManager) => {
+      // Discover all possible pins without locks, including removed slots with historical submissions.
+      // Verify the set again under the contest lock before taking any data versions.
+      const observed: { problemId: number }[] = await manager.query(
+        `SELECT problemId FROM contest_problem WHERE contestId=?
+         UNION SELECT problemId FROM submission WHERE contestId=?`,
+        [contestId, contestId]
+      );
+      const locked = await manager.find(ProblemEntity, {
+        where: { id: In(observed.map(row => row.problemId).filter(id => !selection || selection.includes(id))) },
+        select: ["id"],
+        order: { id: "ASC" },
+        lock: { mode: "pessimistic_read" }
+      });
       const actor = await this.authorize(user?.id, contestId, manager, true);
       if (mode === "candidate" && !candidateMode()) throw candidateConflict("CANDIDATE_MODE_DISABLED");
       const same = await manager.findOneBy(Batch, { operationId });
@@ -185,6 +217,8 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
         return (await this.describe([same], manager))[0];
       }
       await this.assertNoOtherBatch(manager, contestId);
+      if (mode === "candidate" && (!prepared || !(await gradesUnchanged(manager, contestId, generation))))
+        throw candidateConflict("CANDIDATE_STALE");
       const slots = await manager.find(ContestProblemEntity, {
         where: { contestId, ...(selection ? { problemId: In(selection) } : {}) },
         select: ["problemId"]
@@ -223,8 +257,13 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
       );
       /* eslint-disable no-await-in-loop -- Lock problems in a fixed order; each gets one immutable data version. */
       const problems = [...new Set([...slots, ...groups].map(p => p.problemId))].sort((a, b) => a - b);
+      const lockedIds = new Set(locked.map(row => row.id));
+      if (problems.some(id => !lockedIds.has(id)))
+        throw new ConflictException("Contest problems changed. Retry the rejudge.");
       for (const problemId of problems) {
-        const version = await this.judging.dataVersionToPin(manager.create(ProblemEntity, { id: problemId }), manager);
+        const version = await this.judging.dataVersionToPin(manager.create(ProblemEntity, { id: problemId }), manager, {
+          rejudgeFrom: null
+        });
         batch.pins.push({ problemId, dataVersionId: version.id });
         await manager.update(Item, { batchId: batch.id, problemId }, { dataVersionId: version.id });
       }
@@ -235,12 +274,12 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
         batch.workAfter = null;
       }
       await manager.save(Batch, batch);
-      if (mode === "candidate") await this.candidates.capture(manager, batch);
+      if (mode === "candidate") await this.candidates.capture(manager, batch, prepared.baseline);
       await this.audit(manager, actor.id, batch, "start");
       return (await this.describe([batch], manager))[0];
     };
     try {
-      const batch = await this.db.transaction("READ COMMITTED", create);
+      const batch = await transactionWithRetry(this.db, "READ COMMITTED", create);
       this.wake();
       return { batch };
     } catch (error) {
@@ -358,11 +397,7 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
       });
       if (!batch) throw new NotFoundException();
       const candidate = await manager.findOneBy(Candidate, { batchId });
-      if (candidate && candidate.phase !== "pending")
-        throw candidateConflict(
-          candidate.phase === "stale" ? "CANDIDATE_STALE" : "CANDIDATE_FINISHED",
-          await this.candidates.summary(manager, batch, candidate)
-        );
+      if (candidate && candidate.phase !== "pending") return { candidate, batch };
       if (candidate && action === "resume" && !candidateMode()) throw candidateConflict("CANDIDATE_MODE_DISABLED");
       if (action === "cancel" && batch.state === "running") {
         Object.assign(batch, {
@@ -390,25 +425,31 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
       await this.audit(manager, actor.id, batch, action);
       return (await this.describe([batch], manager))[0];
     });
+    if ("candidate" in summary)
+      throw candidateConflict(
+        summary.candidate.phase === "stale" ? "CANDIDATE_STALE" : "CANDIDATE_FINISHED",
+        await this.candidates.summary(this.db.manager, summary.batch, summary.candidate)
+      );
     this.wake();
     return { batch: summary };
   }
 
   async candidatePage(user: UserEntity, contestId: number, batchId: number, cursor?: string) {
     return await this.db.transaction("REPEATABLE READ", async manager => {
-      const actor = await this.authorize(user?.id, contestId, manager);
+      const view = { snapshot: manager };
+      const actor = await this.authorize(user?.id, contestId, view);
       const batch = await manager.findOneBy(Batch, { id: batchId, contestId });
       if (!batch) throw new NotFoundException();
       const record = await manager.findOneBy(Candidate, { batchId });
       if (!record) throw new NotFoundException();
       const candidate = await this.candidates.summary(manager, batch, record);
-      if (record.phase === "pending" && !(await this.candidates.current(manager, batch, record, false)))
+      if (record.phase === "pending" && !(await this.candidates.current(manager, batch, record)))
         candidate.state = "stale";
       const offset = Number(cursor ?? 0);
       const changes = await this.candidates.changes(manager, batchId, offset);
       const contest = await manager.findOneByOrFail(ContestEntity, { id: contestId });
       const ranks =
-        (await this.access.scoreboard(actor, contest, true)) === "allowed"
+        (await this.access.scoreboard(actor, contest, true, Date.now(), undefined, view)) === "allowed"
           ? await ContestScoreService.candidateRanks(manager, contest, batchId)
           : [];
       return {
@@ -430,7 +471,21 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
   ) {
     await this.authorize(user?.id, contestId);
     const original = await this.db.manager.findOneBy(Batch, { id: batchId, contestId });
-    if (!original || !(await this.db.manager.existsBy(Candidate, { batchId }))) throw new NotFoundException();
+    const observed = await this.db.manager.findOneBy(Candidate, { batchId });
+    if (!original || !observed) throw new NotFoundException();
+    const summary = await this.candidates.summary(this.db.manager, original, observed);
+    const applying =
+      action === "apply" &&
+      confirm === true &&
+      observed.phase === "pending" &&
+      summary.state === "ready" &&
+      summary.digest === digest;
+    const reverting = action === "revert" && observed.phase === "applied";
+    const prepare = () =>
+      candidateMode() && (applying || reverting)
+        ? this.prepareDecision(original, observed, summary, applying)
+        : undefined;
+    let prepared = await prepare();
     const publishDecision = () =>
       this.db.transaction("READ COMMITTED", async manager => {
         const actor = await this.authorize(user.id, contestId, manager, true);
@@ -440,7 +495,7 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
         });
         const record = await manager.findOne(Candidate, { where: { batchId }, lock: { mode: "pessimistic_write" } });
         if (!batch || !record) throw new NotFoundException();
-        const candidate = await this.candidates.summary(manager, batch, record);
+        const candidate = { ...summary, state: record.phase === "pending" ? summary.state : record.phase };
         if (
           record.phase === "discarded" ||
           record.phase === "reverted" ||
@@ -452,9 +507,24 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
         if (action !== "discard" && !candidateMode()) throw candidateConflict("CANDIDATE_MODE_DISABLED");
         if (action === "apply" && confirm !== true)
           throw new BadRequestException("Explicit publication confirmation required");
+        if (action === "apply" && record.phase === "pending") {
+          if (candidate.state !== "ready") throw candidateConflict("CANDIDATE_INCOMPLETE", candidate);
+          if (digest !== candidate.digest) throw candidateConflict("CANDIDATE_DIGEST_MISMATCH", candidate);
+        }
+        // A token can change on an unrelated edit. Only a fresh comparison can
+        // establish whether the reviewed grades or settings actually changed.
+        if (prepared && !(await gradesUnchanged(manager, contestId, prepared.generation))) return null;
         if (
           action !== "discard" &&
-          (record.phase === "stale" || !(await this.candidates.current(manager, batch, record, true)))
+          (!prepared ||
+            record.phase !== observed.phase ||
+            record.baseline !== observed.baseline ||
+            record.published !== observed.published ||
+            record.revision !== observed.revision ||
+            batch.operationId !== original.operationId ||
+            JSON.stringify(batch.selection) !== JSON.stringify(original.selection) ||
+            JSON.stringify(batch.pins) !== JSON.stringify(original.pins) ||
+            (action === "apply" && !(await this.candidates.authorized(manager, batch, prepared.owners, true))))
         ) {
           if (record.phase === "pending") await manager.update(Candidate, batchId, { phase: "stale" });
           return {
@@ -462,6 +532,7 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
             error: "CANDIDATE_STALE"
           };
         }
+        let activated = false;
         if (action === "discard") {
           const active = await manager.findBy(Item, { batchId, status: "dispatched" });
           for (const item of active) {
@@ -475,43 +546,121 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
           );
           record.phase = "discarded";
         } else {
-          if (action === "apply" && candidate.state !== "ready")
-            throw candidateConflict("CANDIDATE_INCOMPLETE", candidate);
-          if (action === "apply" && digest !== candidate.digest)
-            throw candidateConflict("CANDIDATE_DIGEST_MISMATCH", candidate);
-          await this.candidates.publish(manager, batchId, actor.id, action);
+          if (await manager.existsBy(Release, { contestId })) throw candidateConflict("CANDIDATE_STALE", candidate);
+          await invalidateGrades(manager, contestId, true);
+          activated = await publishGrades(
+            manager,
+            this.judging,
+            contestId,
+            batchId,
+            actor.id,
+            action,
+            candidate.counts.total
+          );
           record.phase = action === "apply" ? "applied" : "reverted";
         }
         const audit = await this.audit(manager, actor.id, batch, action, candidate.digest);
         if (action !== "discard") record.revision = audit.identifiers[0].id;
+        if (action === "apply") record.published = prepared.after(record.revision);
         await manager.save(record);
-        if (action === "apply")
-          await manager.update(Candidate, batchId, {
-            published: await this.candidates.baseline(manager, contestId, false)
-          });
         await manager.update(Batch, batchId, {
           state: "completed",
           leaseToken: null,
           finishedAt: new Date(),
           workAfter: null
         });
-        return { candidate: { ...candidate, state: record.phase } as CandidateSummary };
+        return { candidate: { ...candidate, state: record.phase } as CandidateSummary, activated };
       });
-    const result =
+    const decideOnce = () =>
       action === "discard"
-        ? await publishDecision()
-        : await this.judging.withPublicationLocks(
+        ? publishDecision()
+        : this.judging.withPublicationLocks(
             original.pins.map(pin => pin.problemId),
             publishDecision
           );
-    // The client reads the winning state from an action response; HTTP errors expose only their code.
-    if (result.error === "CANDIDATE_FINISHED") return result;
-    if (result.error) throw candidateConflict(result.error, result.candidate);
-    return { candidate: result.candidate };
+    /* eslint-disable no-await-in-loop -- Release all locks before retrying the full decision or preparing again. */
+    for (let attempt = 1; ; attempt++) {
+      let result: Awaited<ReturnType<typeof decideOnce>>;
+      try {
+        result = await decideOnce();
+      } catch (error) {
+        // Clarifications and virtual starts lock a participant before the contest.
+        // Team authorization can meet that participant after locking the contest.
+        const driver = error?.driverError ?? error;
+        const timeout = driver?.errno === 1205 || driver?.code === "ER_LOCK_WAIT_TIMEOUT";
+        if (attempt >= DECISION_ATTEMPTS || !(timeout || isTransactionConflict(error))) throw error;
+        continue;
+      }
+      if (!result) {
+        if (attempt >= DECISION_ATTEMPTS) throw candidateConflict("CANDIDATE_STALE", summary);
+        prepared = await prepare();
+        continue;
+      }
+      // The client reads the winning state from an action response; HTTP errors expose only their code.
+      if (result.error === "CANDIDATE_FINISHED") return result;
+      if (result.error) throw candidateConflict(result.error, result.candidate);
+      if (result.activated) this.wake();
+      return { candidate: result.candidate };
+    }
+    /* eslint-enable no-await-in-loop */
+  }
+
+  private async prepareDecision(batch: Batch, record: Candidate, summary: CandidateSummary, apply: boolean) {
+    if (!apply) await this.finishPublication(batch);
+    const { id: batchId, contestId } = batch;
+    await prepareDeltas(this.db, batchId);
+    const generation = await observeGrades(this.db, contestId);
+    return await this.db.transaction("REPEATABLE READ", async manager => {
+      // Ready images are immutable. A competing decision must change the locked
+      // candidate phase. Hash the images and grade history without any writer locks.
+      if ((await manager.existsBy(Release, { contestId })) || !(await verifiedDeltas(manager, batchId))) return null;
+      if ((await this.candidates.summary(manager, batch, record)).digest !== summary.digest) return null;
+      const snapshot = await reviewBaseline(
+        manager,
+        contestId,
+        apply ? { batchId, total: summary.counts.total } : undefined
+      );
+      if (
+        apply
+          ? record.baseline !== snapshot.baseline
+          : record.published !== snapshot.published && record.published !== snapshot.baseline
+      )
+        return null;
+      return { generation, after: snapshot.after, owners: apply ? await candidateOwnerIds(manager, batchId) : [] };
+    });
+  }
+
+  private async copyPage(batch: Batch) {
+    return await this.judging.withPublicationLocks(
+      batch.pins.map(pin => pin.problemId),
+      () =>
+        this.db.transaction("READ COMMITTED", async manager => {
+          const release = await manager.findOne(Release, {
+            where: { contestId: batch.contestId, batchId: batch.id },
+            lock: { mode: "pessimistic_write" }
+          });
+          if (!release) return false;
+          return await copyReviewedGrades(manager, this.judging, batch.id, release.actorId, release.action, release);
+        })
+    );
+  }
+
+  private async finishPublication(batch: Batch) {
+    // A revert may immediately follow activation. Never hold a lock between pages.
+    // eslint-disable-next-line no-await-in-loop -- Each page commits before acquiring the next release lock.
+    while (await this.copyPage(batch)) {
+      // eslint-disable-next-line no-await-in-loop -- Yield between committed checkpoints.
+      await new Promise(resolve => setImmediate(resolve));
+    }
   }
 
   /** One bounded turn. Oldest due first, including cancelled batches whose dispatched jobs still need outcomes. */
   async recover() {
+    const [active] = await this.db.manager.find(Release, { order: { activatedAt: "ASC", contestId: "ASC" }, take: 1 });
+    if (active) {
+      const batch = await this.db.manager.findOneBy(Batch, { id: active.batchId });
+      if (batch) await this.copyPage(batch);
+    }
     const due: { id: number }[] = await this.db.query(
       "SELECT id FROM contest_rejudge_batch WHERE workAfter<=NOW(3) ORDER BY workAfter,id LIMIT 4"
     );
@@ -523,6 +672,7 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
 
   async cleanup() {
     await this.db.query(`DELETE FROM contest_rejudge_batch WHERE state <> 'running' AND workAfter IS NULL
+      AND NOT EXISTS (SELECT 1 FROM contest_grade_release a WHERE a.contestId=contest_rejudge_batch.contestId AND a.batchId=contest_rejudge_batch.id)
       AND finishedAt < NOW(3) - INTERVAL ${RETENTION_DAYS} DAY LIMIT 20`);
   }
 
@@ -578,13 +728,14 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
     // Finished is committed in the judge's fenced result transaction. A failed job becomes retryable once the
     // submission's SystemError has committed; queue reconciliation finishes that step after a crash.
     await this.db.query(
-      "UPDATE contest_rejudge_item i JOIN contest_rejudge_batch b ON b.id=i.batchId JOIN judge_job j ON j.taskId=i.taskId " +
+      "UPDATE contest_rejudge_item i JOIN contest_rejudge_batch b ON b.id=i.batchId " +
+        `JOIN judge_job j ON ${sqlIdEquals("j.taskId", "i.taskId")} ` +
         "LEFT JOIN submission s ON s.id=i.submissionId " +
         "SET i.status=CASE j.state WHEN 'Finished' THEN 'done' WHEN 'Failed' THEN 'failed' ELSE 'skipped' END," +
         "i.reason=CASE WHEN j.state='Canceled' THEN 'SUBMISSION_SUPERSEDED' WHEN j.state='Failed' THEN " +
         "IF(j.lastError LIKE '%Pinned data version%', 'DATA_VERSION_UNAVAILABLE','JUDGE_TASK_FAILED') ELSE NULL END,i.finishedAt=j.finishedAt " +
         "WHERE i.batchId=? AND b.leaseToken=? AND b.workAfter>NOW(3) AND i.status='dispatched' AND " +
-        "(j.state IN ('Finished','Canceled') OR (j.state='Failed' AND NOT (s.taskId <=> j.taskId)))",
+        `(j.state IN ('Finished','Canceled') OR (j.state='Failed' AND NOT (${sqlTextId("s.taskId")} <=> ${sqlTextId("j.taskId")})))`,
       [id, token]
     );
   }
@@ -690,8 +841,6 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async available(manager: EntityManager, row: Item) {
-    // UUIDs are ASCII. Extract them in that charset so MariaDB uses file.uuid's Unicode collation
-    // for the indexed comparison even when the connection has a different default collation.
     if (!row.dataVersionId) return false;
     const version = await manager
       .createQueryBuilder(ProblemDataVersionEntity, "v")
@@ -699,7 +848,7 @@ export class ContestRejudgeService implements OnModuleInit, OnModuleDestroy {
       .where({ id: row.dataVersionId, problemId: row.problemId })
       .andWhere(
         "NOT EXISTS (SELECT 1 FROM JSON_TABLE(v.testData,'$[*]' COLUMNS(uuid CHAR(36) CHARACTER SET ascii PATH '$.uuid')) d " +
-          "LEFT JOIN file f ON f.uuid=d.uuid WHERE f.uuid IS NULL)"
+          `LEFT JOIN file f ON ${sqlIdEquals("f.uuid", "d.uuid")} WHERE f.uuid IS NULL)`
       )
       .getRawOne();
     return !!version;

@@ -5,6 +5,9 @@ import onHack from "./hack";
 import { onSelfEval, onSelfEvalPrepare } from "./self-eval";
 import onAiExecution from "./ai-execution";
 
+import { withTaskFiles } from "../file";
+import { runForTask } from "../taskQueue";
+
 export type Task<TaskExtraInfo, Progress> = JudgeTaskPayload<TaskExtraInfo> & {
   reportProgressRaw: (progress: Progress) => void;
 };
@@ -22,5 +25,5 @@ const taskHandlers: Record<JudgeTaskType, TaskHandler<unknown>> = {
 export const supportedTaskTypes = Object.keys(taskHandlers) as JudgeTaskType[];
 
 export default async function taskHandler(task: Task<unknown, unknown>) {
-  await taskHandlers[task.type](task);
+  await runForTask(task, () => withTaskFiles(() => taskHandlers[task.type](task)));
 }

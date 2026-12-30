@@ -8,7 +8,8 @@ return {
   search_icon: {
     tag: "Tag",
     user: "Owner",
-    nonpublic: "Nonpublic"
+    nonpublic: "Nonpublic",
+    archived: "Show archived problems only"
   },
   difficulty: {
     range: "Difficulty range",
@@ -27,6 +28,7 @@ return {
   add_problem: "Add Problem",
   no_problem: {
     message_search: "No matching problems",
+    message_archived: "No archived problems match these filters.",
     message_no_search: "No problems",
     back: "Back",
     clear_filters: "Clear Query",
@@ -37,5 +39,7 @@ return {
   column_submission_count: "Submissions",
   column_accepted_rate: "Acceptance",
   non_public: "Non-Public",
+  archived: "Archived",
+  archived_only: "Archived only",
   no_title: "(No title)"
 };

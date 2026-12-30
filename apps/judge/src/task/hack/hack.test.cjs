@@ -60,6 +60,7 @@ const fakeFs = {
   }
 };
 const dependencies = {
+  "../../posixUtils": { caseInputPipe: () => { throw Error("No private inputs in ordinary challenges"); } },
   winston: { __esModule: true, default: { error: () => {} } },
   "@libreoj/judge-protocol": protocol,
   "simple-sandbox": { SandboxStatus: statuses },

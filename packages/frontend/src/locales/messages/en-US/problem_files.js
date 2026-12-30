@@ -1,6 +1,7 @@
 return {
   title: "Problem Files",
   header_testdata: "Test Data",
+  test_data_hidden: "You don't have permission to view this problem's test data.",
   header_additional_files: "Additional Files",
   filename: "Filename",
   size: "Size",

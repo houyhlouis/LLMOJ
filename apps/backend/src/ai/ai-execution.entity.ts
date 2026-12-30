@@ -44,11 +44,17 @@ export class AiExecutionEntity {
   @JsonColumn({ nullable: true })
   progress: Pick<AiExecutionProgress, "phase" | "completed" | "total" | "receipts"> & {
     highWater?: [string, number][];
+    transfer?: { attempt: string; counts: AiExecutionProgress["storage"] };
   };
 
   // The judge's final progress, and the runtime the backend recorded for the judge machine
   @JsonColumn({ nullable: true })
-  result: AiExecutionProgress & { judgeRuntimeId?: number };
+  result: AiExecutionProgress & {
+    judgeRuntimeId?: number;
+    fence?: number;
+    leaseCount?: number;
+    payload?: { size: number; sha256: string };
+  };
 
   // The files the judge was given upload forms for
   @JsonColumn({ nullable: true })

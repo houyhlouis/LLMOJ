@@ -1,0 +1,62 @@
+.name {
+  margin-top: 4px;
+  font-size: 0.8em;
+  font-weight: normal;
+  overflow-wrap: anywhere;
+}
+
+.content :global(.ui.message):first-child {
+  margin-top: 0;
+}
+
+.linked {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0 28px;
+  margin: 14px 0;
+
+  > div {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 5px 0;
+    border-bottom: 1px solid var(--theme-border-light);
+  }
+
+  .blocking {
+    font-weight: bold;
+  }
+
+  dd {
+    margin: 0;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+
+  > :global(.ui.button) {
+    margin: 0 !important;
+  }
+
+  // The irreversible action stays apart from the others
+  > .dangerous {
+    margin-right: auto !important;
+  }
+
+  @media only screen and (max-width: 767px) {
+    flex-direction: column-reverse;
+
+    :global(.ui.modal) > &:global(.actions) {
+      padding-bottom: 1rem !important;
+    }
+
+    > .dangerous {
+      margin-right: 0 !important;
+    }
+  }
+}

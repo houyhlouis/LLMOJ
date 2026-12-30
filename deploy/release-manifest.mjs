@@ -2,7 +2,7 @@
 // Called only while installing or building a staged release. Never consult Git from the running backend.
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { artifactIdentity, frontendBuildIdentity } from '../apps/backend/src/health/artifact-identity.ts';
@@ -43,6 +43,9 @@ export function writeManifest(root, role, source) {
       judgeProgram: role === 'all' ? judgeProgramDigest(root) : null,
       frontend: frontendBuildIdentity(path.join(root, 'public')).sha256 } });
   if (!manifest) throw new Error('Incomplete release artifacts or invalid build provenance');
+  const inventory = path.join(root, 'deploy/backup-inventory.json');
+  if (fs.existsSync(inventory))
+    manifest.backupInventorySha256 = createHash('sha256').update(fs.readFileSync(inventory)).digest('hex');
   const destination = path.join(root, 'deploy/release-manifest.json');
   const temporary = destination+'.'+randomUUID();
   try {

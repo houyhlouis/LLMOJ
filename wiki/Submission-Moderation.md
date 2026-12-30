@@ -4,7 +4,7 @@
 
 When a submission is found to be cheating, a user with the **Invalidate cheating submissions (Fake)** permission for it can mark it **Fake**: click the submission's status at the top of its page, choose **Fake (disqualify)** and confirm. Its status becomes `Fake` and its score counts as 0. This works for ordinary and contest submissions. An explicit allow or deny of `FakeSubmission` decides who may do it; without one, whoever may delete the submission may also mark it Fake.
 
-The submission's ID, code, answer file and original judging results are kept as evidence, and its page shows them separately from the zero score. Marking a submission Fake twice, or by two people at once, changes the statistics only once.
+The submission's ID, code, answer file and original judging results are kept as evidence, and its page shows them separately from the zero score. Marking a submission Fake twice, or by two people at once, changes the statistics only once. When `deploy/score-inventory.mjs` audits a Fake or Hacked submission, it compares the retained original judge result rather than the overridden 0 score.
 
 Marking a submission Fake cancels any judging still in progress and ignores results that arrive later. The accepted counts of the submitter and the problem, and cached score statistics, are updated; contests and assignments count the submission as 0. The submission itself stays in the submission history.
 

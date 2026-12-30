@@ -169,7 +169,10 @@ try {
     if (job?.status === "failed") {
       if (!rejectGeneratedInput) throw new Error(job.error);
       assert.match(job.error, /^SANDBOX_GENERATION_FAILED/);
-      assert.match(job.error, /validat/i);
+      assert.equal(job.error, "SANDBOX_GENERATION_FAILED");
+      const { failures } = await request(token, "ai/failures", { jobId });
+      assert(failures.some(item => item.kind === "validator_rejection" && item.protected && !item.artifacts.length));
+      assert(!JSON.stringify(failures).includes("1000000001"));
       const untouched = await request(token, "problem/getProblem", { id: problemId, testData: true, judgeInfo: true });
       assert.equal(untouched.testData.length, 0, "illegal inputs must never be published");
       assert.equal(untouched.judgeInfo.subtasks?.length || 0, 0, "illegal inputs must not replace judge configuration");

@@ -38,6 +38,7 @@ const { SubmissionJudgingService } = require("../submission/submission-judging.s
 const { StatisticsOutboxEntity } = require("../submission/statistics-outbox.entity.ts");
 const { StatisticsOutboxService } = require("../submission/statistics-outbox.service.ts");
 const { ContestScoreRevisionService } = require("../submission/contest-score-revision.service.ts");
+const { ContestScoreChangeEntity, ContestScoreRevisionEntity } = require("../submission/contest-score-revision.entity.ts");
 const { ContestEntity } = require("./contest.entity.ts");
 const { ContestProblemEntity } = require("./contest-problem.entity.ts");
 const { ContestVirtualParticipationEntity: Run } = require("./contest-virtual-participation.entity.ts");
@@ -49,8 +50,9 @@ const { isVirtualContestSubmission } = require("./contest-virtual-timeline.ts");
 
 const configPath = process.env.LLMOJ_CONTEST_ADMISSION_TEST_DB_CONFIG;
 const entities = [UserEntity, UserAuthEntity, UserPermissionRuleEntity, UserPrivilegeEntity, TeamResourceEntity,
+  require("./contest-publication.entity.ts").ContestGradeGenerationEntity,
   AuditLogEntity, ProblemEntity, ProblemSampleEntity, ProblemJudgeInfoEntity, FileEntity, SubmissionEntity,
-  SubmissionDetailEntity, JudgeJobEntity, StatisticsOutboxEntity, ContestEntity, ContestProblemEntity, Run];
+  SubmissionDetailEntity, JudgeJobEntity, StatisticsOutboxEntity, ContestEntity, ContestProblemEntity, Run, ContestScoreRevisionEntity, ContestScoreChangeEntity];
 const original = { inputFilename: "first.in", outputFilename: "first.out", subtaskAllOrNothing: false };
 const edited = { inputFilename: "revised.in", outputFilename: "revised.out", subtaskAllOrNothing: true };
 const code = { language: "cpp", code: "int main(){}", compileAndRunOptions: { compiler: "g++", std: "c++17", O: "0", m: "64" } };
@@ -178,6 +180,7 @@ test("contest admission and concurrent administration in MariaDB", {
   t.after(() => { locks.onModuleDestroy(); queue.onModuleDestroy(); });
   const revisions = new ContestScoreRevisionService(db, redis);
   revisions.onModuleInit();
+  t.after(() => revisions.onModuleDestroy());
   const outbox = Object.assign(new StatisticsOutboxService(db, redis), { contestScores: revisions });
   const privileges = new UserPrivilegeService(db, db.getRepository(UserPrivilegeEntity));
   const access = new ContestAccessService(db, privileges);
@@ -277,12 +280,12 @@ test("contest admission and concurrent administration in MariaDB", {
               submissions: before.submissions + 1, details: before.details + 1, jobs: before.jobs + 1,
               outbox: before.outbox, files: before.files + Number(!!f.upload)
             });
-            assert.equal(await revisions.revision(f.id, virtual), "1");
-            assert.equal(await revisions.revision(f.id, !virtual), "0");
+            assert.equal(await revisions.revision(f.id), virtual ? "0" : "1");
+            assert.equal(await revisions.revision(f.id, true), virtual ? "0:1" : "1:0");
           } else {
             assert.deepEqual(await counts(), before, "no submission, detail, judge job, statistics record or registered file");
-            assert.equal(await revisions.revision(f.id, virtual), "0");
-            assert.equal(await revisions.revision(f.id, !virtual), "0");
+            assert.equal(await revisions.revision(f.id), "0");
+            assert.equal(await revisions.revision(f.id, true), "0:0");
             assert.deepEqual([...objects.keys()], keys, "no staging loss or leaked sealed copy");
             if (f.upload) {
               assert.deepEqual(objects.get(stagingObject(f.upload.uuid)), bytes);
@@ -295,11 +298,40 @@ test("contest admission and concurrent administration in MariaDB", {
       }
     }
 
+    for (const change of ["finished", "replaced"]) await t.test(path + " answer " + change + " after close cannot be backdated", async t => {
+      const f = await fixture(virtual, true);
+      const key = stagingObject(f.upload.uuid);
+      const before = await counts(), replacement = Buffer.from("17\n");
+      now = f.finish - 1;
+      if (change === "finished") objects.delete(key);
+      const stat = files.minioClient.statObject.bind(files.minioClient);
+      t.mock.method(files.minioClient, "statObject", async (bucket, name) => {
+        if (name === key) {
+          now = f.finish;
+          objects.set(key, replacement);
+        }
+        return stat(bucket, name);
+      });
+      await assert.rejects(f.submit(), denied(403, "Contest has ended"));
+      assert.deepEqual(await counts(), before);
+      assert.deepEqual(objects.get(key), replacement);
+      assert.equal(await revisions.revision(f.id, true), "0:0");
+    });
+
     await t.test(path + " answer retains its pre-seal time across the exact deadline", async t => {
       const f = await fixture(virtual, true);
       now = f.finish - 1;
+      const get = files.minioClient.getObject.bind(files.minioClient);
+      t.mock.method(files.minioClient, "getObject", async (bucket, key) => {
+        if (key !== stagingObject(f.upload.uuid)) return get(bucket, key);
+        return Readable.from((async function* () {
+          now = f.finish;
+          yield objects.get(key);
+        })());
+      });
       const hashStoredObject = files.hashStoredObject.bind(files);
       t.mock.method(files, "hashStoredObject", async key => {
+        assert.equal(now, f.finish);
         // Another connection can lock all admission rows while the object is being read.
         await db.transaction("READ COMMITTED", async tx => {
           for (const [table, id] of [["user", player.id], ["contest", f.id], ["contest_problem", f.slotId]])

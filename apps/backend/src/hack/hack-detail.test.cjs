@@ -19,21 +19,24 @@ function fixture() {
       reference: { code: 'SECRET STD' }, targetResult: { executed: true, status: 'Accepted', score: 100,
         timeUsed: 3, memoryUsed: 512, output: 'SECRET ANSWER', checkerMessage: 'SECRET DIAGNOSTICS' } } };
   const contest = { endTime: new Date(Date.now() + 60000), rule: 'noi' };
+  const released=[];
   const service = Object.create(HackService.prototype);
   let manage = false, accessible = true;
   Object.assign(service, {
-    db: { transaction: async (_isolation, callback) => callback({ save: async value => value }), getRepository: entity => {
+    db: { transaction: async (_isolation, callback) => callback({ findOne: async (_entity, { where }) => where, save: async value => value,
+      delete: async (entity, criteria) => released.push([entity.name,criteria.taskId]) }), getRepository: entity => {
       if (entity === HackEntity) return { findOneBy: async () => hack, save: async value => value };
       if (entity === ContestEntity) return { findOneBy: async () => contest };
       assert.equal(entity, UserEntity);
-      return { findByIds: async ids => ids.map(id => ({ id, username: 'user' + id })) };
+      return { find: async ({where}) => where.id.value.map(id => ({ id, username: 'user' + id })) };
     } },
     canView: async () => accessible,
     canConfigure: async () => manage,
+    problemLocks: { lockProblemById: async (id, mode, callback) => { assert.equal(mode, 'Read'); return callback({ id }); } },
     taskAuthorised: async () => true,
     locks: { lock: async (_key, callback) => callback() }, queue: { enqueue: async () => {}, notifyJobsAvailable() {} }
   });
-  return { service, hack, contest, allowManage: () => manage = true, denyAccess: () => accessible = false };
+  return { service, hack, contest,released, allowManage: () => manage = true, denyAccess: () => accessible = false };
 }
 
 test('Hack target feedback whitelists actual verdicts, bounded scores and resource numbers only', () => {
@@ -80,6 +83,7 @@ test('judge callbacks store only safe target metadata in the existing snapshot',
   const progress = { finished: true, status: 'Failed', targetExecuted: true, targetStatus: 'Accepted', targetScore: 100,
     timeUsed: 2.1, memoryUsed: 512, output: 'SECRET ANSWER', checkerMessage: 'SECRET DIAGNOSTICS' };
   assert.equal(await f.service.onTaskProgress('owned-task', progress), true);
+  assert.deepEqual(f.released,[['ActiveTaskFileEntity','owned-task']]);
   assert.deepEqual(f.hack.snapshot.targetResult, { executed: true, status: 'Accepted', score: 100, timeUsed: 3, memoryUsed: 512 });
   assert.equal(f.hack.snapshot.reference.code, 'SECRET STD');
   assert.doesNotMatch(JSON.stringify(f.hack.snapshot.targetResult), /SECRET/);

@@ -203,5 +203,100 @@ return {
     },
     invalid: "Enter whole numbers within the allowed ranges.",
     saved: "AI settings saved and now effective."
+  },
+  rollout: {
+    title: "AI rollout",
+    introduction:
+      "Choose who gets the graph engine and the agent for new jobs. A job that has started keeps its engine.",
+    stopAgent: "Stop new agent jobs",
+    stopGraph: "Stop new jobs of the graph engine",
+    stop_notes:
+      "Running jobs go on. New jobs use the old engine where it can do the work, and are refused otherwise. Turn this off and save to allow new jobs again.",
+    stopped: {
+      agent: "New agent jobs are stopped.",
+      graph: "New jobs of the graph engine are stopped."
+    },
+    targets: {
+      agent: "Agent",
+      graph: "Graph engine"
+    },
+    reasons: {
+      manual: "Stopped by an administrator",
+      incorrectActivation: "Incorrect test data was activated",
+      publicationCheck: "A check failed after publication",
+      errors: "Infrastructure or protocol errors",
+      cost: "Cost over the limit",
+      time: "Time over the limit",
+      submissions: "Ordinary submissions waiting over 30 s"
+    },
+    works: {
+      import: "Import and metadata",
+      tutorial: "Tutorials",
+      data: "Test data",
+      solve: "Solve and verify",
+      protocol: "Interactive and communication problems"
+    },
+    own: "Own rules for this kind of work",
+    defaults: {
+      legacy: "The site's configuration decides: old engine.",
+      graph: "The site's configuration decides: graph engine.",
+      "legacy-agent": "The site's configuration decides: old engine, agent allowed.",
+      "graph-agent": "The site's configuration decides: graph engine, agent allowed."
+    },
+    administrators: "Administrators",
+    listed: "Listed accounts",
+    accounts: "Account IDs, separated by commas (up to 1,000)",
+    share: "Share of the other accounts",
+    sample: "They get",
+    choices: {
+      skip: "No rule of their own",
+      legacy: "Old engine",
+      graph: "Graph engine",
+      "graph-agent": "Graph engine and agent",
+      "legacy-agent": "Old engine, agent allowed"
+    },
+    others:
+      "All other accounts use the old engine without the agent. A larger share keeps the accounts that already have it.",
+    review: "Generated data has to be approved before it's used",
+    signals: {
+      title: "Signals of the last 15 minutes",
+      notes: "New jobs are stopped by themselves when one of these passes its threshold.",
+      none: "No samples",
+      count: "{count} of {total}",
+      threshold: "Stops at {percent}% after at least {minimum} samples",
+      accounts: ", if at least {accounts} accounts are affected",
+      excluded: "Not counted: {excluded} failures of providers and accounts"
+    },
+    incident: {
+      open: "Report an incident",
+      question: "Stop new jobs of the agent and the graph engine now?",
+      reason: "What happened",
+      confirm: "Stop both now",
+      cancel: "Cancel",
+      done: "New jobs of the agent and the graph engine are stopped."
+    },
+    limits: {
+      title: "Effective limits",
+      task: "Work",
+      turns: "Turns",
+      toolCalls: "Tool calls",
+      context: "Context tokens",
+      workspace: "Workspace",
+      jobSeconds: "Seconds per job",
+      jobRequests: "Requests per job",
+      artifactDays: "Days to keep files",
+      traceDays: "Days to keep traces",
+      verification: "Verification",
+      execution: "Execution",
+      providerRetention: "Kept by the provider",
+      tokens: "Tokens",
+      outputTokens: "Output tokens",
+      cost: "Cost"
+    },
+    no_limit: "No extra limit",
+    changed: "The settings were changed in the meantime. Reload them before saving.",
+    reload: "Reload and discard my changes",
+    invalid: "Check the account IDs.",
+    saved: "Saved. New jobs follow these settings."
   }
 };

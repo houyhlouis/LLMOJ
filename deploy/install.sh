@@ -294,6 +294,17 @@ wait_judge() {
     die "Judge did not connect; inspect journalctl -u libreoj-judge.service"
 }
 
+report_time_zones() {
+    local state
+    state="$(mariadb --protocol=socket --socket="$PROJECT_ROOT/data/mariadb/mysql.sock" --user=root --batch \
+        --skip-column-names --execute="SELECT CONVERT_TZ('2025-01-01 00:00:00','UTC','Asia/Shanghai')" 2>/dev/null || true)"
+    case "$state" in
+        '2025-01-01 08:00:00') say 'MariaDB named time zones are available.\n' ;;
+        NULL) say 'MariaDB named time zones are unavailable. Profile activity uses application time zones.\n' ;;
+        *) say 'Could not check MariaDB named time zones. Profile activity uses application time zones.\n' ;;
+    esac
+}
+
 if [[ -f "$PROJECT_ROOT/config/install-complete.json" ]]; then
     step 'Verify existing installation (retain credentials and configuration)'
     NODE="$PROJECT_ROOT/runtime/node/bin/node"
@@ -304,6 +315,7 @@ if [[ -f "$PROJECT_ROOT/config/install-complete.json" ]]; then
     wait_http "http://127.0.0.1:$PUBLIC_PORT/"
     [[ "$INSTALL_ROLE" != all ]] || wait_judge
     "$NODE" "$SOURCE_ROOT/deploy/bootstrap-admin.mjs" --root "$PROJECT_ROOT"
+    report_time_zones
     INSTALL_SUCCESS=1
     say '\nInstallation complete. Site URL: %s\n' "$PUBLIC_ORIGIN"
     "$NODE" "$SOURCE_ROOT/deploy/bootstrap-admin.mjs" --root "$PROJECT_ROOT" --show-credentials
@@ -531,6 +543,7 @@ for ((attempt=0; attempt<90; attempt++)); do
     sleep 1
 done
 [[ "$DB_READY" == 1 ]] || die "Project MariaDB readiness timed out"
+report_time_zones
 support database
 # The production backend never changes the schema at startup; create it explicitly before its first start.
 "$NODE" deploy/initialize-schema.mjs --root "$PROJECT_ROOT" --config "$PROJECT_ROOT/config/backend.yaml"

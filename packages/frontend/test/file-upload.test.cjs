@@ -6,6 +6,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { test } = require("node:test");
 const ts = require("typescript");
+const { transportModules } = require("./helpers/transport.cjs");
 
 function load(relative, dependencies = {}, globals = {}) {
   const filename = path.join(__dirname, "../src", relative);
@@ -19,9 +20,15 @@ function load(relative, dependencies = {}, globals = {}) {
       module,
       exports: module.exports,
       require: name => {
-        // The real session helpers, sharing the test's app state.
-        if (name === "@/utils/session" && !(name in dependencies))
-          return load("utils/session.ts", { "@/appState": dependencies["@/appState"] }, globals);
+        // The real transport and session helpers, sharing the test's app state.
+        if (name === "@/utils/transport" && !(name in dependencies))
+          return transportModules({
+            axios: dependencies.axios,
+            appState: { locale: "en_US" },
+            ...dependencies["@/appState"],
+            window: globals.window
+          }).modules[name];
+        if (name === "@/utils/operationKey") return { OperationKeys: class {} };
         if (!(name in dependencies)) throw new Error(`Unexpected runtime import: ${name}`);
         return dependencies[name];
       },
@@ -49,7 +56,14 @@ const deferred = () => {
 };
 function mockAxios(handler = async () => ({ status: 204 })) {
   const requests = [];
-  const axios = {
+  // API requests go through `axios(url, config)`, uploads through `axios.post` and `axios.put`.
+  const axios = async (url, config) => {
+    const { method, data } = config;
+    const request = { method, url, body: data && JSON.parse(data), config };
+    requests.push(request);
+    return handler(request);
+  };
+  Object.assign(axios, {
     requests,
     isCancel: error => !!error?.__CANCEL__,
     CancelToken: {
@@ -63,7 +77,7 @@ function mockAxios(handler = async () => ({ status: 204 })) {
         };
       }
     }
-  };
+  });
   for (const method of ["post", "put"])
     axios[method] = async (url, body, config) => {
       requests.push({ method, url, body, config });
@@ -352,8 +366,7 @@ test("AI attachment applies bounded requests and returns a token only after conf
   const controller = new AbortController();
   const axios = mockAxios(async ({ url, config }) => {
     if (url.endsWith("prepareAttachment")) {
-      assert.equal(config.timeout, 30000);
-      assert.equal(config.signal, controller.signal);
+      assert.equal(config.signal.aborted, false);
       return {
         status: 201,
         data: {
@@ -382,6 +395,45 @@ test("AI attachment applies bounded requests and returns a token only after conf
     "fixture-token"
   );
   assert.equal(axios.requests.length, 2);
+});
+
+test("preparing an AI attachment is given up after 30 seconds, and when its page is left", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const hangs = () =>
+    mockAxios(
+      ({ config }) =>
+        new Promise((_resolve, reject) => config.signal.addEventListener("abort", () => reject(new Error("canceled"))))
+    );
+  const upload = (axios, signal) =>
+    load(
+      "pages/ai/api.ts",
+      {
+        axios,
+        "@/utils/callApiWithFileUpload": load("utils/callApiWithFileUpload.ts", { axios }),
+        "@/appState": { appState: { locale: "en_US", token: null } }
+      },
+      { window: { apiEndpoint: "/" } }
+    ).uploadAiAttachment(new File(["zip"], "case.zip"), () => {}, signal);
+
+  const silent = hangs();
+  let failure;
+  const waiting = upload(silent).catch(error => (failure = error));
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(29999);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(failure, undefined);
+  t.mock.timers.tick(1);
+  await waiting;
+  assert.match(failure.message, /took too long to answer/);
+
+  const left = hangs();
+  const controller = new AbortController();
+  const cancelled = assert.rejects(upload(left, controller.signal), { name: "AbortError" });
+  await new Promise(resolve => setImmediate(resolve));
+  controller.abort();
+  await cancelled;
+  assert.equal(left.requests[0].config.signal.aborted, true, "the browser gives the request up too");
+  assert.equal(left.requests.length, 1);
 });
 
 test("AI server errors quote the server's error ID, and an ended session is forgotten", async () => {
@@ -437,6 +489,33 @@ test("tutorial fact errors are localized without rendering arbitrary backend det
   assert.match(api.actionName("repair-make"), /修复/);
 });
 
+test("every error that an AI job can end with has a text of its own in both languages", () => {
+  const appState = { locale: "en_US", token: null };
+  const api = load("pages/ai/api.ts", {
+    axios: mockAxios(),
+    "@/utils/callApiWithFileUpload": {},
+    "@/appState": { appState }
+  });
+  const server = fs.readFileSync(path.join(__dirname, "../../../apps/backend/src/ai/ai-error-code.ts"), "utf8");
+  // Shown by the pages for test data files and problem packages, before a job exists (authoring.ts, urlImport.ts), or no
+  // longer used
+  const elsewhere =
+    /ZIP|^URL_|^(?:INVALID_PACKAGE|INVALID_HIDDEN_SAMPLES|AI_SCOPE_CONFIRMATION_REQUIRED|SAMPLE_MISMATCH|UNCLASSIFIED_ERROR)$/;
+  const codes = [...server.matchAll(/"([A-Z][A-Z0-9_]+)"/g)].map(([, code]) => code).filter(c => !elsewhere.test(c));
+  assert.ok(codes.length > 140);
+  for (const locale of ["en_US", "zh_CN"]) {
+    appState.locale = locale;
+    const unknown = api.aiError("NOT_A_CODE");
+    assert.deepEqual(
+      codes.filter(
+        code => api.aiError(code) === unknown || /[\u4e00-\u9fff]/.test(api.aiError(code)) !== (locale === "zh_CN")
+      ),
+      [],
+      locale
+    );
+  }
+});
+
 // Review Part IV, W01: a rejected testing plan says how many fields broke the rules and that no program ran; the fields
 // themselves are listed with the job (AiPlanIssues), never the provider's text in the message
 test("a rejected testing plan is reported as invalid fields, not as an incomplete answer", () => {
@@ -446,7 +525,8 @@ test("a rejected testing plan is reported as invalid fields, not as an incomplet
     "@/utils/callApiWithFileUpload": {},
     "@/appState": { appState }
   });
-  const error = "INVALID_AI_QUALITY_PLAN: 2 invalid fields: targets[1].reason maxLength 2000, got 2438; version required 1";
+  const error =
+    "INVALID_AI_QUALITY_PLAN: 2 invalid fields: targets[1].reason maxLength 2000, got 2438; version required 1";
   assert.equal(
     api.aiError(error),
     "The testing plan has 2 invalid fields, so it was rejected. No programs have run. Retrying asks for a new plan."
@@ -459,80 +539,107 @@ test("a rejected testing plan is reported as invalid fields, not as an incomplet
 });
 
 function teamUploadFixture({ size = 10 * 1024 ** 3, failPart, abortAfterPart } = {}) {
-  const calls = [], chunks = [], controller = new AbortController();
+  const calls = [],
+    chunks = [],
+    controller = new AbortController();
   const partSize = 32 * 1024 ** 2;
-  const session = { uuid: 'team-session', size, partSize, partCount: size > partSize ? Math.ceil(size / partSize) : 0 };
-  const file = { name: 'large.bin', size, slice: (start, end) => ({ size: end - start }) };
+  const session = { uuid: "team-session", size, partSize, partCount: size > partSize ? Math.ceil(size / partSize) : 0 };
+  const file = { name: "large.bin", size, slice: (start, end) => ({ size: end - start }) };
   const request = async (action, body) => {
     calls.push({ action, body });
-    if (action === 'prepareFileUpload') return { uploadSession: session, signedUploadRequest: session.partCount ? undefined : { uuid: session.uuid } };
-    if (action === 'prepareFileUploadPart') {
-      if (body.part === failPart) throw new Error('Part signing denied');
-      return { signedUploadRequest: { uuid: 'chunk-' + body.part } };
+    if (action === "prepareFileUpload")
+      return { uploadSession: session, signedUploadRequest: session.partCount ? undefined : { uuid: session.uuid } };
+    if (action === "prepareFileUploadPart") {
+      if (body.part === failPart) throw new Error("Part signing denied");
+      return { signedUploadRequest: { uuid: "chunk-" + body.part } };
     }
-    if (action === 'uploadFile') return { fileId: 42 };
-    if (action === 'cancelFileUpload') return {};
-    throw new Error('Unexpected action');
+    if (action === "uploadFile") return { fileId: 42 };
+    if (action === "cancelFileUpload") return {};
+    throw new Error("Unexpected action");
   };
   const upload = async options => {
     await options.prepareUploadApi({}, options.file);
     chunks.push(options.file.size);
-    options.onProgress({ status: 'Uploading', progress: 1 });
-    if (chunks.length === abortAfterPart) { controller.abort(); return { uploadCancelled: true }; }
+    options.onProgress({ status: "Uploading", progress: 1 });
+    if (chunks.length === abortAfterPart) {
+      controller.abort();
+      return { uploadCancelled: true };
+    }
     return options.api({});
   };
-  const { uploadTeamFile } = load('utils/uploadTeamFile.ts', { './callApiWithFileUpload': { callApiWithFileUpload: upload } });
-  return { calls, chunks, controller, run: () => uploadTeamFile({ teamId: 7, file, request, signal: controller.signal }) };
+  const { uploadTeamFile } = load("utils/uploadTeamFile.ts", {
+    "./callApiWithFileUpload": { callApiWithFileUpload: upload }
+  });
+  return {
+    calls,
+    chunks,
+    controller,
+    run: () => uploadTeamFile({ teamId: 7, file, request, signal: controller.signal })
+  };
 }
 
-test('a complete 10 GiB team file is sliced into bounded chunks without reading the whole file', async () => {
+test("a complete 10 GiB team file is sliced into bounded chunks without reading the whole file", async () => {
   const fixture = teamUploadFixture();
   assert.equal((await fixture.run()).fileId, 42);
   assert.equal(fixture.chunks.length, 320);
   assert.equal(Math.max(...fixture.chunks), 32 * 1024 ** 2);
-  assert.equal(fixture.chunks.reduce((sum, size) => sum + size, 0), 10 * 1024 ** 3);
-  assert.equal(fixture.calls.filter(call => call.action === 'uploadFile').length, 1);
-  assert.equal(fixture.calls.filter(call => call.action === 'cancelFileUpload').length, 0);
-  const final = fixture.calls.find(call => call.action === 'uploadFile');
-  assert.equal(final.body.uploadInfo.uuid, 'team-session');
+  assert.equal(
+    fixture.chunks.reduce((sum, size) => sum + size, 0),
+    10 * 1024 ** 3
+  );
+  assert.equal(fixture.calls.filter(call => call.action === "uploadFile").length, 1);
+  assert.equal(fixture.calls.filter(call => call.action === "cancelFileUpload").length, 0);
+  const final = fixture.calls.find(call => call.action === "uploadFile");
+  assert.equal(final.body.uploadInfo.uuid, "team-session");
   assert.equal(final.body.uploadInfo.size, 10 * 1024 ** 3);
 });
 
-test('cancelled and failed team chunks release their reservation and never finalize a partial file', async () => {
+test("cancelled and failed team chunks release their reservation and never finalize a partial file", async () => {
   for (const options of [{ abortAfterPart: 1 }, { failPart: 2 }]) {
     const fixture = teamUploadFixture(options);
     await assert.rejects(fixture.run());
-    assert.equal(fixture.calls.filter(call => call.action === 'uploadFile').length, 0);
-    assert.equal(fixture.calls.filter(call => call.action === 'cancelFileUpload').length, 1);
+    assert.equal(fixture.calls.filter(call => call.action === "uploadFile").length, 0);
+    assert.equal(fixture.calls.filter(call => call.action === "cancelFileUpload").length, 1);
   }
 });
 
-test('small and empty team files keep a single bounded POST request and reserve their final UUID', async () => {
+test("small and empty team files keep a single bounded POST request and reserve their final UUID", async () => {
   for (const size of [0, 17]) {
     const fixture = teamUploadFixture({ size });
     assert.equal((await fixture.run()).fileId, 42);
     assert.deepEqual(fixture.chunks, [size]);
-    assert.equal(fixture.calls.filter(call => call.action === 'prepareFileUploadPart').length, 0);
+    assert.equal(fixture.calls.filter(call => call.action === "prepareFileUploadPart").length, 0);
   }
 });
 
 test("an interrupted archive resumes at the first missing part and applies the inspected digest", async () => {
-  const calls = [], transfers = [];
+  const calls = [],
+    transfers = [];
   const session = { uuid: "local-session", size: 8, partSize: 3, partCount: 3 };
   const h = load("pages/problem/files/testDataArchive.ts", {
-    "@/api": { createPostApi: (route, options) => async body => {
-      calls.push({ route, options, body });
-      const action = route.split("/").at(-1);
-      const responses = { prepare: { uploadSession: session }, part: { signedUploadRequest: {} },
-        complete: {}, status: { state: "uploading", uploadedParts: [1,3] },
-        inspectTestDataZip: { plan: { id: "plan", report: { digest: "reviewed" } } }, applyTestDataZip: {}, discardTestDataZip: {} };
-      return { response: responses[action] };
-    } },
-    "@/utils/callApiWithFileUpload": { callApiWithFileUpload: async opts => {
-      assert((await opts.prepareUploadApi()).response.signedUploadRequest);
-      transfers.push(await opts.file.text());
-      return opts.api();
-    } }
+    "@/api": {
+      createPostApi: (route, options) => async body => {
+        calls.push({ route, options, body });
+        const action = route.split("/").at(-1);
+        const responses = {
+          prepare: { uploadSession: session },
+          part: { signedUploadRequest: {} },
+          complete: {},
+          status: { state: "uploading", uploadedParts: [1, 3] },
+          inspectTestDataZip: { plan: { id: "plan", report: { digest: "reviewed" } } },
+          applyTestDataZip: {},
+          discardTestDataZip: {}
+        };
+        return { response: responses[action] };
+      }
+    },
+    "@/utils/callApiWithFileUpload": {
+      callApiWithFileUpload: async opts => {
+        assert((await opts.prepareUploadApi()).response.signedUploadRequest);
+        transfers.push(await opts.file.text());
+        return opts.api();
+      }
+    }
   });
   const file = new File(["abcdefgh"], "test.zip");
   await h.uploadTestDataArchive({ problemId: 13, file });
@@ -541,7 +648,10 @@ test("an interrupted archive resumes at the first missing part and applies the i
   calls.length = transfers.length = 0;
   const uuid = await h.uploadTestDataArchive({ problemId: 13, file, previous: session });
   assert.deepEqual(transfers, ["def"]);
-  assert.deepEqual(calls.map(c => c.route.split("/").at(-1)), ["status", "part", "complete"]);
+  assert.deepEqual(
+    calls.map(c => c.route.split("/").at(-1)),
+    ["status", "part", "complete"]
+  );
   assert.equal(calls[1].body.part, 2);
   const plan = await h.inspectTestDataZip(13, uuid, true);
   await h.applyTestDataZip(13, plan, [{ input: "test.in", output: "test.ans" }]);

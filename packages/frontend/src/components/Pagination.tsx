@@ -2,12 +2,14 @@ import React from "react";
 import { Pagination as UIPagination, PaginationProps as UIPaginationProps, Icon } from "semantic-ui-react";
 import { observer } from "mobx-react";
 import { URLDescriptor } from "navi";
+import { useCurrentRoute } from "react-navi";
 
 import style from "./Pagination.module.less";
 import { Link, useLocalizer, useScreenWidthWithin } from "@/utils/hooks";
 
 interface PatchedUIPaginationProps extends UIPaginationProps {
-  pageUrl: (newPage: number) => Partial<URLDescriptor>;
+  /** `type` is the kind of link, e.g. "prevItem" */
+  pageUrl: (newPage: number, type: string) => Partial<URLDescriptor>;
 }
 
 class PatchedUIPagination extends UIPagination {
@@ -21,7 +23,7 @@ class PatchedUIPagination extends UIPagination {
       return (predefinedProps: unknown) => ({
         ...originalOverrider(predefinedProps),
         as: isEllipsisItem ? "span" : Link,
-        href: isEllipsisItem ? undefined : this.props.pageUrl(value),
+        href: isEllipsisItem ? undefined : this.props.pageUrl(value, type),
         onClick: undefined
       });
     };
@@ -32,12 +34,33 @@ interface PaginationProps {
   totalCount: number;
   itemsPerPage: number;
   currentPage: number;
-  pageUrl: (newPage: number) => Partial<URLDescriptor>;
+  /** `null` is the list from its top, for one whose pages tell their `neighbours` */
+  pageUrl: (newPage: number | null) => Partial<URLDescriptor>;
+  /**
+   * Whether entries come before and after those on this page. The count alone can't tell that of a list whose entries
+   * may be added or removed while somebody reads it page by page.
+   */
+  neighbours?: { before: boolean; after: boolean };
 }
+
+/** Whether there is more to see than this page */
+export const hasMorePages = ({
+  totalCount,
+  itemsPerPage,
+  neighbours
+}: Pick<PaginationProps, "totalCount" | "itemsPerPage" | "neighbours">) =>
+  totalCount > itemsPerPage || !!neighbours?.before || !!neighbours?.after;
 
 export const Pagination: React.FC<PaginationProps> = observer(props => {
   const _ = useLocalizer("common.pagination");
-  const totalPages = Math.ceil(props.totalCount / props.itemsPerPage);
+  const { url } = useCurrentRoute();
+  const { currentPage, neighbours } = props;
+  const counted = Math.ceil(props.totalCount / props.itemsPerPage);
+  const totalPages = !neighbours ? counted : neighbours.after ? Math.max(counted, currentPage + 1) : currentPage;
+  const isFirst = neighbours ? !neighbours.before : currentPage === 1;
+  // Entries that come before the first page: there's only the list from its top for them
+  const hasTop = currentPage === 1 && !isFirst;
+  const isLast = neighbours ? !neighbours.after : currentPage === totalPages;
 
   const screenWidthLessThan376 = useScreenWidthWithin(0, 376);
   const screenWidthLessThan425 = useScreenWidthWithin(0, 425);
@@ -70,7 +93,7 @@ export const Pagination: React.FC<PaginationProps> = observer(props => {
   const element = (
     <PatchedUIPagination
       className={style.pagination}
-      activePage={props.currentPage}
+      activePage={currentPage}
       size={size}
       siblingRange={siblingRange}
       ellipsisItem={{ content: "...", disabled: true, icon: true }}
@@ -79,17 +102,20 @@ export const Pagination: React.FC<PaginationProps> = observer(props => {
       prevItem={{
         content: <Icon name="chevron left" />,
         icon: true,
-        disabled: props.currentPage === 1,
-        "aria-label": _(".previous")
+        disabled: isFirst,
+        "aria-label": hasTop ? _(".top") : _(".previous")
       }}
       nextItem={{
         content: <Icon name="chevron right" />,
         icon: true,
-        disabled: props.currentPage === totalPages,
+        disabled: isLast,
         "aria-label": _(".next")
       }}
       totalPages={totalPages}
-      pageUrl={props.pageUrl}
+      pageUrl={(newPage: number, type: string) => ({
+        pathname: url.pathname,
+        ...props.pageUrl(hasTop && type === "prevItem" ? null : newPage)
+      })}
     />
   );
 

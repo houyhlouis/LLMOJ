@@ -4,12 +4,15 @@ import formatFileSize from "@/utils/formatFileSize";
 import { observer } from "mobx-react";
 import { appState } from "@/appState";
 import { defineRoute } from "@/AppRouter";
-import { Link } from "@/utils/hooks";
+import { Link, useNavigationChecked } from "@/utils/hooks";
 import { readBrowserFile } from "@/utils/readBrowserFile";
-import { aiCall, aiText, uploadAiAttachment } from "./api";
+import { aiText, uploadAiAttachment } from "./api";
+import AiAuthoringFields from "./AiAuthoringFields";
+import AiAuthoringReview from "./AiAuthoringReview";
 import AiJobs from "./AiJobs";
-import { AiImportPreflight, AiImportPreflightResult } from "./AiImportPreflight";
-import AiStartOptions, { defaultStartOptions, labelledBy, startOptionFields } from "./AiStartOptions";
+import { defaultStartOptions, labelledBy } from "./AiStartOptions";
+import { authoringFields, AuthoringOptions, METADATA_STEPS, useAuthoring } from "./authoring";
+import { judgeNames, urlExample, urlJudges } from "./urlImport";
 import style from "./Ai.module.less";
 
 interface ImportPhoto {
@@ -104,37 +107,51 @@ function InputList(props: {
   );
 }
 
+type FileKind = "statement" | "attachment" | "package";
+const MAX_ZIP = 64 * 1024 * 1024;
+const MAX_IMAGE = 10 * 1024 * 1024;
+
 export const AiImportPage = observer(function AiImportPage() {
+  const navigation = useNavigationChecked();
+  const [mode, setMode] = useState<"text" | "url" | "package">("text");
+  // Written or pasted, a link does nothing. The server reads it once when somebody asks for the preview.
+  const [url, setUrl] = useState("");
   // The sources of the import, each shown and removable on its own. `text` is the statement or the notes; when it came
   // from a file, `textFile` remembers the file and what it held, so edited text is told apart from the file's text.
   const [text, setText] = useState(""),
     [textFile, setTextFile] = useState<{ name: string; original: string }>(null),
-    [photo, setPhoto] = useState<{ name: string; size: number; data: string }>(null);
+    [photo, setPhoto] = useState<ImportPhoto>(null);
   const [attachment, setAttachment] = useState<File>(null),
-    [attachmentToken, setAttachmentToken] = useState<string>(null),
-    [uploadProgress, setUploadProgress] = useState<number>(null),
-    [uploadPhase, setUploadPhase] = useState("");
-  const [problemType, setProblemType] = useState<"auto" | "Traditional" | "Interaction" | "Communication">("auto");
-  const [communicationMode, setCommunicationMode] = useState<"auto" | "run-twice" | "grader">("auto");
-  const [count, setCount] = useState(20),
+    [packageFile, setPackageFile] = useState<File>(null);
+  // An archive is uploaded once, however often the work around it is changed
+  const uploads = useRef(new Map<File, string>());
+  const [upload, setUpload] = useState<{ percent: number; status: string }>(null),
     [pending, setPending] = useState(false),
     [error, setError] = useState(""),
-    [refreshKey, setRefreshKey] = useState(0);
-  const [readingStatement, setReadingStatement] = useState(false),
-    [readingAttachment, setReadingAttachment] = useState(false);
+    [reading, setReading] = useState<Partial<Record<FileKind, boolean>>>({});
+  const [options, setOptions] = useState<AuthoringOptions>({
+    ...{ goal: "import", steps: METADATA_STEPS, tutorial: true, count: 20, data: defaultStartOptions },
+    ...{ problemType: "auto", communicationMode: "auto" }
+  });
+  // A package and a problem's page say themselves what they are
+  const fields = authoringFields(mode === "text" ? options : { ...options, problemType: "auto" });
+  const authoring = useAuthoring(fields, {
+    onStarted: id => navigation.navigate(`/ai/jobs/${id}`),
+    onSendAgain: () => uploads.current.clear()
+  });
   const mounted = useRef(false);
   // The newest sources, for the reads that finish after the person has changed something
   const latest = useRef({ text, textFile });
   latest.current = { text, textFile };
-  const reads = useRef<{ statement?: AbortController; attachment?: AbortController }>({});
-  const activeImport = useRef<AbortController>(null);
+  const reads = useRef<Partial<Record<FileKind, AbortController>>>({});
+  const checking = useRef<AbortController>(null);
+  const goals = useRef<HTMLDivElement>(null);
   useEffect(() => {
     mounted.current = true;
-    appState.enterNewPage(aiText("一键导入题目", "Import problem with AI"), "problem_set");
+    appState.enterNewPage(aiText("导入题目", "Import a problem"), "problem_set");
     const cancel = () => {
-      activeImport.current?.abort();
-      reads.current.statement?.abort();
-      reads.current.attachment?.abort();
+      checking.current?.abort();
+      Object.values(reads.current).forEach(controller => controller?.abort());
     };
     window.addEventListener("pagehide", cancel);
     return () => {
@@ -143,34 +160,52 @@ export const AiImportPage = observer(function AiImportPage() {
       window.removeEventListener("pagehide", cancel);
     };
   }, []);
-  const readFile = async (input: HTMLInputElement, kind: "statement" | "attachment") => {
+  // What was looked at isn't what would be imported any more, nor is what is still being read
+  useEffect(() => {
+    checking.current?.abort();
+    authoring.discard();
+  }, [mode, text, photo, attachment, packageFile, url]);
+  const toText = useRef(false);
+  useEffect(() => {
+    if (toText.current) document.getElementById("ai-import-markdown")?.focus();
+    toText.current = false;
+  }, [mode]);
+  // A judge that asked to wait gets no request before that
+  const retryAt = mode === "url" ? (authoring.error?.retryAt ?? 0) : 0;
+  const [, setNow] = useState(0);
+  useEffect(() => {
+    if (retryAt <= Date.now()) return undefined;
+    const timer = setTimeout(() => setNow(Date.now()), retryAt - Date.now());
+    return () => clearTimeout(timer);
+  }, [retryAt]);
+
+  const readFile = async (input: HTMLInputElement, kind: FileKind) => {
     const file = input.files?.[0];
     if (!file) return;
     reads.current[kind]?.abort();
     const controller = new AbortController();
     reads.current[kind] = controller;
     const isCurrent = () => mounted.current && !controller.signal.aborted && reads.current[kind] === controller;
-    const setReading = kind === "statement" ? setReadingStatement : setReadingAttachment;
-    setReading(true);
+    setReading(previous => ({ ...previous, [kind]: true }));
     setError("");
     try {
-      if (kind === "attachment") {
-        // The last usable attachment stays until the replacement has been checked and read: a wrong choice, an
+      if (kind !== "statement") {
+        // The last usable archive stays until the replacement has been checked and read: a wrong choice, an
         // unreadable file or a cancelled chooser loses nothing.
-        if (!/\.zip$/i.test(file.name) || file.size > 64 * 1024 * 1024) {
+        if (!/\.zip$/i.test(file.name) || file.size > MAX_ZIP) {
           setError(aiText("请选择不超过 64 MiB 的 ZIP 压缩包。", "Select a ZIP archive no larger than 64 MiB."));
           return;
         }
         // Keep the input mounted and unchanged until Firefox has read the File.
         // A memory-backed copy remains valid after clearing/replacing the input.
         const bytes = await readBrowserFile(file, "arrayBuffer", { signal: controller.signal });
-        if (isCurrent()) {
-          setAttachment(new File([bytes], file.name, { type: file.type, lastModified: file.lastModified }));
-          setAttachmentToken(null);
-        }
+        if (isCurrent())
+          (kind === "package" ? setPackageFile : setAttachment)(
+            new File([bytes], file.name, { type: file.type, lastModified: file.lastModified })
+          );
         return;
       }
-      if (file.size > 10 * 1024 * 1024) {
+      if (file.size > MAX_IMAGE) {
         setError(aiText("文件不能超过 10 MiB。", "File must not exceed 10 MiB."));
         return;
       }
@@ -210,230 +245,339 @@ export const AiImportPage = observer(function AiImportPage() {
         reads.current[kind] = undefined;
         // Do not invalidate the original File while a read is in progress.
         input.value = "";
-        if (mounted.current) setReading(false);
+        if (mounted.current) setReading(previous => ({ ...previous, [kind]: false }));
       }
     }
   };
-  const [startOptions, setStartOptions] = useState(defaultStartOptions);
-  // What the import would do: shown before anything starts (and before anything is paid for)
-  const [preflight, setPreflight] = useState<{ fields: Record<string, unknown>; plan: AiImportPreflightResult }>(null);
-  const start = async (confirmed?: { fields: Record<string, unknown> }) => {
+
+  /** Uploads what isn't there yet and asks what the import would do. Nothing starts before that is confirmed. */
+  const check = async () => {
     // A ref also prevents a second click before React renders the loading state.
-    if (activeImport.current || reads.current.statement || reads.current.attachment) return;
+    if (checking.current || Object.values(reads.current).some(Boolean)) return;
     const controller = new AbortController();
-    activeImport.current = controller;
-    const isCurrent = () => mounted.current && !controller.signal.aborted && activeImport.current === controller;
+    checking.current = controller;
+    const isCurrent = () => mounted.current && !controller.signal.aborted && checking.current === controller;
     setPending(true);
     setError("");
     try {
-      let token = attachmentToken;
-      if (!confirmed && attachment && !token) {
-        token = await uploadAiAttachment(
-          attachment,
+      if (mode === "url") {
+        await authoring.preview({ problemUrl: url.trim() });
+        return;
+      }
+      const file = mode === "package" ? packageFile : attachment;
+      if (file && !uploads.current.has(file)) {
+        const token = await uploadAiAttachment(
+          file,
           value => {
-            if (isCurrent()) {
-              setUploadProgress(Math.round(value.progress * 100));
-              setUploadPhase(value.status);
-            }
+            if (isCurrent()) setUpload({ percent: Math.round(value.progress * 100), status: value.status });
           },
           controller.signal
         );
         if (!isCurrent()) return;
-        setAttachmentToken(token);
+        uploads.current.set(file, token);
       }
       if (!isCurrent()) return;
-      setUploadProgress(null);
-      if (!confirmed) {
-        const fields = {
-          action: "import",
-          markdown: text,
-          image: photo?.data,
-          count,
-          ...(problemType !== "auto" ? { problemType } : {}),
-          ...(problemType === "Communication" && communicationMode !== "auto" ? { communicationMode } : {}),
-          ...(token ? { attachmentToken: token } : {}),
-          ...startOptionFields(startOptions)
-        };
-        const plan = await aiCall<AiImportPreflightResult>("importPreflight", fields, {
-          signal: controller.signal,
-          timeout: 30000
-        });
-        if (isCurrent()) setPreflight({ fields, plan });
-        return;
-      }
-      await aiCall("start", confirmed.fields, { signal: controller.signal, timeout: 30000 });
-      if (!isCurrent()) return;
-      setPreflight(null);
-      setRefreshKey(value => value + 1);
-      setText("");
-      setTextFile(null);
-      setPhoto(null);
-      setAttachment(null);
-      setAttachmentToken(null);
-    } catch (error) {
-      if (isCurrent()) setError(error.message);
+      setUpload(null);
+      const archive = file ? { attachmentToken: uploads.current.get(file) } : {};
+      await authoring.preview(
+        mode === "package"
+          ? archive
+          : { ...(text.trim() ? { markdown: text } : {}), ...(photo ? { image: photo.data } : {}), ...archive }
+      );
+    } catch (e) {
+      if (isCurrent()) setError(e.message);
     } finally {
-      if (activeImport.current === controller) {
-        activeImport.current = null;
+      if (checking.current === controller) {
+        checking.current = null;
         if (mounted.current) {
           setPending(false);
-          setUploadProgress(null);
+          setUpload(null);
         }
       }
     }
   };
+
+  const locked = ["starting", "lost"].includes(authoring.phase);
+  const busy = pending || locked;
+  const judges = urlJudges();
+  const waiting = retryAt > Date.now();
+  const isReading = Object.values(reading).some(Boolean);
+  const { goal, steps, count } = options;
+  const provided = {
+    text: !!text.trim() || !!photo,
+    url: /^https:\/\/\S+$/i.test(url.trim()),
+    package: !!packageFile
+  }[mode];
+  const usable =
+    provided &&
+    (goal !== "metadata" || steps.length > 0) &&
+    (goal !== "complete" || (Number.isInteger(count) && count >= 5 && count <= 1000));
+  const zipInput = (id: string, label: string, kind: FileKind) => (
+    <Form.Input
+      type="file"
+      accept=".zip,application/zip"
+      {...labelledBy(id, label)}
+      disabled={busy || reading[kind]}
+      onChange={event => void readFile(event.currentTarget, kind)}
+    />
+  );
   return (
     <>
-      <Header as="h1">{aiText("一键导入题目", "Import problem with AI")}</Header>
-      <p className={style.description}>
-        {aiText(
-          "上传题面图片或 Markdown，创建私人传统题、交互题或通信题，随后检索原题、翻译、生成标签、难度、题解和测试数据。图片识别需要支持图像输入的模型。",
-          "Upload an image or Markdown to create a private traditional, interactive or communication problem, then find its source, translate, tag, rate, write a tutorial and generate test data. Images require a vision-capable model."
-        )}
-      </p>
+      <Header as="h1">
+        {aiText("导入题目", "Import a problem")}
+        <Header.Subheader>
+          {aiText("先创建私有草稿。你决定还要做什么。", "Start with a private draft. Choose any extra work.")}
+        </Header.Subheader>
+      </Header>
       <p>
         <Link href="/ai/configuration">{aiText("AI API 配置", "AI API Configuration")}</Link>
       </p>
-      {error && <Message negative>{error}</Message>}
-      {preflight && (
-        <AiImportPreflight
-          plan={preflight.plan}
-          pending={pending}
-          onConfirm={() => start(preflight)}
-          onCancel={() => setPreflight(null)}
-        />
-      )}
-      {(readingStatement || readingAttachment) && <Message info>{aiText("正在读取文件…", "Reading file…")}</Message>}
-      {pending && uploadProgress != null && (
-        <Button type="button" onClick={() => activeImport.current?.abort()}>
-          {aiText("取消上传", "Cancel upload")}
-        </Button>
-      )}
-      {pending && uploadProgress != null && (
-        <Progress
-          active
-          percent={uploadProgress}
-          progress={uploadPhase === "Uploading"}
-          label={
-            uploadPhase === "Uploading"
-              ? aiText("上传附加文件", "Uploading attachments")
-              : aiText("准备导入", "Preparing import")
-          }
-        />
-      )}
-      <Form onSubmit={e => e.preventDefault()} loading={pending}>
-        <Form.Select
-          {...labelledBy("ai-import-type", aiText("题型", "Problem type"))}
-          value={problemType}
-          options={[
-            { value: "auto", text: aiText("自动识别", "Detect automatically") },
-            { value: "Traditional", text: aiText("传统题", "Traditional") },
-            { value: "Interaction", text: aiText("交互题", "Interactive") },
-            { value: "Communication", text: aiText("通信题", "Communication") }
-          ]}
-          onChange={(_event, { value }) => setProblemType(value as typeof problemType)}
-        />
-        {problemType === "Communication" && (
-          <Form.Select
-            {...labelledBy("ai-import-communication", aiText("通信方式", "Communication mode"))}
-            value={communicationMode}
-            options={[
-              { value: "auto", text: aiText("自动识别", "Detect automatically") },
-              { value: "run-twice", text: aiText("独立运行两轮（run-twice）", "Two separate runs (run-twice)") },
-              {
-                value: "grader",
-                text: aiText("函数接口 grader（Alice/Bob，仅 C++）", "Function grader (Alice/Bob, C++ only)")
-              }
-            ]}
-            onChange={(_event, { value }) => setCommunicationMode(value as typeof communicationMode)}
+      <Form className={style.importLayout} onSubmit={e => e.preventDefault()}>
+        <div>
+          <Header as="h2" size="small">
+            {aiText("1. 题面", "1. Statement")}
+          </Header>
+          <fieldset className={style.choices} disabled={mode === "url" ? locked : busy}>
+            <legend>{aiText("来源", "Source")}</legend>
+            {(
+              [
+                ["text", aiText("文本或图片", "Text or image")],
+                ...(judges.length ? [["url", aiText("题目链接", "Problem URL")] as const] : []),
+                ["package", aiText("本站题目包", "Site problem package")]
+              ] as const
+            ).map(([value, name]) => (
+              <label key={value}>
+                <input type="radio" name="ai-source" checked={mode === value} onChange={() => setMode(value)} />
+                {name}
+              </label>
+            ))}
+          </fieldset>
+          {error && <Message negative visible role="alert" content={error} />}
+          {isReading && <p role="status">{aiText("正在读取…", "Reading…")}</p>}
+          {mode === "url" ? (
+            <>
+              <Form.Input
+                type="url"
+                inputMode="url"
+                autoComplete="off"
+                spellCheck={false}
+                maxLength={2048}
+                {...labelledBy("ai-import-url", aiText("题目链接（https）", "Problem link (https)"))}
+                aria-describedby="ai-import-url-help"
+                placeholder={urlExample()}
+                disabled={locked}
+                value={url}
+                onChange={(_e, { value }) => setUrl(value)}
+                onKeyDown={(event: React.KeyboardEvent) => {
+                  if (event.key === "Enter" && usable && !busy && !waiting && !authoring.view) void check();
+                }}
+              />
+              <div id="ai-import-url-help" className={`${style.notes} ${style.urlHelp}`}>
+                <p>
+                  {aiText(`支持：${judgeNames()}。例如：`, `Supported: ${judgeNames()}. Example: `)}
+                  <code>{urlExample()}</code>
+                </p>
+                <p>
+                  {aiText(
+                    "检查时，服务器会向该网站请求一次此页面。请确保你有权使用该题面。",
+                    "Checking requests this page once from the judge. Make sure that you may reuse the statement."
+                  )}
+                </p>
+              </div>
+            </>
+          ) : mode === "package" ? (
+            <>
+              {zipInput(
+                "ai-import-package",
+                aiText("题目包 ZIP（最多 64 MiB）", "Package ZIP (up to 64 MiB)"),
+                "package"
+              )}
+              <p className={style.notes}>
+                {aiText(
+                  "只导入题面、样例和限制。完整迁移请使用题目包导入。",
+                  "Imports the statement, samples and limits. Use package import for a full transfer."
+                )}
+              </p>
+            </>
+          ) : (
+            <>
+              <Form.Input
+                type="file"
+                {...labelledBy("ai-import-statement", aiText("题面文件", "Statement file"))}
+                accept=".md,.markdown,.txt,image/png,image/jpeg,image/webp,image/gif"
+                disabled={busy || reading.statement}
+                onChange={event => void readFile(event.currentTarget, "statement")}
+              />
+              <Form.TextArea
+                rows={photo ? 5 : 14}
+                disabled={busy || reading.statement}
+                {...labelledBy(
+                  "ai-import-markdown",
+                  photo ? aiText("补充说明（可选）", "Notes (optional)") : aiText("题面", "Statement")
+                )}
+                placeholder={
+                  photo ? "" : aiText("粘贴题面，可使用 Markdown", "Paste a statement, optionally in Markdown")
+                }
+                value={text}
+                onChange={(_e, { value }) => setText(String(value))}
+              />
+              <p className={style.notes}>
+                {aiText(
+                  "可在题面中注明 time limit: 2 s、memory limit: 256 MiB、fileio: a（表示 a.in / a.out）。",
+                  "You can include time limit: 2 s, memory limit: 256 MiB, and fileio: a (meaning a.in / a.out) in the statement."
+                )}
+              </p>
+              {zipInput(
+                "ai-import-attachment",
+                aiText("附件 ZIP（可选，最多 64 MiB）", "Attachment ZIP (optional, up to 64 MiB)"),
+                "attachment"
+              )}
+              <p className={style.notes}>
+                {aiText(
+                  "可包含官方评测程序、接口头文件和大样例。原压缩包保持私有。只公开你勾选的文件。",
+                  "May include official judging programs, interface headers and large samples. The original ZIP stays private. Only files you select are released."
+                )}
+              </p>
+            </>
+          )}
+          {mode !== "url" && (
+            <InputList
+              text={mode === "text" ? text : ""}
+              textFile={textFile}
+              photo={mode === "text" ? photo : null}
+              attachment={mode === "text" ? attachment : packageFile}
+              disabled={busy || isReading}
+              onRemoveText={() => {
+                setText("");
+                setTextFile(null);
+              }}
+              onRemovePhoto={() => setPhoto(null)}
+              onRemoveAttachment={() => (mode === "text" ? setAttachment : setPackageFile)(null)}
+            />
+          )}
+
+          <div ref={goals} tabIndex={-1} className={style.importGoals}>
+            <Header as="h2" size="small">
+              {aiText("2. 要做的事", "2. Work")}
+            </Header>
+            <AiAuthoringFields
+              value={options}
+              goals={["import", "metadata", "complete"]}
+              sourceRequired={authoring.view?.searchPolicy === "required"}
+              disabled={busy}
+              onChange={setOptions}
+            />
+          </div>
+          {mode === "text" && (
+            <>
+              <Form.Select
+                {...labelledBy("ai-import-type", aiText("题目类型", "Problem type"))}
+                disabled={busy}
+                value={options.problemType}
+                options={[
+                  { value: "auto", text: aiText("自动识别", "Detect automatically") },
+                  { value: "Traditional", text: aiText("传统题", "Traditional") },
+                  { value: "Interaction", text: aiText("交互题", "Interactive") },
+                  { value: "Communication", text: aiText("通信题", "Communication") }
+                ]}
+                onChange={(_event, { value }) =>
+                  setOptions({ ...options, problemType: value as AuthoringOptions["problemType"] })
+                }
+              />
+              {options.problemType === "Communication" && (
+                <Form.Select
+                  {...labelledBy("ai-import-communication", aiText("通信方式", "Communication mode"))}
+                  disabled={busy}
+                  value={options.communicationMode}
+                  options={[
+                    { value: "auto", text: aiText("自动识别", "Detect automatically") },
+                    { value: "run-twice", text: aiText("独立运行两轮（run-twice）", "Two separate runs (run-twice)") },
+                    {
+                      value: "grader",
+                      text: aiText("函数接口 grader（Alice/Bob，仅 C++）", "Function grader (Alice/Bob, C++ only)")
+                    }
+                  ]}
+                  onChange={(_event, { value }) =>
+                    setOptions({ ...options, communicationMode: value as AuthoringOptions["communicationMode"] })
+                  }
+                />
+              )}
+            </>
+          )}
+        </div>
+        <div>
+          <Header as="h2" size="small">
+            {aiText("3. 检查并确认", "3. Review and confirm")}
+          </Header>
+          {upload && (
+            <>
+              <Progress
+                active
+                percent={upload.percent}
+                progress={upload.status === "Uploading"}
+                label={aiText("正在上传…", "Uploading…")}
+              />
+              <Button type="button" size="small" onClick={() => checking.current?.abort()}>
+                {aiText("取消上传", "Cancel upload")}
+              </Button>
+            </>
+          )}
+          {pending && mode === "url" && !authoring.view && (
+            <div className={style.urlReading}>
+              <span role="status">{aiText("正在获取并检查题目…", "Retrieving and checking the problem…")}</span>
+              <Button
+                type="button"
+                size="small"
+                onClick={() => {
+                  checking.current?.abort();
+                  authoring.discard();
+                }}
+              >
+                {aiText("取消", "Cancel")}
+              </Button>
+            </div>
+          )}
+          {!authoring.view && authoring.phase !== "lost" && (
+            <>
+              <Button
+                type="button"
+                primary
+                fluid
+                loading={pending && !upload}
+                disabled={busy || isReading || !usable || waiting}
+                onClick={() => void check()}
+              >
+                {mode === "url" && authoring.error?.code === "INVALID_IMPORT_MATERIAL"
+                  ? aiText("重新获取", "Fetch again")
+                  : aiText("检查并预览", "Check and preview")}
+              </Button>
+              <p className={style.notes}>
+                {usable
+                  ? aiText("这一步不调用模型，也不产生费用。", "This step calls no model and costs nothing.")
+                  : provided
+                    ? aiText("请先选择要做的事。", "Choose the work first.")
+                    : mode === "url"
+                      ? aiText(
+                          "请先填写以 https:// 开头的题目链接。",
+                          "Enter a problem link that starts with https:// first."
+                        )
+                      : aiText("请先提供题面。", "Provide a statement first.")}
+              </p>
+            </>
+          )}
+          <AiAuthoringReview
+            goal={goal}
+            authoring={authoring}
+            held={isReading}
+            onChangeScope={() => goals.current?.focus()}
+            onManualEntry={() => {
+              toText.current = true;
+              setMode("text");
+            }}
           />
-        )}
-        <p className={style.notes}>
-          {aiText(
-            "SPJ 是传统题的判题规则，会按题面和附件配置。交互题需要明确问答协议；通信题需要明确两轮协议或函数接口。请在附件中提供官方 checker、interactor、manager、grader 和头文件（如有）。",
-            "SPJ is a checker for traditional problems and is configured from the statement and attachments. Interactive tasks need a query protocol; communication tasks need a two-run protocol or function interface. Attach official checker, interactor, manager, grader and header files when available."
-          )}
-        </p>
-        <Form.Input
-          type="file"
-          {...labelledBy("ai-import-statement", aiText("题面文件", "Statement file"))}
-          accept=".md,.markdown,.txt,image/png,image/jpeg,image/webp,image/gif"
-          disabled={pending || readingStatement}
-          onChange={event => void readFile(event.currentTarget, "statement")}
-        />
-        <Form.TextArea
-          rows={14}
-          disabled={pending || readingStatement}
-          {...labelledBy("ai-import-markdown", aiText("Markdown 题面", "Markdown statement"))}
-          value={text}
-          onChange={(_e, { value }) => setText(String(value))}
-        />
-        <p className={style.notes}>
-          {aiText(
-            "可在题面中注明 time limit: 2 s、memory limit: 256 MiB、fileio: a（表示 a.in / a.out）。",
-            "You can include time limit: 2 s, memory limit: 256 MiB, and fileio: a (meaning a.in / a.out) in the statement."
-          )}
-        </p>
-        <Form.Input
-          type="file"
-          accept=".zip,application/zip"
-          {...labelledBy(
-            "ai-import-attachment",
-            aiText("附加文件 ZIP（可选，最多 64 MiB）", "Attachment ZIP (optional, up to 64 MiB)")
-          )}
-          disabled={pending || readingAttachment}
-          onChange={event => void readFile(event.currentTarget, "attachment")}
-        />
-        <p className={style.notes}>
-          {aiText(
-            "可包含官方评测程序、接口头文件和大样例。适用的样例会用于标程校验和提交时的样例评测，题面页面不会直接展开大样例。",
-            "May include official judging programs, interface headers and large samples. Applicable samples validate the reference solution and are used in submission sample tests; large samples are not expanded in the statement."
-          )}
-        </p>
-        <AiStartOptions value={startOptions} onChange={setStartOptions} disabled={pending} />
-        <Form.Input
-          className={style.importCount}
-          type="number"
-          min={5}
-          max={1000}
-          {...labelledBy("ai-import-count", aiText("测试数据组数（5–1000）", "Test cases (5–1000)"))}
-          value={count}
-          onChange={(_e, { value }) => setCount(Number(value))}
-        />
-        <InputList
-          text={text}
-          textFile={textFile}
-          photo={photo}
-          attachment={attachment}
-          disabled={pending || readingStatement || readingAttachment}
-          onRemoveText={() => {
-            setText("");
-            setTextFile(null);
-          }}
-          onRemovePhoto={() => setPhoto(null)}
-          onRemoveAttachment={() => {
-            setAttachment(null);
-            setAttachmentToken(null);
-          }}
-        />
-        <Button
-          primary
-          type="button"
-          disabled={
-            pending ||
-            readingStatement ||
-            readingAttachment ||
-            (!text.trim() && !photo) ||
-            !Number.isInteger(count) ||
-            count < 5 ||
-            count > 1000
-          }
-          onClick={() => start()}
-        >
-          {aiText("导入并一键执行", "Import and run all")}
-        </Button>
+        </div>
       </Form>
-      <AiJobs refreshKey={refreshKey} heading={aiText("我的 AI 任务", "My AI jobs")} />
+      <AiJobs refreshKey={0} heading={aiText("我的 AI 任务", "My AI jobs")} />
     </>
   );
 });

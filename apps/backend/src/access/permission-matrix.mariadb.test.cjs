@@ -28,12 +28,17 @@ String.prototype.format ||= function (...args) {
 };
 require("@nestjs/common").Logger.overrideLogger(false);
 const { DataSource } = require("typeorm");
+const { randomUUID } = require("node:crypto");
+const { AiJobEntity } = require("../ai/ai.entity.ts");
+const { AiTestdataManifestEntity } = require("../ai/ai-testdata-manifest.entity.ts");
 const { UserEntity } = require("../user/user.entity.ts");
 const { UserAuthEntity } = require("../auth/user-auth.entity.ts");
 const { UserPrivilegeService } = require("../user/user-privilege.service.ts");
 const { UserPrivilegeEntity, UserPrivilegeType: P } = require("../user/user-privilege.entity.ts");
 const { UserPermissionRuleEntity } = require("./user-permission-rule.entity.ts");
 const { ProblemEntity, ProblemType } = require("../problem/problem.entity.ts");
+const { ProblemFileEntity } = require("../problem/problem-file.entity.ts");
+const { ProblemDataVersionEntity } = require("../problem/problem-data-version.entity.ts");
 const { ProblemSampleEntity } = require("../problem/problem-sample.entity.ts");
 const { ProblemJudgeInfoEntity } = require("../problem/problem-judge-info.entity.ts");
 const { ProblemPermissionType } = require("../problem/problem-access.service.ts");
@@ -70,7 +75,11 @@ test(
         UserPermissionRuleEntity,
         ProblemEntity,
         ProblemSampleEntity,
+        ProblemFileEntity,
+        ProblemDataVersionEntity,
         ProblemJudgeInfoEntity,
+        AiJobEntity,
+        AiTestdataManifestEntity,
         SubmissionEntity,
         SubmissionDetailEntity,
         TeamEntity,
@@ -179,6 +188,9 @@ test(
         archived: false
       });
 
+      const { backfillPrivateTestData } = await import("../../../../deploy/problem-authoring-schema.mjs");
+      await backfillPrivateTestData(db);
+
       // Submissions: public, a hidden problem's (not public), another user's private one, and a team problem's.
       const submission = (id, problemId, submitterId, isPublic) =>
         db.getRepository(SubmissionEntity).save({
@@ -271,7 +283,7 @@ test(
             sessionId: 1,
             exp: Date.now() / 1000 + 60
           })
-        )(s);
+        )(type === SubmissionProgressSubscriptionType.Detail ? await submissionService.findSubmissionById(s.id, true) : s);
 
       // The matrix: who may open each problem.
       const expectedProblemPages = {
@@ -346,6 +358,72 @@ test(
           })
         );
       }
+
+      await t.test("historical private imports, generation and superseded installations need a grant or Modify, with denials winning", async () => {
+        const flags = db.getRepository(ProblemEntity);
+        const read = async (user, id) => problemService.canReadTestData(user, await flags.findOneByOrFail({ id }));
+        for (const id of [11, 12, 13, 14, 15, 16, 17, 18]) await problem(id, true);
+        const files = db.getRepository(ProblemFileEntity);
+        await flags.update(16, { privateTestData: false });
+        await files.insert([
+          {problemId:16,type:"TestData",filename:"sample-managed-"+randomUUID()+"-original.zip",uuid:randomUUID()},
+          {problemId:18,type:"AdditionalFile",filename:"original-"+randomUUID()+".zip",uuid:randomUUID()}
+        ]);
+        await db.getRepository(ProblemDataVersionEntity).insert({
+          problemId:17,version:1,problemType:"Traditional",judgeInfo:{},createdAt:new Date(),digest:"a".repeat(64),
+          testData:[{filename:"dir__AI-managed-"+randomUUID()+"-1.in",uuid:randomUUID()}]
+        });
+        const jobs = db.getRepository(AiJobEntity);
+        for (const [problemId, action, input, state] of [
+          [11, "import", { attachmentToken: randomUUID() }, {}],
+          [12, "all", {}, { generated: { count: 10 } }],
+          [13, "import", {}, { attachmentOriginalDone: true }],
+          [14, "metadata", {}, {}]
+        ]) await jobs.save({ id: randomUUID(), ownerId: users.owner.id, problemId, action, input, state, status: "completed" });
+        const manifest = await db.getRepository(AiTestdataManifestEntity).save({
+          id: randomUUID(), jobId: randomUUID(), problemId: 15, state: "approved", review: true, installed: false,
+          invalidate: false, base: "a".repeat(64), digest: "b".repeat(64), judgeInfo: {}, evidence: {},
+          createdAt: new Date(), expiresAt: new Date()
+        });
+        assert.equal(await read(users.visitor, 14), false, "unclassified historical data stays closed");
+        await backfillPrivateTestData(db);
+        await db.getRepository(AiTestdataManifestEntity).delete(manifest.id);
+        await files.delete({problemId:16});
+        await backfillPrivateTestData(db);
+        await rule("hiddenViewer", P.ReadProblemData, true);
+        await rule("deniedManager", P.ReadProblemData, false);
+        assert.equal(await read(users.visitor, 14), true, "metadata alone does not make ordinary data private");
+        assert.equal(await read(users.deniedManager, 14), false);
+        assert.equal(await read(users.visitor, 18), true, "a download alone is not private test data");
+        for (const id of [11, 12, 13, 15, 16, 17]) {
+          for (const name of ["member", "visitor", "deniedManager"]) assert.equal(await read(users[name], id), false, name);
+          for (const name of ["hiddenViewer", "manager", "admin"]) assert.equal(await read(users[name], id), true, name);
+        }
+        const detail = SubmissionProgressSubscriptionType.Detail;
+        const s = submissions.public;
+        assert.equal(await liveProgress(users.member, s, detail), true);
+        await flags.update(s.problemId, { privateTestData: true });
+        const statements = [];
+        const log = t.mock.method(db.logger, "logQuery", sql => statements.push(sql));
+        try {
+          await submissionList(users.member);
+          assert.equal(await liveProgress(users.member, s), true);
+          assert.equal(await liveProgress(users.member, s, detail), false);
+          assert.equal(await liveProgress(users.member, s, SubmissionProgressSubscriptionType.DetailWithoutTestData), true);
+          assert.equal(await liveProgress(users.hiddenViewer, s, detail), true);
+          assert.equal(await liveProgress(users.manager, s, detail), true);
+          assert.equal(await liveProgress(users.deniedManager, s, detail), false);
+          await rule("hiddenViewer", P.ReadProblemData, false);
+          assert.equal(await liveProgress(users.hiddenViewer, s, detail), false);
+          const start = statements.length;
+          const joined = await submissionService.findSubmissionById(s.id, true);
+          assert.equal((await joined.problem).privateTestData, true);
+          assert.equal(statements.length - start, 1, "one joined delivery read, no lazy problem query");
+          assert.equal(statements.some(sql => /ai_job|ai_testdata_manifest|JSON_EXTRACT/i.test(sql)), false);
+        } finally {
+          log.mock.restore();
+        }
+      });
 
       await t.test("a permission change applies to the next check, in and out of a request", async () => {
         assert.equal(await problemPage(users.member, problems.public), true);

@@ -3,7 +3,8 @@ import {
   SubmissionProgress,
   SubmissionProgressDetails,
   SubmissionProgressType,
-  SubmissionStatus
+  SubmissionStatus,
+  type SubmissionSample
 } from "@libreoj/judge-protocol";
 
 import * as Communication from "./communication";
@@ -30,13 +31,7 @@ enum ProblemType {
 }
 /* eslint-enable @typescript-eslint/no-shadow */
 
-export interface ProblemSample {
-  inputData?: string;
-  outputData?: string;
-  inputFileUuid?: string;
-  outputFileUuid?: string;
-  hidden?: boolean;
-}
+export type ProblemSample = SubmissionSample;
 
 export interface SubmissionExtraInfo<JudgeInfo, SubmissionContent> {
   problemType: ProblemType;
@@ -57,21 +52,23 @@ export interface SubmissionTask<JudgeInfo, SubmissionContent, TestcaseResult, Ex
     compiling(): void;
     compiled(compile: { success: boolean; message: OmittableString }): void;
     startedRunning(samplesCount: number, subtaskFullScores: number[]): void;
-    sampleTestcaseWillEnqueue(
+    runSampleOnce(
       sampleId: number,
       sample: ProblemSample,
-      extraParameters: ExtraParameters
+      extraParameters: ExtraParameters,
+      execute: () => Promise<TestcaseResult>
     ): Promise<TestcaseResult>;
     sampleTestcaseRunning(sampleId: number): void;
     sampleTestcaseFinished(sampleId: number, sample: ProblemSample, result: TestcaseResult): void;
-    testcaseWillEnqueue(
+    runTestcaseOnce(
       subtaskIndex: number,
       testcaseIndex: number,
-      extraParameters: ExtraParameters
+      extraParameters: ExtraParameters,
+      execute: () => Promise<TestcaseResult>
     ): Promise<TestcaseResult>;
     testcaseRunning(subtaskIndex: number, testcaseIndex: number): void;
     testcaseFinished(subtaskIndex: number, testcaseIndex: number, result: TestcaseResult): void;
-    subtaskScoreUpdated(subtaskIndex: number, newScore: number): void;
+    subtaskScoreUpdated(subtaskIndex: number, earnedPoints: number): void;
     finished(status: SubmissionStatus, score: number): void;
   };
 
@@ -180,6 +177,14 @@ export default async function onSubmission<JudgeInfo, SubmissionContent, Testcas
 
     const sampleTestcaseHashes: string[] = [];
     const testcaseHashes: string[][] = [];
+    // Reserve the execution before yielding. Parallel references in a Sum must
+    // observe the same verdict as later cache hits and the final hash table.
+    const executions = new Map<string, Promise<TestcaseResult>>();
+    const runOnce = (hash: string, execute: () => Promise<TestcaseResult>) => {
+      if (finished) return null;
+      if (!executions.has(hash)) executions.set(hash, Promise.resolve().then(execute));
+      return executions.get(hash);
+    };
 
     task.events = {
       compiling() {
@@ -209,15 +214,13 @@ export default async function onSubmission<JudgeInfo, SubmissionContent, Testcas
         }));
         reportRunningProgress();
       },
-      async sampleTestcaseWillEnqueue(sampleId, sample, extraParameters) {
+      async runSampleOnce(sampleId, sample, extraParameters, execute) {
         if (finished) return null;
 
         const testcaseHash = await problemTypeHandler.hashSampleTestcase(judgeInfo, sample, extraParameters);
         sampleTestcaseHashes[sampleId] = testcaseHash;
 
-        if (progress.testcaseResult[testcaseHash]) return progress.testcaseResult[testcaseHash];
-
-        return null;
+        return await runOnce(testcaseHash, execute);
       },
       sampleTestcaseRunning(sampleId) {
         if (finished) return;
@@ -237,7 +240,7 @@ export default async function onSubmission<JudgeInfo, SubmissionContent, Testcas
         }
         reportRunningProgress();
       },
-      async testcaseWillEnqueue(subtaskIndex, testcaseIndex, extraParameters) {
+      async runTestcaseOnce(subtaskIndex, testcaseIndex, extraParameters, execute) {
         if (finished) return null;
         if (!testcaseHashes[subtaskIndex]) testcaseHashes[subtaskIndex] = [];
 
@@ -250,9 +253,7 @@ export default async function onSubmission<JudgeInfo, SubmissionContent, Testcas
         );
         testcaseHashes[subtaskIndex][testcaseIndex] = testcaseHash;
 
-        if (progress.testcaseResult[testcaseHash]) return progress.testcaseResult[testcaseHash];
-
-        return null;
+        return await runOnce(testcaseHash, execute);
       },
       testcaseRunning(subtaskIndex, testcaseIndex) {
         if (finished) return;
@@ -272,9 +273,9 @@ export default async function onSubmission<JudgeInfo, SubmissionContent, Testcas
         }
         reportRunningProgress();
       },
-      subtaskScoreUpdated(subtaskIndex, newScore) {
+      subtaskScoreUpdated(subtaskIndex, earnedPoints) {
         if (finished) return;
-        progress.subtasks[subtaskIndex].score = (newScore * progress.subtasks[subtaskIndex].fullScore) / 100;
+        progress.subtasks[subtaskIndex].score = earnedPoints;
         reportRunningProgress();
       },
       finished(status, score) {
@@ -296,14 +297,13 @@ export default async function onSubmission<JudgeInfo, SubmissionContent, Testcas
     // Not a bug of the judge: no stack
     else if (e instanceof FileContentError) systemMessage = e.message;
     finish(isConfigurationError ? SubmissionStatus.ConfigurationError : SubmissionStatus.SystemError, 0, systemMessage);
-    if (!isConfigurationError) winston.error(`Error on submission task ${task.taskId}, ${e.stack || e}`);
+    // Only the access-controlled result may carry a diagnostic or a test-data binding.
+    if (!isConfigurationError) winston.error(`Submission task ${task.taskId} failed`);
   } finally {
     // Remove this attempt's copy of the submitted file before the task counts as done
     if (task.file)
       await task.file
         .dispose()
-        .catch(error =>
-          winston.error(`Failed to remove the submitted file of task ${task.taskId}: ${error.stack || error}`)
-        );
+        .catch(() => winston.error(`Failed to remove the submitted file of task ${task.taskId}`));
   }
 }

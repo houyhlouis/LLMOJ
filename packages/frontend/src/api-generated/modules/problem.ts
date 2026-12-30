@@ -94,6 +94,18 @@ export const getAllProblemTagsOfAllLocales = createPostApi<void, ApiTypes.GetAll
   "problem/getAllProblemTagsOfAllLocales",
   {}
 );
+export const getProblemDeletionSummary = createPostApi<
+  ApiTypes.DeleteProblemRequestDto,
+  ApiTypes.DeleteProblemResponseDto
+>("problem/getProblemDeletionSummary", {});
+export const archiveProblem = createPostApi<ApiTypes.DeleteProblemRequestDto, ApiTypes.DeleteProblemResponseDto>(
+  "problem/archiveProblem",
+  {}
+);
+export const restoreProblem = createPostApi<ApiTypes.DeleteProblemRequestDto, ApiTypes.DeleteProblemResponseDto>(
+  "problem/restoreProblem",
+  {}
+);
 export const deleteProblem = createPostApi<ApiTypes.DeleteProblemRequestDto, ApiTypes.DeleteProblemResponseDto>(
   "problem/deleteProblem",
   {}

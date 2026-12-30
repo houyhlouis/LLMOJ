@@ -23,16 +23,17 @@ let UserSearch: React.FC<UserSearchProps> = props => {
       placeholder={props.placeholder || _(".placeholder")}
       noResultsMessage={_(".no_result")}
       onGetResultKey={result => result.id}
-      onSearch={async input => {
+      onSearch={async (input, signal) => {
         const wildcardStart = input.startsWith("*");
         if (wildcardStart) input = input.substr(1);
         if (!input) return [];
 
-        const { requestError, response } = await api.user.searchUser({
-          query: input,
-          wildcard: wildcardStart ? "Both" : "End"
-        });
+        const { requestCancelled, requestError, response } = await api.user.searchUser(
+          { query: input, wildcard: wildcardStart ? "Both" : "End" },
+          { signal }
+        );
 
+        if (requestCancelled) return [];
         if (requestError) toast.error(requestError(_));
         else return response.userMetas;
 

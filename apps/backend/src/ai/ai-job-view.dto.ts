@@ -1,4 +1,11 @@
-import { ApiProperty, ApiSchema } from "@nestjs/swagger";
+import { ApiExtraModels, ApiProperty, ApiSchema, getSchemaPath } from "@nestjs/swagger";
+
+import type { Entry, Review } from "./ai-attachment-review";
+import type { TranslationReview } from "./ai-translation";
+import { urlOriginView } from "./ai-url-material";
+import { dto } from "./v2/schema";
+
+import { AiMeasurementsDto } from "./observability/measurement.dto";
 
 import { BuildProvenanceDto, WorkerProvenanceDto } from "../health/build-provenance.dto";
 
@@ -60,8 +67,16 @@ export class AiRelevantActionDto {
 
   jobId: string;
 }
+export class AiPublicationDto {
+  @ApiProperty({ enum: ["none", "pending", "active", "stale", "superseded", "discarded", "expired", "unknown"] })
+  state: string;
+
+  @ApiProperty({ nullable: true }) activated: number;
+}
 export class AiJobSummaryDto {
   id: string;
+
+  @ApiProperty({ type: AiPublicationDto, required: false }) publication?: AiPublicationDto;
 
   @ApiProperty({ nullable: true, type: AiJobProblemDto }) problem: AiJobProblemDto;
 
@@ -257,8 +272,8 @@ const metricsSchema = { description: "Measured AI import work.", additionalPrope
 const measured = { type: Number, nullable: true };
 @ApiSchema(metricsSchema)
 class AiWorkCountsDto {
-  @ApiProperty() fresh: number;
-  @ApiProperty() reused: number;
+  @ApiProperty(measured) fresh: number;
+  @ApiProperty(measured) reused: number;
 }
 @ApiSchema(metricsSchema)
 class AiMetricTokensDto {
@@ -303,7 +318,67 @@ export class AiJobMetricsDto {
   @ApiProperty({ type: AiPhaseMetricsDto }) phases: AiPhaseMetricsDto;
   @ApiProperty({ type: String, nullable: true }) priceTableVersion: string;
 }
+const administratorDetail = {
+  description: "Changed metrics-only detail for an administrator without owner access.",
+  additionalProperties: false
+};
+@ApiSchema(administratorDetail)
+export class AiJobAdministratorDetailDto {
+  @ApiProperty({ type: Boolean, enum: [false] }) unchanged: false;
+  @ApiProperty() id: string;
+  @ApiProperty() revision: number;
+  @ApiProperty({ nullable: true, type: AiJobMetricsDto }) metrics: AiJobMetricsDto | null;
+}
+
+class AiTranslationChangeDto {
+  @ApiProperty({ enum: ["title", "sectionTitle", "text"] }) field: "title" | "sectionTitle" | "text";
+  @ApiProperty({ required: false }) sectionIndex?: number;
+  @ApiProperty() current: string;
+  @ApiProperty() proposed: string;
+}
+
+class AiTranslationReviewDto implements TranslationReview {
+  @ApiProperty() revision: string;
+  @ApiProperty({ enum: ["zh_CN", "en_US"] }) locale: TranslationReview["locale"];
+  @ApiProperty({ enum: ["absent", "untouched", "partial", "complete"] }) state: TranslationReview["state"];
+  @ApiProperty({ type: [AiTranslationChangeDto] }) changes: AiTranslationChangeDto[];
+}
+
+const AiImportOriginDto = dto("AiImportOriginDto", urlOriginView);
+
+// Retain the common envelope's fields for clients generated from the object schema.
+const detailVariants = {
+  description: "Job detail, administrator metrics, an unchanged revision or an expected error.",
+  oneOf: [
+    {
+      required: ["unchanged", "id", "revision", "summary"],
+      properties: { unchanged: { type: "boolean", enum: [false] } }
+    },
+    { $ref: getSchemaPath(AiJobAdministratorDetailDto) },
+    {
+      type: "object",
+      additionalProperties: false,
+      required: ["unchanged", "id", "revision"],
+      properties: { unchanged: { type: "boolean", enum: [true] }, id: { type: "string" }, revision: { type: "number" } }
+    },
+    {
+      type: "object",
+      additionalProperties: false,
+      required: ["error"],
+      properties: { error: { type: "string" }, message: { type: "string" } }
+    }
+  ]
+};
+@ApiExtraModels(AiJobAdministratorDetailDto)
+@ApiSchema(detailVariants)
 export class AiJobDetailResponseDto extends AiViewResponseDto {
+  @ApiProperty({ required: false }) testDataWithheld?: boolean;
+  @ApiProperty({ type: AiPublicationDto, required: false }) publication?: AiPublicationDto;
+  @ApiProperty({ type: AiTranslationReviewDto, required: false }) translationReview?: AiTranslationReviewDto;
+  @ApiProperty({ type: AiImportOriginDto, required: false }) importOrigin?: InstanceType<typeof AiImportOriginDto>;
+
+  @ApiProperty({ nullable: true, required: false, type: AiMeasurementsDto }) measurements?: AiMeasurementsDto;
+
   @ApiProperty({ nullable: true, required: false, type: AiJobMetricsDto }) metrics?: AiJobMetricsDto;
 
   @ApiProperty({ nullable: true, required: false }) errorCode?: string;
@@ -409,6 +484,8 @@ export class AiDeploymentIdentityResponseDto extends AiViewResponseDto {
   workersTruncated?: boolean;
 }
 export class AiDiagnosticExportResponseDto extends AiViewResponseDto {
+  @ApiProperty({ type: Object, required: false }) sections?: Record<string, unknown>;
+
   exportVersion?: number;
 
   exportedAt?: string;
@@ -437,6 +514,18 @@ class AiGenerationRangeDto {
   max: number;
 }
 
+class AiGenerationContingencyDto {
+  step: string;
+  max: number;
+}
+
+class AiGenerationEstimateDto extends AiGenerationRangeDto {
+  ordinary: AiGenerationRangeDto;
+  contingent: AiGenerationRangeDto;
+  maximum: number;
+  contingencies: AiGenerationContingencyDto[];
+}
+
 class AiImportPhaseDto {
   action: string;
   purpose: string;
@@ -445,16 +534,59 @@ class AiImportPhaseDto {
 }
 
 class AiImportSourcesDto {
-  @ApiProperty({ enum: ["photo", "markdown", "text"] }) kind: string;
+  @ApiProperty({ enum: ["photo", "markdown", "text", "package", "url"] }) kind: string;
   attachment: boolean;
 }
 
+class AiAttachmentEntryDto implements Entry {
+  @ApiProperty() id: string;
+  @ApiProperty() archivePath: string;
+  @ApiProperty() filename: string;
+  @ApiProperty() size: number;
+  @ApiProperty({ enum: ["public_attachment", "public_header", "private_helper", "validation_pair", "unknown"] })
+  kind: Entry["kind"];
+  @ApiProperty() selectable: boolean;
+  @ApiProperty({ required: false }) pairId?: string;
+  @ApiProperty({ enum: ["input", "output"], required: false }) role?: Entry["role"];
+}
+
+class AiAttachmentReviewDto implements Review {
+  @ApiProperty() digest: string;
+  @ApiProperty({ type: [AiAttachmentEntryDto] }) entries: AiAttachmentEntryDto[];
+  @ApiProperty({ type: [String] }) skippedFiles: string[];
+  @ApiProperty({ type: Boolean, enum: [true] }) originalPrivate: true;
+}
+
+class AiImportScopeDto {
+  @ApiProperty({ type: [String] }) gaps: string[];
+  @ApiProperty({ type: [String] }) actions: string[];
+  @ApiProperty({ type: [String] }) requirements: string[];
+  @ApiProperty({ type: [String] }) unavailable: string[];
+  @ApiProperty({ type: [String] }) optionalUnavailable: string[];
+}
+class AiAuthoringLimitsDto {
+  jobRequests: number;
+  userDailyRequests: number;
+  userDailyTokens: number;
+  concurrentRequests: number;
+  paused: boolean;
+}
+
 export class AiImportPreflightResponseDto extends AiViewResponseDto {
+  scopeDigest?: string;
+  expectedRevision?: string;
+  @ApiProperty({ type: AiAuthoringLimitsDto, required: false }) limits?: AiAuthoringLimitsDto;
+  @ApiProperty({ enum: ["legacy", "graph"], required: false }) engine?: string;
+  @ApiProperty({ type: AiAttachmentReviewDto, required: false }) attachmentReview?: AiAttachmentReviewDto;
+  @ApiProperty({ type: AiImportScopeDto, required: false }) scope?: AiImportScopeDto;
+  materialHandle?: string;
+  materialExpiresAt?: string;
+  @ApiProperty({ enum: ["structured", "model"], required: false }) extraction?: string;
   phases?: AiImportPhaseDto[];
   sources?: AiImportSourcesDto;
   @ApiProperty({ enum: ["required", "optional", "off"], required: false }) searchPolicy?: string;
   expectedCases?: number;
-  estimatedGenerations?: AiGenerationRangeDto;
+  estimatedGenerations?: AiGenerationEstimateDto;
 }
 
 class AiRetryStepDto {
@@ -466,7 +598,8 @@ class AiRepeatedStepDto extends AiRetryStepDto {
 }
 
 export class AiRetryPreviewResponseDto extends AiViewResponseDto {
+  @ApiProperty({ type: Number, nullable: true }) attemptSeconds?: number | null;
   repeats?: AiRepeatedStepDto[];
   reuses?: AiRetryStepDto[];
-  newGenerations?: AiGenerationRangeDto;
+  newGenerations?: AiGenerationEstimateDto;
 }

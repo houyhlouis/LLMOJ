@@ -4,7 +4,9 @@
 
 Self Eval lets contestants test their code on a small set of hidden pretests during a contest. It exists **only in NOI / OI contests**, and only when the contest's manager turns it on; it's off by default. IOI, Strict IOI and ICPC contests, ordinary problem pages and submission pages don't have it.
 
-During the contest, open a contest problem and click **Self Eval**. Enter your code, choose a language and compiler options the contest allows, and click **Run Self Eval**. You see the status, score, subtask scores, time and memory, and nothing else: the pretest input, expected output, your program's output, compiler messages and checker messages stay hidden. A Self Eval run isn't a submission: it doesn't change official scores, accepted counts or the scoreboard. Official NOI / OI results stay hidden as the contest rule requires.
+During the contest, open a contest problem and click **Self Eval**. Enter your code, choose a language and compiler options the contest allows, and click **Run Self Eval**. If the reply is lost or incomplete, the page says so. Clicking **Run Self Eval** again with the same code and options reuses the same operation ID (kept on the open page and retained by the server for 30 days), so it recovers the existing run without creating a second one or charging your quota twice. If another account signed in meanwhile in the same browser, the request is refused (`OPERATION_OWNER_CHANGED`); copy your work and reload.
+
+You see the status, score, subtask scores, time and memory, and nothing else: the pretest input, expected output, your program's output, compiler messages and checker messages stay hidden. Scores for the selected subtasks are rescaled and computed with exact fractions, then rounded once half up for the total (displayed subtask scores are rounded to one decimal place). A Self Eval run isn't a submission: it doesn't change official scores, accepted counts or the scoreboard. Official NOI / OI results stay hidden as the contest rule requires.
 
 ## Turning it on
 
@@ -15,7 +17,7 @@ During the contest, open a contest problem and click **Self Eval**. Enter your c
 5. Tick the confirmation that these programs generated the current official data, then click **Save make.cpp / std.cpp**.
 6. Click **Prepare pretest data** and refresh until the set is Ready.
 
-Steps 5 and 6 must be finished before the contest starts.
+Steps 5 and 6 must be finished before the contest starts. Repeating **Prepare pretest data** for a matching pending set reuses the existing preparation job rather than creating a duplicate; replacing an unused set cancels the superseded job in the same transaction.
 
 Configuring Self Eval needs permission to manage the contest, edit the problem and edit its test data. Contestants need permission to take part in the contest, submit to the problem and run self-evaluations. The usual contest, problem and team access rules still apply.
 
@@ -36,7 +38,7 @@ When it finishes, the generated programs appear in the configuration and you cli
 - Runs refused for invalid input, missing permission, missing data or failed preparation don't count.
 - Each account can have at most three runs waiting at once, and simultaneous requests can't go over the limit.
 - A set has at most 20 subtasks, with one generated test for each configured subtask. Each input and each expected output may be up to 4 MiB, and the whole set up to 16 MiB.
-- make.cpp and the validator run with the time and memory limits AI generation checked them with (5 seconds and 512 MiB); entered by hand, with the problem's limits, at least 1 second and 128 MiB. std.cpp runs with the problem's limits.
+- make.cpp and the validator run with the time and memory limits AI generation checked them with (5 seconds and 512 MiB); entered by hand, with the problem's limits, at least 1 second and 128 MiB. std.cpp runs with the problem's limits. When AI generation uses `-fwhole-program` on standalone GCC helpers (`LLMOJ_AI_WHOLE_PROGRAM=1`), it also runs a pure link check before publication: `make.cpp` and `validator.cpp` are each compiled once without `-fwhole-program`, with `-O0` and the preprocessor macros of an optimized build (`-D__OPTIMIZE__=1 -U__NO_INLINE__ -D_FORTIFY_SOURCE=3`), and nothing is run (the 4 MiB limit applies here, when Self Eval prepares its set). Preparation of deterministic AI-generated sets pins `ai:datasetSeeds:1` (`selfEval.caseValueVersion === 1`); saving unchanged generator bytes preserves it, while replacing with manual source restores the manual contract.
 
 These limits are LLMOJ settings, not the rules of any particular NOI event. Passing Self Eval doesn't guarantee full marks in official judging.
 

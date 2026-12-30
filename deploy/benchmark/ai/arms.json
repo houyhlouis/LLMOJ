@@ -1,0 +1,90 @@
+{
+  "commit": "965f1b4b9be505b62c450ca609b7f5faa8a0dfe6",
+  "settings": {
+    "LLMOJ_AI_DISPATCH_IDENTITY": "1",
+    "LLMOJ_AI_PROJECT_PROMPTS": "1",
+    "LLMOJ_AI_TUTORIAL_SCORING": "1",
+    "LLMOJ_AI_COMPACT_CALIBRATION": "1",
+    "LLMOJ_AI_CALIBRATION_SHORTLIST": "0",
+    "LLMOJ_AI_BOUNDED_SOURCE_REVIEWS": "1",
+    "LLMOJ_AI_SOURCE_REVIEW_BYTES": "49152",
+    "LLMOJ_AI_DEPENDENCY_RECEIPTS": "0",
+    "LLMOJ_AI_SHARED_QUALIFICATION": "0",
+    "LLMOJ_AI_TESTDATA_MANIFEST": "1",
+    "LLMOJ_AI_CANDIDATE_PREVIEW": "0",
+    "LLMOJ_AI_REMOTE_PROMOTION": "0",
+    "LLMOJ_AI_REQUIRE_VERIFIED_PROVENANCE": "0"
+  },
+  "arms": {
+    "B0": {},
+    "B1-shared": { "LLMOJ_AI_SHARED_QUALIFICATION": "1" },
+    "B1-receipts": { "LLMOJ_AI_DEPENDENCY_RECEIPTS": "1" },
+    "B1-promotion": { "LLMOJ_AI_REMOTE_PROMOTION": "1" },
+    "B1": {
+      "LLMOJ_AI_SHARED_QUALIFICATION": "1",
+      "LLMOJ_AI_DEPENDENCY_RECEIPTS": "1",
+      "LLMOJ_AI_REMOTE_PROMOTION": "1"
+    }
+  },
+  "scripted": {
+    "model": "fixture-v1",
+    "tokenModel": {
+      "bytesPerToken": 4,
+      "cachedFraction": 0.25,
+      "cacheWriteFraction": 0.125,
+      "timeoutMs": 5000
+    },
+    "timingPresets": {
+      "fast": { "firstTokenMs": 15, "tokensPerSecond": 10000 },
+      "realistic": {
+        "firstTokenMs": 1200,
+        "uncachedMsPerThousand": 150,
+        "cachedMsPerThousand": 20,
+        "tokensPerSecond": 90,
+        "difficultyFactor": { "ordinary": 1, "difficult": 2 },
+        "reasoningFactor": {
+          "import": 0.25,
+          "translate": 0.1,
+          "tutorial.translate": 0.1,
+          "source": 0.25,
+          "tags": 0.25,
+          "difficulty": 1,
+          "tutorial": 1,
+          "contract": 0.5,
+          "plan": 1.5,
+          "quality-plan": 2,
+          "make": 1,
+          "small-make": 0.5,
+          "validator": 0.5,
+          "std": 2,
+          "oracle": 1,
+          "alternative": 2,
+          "challenge": 1,
+          "checker": 1.5,
+          "interactor": 1.5,
+          "manager": 1.5,
+          "grader": 1.5,
+          "tool": 1,
+          "tool-result": 0,
+          "test": 0
+        }
+      }
+    },
+    "syntheticPricePerMillion": { "input": 2, "read": 0.2, "write": 2.5, "output": 6 },
+    "syntheticSearchCreditPrice": 0.01
+  },
+  "fixtureDigests": {
+    "ledger": "5c3fd0466cb3abb2b4af64f7eb8f18462371893fc0ce3a4c644ae1e7eea1862e",
+    "pairs": "2db69925c888623cdffe9fb998b5d5f5f7b6509439cca3cd5119154973a5487c",
+    "weave": "4e6457b6574f14a4ec1d55b82d19568ee422ed5af11be55f8846821f83310ffc",
+    "cairns": "719706c2290bfe40988ae844947b3cc19bb9cf90027f0996c634b334fbf538a1",
+    "signal": "b51c1789292e8436f0c4812890fcb74d428b62ff3fc106fd36fe33c3f730776d",
+    "summit": "8ab0dc6462ed3a33ba3aac9f0b7ca444760f179e33a97e4984f0956a31ea5bee",
+    "interval": "fab4057176a41785e2c1ac25f926b9cc9a16f8d19455a9219d4a84c7f782b2dd",
+    "transit": "d0e755bad42742554884b8dd75d5228495ea29a49c56d32b2dfc5e139ca17d30",
+    "ferry": "ef2ddbd318bba5bc2c481705156018349a28fd5f7d906b54a2913af0abc3dad9",
+    "reservoir": "110259e4f2cc7656322eb4686a96908fdc2f018aa7b4f1834723746f4131a56c",
+    "lantern": "a502dae97bec1043d6a9a093eddbfff73e6f0d80d50a1b2160cfe1ae66cef078",
+    "relay": "7552de5c7f0c26832c6116e3c8ceb47c26f5e47997365efece218cdd43cef8df"
+  }
+}

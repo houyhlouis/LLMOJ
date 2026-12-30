@@ -11,6 +11,8 @@ return {
     github: "GitHub"
   },
   subway_graph: {
+    label: "每天的提交数量，可用方向键逐日查看。",
+    unavailable: "暂时无法显示活动日历，请检查时区。",
     start_of_week: "1",
     week: {
       1: "周一",

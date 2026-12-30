@@ -9,9 +9,10 @@ import { createHash } from "crypto";
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { InjectDataSource } from "@nestjs/typeorm";
 
-import { DataSource, EntityManager } from "typeorm";
+import { DataSource, EntityManager, In } from "typeorm";
 
 import { ContestEntity } from "./contest.entity";
+import { invalidateGrades } from "./contest-grade-generation";
 import { ContestProblemEntity } from "./contest-problem.entity";
 import { ContestAccessService } from "./contest-access.service";
 import { contestSubmissionsOpen } from "./contest-policy";
@@ -19,6 +20,8 @@ import { filename, text } from "./contest-input";
 
 import type { ContestRequestData } from "./contest-request.dto";
 
+import { AccessTransaction, accessManager } from "../access/access-transaction";
+import { slotsWithRevision } from "../submission/contest-score-revision.service";
 import { UserEntity } from "../user/user.entity";
 import { ProblemService } from "../problem/problem.service";
 import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-access.service";
@@ -28,6 +31,7 @@ import { ProblemFileType } from "../problem/problem-file.entity";
 import { SubmissionEntity } from "../submission/submission.entity";
 import { FileService, MinioSignFor } from "../file/file.service";
 import { FileEntity } from "../file/file.entity";
+import { LocalizedContentEntity, LocalizedContentType } from "../localized-content/localized-content.entity";
 import { Locale } from "../common/locale.type";
 import { logger } from "../logger";
 
@@ -65,15 +69,42 @@ export class ContestProblemService {
     };
   }
 
-  async problemList(contestId: number) {
-    const rows = await this.db
-      .getRepository(ContestProblemEntity)
-      .find({ where: { contestId }, order: { position: "ASC", id: "ASC" } });
+  async problemList(contestId: number, view?: AccessTransaction) {
+    const snapshot = accessManager(view);
+    const repository = (snapshot ?? this.db).getRepository(ContestProblemEntity);
+    const rows =
+      view && "snapshot" in view
+        ? await slotsWithRevision(view, contestId)
+        : await repository.find({ where: { contestId }, order: { position: "ASC", id: "ASC" } });
+    if (snapshot) {
+      const missing = rows.filter(p => !p.title);
+      for (let i = 0; i < missing.length; i += 256) {
+        const page = missing.slice(i, i + 256);
+        /* eslint-disable no-await-in-loop -- Batched fallback titles must stay in the authorized snapshot. */
+        const problems = await snapshot.find(ProblemEntity, {
+          where: { id: In(page.map(p => p.problemId)) },
+          select: { id: true, locales: true }
+        });
+        if (problems.length !== page.length) throw new NotFoundException();
+        const titles = await snapshot.find(LocalizedContentEntity, {
+          where: problems.map(p => ({ objectId: p.id, type: LocalizedContentType.ProblemTitle, locale: p.locales[0] })),
+          select: { objectId: true, data: true }
+        });
+        /* eslint-enable no-await-in-loop */
+        const byId = new Map(titles.map(row => [row.objectId, row.data]));
+        for (const slot of page) slot.title = byId.get(slot.problemId);
+      }
+      return rows.map(p => this.problemMeta(p));
+    }
     return await Promise.all(
-      rows.map(async p => ({
-        ...this.problemMeta(p),
-        title: p.title || (await this.problems.getProblemLocalizedTitle(await p.problem, (await p.problem).locales[0]))
-      }))
+      rows.map(async p => {
+        const meta = this.problemMeta(p);
+        if (!p.title) {
+          const problem = await p.problem;
+          meta.title = await this.problems.getProblemLocalizedTitle(problem, problem.locales[0]);
+        }
+        return meta;
+      })
     );
   }
 
@@ -86,6 +117,7 @@ export class ContestProblemService {
         lock: { mode: "pessimistic_write" }
       });
       if (!contest) throw new NotFoundException();
+      await invalidateGrades(manager, id, true);
       return await change(manager);
     });
   }
@@ -150,7 +182,8 @@ export class ContestProblemService {
         throw new BadRequestException("Problem already has contest submissions");
       const cleanup = await this.files.deleteFile(
         row.attachments.map(a => a.uuid),
-        manager
+        manager,
+        true
       );
       await manager.remove(row);
       return cleanup;
@@ -278,7 +311,8 @@ export class ContestProblemService {
         memoryLimit: (judgeInfo as Partial<ProblemJudgeInfoCommunication> & Partial<ProblemJudgeInfoTraditional>)
           ?.memoryLimit
       },
-      submittable: submittable && contestSubmissionsOpen(contest, manager, now)
+      isArchived: !!problem.isArchived,
+      submittable: !problem.isArchived && submittable && contestSubmissionsOpen(contest, manager, now)
     };
   }
 
@@ -346,7 +380,7 @@ export class ContestProblemService {
       if (!file) throw new NotFoundException();
       row.attachments = row.attachments.filter(a => a.uuid !== file.uuid);
       await manager.save(row);
-      remove = await this.files.deleteFile(file.uuid, manager);
+      remove = await this.files.deleteFile(file.uuid, manager, true);
     });
     remove().catch(e => logger.error(`Failed to remove an attachment for contest problem ${problemId}: ${e}`));
     return {};

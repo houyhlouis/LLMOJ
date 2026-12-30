@@ -61,17 +61,22 @@ test('detail leads with typed blocking data, one timeline, and safe contract/cor
   syncWorkflowTimeline(job);
   const view = Object.create(AiJobViewService.prototype);
   view.authorizedJob = async () => job;
-  view.coordinator = { assertEvidenceAccess: async () => {} };
+  view.coordinator = { assertJobAccess: async () => {}, canReadEvidence: async () => true, assertEvidenceAccess: async () => {} };
   view.workflow = { retryOptions: () => ['regenerate'], repairRoles: () => [] };
   view.usage = { jobTotals: async () => new Map(), generations: async () => [], generationCounts: async () => ({ logicalGenerations: 1, legacyGenerationRequests: 0 }), recentFailures: async () => [], stageTotals: async () => new Map() };
   view.problemRows = async () => new Map();
   view.db = { getRepository: () => ({ find: async () => [{ fatal: true, runToken: job.runToken, kind: 'time_limit', observation: { role: 'quality-alt-0', artifacts: [] } }] }) };
+  job.state.translationReview = {locale: 'zh_CN', revision: 'r1', state: 'partial',
+    changes: [{field: 'title', current: 'Saved', proposed: 'SUGGESTION_FOR_OWNER'}]};
   const detail = await view.detail({ id: 1 }, { id: job.id });
+  assert.deepEqual(detail.translationReview, job.state.translationReview);
+  const diagnostic = await view.detail({ id: 1 }, { id: job.id }, true);
+  assert(!JSON.stringify(diagnostic).includes('SUGGESTION_FOR_OWNER'));
   assert.equal(detail.blockingReason.kind, 'candidate_baseline');
-  assert.deepEqual(detail.blockingReason.data, flow.blocking);
+  assert.deepEqual(detail.blockingReason.data, {...flow.blocking,corpus:"protected_holdout"});
   assert.equal(detail.summary.attention.code, 'baseline_challenge');
   assert.deepEqual(detail.technical.taskContract, flow.contract.value);
-  assert.deepEqual(detail.technical.corpusMembership, flow.corpus);
+  assert.deepEqual(detail.technical.corpusMembership, [{id:"final-1",class:"sealed_final",modelAccess:"private",protected:true}]);
   assert.deepEqual(detail.technical.candidates, flow.candidates);
   assert.deepEqual(detail.technical.regressions, flow.regressions);
   assert.deepEqual(detail.technical.receipts, flow.receipts);
@@ -123,7 +128,7 @@ test('an old timeline keeps the verified source of its own backend across releas
   advanceStage(job, 'testdata.generate');
   const view = Object.assign(Object.create(AiJobViewService.prototype), {
     db, judges: { listJudgeClients: async () => [] }, authorizedJob: async () => job,
-    coordinator: { assertEvidenceAccess: async () => {} }, workflow: { retryOptions: () => [], repairRoles: () => [] },
+    coordinator: { assertJobAccess: async () => {}, canReadEvidence: async () => true, assertEvidenceAccess: async () => {} }, workflow: { retryOptions: () => [], repairRoles: () => [] },
     usage: { jobTotals: async () => new Map(), generations: async () => [], generationCounts: async () => ({}),
       recentFailures: async () => [], stageTotals: async () => new Map() }, problemRows: async () => new Map()
   });
@@ -264,8 +269,8 @@ test('changed detail includes exactly the legacy job panels, with unchanged and 
     planRepair: { schemaVersion: 2, spent: 1, limit: 1, status: 'accepted', rejectedFields: 1, structuredOutput: 'prompt_fallback' },
     allocationReview: { mode: 'coverage', reason: 'PARTIAL_CREDIT_ALLOCATION', digest: 'a'.repeat(64), changes: [] },
     caseAllocation: { count: 25, capacity: [{ subtask: 1, requested: 2, allocated: 3 }] },
-    qualityValidation: { samplesPassed: 2, fuzzPassed: 64, targets: [{ id: 'target', kills: 1 }] },
-    repair: { automatic: 1, revisions: [{ round: 1, role: 'std', from: 'b'.repeat(64), to: 'c'.repeat(64), signature: 'PRIVATE_SIGNATURE', diff: { text: 'PRIVATE_DIFF', added: 1, removed: 1, truncated: false } }] },
+    qualityValidation: { version: 1, fuzzPassed: 64, challengeResults: [], replacements: [] },
+    repair: { automatic: 1, revisions: [{ round: 1, role: 'std', caseOrigin: 'program_source', from: 'b'.repeat(64), to: 'c'.repeat(64), signature: 'PRIVATE_SIGNATURE', diff: { text: 'PRIVATE_DIFF', added: 1, removed: 1, truncated: false } }] },
     tutorialBindings: [{ discussionId: 8, locale: 'en_US', sha256: 'd'.repeat(64), at: '2026-11-07T10:01:00Z' }],
     tutorialChecks: { ['d'.repeat(64)]: { result: 'rejected', samples: 1, reason: 'Synthetic mismatch' } },
     runs: [{ at: '2026-11-07T10:02:00Z', operation: 'generate', seconds: 3, result: 'time_limit' }],
@@ -276,9 +281,12 @@ test('changed detail includes exactly the legacy job panels, with unchanged and 
   let allowed = true, reads = 0, totalsReads = 0, authorizationChecks = 0;
   const coordinator = {
     policy: async () => ({ paused: false }),
-    assertEvidenceAccess: async () => { authorizationChecks++; if (!allowed) throw new AiError('PERMISSION_DENIED'); }
+    canReadEvidence: async () => true,
+    assertJobAccess: async () => { authorizationChecks++; if (!allowed) throw new AiError('PERMISSION_DENIED'); }
   };
-  const workflow = { retryOptions: () => ['repair'], repairRoles: () => ['std'] };
+  let currentCode='d'.repeat(64);
+  const workflow = { retryOptions: () => ['repair'], repairRoles: () => ['std'],
+    tutorialCodes:async()=>new Map([[job.id,new Map([[8,currentCode]])]]) };
   const usage = { jobTotals: async (owner, ids) => { totalsReads++; assert.equal(owner, 1); assert.deepEqual(ids, [job.id]); return new Map([[job.id, reported]]); },
     generations: async () => [], generationCounts: async () => ({ logicalGenerations: 1, legacyGenerationRequests: 0 }),
     recentFailures: async () => [], stageTotals: async () => new Map() };
@@ -304,7 +312,7 @@ test('changed detail includes exactly the legacy job panels, with unchanged and 
   assert.deepEqual(detail.job.result.workflow, job.state.workflow);
   assert.deepEqual(detail.job.result.planRepair, job.state.planRepair);
   assert.deepEqual(detail.job.result.allocationReview, job.state.allocationReview);
-  assert.deepEqual(detail.job.result.testdataQuality, job.state.qualityValidation);
+  assert.deepEqual(JSON.parse(JSON.stringify(detail.job.result.testdataQuality)), job.state.qualityValidation);
   assert.deepEqual(detail.job.result.caseCapacity, job.state.caseAllocation.capacity);
   assert.deepEqual(detail.job.result.failure, failure);
   assert.equal(detail.job.result.observationCount, 2);
@@ -316,17 +324,23 @@ test('changed detail includes exactly the legacy job panels, with unchanged and 
   assert.equal(reads, 2, 'both routes enrich through the same serializer path');
   assert(!Object.hasOwn(detail.summary, 'job'));
   assert(!Object.hasOwn(detail.summary, 'result'));
+  assert.equal(detail.job.result.tutorials[0].status,"rejected");
+  currentCode='e'.repeat(64);
+  const refreshed=await view.detail({id:1},{id:job.id,ifRevision:job.revision});
+  assert.equal(refreshed.unchanged,false);
+  assert.deepEqual(refreshed.job.result.tutorials,[{discussionId:8,locale:"en_US",status:"unchecked"}]);
+  delete job.state.tutorialBindings;
   const unchanged = await view.detail({ id: 1 }, { id: job.id, ifRevision: job.revision });
   assert.deepEqual(unchanged, { unchanged: true, id: job.id, revision: job.revision });
-  assert.equal(reads, 2, 'unchanged replies do not load legacy panels');
-  assert.equal(totalsReads, 2);
-  assert.equal(authorizationChecks, 3);
+  assert.equal(reads, 3, 'unchanged replies do not load legacy panels');
+  assert.equal(totalsReads, 3);
+  assert.equal(authorizationChecks, 6, 'the legacy list checks current problem access too');
   await assert.rejects(view.detail({ id: 2 }, { id: job.id }), /NO_SUCH_JOB/);
   await assert.rejects(serializeAiJobs({ id: 2 }, [job], { workflow, usage, evidence: ai.evidence }), /PERMISSION_DENIED/);
   allowed = false;
   await assert.rejects(view.detail({ id: 1 }, { id: job.id }), /PERMISSION_DENIED/);
   await assert.rejects(view.detail({ id: 1 }, { id: job.id, ifRevision: job.revision }), /PERMISSION_DENIED/);
-  assert.equal(reads, 2);
+  assert.equal(reads, 3);
   allowed = true;
   const enrich = ai.evidence.summaries;
   ai.evidence.summaries = async jobs => { const result = await enrich(jobs); allowed = false; return result; };

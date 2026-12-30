@@ -4,6 +4,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { createRequire } from "node:module";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -17,6 +18,7 @@ import {
   readPermissionDefinitions
 } from "../bootstrap-admin.mjs";
 import { databaseOptions, ensureStorageBucket, minioOptions } from "../bootstrap-services.mjs";
+import { assertListener, guardEndpoints, OwnershipError, processStamp } from "./ownership.mjs";
 
 const script = fileURLToPath(import.meta.url);
 const root = path.resolve(import.meta.dirname, "../..");
@@ -26,11 +28,13 @@ const require = createRequire(path.join(backend, "package.json"));
 const host = "127.0.0.1";
 const serviceNames = ["mariadb", "redis", "minio"];
 const defaultBase = 28400;
-const usage = `node deploy/dev/stack.mjs start|stop|reset|frontend|seed [--dir DIR] [--base-port N]
+const usage = `node deploy/dev/stack.mjs start|stop|reset|backend|frontend|seed [--dir DIR] [--base-port N]
 start creates or restarts the three private services. Build the protocol and backend first.
+backend starts this stack's foreground backend and registers its process for judge attachment.
 stop keeps the data. reset stops the services and removes the marked stack directory.
 seed installs the optional contributor fixture in this stack. Use a separate fresh stack for capacity benchmarks.
 frontend runs the Vite development server in the foreground. Stop the frontend and backend with Ctrl-C.
+Run node deploy/dev/judge.mjs --help to attach a disposable judge. Stop it before stopping this stack.
 DIR defaults to .dev-stack in the checkout. On Ubuntu use --dir /var/tmp/llmoj-dev-$(id -u) if AppArmor restricts MariaDB.
 --base-port (start only) defaults to 28400. The seven consecutive ports are backend, metrics, frontend, MariaDB, Redis, MinIO API and console.
 Set LLMOJ_MINIO_BINARY to the absolute path of minio or provide runtime/minio in the checkout.`;
@@ -39,6 +43,12 @@ class StackError extends Error {}
 const fail = message => {
   throw new StackError(message);
 };
+
+export function stackDatabaseOptions(config) {
+  // Grading and systemd startup can outlast the bootstrap socket idle limit.
+  // Bound statements on MariaDB without closing the session between queries.
+  return { ...databaseOptions(config), socketTimeout: 0, queryTimeout: 10000 };
+}
 
 export function portsFor(base) {
   if (!Number.isSafeInteger(base) || base < 1024 || base > 65529) fail("Choose a base port between 1024 and 65529.");
@@ -56,19 +66,26 @@ export function portsFor(base) {
 export function parseOptions(args) {
   const { values, positionals } = parseArgs({
     args,
-    options: { dir: { type: "string" }, "base-port": { type: "string" } },
+    options: { dir: { type: "string" }, "base-port": { type: "string" }, tree: { type: "string" } },
     allowPositionals: true
   });
   const [command] = positionals;
-  if (positionals.length !== 1 || !["start", "stop", "reset", "frontend", "seed"].includes(command)) fail(usage);
+  if (positionals.length !== 1 || !["start", "stop", "reset", "backend", "frontend", "seed"].includes(command))
+    fail(usage);
   let base;
   if (values["base-port"] !== undefined) {
     if (command !== "start" || !/^\d+$/.test(values["base-port"])) fail(usage);
     base = Number(values["base-port"]);
     portsFor(base);
   }
-  if (values.dir === "") fail(usage);
-  return { command, dir: path.resolve(values.dir ?? path.join(root, ".dev-stack")), base };
+  if (values.dir === "" || (values.tree !== undefined && (!["start", "seed"].includes(command) || !values.tree)))
+    fail(usage);
+  return {
+    command,
+    dir: path.resolve(values.dir ?? path.join(root, ".dev-stack")),
+    base,
+    ...(values.tree ? { tree: path.resolve(values.tree) } : {})
+  };
 }
 
 export function newSecrets() {
@@ -80,8 +97,8 @@ export function newSecrets() {
   );
 }
 
-export function backendConfig(ports, secrets) {
-  const config = require("js-yaml").load(fs.readFileSync(path.join(backend, "config-example.yaml"), "utf8"));
+export function backendConfig(ports, secrets, tree = root) {
+  const config = require("js-yaml").load(fs.readFileSync(path.join(tree, "apps/backend/config-example.yaml"), "utf8"));
   config.server = { ...config.server, hostname: host, port: ports.backend, clusters: null };
   config.metrics = { hostname: host, basePort: ports.metrics, allowedIps: [host] };
   config.services.database = {
@@ -114,21 +131,24 @@ export function backendConfig(ports, secrets) {
 }
 
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
-export function backendEnvironment(dir) {
-  const vars = {
+export function backendVariables(dir) {
+  return {
     TMPDIR: path.join(dir, "tmp"),
     LIBREOJ_CONFIG_FILE: path.join(dir, "backend.yaml"),
     LIBREOJ_SCHEMA_SYNC: "0",
     HYHOJ_AI_STATE_DIR: path.join(dir, "ai"),
-    HYHOJ_AI_GENERATED_DIR: path.join(dir, "ai-generated"),
+    HYHOJ_AI_GENERATED_DIR: path.join(dir, "judge-output", "generated"),
     HYHOJ_AI_SAMPLE_INPUTS_DIR: path.join(dir, "ai-sample-inputs"),
     HYHOJ_AI_RUNNER_SOCKET: path.join(dir, "ai-runner.sock"),
     HYHOJ_ARCHIVE_WORK_DIRECTORY: path.join(dir, "backend-archives"),
     HYHOJ_PUBLIC_DIR: path.join(dir, "public")
   };
+}
+
+export function backendEnvironment(dir) {
   return [
     "unset LIBREOJ_MIGRATION_CONFIG_FILE",
-    ...Object.entries(vars).map(([name, value]) => `export ${name}=${quote(value)}`),
+    ...Object.entries(backendVariables(dir)).map(([name, value]) => `export ${name}=${quote(value)}`),
     ""
   ].join("\n");
 }
@@ -264,6 +284,12 @@ export function openState(dir, create, base) {
   return state;
 }
 
+export function saveJudgeAccount(state, account) {
+  const file = path.join(state.dir, "llmoj-dev.json");
+  state.judgeAccount = account;
+  privateWrite(file, JSON.stringify(state) + "\n");
+}
+
 // A Linux pidfd pins the process across the identity check and signal. Python exposes this API.
 const processControl = `
 import os, select, signal, sys
@@ -300,7 +326,7 @@ function processAction(mode, pid, stamp) {
 }
 
 function pidFile(dir, name) {
-  return path.join(dir, name + ".pid");
+  return path.join(dir, name === "backend" ? "backend-origin" : "", name + ".pid");
 }
 
 function recordFor(state, name) {
@@ -321,6 +347,49 @@ function recordFor(state, name) {
   }
 }
 
+export function processRecord(state, name) {
+  if (![...serviceNames, "backend"].includes(name)) fail("Unknown service.");
+  const record = recordFor(state, name);
+  if (!record)
+    throw new OwnershipError(
+      name === "backend"
+        ? "No registered backend. Start it with node deploy/dev/stack.mjs backend --dir DIR."
+        : "No registered " + name + " process for this stack."
+    );
+  return record;
+}
+
+export function assertServices(state) {
+  const ports = portsFor(state.base);
+  for (const name of serviceNames) assertListener(processRecord(state, name), ports[name]);
+}
+
+export async function launchBackend(state, tree, env, stdio, providerPort) {
+  const previous = recordFor(state, "backend");
+  if (previous && processAction("check", previous.pid, previous.stamp)) fail("This stack already has a live backend.");
+  ownedDirectory(path.join(state.dir, "backend-origin"), true);
+  assertServices(state);
+  const { pid, stamp } = processRecord(state, "minio");
+  const targets = [[portsFor(state.base).minio, { pid, stamp }]];
+  if (providerPort) targets.push([providerPort, { pid: process.pid, stamp: processStamp(process.pid) }]);
+  const preload = new URL("./backend-http.mjs", import.meta.url);
+  preload.searchParams.set("targets", JSON.stringify(targets));
+  const child = spawn(process.execPath, ["--import", preload.href, "dist/main.js"], {
+    cwd: path.join(tree, "apps/backend"),
+    env,
+    stdio
+  });
+  await once(child, "spawn");
+  try {
+    const record = { stack: state.id, name: "backend", pid: child.pid, stamp: processStamp(child.pid) };
+    privateWrite(pidFile(state.dir, "backend"), JSON.stringify(record) + "\n");
+    return { child, record };
+  } catch (error) {
+    child.kill("SIGTERM");
+    throw error;
+  }
+}
+
 export function stopServices(state) {
   for (const name of [...serviceNames].reverse()) {
     const record = recordFor(state, name);
@@ -328,6 +397,18 @@ export function stopServices(state) {
       processAction("stop", record.pid, record.stamp);
       fs.unlinkSync(pidFile(state.dir, name));
     }
+  }
+}
+
+export async function withStackState(dir, requiresServices, work) {
+  ownedDirectory(dir, false);
+  const fd = lockDirectory(dir);
+  try {
+    const state = openState(dir, false);
+    if (requiresServices) assertServices(state);
+    return await work(state);
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
@@ -409,9 +490,16 @@ function initializeMaria(dir, username, env, lockFd) {
   ownedDirectory(data, false);
 }
 
-async function waitFor(name, child, dir, check) {
+async function waitFor(name, child, state, check) {
+  const { dir } = state;
+  const record = processRecord(state, name);
+  const port = portsFor(state.base)[name];
   const deadline = Date.now() + 60000;
   while (Date.now() < deadline && child.exitCode === null && child.signalCode === null) {
+    if (!assertListener(record, port, { pending: true })) {
+      await delay(100);
+      continue;
+    }
     try {
       if (await check()) return;
     } catch {
@@ -448,7 +536,19 @@ function checkBinaries(minio) {
   }
 }
 
-async function start(state, lockFd) {
+function assertBackendTree(tree) {
+  if (
+    tree === "/opt/LLMOJ" ||
+    tree.startsWith("/opt/LLMOJ/") ||
+    fs.realpathSync(tree) !== tree ||
+    fs.existsSync(path.join(tree, "config/install-complete.json"))
+  )
+    fail("Use a trusted development checkout.");
+  if (!fs.existsSync(path.join(tree, "apps/backend/dist/main.js")))
+    fail("Build @libreoj/judge-protocol and apps/backend (nest build) before starting the stack.");
+}
+
+async function start(state, lockFd, tree) {
   const { dir } = state;
   for (const name of serviceNames) {
     const record = recordFor(state, name);
@@ -458,13 +558,12 @@ async function start(state, lockFd) {
   const ports = portsFor(state.base);
   const minio = path.resolve(process.env.LLMOJ_MINIO_BINARY || path.join(root, "runtime/minio"));
   checkBinaries(minio);
-  if (!fs.existsSync(path.join(backend, "dist/main.js")))
-    fail("Build @libreoj/judge-protocol and apps/backend (nest build) before starting the stack.");
+  assertBackendTree(tree);
   const socketPath = path.join(dir, "mysql.sock");
   if (Buffer.byteLength(socketPath) >= 104) fail("Choose a shorter --dir for the MariaDB Unix socket.");
   processAction("check", process.pid);
   await checkPorts(ports);
-  const config = loadBackendConfig(dir, backendConfig(ports, state.secrets));
+  const config = loadBackendConfig(dir, backendConfig(ports, state.secrets, tree));
   const configFile = path.join(dir, "backend.yaml");
   privateWrite(path.join(dir, "backend.env"), backendEnvironment(dir));
   privateWrite(path.join(dir, "redis.conf"), "requirepass " + state.secrets.redis + "\n");
@@ -494,7 +593,7 @@ async function start(state, lockFd) {
       env
     );
     let owner;
-    await waitFor("mariadb", db, dir, async () => {
+    await waitFor("mariadb", db, state, async () => {
       owner = await mariadb.createConnection({ socketPath, user: username, connectTimeout: 1000 });
       return true;
     });
@@ -529,7 +628,7 @@ async function start(state, lockFd) {
       ],
       env
     );
-    await waitFor("redis", redis, dir, async () => {
+    await waitFor("redis", redis, state, async () => {
       const client = new (require("ioredis"))(config.services.redis, {
         lazyConnect: true,
         connectTimeout: 1000,
@@ -566,7 +665,7 @@ async function start(state, lockFd) {
         MINIO_CALLHOME_ENABLE: "off"
       }
     );
-    await waitFor("minio", storage, dir, async () => {
+    await waitFor("minio", storage, state, async () => {
       const response = await fetch(config.services.minio.default.endpoint + "/minio/health/ready", {
         redirect: "error",
         signal: AbortSignal.timeout(1000)
@@ -574,14 +673,20 @@ async function start(state, lockFd) {
       await response.body?.cancel();
       return response.ok;
     });
+    const storageOwner = processRecord(state, "minio");
+    assertListener(storageOwner, ports.minio);
     await ensureStorageBucket(
-      new (require("minio").Client)(minioOptions(config.services.minio)),
+      new (require("minio").Client)({
+        ...minioOptions(config.services.minio),
+        transportAgent: guardEndpoints([[ports.minio, storageOwner]])
+      }),
       config.services.minio.bucket
     );
     if (!fs.existsSync(path.join(dir, "schema-ready"))) {
+      assertListener(processRecord(state, "mariadb"), ports.mariadb);
       runLogged(
         process.execPath,
-        [path.join(root, "deploy/initialize-schema.mjs"), "--root", root, "--config", configFile],
+        [path.join(tree, "deploy/initialize-schema.mjs"), "--root", tree, "--config", configFile],
         dir,
         "schema",
         env,
@@ -589,12 +694,13 @@ async function start(state, lockFd) {
       );
       privateWrite(path.join(dir, "schema-ready"), "initialized\n");
     }
-    const connection = await mariadb.createConnection(databaseOptions(config.services.database));
+    assertListener(processRecord(state, "mariadb"), ports.mariadb);
+    const connection = await mariadb.createConnection(stackDatabaseOptions(config.services.database));
     try {
       await bootstrapAdmin({
         connection,
         bcrypt: require("bcrypt"),
-        ...(await readPermissionDefinitions(root)),
+        ...(await readPermissionDefinitions(tree)),
         credentialStore: fileCredentialStore(path.join(dir, "admin-credentials.json"))
       });
     } finally {
@@ -613,7 +719,7 @@ MinIO http://${host}:${ports.minio}, console http://${host}:${ports.console}
 Administrator login details are in ${path.join(dir, "admin-credentials.json")}.
 
 Start the backend and frontend in separate terminals.
-  (cd ${quote(backend)} && . ${quote(path.join(dir, "backend.env"))} && node dist/main)
+  ${command("backend")}
   ${command("frontend")}
 
 After closing both terminals, stop the services or remove this stack.
@@ -636,27 +742,29 @@ export const contributorExample = {
   }
 };
 
-async function seedContributor(state) {
+async function seedContributor(state, tree) {
+  assertBackendTree(tree);
+  const selected = path.join(tree, "apps/backend");
+  const load = createRequire(path.join(selected, "package.json"));
   const { dir } = state;
-  for (const name of serviceNames) {
-    const record = recordFor(state, name);
-    if (!record || !processAction("check", record.pid, record.stamp)) fail("Start this stack before seeding it.");
-  }
-  const config = backendConfig(portsFor(state.base), state.secrets);
-  require("reflect-metadata");
-  const { DataSource } = require("typeorm");
+  assertServices(state);
+  // FileService uses the default MinIO transport in this seed process.
+  guardEndpoints([[portsFor(state.base).minio, processRecord(state, "minio")]], http.globalAgent);
+  const config = backendConfig(portsFor(state.base), state.secrets, tree);
+  load("reflect-metadata");
+  const { DataSource } = load("typeorm");
   const ds = new DataSource({
     ...config.services.database,
-    entities: [path.join(backend, "dist/**/*.entity.js")],
+    entities: [path.join(selected, "dist/**/*.entity.js")],
     synchronize: false,
     migrationsRun: false,
     logging: false
   });
-  const { FileService } = require("./dist/file/file.service.js");
-  const { createRegisteredUser } = require("./dist/auth/create-registered-user.js");
-  const { dataVersionDigest } = require("./dist/problem/problem-data-version.service.js");
-  const { ProblemTypeTraditionalService } = require("./dist/problem-type/types/traditional/problem-type.service.js");
-  const { StatisticsOutboxService } = require("./dist/submission/statistics-outbox.service.js");
+  const { FileService } = load("./dist/file/file.service.js");
+  const { createRegisteredUser } = load("./dist/auth/create-registered-user.js");
+  const { dataVersionDigest } = load("./dist/problem/problem-data-version.service.js");
+  const { ProblemTypeTraditionalService } = load("./dist/problem-type/types/traditional/problem-type.service.js");
+  const { StatisticsOutboxService } = load("./dist/submission/statistics-outbox.service.js");
   const fileService = new FileService(ds.getRepository("file"), { config });
   const traditional = new ProblemTypeTraditionalService({ config });
   const counts = new StatisticsOutboxService(ds);
@@ -669,7 +777,7 @@ async function seedContributor(state) {
     if (await ds.manager.existsBy("user", { username }))
       fail("The contributor fixture username already exists. Use its existing fixture or a fresh stack.");
     const password = generatePassword();
-    const hash = await require("bcrypt").hash(password, 10);
+    const hash = await load("bcrypt").hash(password, 10);
     const { problemId, submissionId, changes } = await ds.transaction(async manager => {
       const user = await createRegisteredUser(manager, username, "student@localhost.invalid", hash, false);
       const problem = await manager.save("problem", {
@@ -692,7 +800,7 @@ async function seedContributor(state) {
       const testData = [];
       for (const [filename, text] of Object.entries(example.files)) {
         // A failed transaction can leave an object: a retry uses the same UUID for the same bytes.
-        const uuid = require("uuid").v5(filename, state.id);
+        const uuid = load("uuid").v5(filename, state.id);
         const bytes = Buffer.from(text);
         if (await manager.existsBy("file", { uuid })) fail("A contributor test data file already exists.");
         const sha256 = await fileService.uploadFile(uuid, bytes, 1);
@@ -750,7 +858,7 @@ async function seedContributor(state) {
   }
 }
 
-export async function run({ command, dir, base }) {
+export async function run({ command, dir, base, tree = root }) {
   if (process.platform !== "linux" || process.getuid() === 0) fail("Run the dev stack on Linux as your ordinary user.");
   // Vite serves these directories, including public/. Place private database files outside them.
   for (const served of [frontend, path.join(root, "node_modules")]) {
@@ -765,18 +873,40 @@ export async function run({ command, dir, base }) {
     throw error;
   }
   const fd = lockDirectory(dir);
-  let state;
+  let state, foreground;
   try {
     state = openState(dir, command === "start", base);
-    if (command === "start") return await start(state, fd);
-    if (command === "seed") return await seedContributor(state);
-    if (command !== "frontend") {
+    if (command === "start") return await start(state, fd, tree);
+    if (command === "seed") return await seedContributor(state, tree);
+    if (command === "backend") {
+      loadBackendConfig(dir, backendConfig(portsFor(state.base), state.secrets));
+      const env = { ...process.env, ...backendVariables(dir) };
+      delete env.LIBREOJ_MIGRATION_CONFIG_FILE;
+      foreground = (await launchBackend(state, root, env, "inherit")).child;
+    } else if (command !== "frontend") {
+      if (fs.existsSync(path.join(dir, "judge-unit")) || fs.existsSync(path.join(dir, "judge-program")))
+        fail("Stop the disposable judge first with judge.mjs stop. Inspect any unconfirmed launch before cleanup.");
+      const previous = recordFor(state, "backend");
+      if (previous && processAction("check", previous.pid, previous.stamp)) fail("Stop the foreground backend first.");
       stopServices(state);
       if (command === "reset") fs.rmSync(dir, { recursive: true });
       return;
     }
   } finally {
     fs.closeSync(fd);
+  }
+  if (foreground) {
+    const stop = () => foreground.kill("SIGTERM");
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+    try {
+      const [code, signal] = await once(foreground, "exit");
+      if (code !== 0 && !["SIGINT", "SIGTERM"].includes(signal)) fail("Backend startup failed.");
+    } finally {
+      process.off("SIGINT", stop);
+      process.off("SIGTERM", stop);
+    }
+    return;
   }
   process.chdir(frontend);
   const vite = createRequire(path.join(frontend, "package.json"))("vite");
@@ -792,10 +922,10 @@ if (import.meta.main) {
   } catch (error) {
     // SQL/SDK errors may include parameters or credentials.
     const detail =
-      error instanceof StackError || error.code?.startsWith("ERR_PARSE_ARGS")
+      error instanceof StackError || error instanceof OwnershipError || error.code?.startsWith("ERR_PARSE_ARGS")
         ? error.message
         : `Dev stack operation failed (${error.code || "check the service and schema logs in the stack directory"}).`;
     console.error(detail);
-    process.exitCode = 1;
+    process.exitCode = error instanceof OwnershipError ? 76 : 1;
   }
 }

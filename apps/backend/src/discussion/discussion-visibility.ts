@@ -24,6 +24,30 @@ function objectReadPermission(objectType: "Problem" | "Discussion", id: string, 
       AND pg.permissionLevel >= 1))`;
 }
 
+/** The parent problem check is shared with ordered lists of existing problem IDs. */
+export function problemVisibilitySql(
+  user: UserEntity,
+  decisions: Pick<
+    DiscussionVisibilityDecisions,
+    "viewProblems" | "manageProblems" | "hiddenProblemWithGrant" | "hiddenProblemWithoutGrant"
+  >
+) {
+  if (!decisions.viewProblems) return "0 = 1";
+  const userId = Number.isSafeInteger(user?.id) && user.id > 0 ? user.id : 0;
+  const ownProblem = userId ? `visible_problem.ownerId = ${userId}` : "0 = 1";
+  const legacyHidden = decisions.manageProblems
+    ? "1 = 1"
+    : objectReadPermission("Problem", "visible_problem.id", userId);
+  const hiddenProblem = decisions.hiddenProblemWithoutGrant
+    ? "1 = 1"
+    : decisions.hiddenProblemWithGrant
+      ? legacyHidden
+      : "0 = 1";
+  return `(${teamResourceVisibilitySql("problem", "visible_problem.id", user)}
+    AND (${teamResourceExists("problem", "visible_problem.id")}
+      OR visible_problem.isPublic = 1 OR ${ownProblem} OR ${hiddenProblem}))`;
+}
+
 /** Compile the same View floors as DiscussionService/ProblemService before
  * counting and pagination. Capability decisions are constant per request;
  * indexed EXISTS joins evaluate object ACLs without loading every discussion. */
@@ -38,19 +62,8 @@ export function discussionVisibilitySql(user: UserEntity, decisions: DiscussionV
   const discussionAcl = `(${teamResourceVisibilitySql("discussion", "discussion.id", user)}
     AND (${teamResourceExists("discussion", "discussion.id")} OR ${ordinaryDiscussion}))`;
   if (!decisions.viewProblems) return `(${discussionAcl} AND discussion.problemId IS NULL)`;
-  const ownProblem = userId ? `visible_problem.ownerId = ${userId}` : "0 = 1";
-  const legacyHidden = decisions.manageProblems
-    ? "1 = 1"
-    : objectReadPermission("Problem", "visible_problem.id", userId);
-  const hiddenProblem = decisions.hiddenProblemWithoutGrant
-    ? "1 = 1"
-    : decisions.hiddenProblemWithGrant
-      ? legacyHidden
-      : "0 = 1";
   const problemAcl = `(discussion.problemId IS NULL OR EXISTS (
     SELECT 1 FROM problem visible_problem WHERE visible_problem.id = discussion.problemId
-      AND ${teamResourceVisibilitySql("problem", "visible_problem.id", user)}
-      AND (${teamResourceExists("problem", "visible_problem.id")}
-        OR visible_problem.isPublic = 1 OR ${ownProblem} OR ${hiddenProblem})))`;
+      AND ${problemVisibilitySql(user, decisions)}))`;
   return `(${discussionAcl} AND ${problemAcl})`;
 }

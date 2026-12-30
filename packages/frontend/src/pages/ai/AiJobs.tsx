@@ -10,7 +10,8 @@ import {
   AiJobSection,
   AiJobSummary,
   AiJobSummaryResponse,
-  stageKindName
+  stageKindName,
+  stepText
 } from "./api";
 import { announce } from "@/utils/announce";
 import { appState } from "@/appState";
@@ -18,6 +19,7 @@ import { newestRevisions, useAiPoll } from "./useAiPoll";
 import { JobPages, readAgain, withLoadedMeanwhile, withPage } from "./jobPages";
 import style from "./Ai.module.less";
 import { AiRetryPreview } from "./AiRetryPreview";
+import { publicationText } from "./AiPublication";
 
 const SECTIONS: AiJobSection[] = ["attention", "active", "history"];
 
@@ -29,8 +31,6 @@ export const elapsedText = (ms: number | null) => {
   if (minutes < 60) return aiText(`${minutes} 分 ${seconds % 60} 秒`, `${minutes}m ${seconds % 60}s`);
   return aiText(`${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`, `${Math.floor(minutes / 60)}h ${minutes % 60}m`);
 };
-
-export const stepText = (step: string) => step.split(".").map(actionName).join(" · ");
 
 export function problemLabel(problem: AiJobSummary["problem"]) {
   if (!problem) return null;
@@ -52,7 +52,8 @@ const emptySection = (): Section => ({ jobs: [], nextCursor: null, total: 0, rec
 interface AiJobsProps {
   problemId?: number;
   refreshKey?: number;
-  onCompleted?: () => void;
+  /** A job that was seen running has completed */
+  onCompleted?: (job: AiJobSummary) => void;
   heading?: string;
 }
 
@@ -135,7 +136,7 @@ export const AiJobList = observer(function AiJobList({ problemId, refreshKey = 0
           setPaused(reply.paused === true);
           for (const job of read.jobs) {
             if (job.state === "queued" || job.state === "running") running.current.add(job.id);
-            else if (job.state === "completed" && running.current.delete(job.id)) onCompletedRef.current?.();
+            else if (job.state === "completed" && running.current.delete(job.id)) onCompletedRef.current?.(job);
           }
         }
         // All sections at once: a job that moved between them is in one of them at any time
@@ -263,6 +264,12 @@ export const AiJobList = observer(function AiJobList({ problemId, refreshKey = 0
             {stageKindName(job.stage.kind)}
             {job.stage.step && job.stage.step !== job.stage.kind && ` · ${stepText(job.stage.step)}`}
             {elapsed != null && ` · ${elapsedText(elapsed)}`}
+          </div>
+        )}
+        {publicationText(job.publication) && (
+          <div className={style.jobRowStage}>
+            {aiText("生成的测试数据：", "Generated test data: ")}
+            {publicationText(job.publication)}
           </div>
         )}
         {job.attention && (

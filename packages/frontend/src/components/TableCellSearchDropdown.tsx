@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Dropdown } from "semantic-ui-react";
 import { useDebouncedCallback } from "use-debounce";
 
@@ -13,7 +13,8 @@ interface ResultItem {
 interface TableCellSearchDropdownProps {
   placeholder: string;
   noResultMessage: string;
-  onSearch: (input: string) => Promise<ResultItem[]>;
+  /** `signal` is aborted when another search takes its place */
+  onSearch: (input: string, signal: AbortSignal) => Promise<ResultItem[]>;
   onSelect: (data: any) => void;
 }
 
@@ -21,26 +22,24 @@ const TableCellSearchDropdown: React.FC<TableCellSearchDropdownProps> = props =>
   const [result, setResult] = useState<ResultItem[]>([]);
   const [noResult, setNoResult] = useState(false);
 
-  // If the search result returns after the input changed, don't show the result
   const [pending, setPending] = useState(false);
-  const refInput = useRef("");
+  const search = useRef<AbortController>(null);
+  useEffect(() => () => search.current?.abort(), []);
   const onSearch = useDebouncedCallback(async (input: string) => {
     input = input.trim();
-
-    setPending(true);
-    refInput.current = input;
+    search.current?.abort();
 
     if (!input) {
       setPending(false);
       return;
     }
 
-    const results = await props.onSearch(input);
+    setPending(true);
+    const { signal } = (search.current = new AbortController());
+    const results = await props.onSearch(input, signal);
 
-    if (refInput.current !== input) {
-      // Still pending
-      return;
-    }
+    // Still pending: another search took its place
+    if (signal.aborted) return;
 
     setResult(results || []);
     if (!results || results.length === 0) setNoResult(true);

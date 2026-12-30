@@ -45,3 +45,49 @@
 .address {
   word-break: break-all;
 }
+.stops:not(:empty) {
+  margin-bottom: 16px;
+}
+// The rules for one kind of AI work
+.rollout {
+  margin: 16px 0;
+  padding: 10px 14px 14px;
+  border: 1px solid var(--theme-border);
+  border-radius: 4px;
+  min-width: 0;
+
+  > legend {
+    padding: 0 4px;
+    font-weight: 700;
+  }
+}
+.signals {
+  padding-left: 18px;
+
+  small {
+    display: block;
+    color: var(--theme-description-message-foreground);
+  }
+}
+.limits {
+  margin-top: 20px;
+
+  > summary {
+    cursor: pointer;
+  }
+
+  dl {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 4px 12px;
+  }
+
+  dt {
+    font-weight: 700;
+  }
+
+  dd {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+}

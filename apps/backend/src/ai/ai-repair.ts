@@ -8,11 +8,15 @@ import { createHash } from "crypto";
 import {
   AI_EVIDENCE_LIMITS,
   AI_PROGRAM_ROLE,
+  aiCompilerDiagnostic,
+  type CompilerInputs,
   aiContractDigest,
   type AiTaskContract,
+  type AiCaseOrigin,
   type AiFailureObservation
 } from "@libreoj/judge-protocol";
 
+import { evidenceOrigin, protectedOrigin, safeKind, safePhase, safeRole } from "./ai-evidence-policy";
 import { AiError } from "./ai.types";
 import { jobProgram } from "./ai-replay";
 import type { AiProgramChange } from "./ai-session";
@@ -70,10 +74,20 @@ export type AiRepairDecision =
 /** A failure as routed: the typed observation's fields that say what failed. */
 export type AiRoutedFailure = Pick<
   AiFailureObservation,
-  "kind" | "phase" | "role" | "candidate" | "subject" | "subtask" | "scenarioIndex" | "expectedBasis" | "search"
+  | "kind"
+  | "phase"
+  | "role"
+  | "candidate"
+  | "subject"
+  | "subtask"
+  | "scenarioIndex"
+  | "generator"
+  | "expectedBasis"
+  | "search"
 > & { execution?: Pick<NonNullable<AiFailureObservation["execution"]>, "termination" | "status"> };
 
 export interface AiRepairContext {
+  automaticLimit?: number;
   // Whether the job wrote the program (and may replace it): not the problem's own helper, nor a tutorial's code
   aiWritten(role: string): boolean;
   // SHA-256 of the program as the job has it now
@@ -93,6 +107,8 @@ export interface AiRepairRevision {
   // The failure it repaired: its observation, and what it was
   observationId: string;
   signature: string;
+  caseOrigin?: AiCaseOrigin;
+  validationChecked?: true;
   failure: { kind: string; phase: string; subject?: string };
   // SHA-256 of the program before and after (the proposal, if it was rejected)
   from: string;
@@ -163,6 +179,7 @@ export function failureSignature(failure: AiRoutedFailure): string {
     phase: failure.phase || null,
     subtask: failure.subtask ?? null,
     scenarioIndex: failure.scenarioIndex ?? null,
+    ...(failure.generator && { generator: failure.generator }),
     sample: sampleNumber(failure.subject)
   });
 }
@@ -192,6 +209,7 @@ const SAMPLE_PHASES = ["validate-samples", "validate-sample-inputs", "validate-p
 /** Which generator made the input a failure is about. */
 function generatorOf(failure: AiRoutedFailure): string | null {
   if (SAMPLE_PHASES.includes(failure.phase) || (failure.subtask ?? 0) === 0) return null;
+  if (failure.phase === "quality-search" && failure.generator === "quality-small-make") return failure.generator;
   return failure.phase === "quality-differential" ? "quality-small-make" : "make";
 }
 
@@ -223,6 +241,9 @@ export function routeAiFailure(failure: AiRoutedFailure, context: AiRepairContex
       return { action: "retry" };
     case "budget_exhausted":
       return { action: "review", reason: "BUDGET", roles: [] };
+    case "generator_not_reproducible":
+    case "generator_too_narrow":
+      return repair(role === "quality-small-make" ? role : "make");
     case "insufficient_case_capacity":
       return { action: "review", reason: "CAPACITY", roles: [] };
     case "oracle_domain_exceeded":
@@ -309,7 +330,8 @@ export function decideAiRepair(
   )
     return { action: "review", reason: "UNCHANGED", roles };
   if (state.revisions.length >= AI_REPAIR_LIMITS.total) return { action: "review", reason: "REPAIR_LIMIT", roles: [] };
-  if (state.automatic >= AI_REPAIR_LIMITS.automatic) return { action: "review", reason: "REPAIR_LIMIT", roles };
+  if (state.automatic >= Math.min(AI_REPAIR_LIMITS.automatic, context.automaticLimit ?? Infinity))
+    return { action: "review", reason: "REPAIR_LIMIT", roles };
   return decision;
 }
 
@@ -323,6 +345,7 @@ export function aiWrittenProgram(
   options: { tutorial?: boolean } = {}
 ): boolean {
   if (!AI_PROGRAM_ROLE.test(role) || !jobProgram(state, role)) return false;
+  if (role === "std" && state.pinnedReference) return false;
   if (((state.problemHelpers as string[]) || []).includes(role)) return false;
   if (role === "std" && (state.referenceSource as { kind?: string })?.kind === "tutorial") return !!options.tutorial;
   return true;
@@ -408,13 +431,14 @@ export function requestSources(request: any): Record<string, string> {
 export function generationRevision(request: any, state: Record<string, unknown>) {
   const sources = requestSources(request);
   return {
-    digest: aiContractDigest(sources),
+    digest: aiContractDigest({ sources, checker: request.checker, profiles: request.profiles, judging: state.judging }),
     sources,
     repairs: repairState(state).revisions.map(revision => ({
       round: revision.round,
       role: revision.role,
       by: revision.by,
-      failure: revision.failure.kind,
+      caseOrigin: revision.caseOrigin || "unknown",
+      failure: safeKind(revision.failure?.kind),
       from: revision.from,
       to: revision.to,
       ...(revision.rejected ? { rejected: revision.rejected } : {}),
@@ -446,7 +470,12 @@ const CONTRACTS: Record<string, string> = {
     "a deliberately imperfect attempted solution for the quality gate: it implements the target below exactly, a realistic wrong or slow solution that passes the official samples and some small legal cases. Keep its defect: never make it correct, and never add sleeps, crashes, constant answers or hardcoded samples."
 };
 
-export function repairContract(role: string, task?: AiTaskContract): string {
+export const deterministicGenerator =
+  'Read the third whitespace-separated token on stdin into std::string value after subtask and case index. It is a private 64-character case value. Read a fourth token, the nonnegative redraw ordinal. On redraws vary the input within the same legal family to avoid duplicate bytes, even on early indices. Include "testlib.h" first. Use char* args[] = {argv[0], value.data()}; registerGen(2,args,1); exactly once. Use testlib rnd.next(lo,hi) for ALL random choices, including Fisher-Yates shuffles. Do not use any other entropy, clock, addresses, platform-specific iteration order or RNG. Identical arguments and case value must produce byte-identical output. Never print or log the value.';
+
+export function repairContract(role: string, task?: AiTaskContract, seeded = false): string {
+  if (seeded && ["make", "quality-small-make"].includes(role))
+    return CONTRACTS[role].split("Random choices use")[0] + deterministicGenerator;
   if (role === "std" && task && task.mode !== "batch") {
     if (task.interface.functions.length)
       return `std.cpp, contestant-owned callbacks only, NO main and no grader-owned definitions. Exact interface: ${JSON.stringify(task.interface)}. Lifetime: ${task.lifetime}. Permitted information: ${JSON.stringify(task.roles)}. Framing: ${task.framing}. Scoring: ${JSON.stringify(task.scoring)}. Do not replace this API with a standalone stdin/stdout program.`;
@@ -465,68 +494,70 @@ export function programFile(role: string): string {
 }
 
 /**
- * Public evidence can supply a preview. In sample validation, sharing previews of author-private artifacts requires
- * the owner's explicit model_visible policy.
+ * Sharing follows the entire observation, including stderr and derived excerpts.
  */
 export function modelVisible(
-  observation: Pick<StoredAiObservation, "phase">,
+  observation: Omit<StoredAiObservation, "attemptId">,
   artifact: StoredAiArtifact,
   policy: "private" | "summaries" | "model_visible" = "private"
 ): boolean {
-  if (
-    artifact.classification === "public" ||
-    (policy === "model_visible" && artifact.classification === "author-private")
-  )
-    return true;
-  return !(artifact.classification === "author-private" && SAMPLE_PHASES.includes(observation.phase));
+  const origin = evidenceOrigin(observation);
+  return (
+    !protectedOrigin(origin) &&
+    observation.artifacts.includes(artifact) &&
+    (origin !== "author_validation" || policy === "model_visible")
+  );
 }
 
-/**
- * Builds the repair prompt's failure context from permitted artifact previews. When an artifact is hidden, diagnostics
- * and the free-text summary are withheld and the difference gives only its position. The summaries policy also
- * supplies input and expected-output sizes.
- */
 export function failureContext(
   observation: Omit<StoredAiObservation, "attemptId">,
   diagnostics: string | null,
-  policy: "private" | "summaries" | "model_visible" = "private"
+  policy: "private" | "summaries" | "model_visible" = "private",
+  compiler?: CompilerInputs
 ): Record<string, unknown> {
-  const visible = observation.artifacts.filter(artifact => modelVisible(observation, artifact, policy));
-  const hidden = visible.length < observation.artifacts.length;
-  const { execution, difference } = observation;
+  const origin = evidenceOrigin(observation);
+  const role = safeRole(observation.role);
+  const { execution } = observation;
+  const status = {
+    kind: safeKind(observation.kind),
+    phase: safePhase(observation),
+    ...(role ? { program: programFile(role) } : {}),
+    ...(execution && {
+      limits: { timeLimitMs: execution.timeLimitMs, memoryLimitBytes: execution.memoryLimitBytes }
+    })
+  };
+  if (protectedOrigin(origin))
+    return { ...status, protected: true, artifacts: [], withheld: "Independent evidence isn't shared." };
+  if (origin === "author_validation" && policy !== "model_visible")
+    return {
+      ...status,
+      artifacts: [],
+      withheld: "The input is one of the problem's own sample files, which isn't shared.",
+      ...(policy === "summaries" && {
+        structuralSummary: observation.artifacts
+          .filter(artifact => artifact.role === "input" || artifact.role === "expected")
+          .map(artifact => ({ role: artifact.role, bytes: artifact.originalSize }))
+      })
+    };
+  // Also project diagnostics restored from earlier workers and interrupted repairs.
+  const safe = (value: string) =>
+    origin === "program_source" && value ? aiCompilerDiagnostic(value, compiler) : value;
   return {
-    kind: observation.kind,
-    phase: observation.phase,
-    ...(observation.role ? { program: programFile(observation.role) } : {}),
-    ...(observation.subject ? { subject: observation.subject } : {}),
-    ...(observation.subtask != null ? { subtask: observation.subtask } : {}),
-    ...(observation.scenarioIndex != null ? { caseIndex: observation.scenarioIndex } : {}),
+    ...status,
+    caseOrigin: origin,
+    summary: safe(observation.summary),
     ...(observation.verdict ? { verdict: observation.verdict } : {}),
     ...(observation.expectedBasis ? { comparedWith: observation.expectedBasis } : {}),
-    ...(execution ? { execution } : {}),
-    ...(difference
-      ? {
-          difference: hidden ? { unit: difference.unit, index: difference.index } : difference
-        }
-      : {}),
-    // A summary can quote the file (e.g. a validator's reason)
-    ...(hidden ? {} : { summary: observation.summary }),
-    ...(observation.search ? { search: observation.search } : {}),
-    ...(diagnostics && !hidden ? { diagnostics } : {}),
-    artifacts: visible.map(artifact => ({
+    ...(observation.difference && { difference: observation.difference }),
+    ...(diagnostics && {
+      diagnostics: safe(diagnostics).slice(0, origin === "program_source" ? 8000 : AI_EVIDENCE_LIMITS.previewBytes)
+    }),
+    artifacts: observation.artifacts.map(artifact => ({
       role: artifact.role,
       size: artifact.originalSize,
       ...(artifact.preview
-        ? { preview: artifact.preview, truncated: artifact.originalSize > AI_EVIDENCE_LIMITS.previewBytes }
+        ? { preview: safe(artifact.preview), truncated: artifact.originalSize > AI_EVIDENCE_LIMITS.previewBytes }
         : {})
-    })),
-    ...(hidden && policy === "summaries"
-      ? {
-          structuralSummary: observation.artifacts
-            .filter(artifact => artifact.role === "input" || artifact.role === "expected")
-            .map(artifact => ({ role: artifact.role, bytes: artifact.originalSize }))
-        }
-      : {}),
-    ...(hidden ? { withheld: "The input is one of the problem's own sample files, which isn't shared." } : {})
+    }))
   };
 }

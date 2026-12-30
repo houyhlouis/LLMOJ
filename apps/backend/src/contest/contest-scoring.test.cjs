@@ -4,6 +4,7 @@ const Module = require("node:module");
 const ts = require("typescript");
 const filename = require("node:path").join(__dirname, "contest-scoring.ts");
 const moduleObject = new Module(filename, module);
+moduleObject.paths = module.paths;
 moduleObject._compile(
   ts.transpileModule(fs.readFileSync(filename, "utf8"), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }

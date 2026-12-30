@@ -57,6 +57,33 @@ return {
     legacy_notes:
       "This judge machine runs an older version that doesn't announce what it can do, so it is sent only submissions. Update it to judge Hacks and Self Evals."
   },
+  capacity: {
+    header: "Judge capacity",
+    unknown: "Judge status is temporarily unavailable.",
+    online: "{count} judges online",
+    checked: "Last checked at {time}",
+    none: "No compatible judge",
+    bits: "{bits}-bit",
+    protocol: "needs {required}, online: {online}",
+    shared: "Task types can share judges and slots, so don't add the counts.",
+    advice: "Check judge connections, task types, architecture and protocol versions.",
+    columns: {
+      role: "Task type",
+      target: "Build target",
+      judges: "Compatible judges",
+      slots: "Shared slots",
+      queued: "Tasks waiting",
+      oldest: "Oldest eligible task",
+      protocols: "Protocol"
+    },
+    roles: {
+      Submission: "Submissions and rejudges",
+      Hack: "Hacks",
+      SelfEvalPrepare: "Self-evaluation preparation",
+      SelfEval: "Self evaluation",
+      AiExecution: "AI execution"
+    }
+  },
   queue: {
     header: "Judge queue",
     waiting: "Waiting: {count}",

@@ -19,6 +19,8 @@ import { SetDiscussionReplyPublicResponseError } from "./dto/set-discussion-repl
 
 import { DiscussionMetaDto } from "./dto";
 
+import { beginCreate, CreateRequest } from "../common/create-operation";
+import { ListPage, listPage } from "../user/list-page";
 import { UserEntity } from "../user/user.entity";
 import { AuditLogObjectType, AuditService } from "../audit/audit.service";
 import { ConfigService } from "../config/config.service";
@@ -27,6 +29,7 @@ import { PermissionObjectType, PermissionService } from "../permission/permissio
 import { GroupEntity } from "../group/group.entity";
 import { ProblemEntity } from "../problem/problem.entity";
 import { LockService } from "../redis/lock.service";
+import { transactionWithRetry } from "../database/transaction-retry";
 import { escapeLike } from "../database/database.utils";
 import { ProblemService } from "../problem/problem.service";
 import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-access.service";
@@ -87,16 +90,32 @@ export class DiscussionService {
     private readonly problemAccess: ProblemAccessService,
     private readonly lockService: LockService
   ) {
-    this.auditService.registerObjectTypeQueryHandler(AuditLogObjectType.Discussion, async discussionId => {
-      const discussion = await this.findDiscussionById(discussionId);
-      return !discussion ? null : await this.getDiscussionMeta(discussion);
+    this.auditService.registerObjectTypeQueryHandler(AuditLogObjectType.Discussion, async (ids, locale, viewer) => {
+      const rows = await this.findVisibleDiscussionsByIds(viewer, ids);
+      return new Map(await Promise.all(rows.map(async row => [row.id, await this.getDiscussionMeta(row)] as const)));
     });
 
-    this.auditService.registerObjectTypeQueryHandler(AuditLogObjectType.DiscussionReply, async discussionReplyId => {
-      const discussionReply = await this.findDiscussionReplyById(discussionReplyId);
-      // Just use entity as DTO?
-      return discussionReply;
-    });
+    this.auditService.registerObjectTypeQueryHandler(
+      AuditLogObjectType.DiscussionReply,
+      async (ids, locale, viewer) => {
+        const replies = await this.discussionReplyRepository
+          .createQueryBuilder("r")
+          .select(["r.id", "r.discussionId", "r.publisherId", "r.isPublic", "r.publishTime", "r.editTime"])
+          .where("r.id IN (:...ids)", { ids })
+          .getMany();
+        const parents = await this.findVisibleDiscussionsByIds(viewer, [
+          ...new Set(replies.map(row => row.discussionId))
+        ]);
+        const visible = new Set(parents.map(parent => parent.id));
+        return new Map(
+          replies
+            .filter(
+              row => visible.has(row.discussionId) && (viewer.isAdmin || row.isPublic || row.publisherId === viewer.id)
+            )
+            .map(row => [row.id, row])
+        );
+      }
+    );
   }
 
   async discussionExists(id: number): Promise<boolean> {
@@ -121,6 +140,14 @@ export class DiscussionService {
     const records = await this.discussionRepository.findByIds(uniqueIds);
     const map = Object.fromEntries(records.map(record => [record.id, record]));
     return discussionIds.map(discussionId => map[discussionId]);
+  }
+
+  async findVisibleDiscussionsByIds(user: UserEntity, ids: number[]) {
+    if (!ids.length) return [];
+    const query = await this.visibleDiscussionsQuery(user, null, -2, null, false);
+    const rows = await query.andWhere("discussion.id IN (:...ids)", { ids }).getMany();
+    const visible = new Map(rows.map(row => [row.id, row]));
+    return ids.map(id => visible.get(id)).filter(Boolean);
   }
 
   async getDiscussionMeta(discussion: DiscussionEntity): Promise<DiscussionMetaDto> {
@@ -458,12 +485,32 @@ export class DiscussionService {
     problem: ProblemEntity,
     onCreated?: (discussion: DiscussionEntity, manager: EntityManager) => Promise<void>,
     authorizeCommit?: (manager: EntityManager) => Promise<void>,
-    type: DiscussionType = DiscussionType.Discussion
+    type: DiscussionType = DiscussionType.Discussion,
+    request?: CreateRequest
   ): Promise<DiscussionEntity> {
     if (type === DiscussionType.Solution && !problem) throw new Error("SOLUTION_REQUIRES_PROBLEM");
     const isolation = authorizeCommit ? "SERIALIZABLE" : "READ COMMITTED";
-    return await this.connection.transaction(isolation, async transactionalEntityManager => {
+    return await transactionWithRetry(this.connection, isolation, async transactionalEntityManager => {
       await authorizeCommit?.(transactionalEntityManager);
+      const operation = await beginCreate(transactionalEntityManager, publisher, "discussion", request);
+      if (operation?.recordId) {
+        const saved = await transactionalEntityManager.findOneBy(DiscussionEntity, {
+          id: Number(operation.recordId),
+          publisherId: publisher.id
+        });
+        if (
+          !saved ||
+          !(await this.userHasPermission(
+            operation.actor,
+            saved,
+            DiscussionPermissionType.View,
+            undefined,
+            transactionalEntityManager
+          ))
+        )
+          throw new ForbiddenException();
+        return saved;
+      }
       const now = new Date();
 
       const discussion = new DiscussionEntity();
@@ -483,6 +530,7 @@ export class DiscussionService {
       await transactionalEntityManager.save(discussionContent);
 
       await onCreated?.(discussion, transactionalEntityManager);
+      await operation?.save(discussion.id);
       return discussion;
     });
   }
@@ -497,9 +545,11 @@ export class DiscussionService {
     newTitle: string,
     newContent: string,
     classification?: { type: DiscussionType; problemId: number },
-    actingUser?: UserEntity
+    actingUser?: UserEntity,
+    authorizeCommit?: (manager: EntityManager) => Promise<void>
   ): Promise<void> {
-    return await this.connection.transaction("READ COMMITTED", async transactionalEntityManager => {
+    const changes = await transactionWithRetry(this.connection, "READ COMMITTED", async transactionalEntityManager => {
+      await authorizeCommit?.(transactionalEntityManager);
       await this.authorizeTeamDiscussionWrite(
         transactionalEntityManager,
         actingUser,
@@ -507,19 +557,14 @@ export class DiscussionService {
         "discussion",
         discussion.publisherId
       );
-      discussion.title = newTitle;
-      discussion.editTime = new Date();
-      if (classification) {
-        if (classification.type === DiscussionType.Solution && !classification.problemId)
-          throw new Error("SOLUTION_REQUIRES_PROBLEM");
-        discussion.type = classification.type;
-        discussion.problemId = classification.problemId;
-      }
-      await transactionalEntityManager.update(DiscussionEntity, discussion.id, {
-        title: discussion.title,
-        editTime: discussion.editTime,
+      if (classification?.type === DiscussionType.Solution && !classification.problemId)
+        throw new Error("SOLUTION_REQUIRES_PROBLEM");
+      const patch = {
+        title: newTitle,
+        editTime: new Date(),
         ...(classification ? { type: classification.type, problemId: classification.problemId } : {})
-      });
+      };
+      await transactionalEntityManager.update(DiscussionEntity, discussion.id, patch);
 
       const discussionContent = await transactionalEntityManager.findOneBy(DiscussionContentEntity, {
         discussionId: discussion.id
@@ -527,8 +572,10 @@ export class DiscussionService {
       discussionContent.content = newContent;
       await transactionalEntityManager.save(discussionContent);
 
-      await this.updateSortTime(discussion.id, transactionalEntityManager, discussion.editTime);
+      await this.updateSortTime(discussion.id, transactionalEntityManager, patch.editTime);
+      return patch;
     });
+    Object.assign(discussion, changes);
   }
 
   async getDiscussionContent(discussion: DiscussionEntity): Promise<string> {
@@ -553,8 +600,9 @@ export class DiscussionService {
     nonpublic: boolean,
     skipCount: number,
     takeCount: number,
-    type?: DiscussionType
-  ): Promise<[discussions: DiscussionEntity[], count: number]> {
+    type?: DiscussionType,
+    cursor?: string
+  ): Promise<ListPage<DiscussionEntity>> {
     const queryBuilder = await this.visibleDiscussionsQuery(
       currentUser,
       keyword,
@@ -563,10 +611,7 @@ export class DiscussionService {
       nonpublic,
       type
     );
-    const count = await queryBuilder.getCount();
-    const result = await queryBuilder.limit(takeCount).offset(skipCount).getRawMany();
-
-    return [await this.findDiscussionsByExistingIds(result.map(row => row.id)), count];
+    return await listPage(queryBuilder, "sortTime", skipCount, takeCount, cursor);
   }
 
   /**
@@ -580,7 +625,7 @@ export class DiscussionService {
     nonpublic: boolean,
     type?: DiscussionType
   ) {
-    const queryBuilder = this.discussionRepository.createQueryBuilder("discussion").select("discussion.id", "id");
+    const queryBuilder = this.discussionRepository.createQueryBuilder("discussion");
     const [
       viewDiscussions,
       viewProblems,
@@ -624,7 +669,7 @@ export class DiscussionService {
 
     if (publisherId) queryBuilder.andWhere("discussion.publisherId = :publisherId", { publisherId });
 
-    return queryBuilder.orderBy("discussion.sortTime", "DESC");
+    return queryBuilder;
   }
 
   private getDiscussionRepliesQueryBuilder(
@@ -847,10 +892,31 @@ export class DiscussionService {
   async addReply(
     currentUser: UserEntity,
     discussion: DiscussionEntity,
-    content: string
+    content: string,
+    request?: CreateRequest
   ): Promise<DiscussionReplyEntity> {
     return await this.connection.transaction("READ COMMITTED", async transactionalEntityManager => {
       await this.authorizeTeamDiscussionWrite(transactionalEntityManager, currentUser, discussion.id, "newReply");
+      const operation = await beginCreate(transactionalEntityManager, currentUser, "reply", request);
+      if (operation?.recordId) {
+        const saved = await transactionalEntityManager.findOneBy(DiscussionReplyEntity, {
+          id: Number(operation.recordId),
+          discussionId: discussion.id,
+          publisherId: currentUser.id
+        });
+        if (
+          !saved ||
+          !(await this.userHasPermission(
+            operation.actor,
+            discussion,
+            DiscussionPermissionType.View,
+            undefined,
+            transactionalEntityManager
+          ))
+        )
+          throw new ForbiddenException();
+        return saved;
+      }
       // Lock the parent before inserting a child: its FK otherwise takes a
       // shared parent lock that concurrent inserts would need to upgrade.
       await this.lockDiscussionForReplyChange(discussion.id, transactionalEntityManager);
@@ -864,6 +930,7 @@ export class DiscussionService {
 
       await this.updateSortTime(discussion.id, transactionalEntityManager);
       await this.updateReplyCount(discussion.id, 1, transactionalEntityManager);
+      await operation?.save(discussionReply.id);
 
       return discussionReply;
     });

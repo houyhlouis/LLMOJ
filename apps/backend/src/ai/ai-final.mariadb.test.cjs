@@ -51,6 +51,7 @@ const { TeamResourceEntity } = backendRequire("../team/team.entity.ts");
 const { bareProblemServices } = backendRequire("../problem/problem-test-services.cjs");
 const { ProblemEntity } = backendRequire("../problem/problem.entity.ts");
 const { ProblemJudgeInfoEntity } = backendRequire("../problem/problem-judge-info.entity.ts");
+const { ProblemStatementRevisionEntity } = backendRequire("../problem/problem-statement-revision.entity.ts");
 const { ProblemSampleEntity } = backendRequire("../problem/problem-sample.entity.ts");
 const { ProblemTagMapEntity } = backendRequire("../problem/problem-tag-map.entity.ts");
 const { LocalizedContentEntity, LocalizedContentType } = backendRequire(
@@ -144,6 +145,7 @@ test(
           type: text,
           ownerId: integer,
           isPublic: { type: Boolean },
+          privateTestData: { type: Boolean, nullable: true },
           difficulty: { ...integer, nullable: true },
           originalProblem: text,
           originalProblemTitle: {...text, default: ""},
@@ -155,6 +157,7 @@ test(
         "judge",
         { problemId: { ...integer, primary: true }, judgeInfo: json, submittable: { type: Boolean, default: false } }
       ],
+      [ProblemStatementRevisionEntity, "statement_revision", {problemId:{...integer,primary:true},revision:{type:"bigint"},digest:{type:String},updatedAt:{type:Date}}],
       [ProblemSampleEntity, "sample", { problemId: { ...integer, primary: true }, data: json }],
       [
         ProblemTagMapEntity,
@@ -268,6 +271,7 @@ test(
         const cache = new Map();
         const redis = {generationCache: {invalidate: async () => {}}, cacheDelete: async key => cache.delete(key), cacheGet: async key => cache.get(key), cacheSet: async (key, value) => cache.set(key, value)};
         const problems = bareProblemServices();
+        problems.auditService={logInTransaction:async()=>{}};
         Object.assign(problems, {
           connection: db,
           problemRepository: db.getRepository(ProblemEntity),
@@ -332,6 +336,7 @@ test(
             objectType: PermissionObjectType.Problem, permissionLevel: 2});
         }
         f.snapshot = await f.service.snapshot(f.problem);
+        if (mode === 'object-ACL') await f.service.assertSnapshot(f.job, f.snapshot);
         return f;
       }
       async function invalidate(f, mode, timeline) {
@@ -343,7 +348,7 @@ test(
           const p = await db.getRepository(ProblemEntity).findOneBy({id: f.problem.id});
           await f.problems.updateProblemStatement(p, {problemId: p.id, localizedContents: [
             {locale: 'zh_CN', title: 'Human updated title', contentSections: []}
-          ], samples: [], problemTagIds: []}, []);
+          ], samples: [], problemTagIds: []}, f.user);
         } else if (mode === 'source-title') await db.getRepository(ProblemEntity).update({id: f.problem.id}, {originalProblemTitle: 'Human source title'});
         else await db.getRepository(UserPermissionRuleEntity).save({userId: 99, permission: mode, allowed: false});
         timeline.push(`${mode} invalidation committed before publication write`);
@@ -353,7 +358,7 @@ test(
       function interceptTransactions(target, field, before) {
         const wrapped = Object.create(db);
         wrapped.transaction = async (...args) => {
-          await before();
+          if(args[0]!=="REPEATABLE READ") await before();
           return db.transaction(...args);
         };
         target[field] = wrapped;
@@ -364,9 +369,10 @@ test(
           problemId: p.id, localizedContents: [{ locale: 'zh_CN', title: 'Human changed task to square',
             contentSections: [{ type: 'Text', sectionTitle: 'Description', text: 'Output the square of the input integer.' }] }],
           samples: [], problemTagIds: []
-        }, []);
+        }, f.user);
       }
       async function retryAndRun(f) {
+        f.service.config = async () => ({ llm: { model: "fixture", apiKey: crypto.randomUUID() }, search: {} });
         f.service.work = async () => {};
         await f.service.retry(f.user, f.job.id);
         const job = await db.getRepository(AiJobEntity).findOneBy({ id: f.job.id });

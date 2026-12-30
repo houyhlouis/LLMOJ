@@ -3,7 +3,9 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { randomUUID } = require("node:crypto");
 const ts = require("typescript");
+const uuid = require("uuid");
 const src = path.join(__dirname, "../../src");
 
 function frontendCatalog() {
@@ -127,6 +129,7 @@ function componentHarness(file, options = {}) {
   api.user = api.auth;
   api.judgeClient = api.auth;
   api.problem = api.auth;
+  api.submission = api.auth;
   for (const name of ["createGetApi", "createPostApi"]) {
     api[name] = endpoint => async body => {
       calls.push({ name: endpoint, body });
@@ -140,6 +143,7 @@ function componentHarness(file, options = {}) {
     "semantic-ui-react": widgets,
     "mobx-react": { observer: value => (observedComponent = value) },
     navi: { route: value => value },
+    uuid: { v4: () => randomUUID(), v7: uuid.v7 },
     "react-navi": { useCurrentRoute: () => ({ url: { query: {} } }) },
     "@/AppRouter": { defineRoute: value => value, RouteError: Error },
     "@/appState": { appState: state },
@@ -156,11 +160,25 @@ function componentHarness(file, options = {}) {
       ],
       useNavigationChecked: () => ({
         navigate: value => calls.push({ name: "navigate", body: value }),
-        refresh: () => calls.push({ name: "refresh" })
+        refresh: () => calls.push({ name: "refresh" }),
+        subscribe() {}
       }),
       useLoginOrRegisterNavigation: () => () => {},
       useFieldCheck: value => [() => {}, async () => true, () => false, () => "", () => value],
       useAsyncCallbackPending: callback => [false, callback],
+      // Every reply arrives, so there is never a receipt to look up
+      useSubmissionReceipt: () => ({
+        status: null,
+        submit: (content, send) => send("00000000-0000-4000-8000-000000000001", request => request()),
+        repeat: async () => null,
+        check: async () => {}
+      }),
+      useModalFocus: () => ({ current: null }),
+      // Whose state it is has a test of its own (session-state.test.cjs)
+      useSessionState: useState,
+      // Tests of polling run the real one (options.realHooks)
+      usePoll: () => () => {},
+      useScreenWidthWithin: () => false,
       // With options.dialogs, an open dialog's parts are found in the tree
       useDialog(props, ...parts) {
         const [open, setOpen] = useState(false);
@@ -177,6 +195,7 @@ function componentHarness(file, options = {}) {
       Link: { name: "Link" }
     },
     "@/utils/formatFileSize": { __esModule: true, default: size => `${size} B` },
+    "@/utils/readBrowserFile": { readBrowserFile: async () => new ArrayBuffer(0) },
     // Saving a file in the browser: tests that check it pass their own
     "@/utils/downloadFile": { __esModule: true, default() {}, saveBlob() {} },
     "@/utils/formatDateTime": { __esModule: true, default: date => [`short ${date}`, `long ${date}`] },
@@ -193,18 +212,30 @@ function componentHarness(file, options = {}) {
     },
     "@/initApp": { refreshSession: async () => calls.push({ name: "refreshSession" }) },
     "@/components/PseudoLink": { name: "PseudoLink" },
+    "@/components/CapacityHint": { __esModule: true, default: { name: "CapacityHint" } },
+    "@/components/SubmissionReceiptStatus": { __esModule: true, default: { name: "SubmissionReceiptStatus" } },
     "@/components/TwoFactorPrompt": { name: "TwoFactorPrompt" },
     "@/components/UserSearch": { name: "UserSearch" },
     "@/utils/extensionApi": {
-      extensionApi: async (name, body) => {
+      extensionApi: async (name, body, requestOptions) => {
         calls.push({ name, body });
-        return options.api?.(name, body) || {};
+        return options.api?.(name, body, requestOptions) || {};
       }
     },
     "@/utils/onEnterPress": { onEnterPress: callback => callback },
     "@/utils/keyboard": {
       actsAsButton: { tabIndex: 0, role: "button", onKeyDown() {} },
       keyboardMenu: { "data-keyboard-menu": "" }
+    },
+    // The keys have a test of their own (operation-key.test.cjs). With options.realKeys, requests carry them.
+    "@/utils/operationKey": {
+      OperationKeys: class {
+        of() {
+          return {};
+        }
+
+        done() {}
+      }
     },
     "@/utils/announce": { announce: value => announcements.push(value), initAnnouncer() {} },
     "class-validator": { isEmail: value => value.includes("@") },
@@ -242,8 +273,15 @@ function componentHarness(file, options = {}) {
           }
           throw new Error(`Unexpected import ${name}`);
         },
-        setTimeout: fn => timers.push(fn),
-        clearTimeout() {},
+        // Tests run the timers in `timers` themselves; a cleared one is gone
+        setTimeout: fn => {
+          const timer = () => fn();
+          timers.push(timer);
+          return timer;
+        },
+        clearTimeout: timer => {
+          if (timers.includes(timer)) timers.splice(timers.indexOf(timer), 1);
+        },
         setInterval: () => 0,
         clearInterval() {},
         Date,
@@ -256,6 +294,7 @@ function componentHarness(file, options = {}) {
     );
     return module.exports;
   }
+  if (options.realKeys) deps["@/utils/operationKey"] = load(path.join(src, "utils/operationKey.ts"));
   // Hooks to run for real, from src/utils/hooks, instead of the stubs above (e.g. ["usePoll"])
   for (const hook of options.realHooks || [])
     Object.assign(deps["@/utils/hooks"], load(path.join(src, `utils/hooks/${hook}.ts`)));
@@ -297,6 +336,8 @@ function componentHarness(file, options = {}) {
     for (const slot of slots) if (slot?.cleanup) slot.cleanup();
   }
   return {
+    // What the component's module exports
+    exports: exported,
     state,
     calls,
     timers,
@@ -305,6 +346,8 @@ function componentHarness(file, options = {}) {
     confirmations,
     find,
     all,
+    // What the component rendered last; a hook tested on its own returns its value here
+    tree: () => tree,
     settle,
     click,
     render,

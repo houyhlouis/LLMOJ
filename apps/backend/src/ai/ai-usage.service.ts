@@ -1,9 +1,9 @@
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
 
 import { Inject, Injectable } from "@nestjs/common";
 import { InjectDataSource, InjectRepository } from "@nestjs/typeorm";
 
-import { DataSource, Repository, In, Not } from "typeorm";
+import { DataSource, Repository, In, Not, MoreThanOrEqual } from "typeorm";
 
 import { AiResponseCheckpointEntity, AiUsageEntity } from "./ai-usage.entity";
 import { AiRuntimeContext, AiUsageRecord, withAiRuntime } from "./ai-runtime";
@@ -12,7 +12,14 @@ import { AiJobEntity } from "./ai.entity";
 import { providerBindingHash } from "./ai-responses";
 import { cancelProviderResponse } from "./ai-provider";
 import { AiAdmissionService, aiResponseHash } from "./ai-admission.service";
+import { AiConfigurationService } from "./ai-configuration.service";
+import { reserveTools, settleTask, taskRequest } from "./model/budget";
+import { stricterRetention } from "./model/settings";
+import { accountRequests } from "./observability/accounting";
 
+import { afterPrimary } from "../database/primary-key";
+
+import { identityTransaction, retryTransaction, transactionWithRetry } from "../database/transaction-retry";
 import { UserEntity } from "../user/user.entity";
 
 const aggregate = `COUNT(*) AS requests, SUM(success = 1) AS succeeded, SUM(success = 0) AS failed,
@@ -72,6 +79,7 @@ export interface AiJobUsage {
 @Injectable()
 export class AiUsageService {
   @Inject(AiAdmissionService) private readonly admission?: AiAdmissionService;
+  @Inject(AiConfigurationService) private readonly configuration: AiConfigurationService;
 
   constructor(
     @InjectDataSource() private readonly db: DataSource,
@@ -87,7 +95,29 @@ export class AiUsageService {
     return {
       ownerId,
       jobId,
+      runToken,
       checkActive,
+      ...(this.configuration
+        ? {
+            modelPolicy: (task, role) => this.configuration.modelPolicy(ownerId, task, role),
+            invalidateProof: (binding, id) => this.configuration.invalidateProof(ownerId, binding, id),
+            retention: async () =>
+              stricterRetention(
+                (await this.configuration.modelSettings(ownerId)).settings.preferences.retention ?? "background"
+              ),
+            reserveTools: async (request, count) => {
+              if (!jobId || request.jobId !== jobId || request.ownerId !== ownerId)
+                throw new AiError("PERMISSION_DENIED");
+              await transactionWithRetry(this.db, undefined, async manager => {
+                if (
+                  !(await manager.findOne(UserEntity, { where: { id: ownerId }, lock: { mode: "pessimistic_write" } }))
+                )
+                  throw new AiError("PERMISSION_DENIED");
+                await reserveTools(manager, request, count);
+              });
+            }
+          }
+        : {}),
       recoverStageUsage: async id => (await this.stageTotals(ownerId, jobId, id)).get(id),
       purpose: () => (jobId ? undefined : "configuration"),
       record: (record, reservationId) => this.record(ownerId, jobId, record, reservationId),
@@ -102,6 +132,7 @@ export class AiUsageService {
               purpose: saved.purpose,
               requestAttempts: saved.requestAttempts,
               bindingHash: saved.bindingHash,
+              pricing: saved.pricing,
               lifecycle: saved.lifecycle,
               terminalStatus: saved.terminalStatus
             }
@@ -109,10 +140,10 @@ export class AiUsageService {
       },
       nextResponseAttempt: requestHash => this.nextAttempt(ownerId, scopeId, requestHash, runToken, !jobId),
       claimResponse: async (requestHash, value) =>
-        await this.db.transaction(async manager => {
+        await identityTransaction(this.db, undefined, async manager => {
           if (jobId) {
             const job = await manager.findOne(AiJobEntity, {
-              where: { id: jobId, ownerId },
+              where: { id: jobId, ...afterPrimary(manager, { ownerId }) },
               select: ["id", "runToken", "status"],
               lock: { mode: "pessimistic_write" }
             });
@@ -124,13 +155,28 @@ export class AiUsageService {
             throw new AiError("PERMISSION_DENIED");
           const repository = manager.getRepository(AiResponseCheckpointEntity);
           const existing = await repository.findOneBy(where(requestHash));
+          if (
+            existing?.lifecycle === "prepared" &&
+            !existing.responseId &&
+            existing.generationId === value.generationId &&
+            existing.bindingHash === value.bindingHash
+          ) {
+            const createdAt = new Date(value.createdAt);
+            await repository.update(where(requestHash), {
+              lifecycle: value.lifecycle === "prepared" ? "prepared" : "dispatching",
+              pricing: value.pricing,
+              createdAt
+            });
+            return { checkpoint: { ...value, requestAttempts: existing.requestAttempts }, created: true };
+          }
           if (existing) return { checkpoint: { ...existing, createdAt: existing.createdAt.getTime() }, created: false };
           await repository.insert({ ...where(requestHash), ...value, createdAt: new Date(value.createdAt) });
-          if (jobId) await manager.increment(AiJobEntity, { id: jobId, ownerId }, "revision", 1);
+          if (jobId)
+            await manager.increment(AiJobEntity, { id: jobId, ...afterPrimary(manager, { ownerId }) }, "revision", 1);
           return { checkpoint: value, created: true };
         }),
       saveResponse: async (requestHash, value) => {
-        await this.db.transaction(async manager => {
+        await transactionWithRetry(this.db, undefined, async manager => {
           if (runToken) {
             const job = await manager.findOne(AiJobEntity, {
               where: { id: jobId },
@@ -141,8 +187,9 @@ export class AiUsageService {
               throw new AiError("JOB_LEASE_LOST");
           }
           const checkpoint = { ...value };
-          // Only the atomic database counter may advance attempts; stale poll/cancel snapshots cannot overwrite it.
+          // Only the claim may pin prices and only the atomic counter advances attempts.
           delete checkpoint.requestAttempts;
+          delete checkpoint.pricing;
           await manager
             .getRepository(AiResponseCheckpointEntity)
             .upsert({ ...where(requestHash), ...checkpoint, createdAt: new Date(value.createdAt) }, [
@@ -162,10 +209,10 @@ export class AiUsageService {
     runToken?: string,
     standalone = false
   ): Promise<number> {
-    return await this.db.transaction(async manager => {
+    return await transactionWithRetry(this.db, undefined, async manager => {
       if (!standalone) {
         const job = await manager.findOne(AiJobEntity, {
-          where: { id: jobId, ownerId },
+          where: { id: jobId, ...afterPrimary(manager, { ownerId }) },
           select: ["id", "runToken", "status"],
           lock: { mode: "pessimistic_write" }
         });
@@ -182,7 +229,8 @@ export class AiUsageService {
       await manager
         .getRepository(AiResponseCheckpointEntity)
         .update({ ownerId, jobId, requestHash }, { requestAttempts: attempt });
-      if (!standalone) await manager.increment(AiJobEntity, { id: jobId, ownerId }, "revision", 1);
+      if (!standalone)
+        await manager.increment(AiJobEntity, { id: jobId, ...afterPrimary(manager, { ownerId }) }, "revision", 1);
       return attempt;
     });
   }
@@ -220,10 +268,14 @@ export class AiUsageService {
       // eslint-disable-next-line no-await-in-loop -- Persist each cancellation intent before sending it.
       await this.responses.update(
         { ownerId, jobId, requestHash: saved.requestHash, cancellation: Not(In(["confirmed", "not_needed"])) },
-        { cancellation, cancellationError, lifecycle, terminalStatus }
+        { cancellation, cancellationError }
       );
       // eslint-disable-next-line no-await-in-loop -- Cancellation state changes invalidate conditional detail responses.
-      await this.db.getRepository(AiJobEntity).increment({ id: jobId, ownerId }, "revision", 1);
+      await retryTransaction(() =>
+        this.db
+          .getRepository(AiJobEntity)
+          .increment({ id: jobId, ...afterPrimary(this.db, { ownerId }) }, "revision", 1)
+      );
       if (cancellation !== "requested") continue;
       try {
         // eslint-disable-next-line no-await-in-loop -- Polls and cancellation share a durable attempt counter.
@@ -234,7 +286,8 @@ export class AiUsageService {
             target: "llm",
             provider: config.type,
             host: new URL(config.baseUrl).hostname,
-            model: config.model,
+            model: saved.pricing?.model ?? "",
+            price: saved.pricing?.price ?? null,
             operation: "responses.cancel",
             accountBinding: saved.bindingHash,
             stageId: saved.stageId,
@@ -264,7 +317,11 @@ export class AiUsageService {
         { cancellation, cancellationError, lifecycle, terminalStatus }
       );
       // eslint-disable-next-line no-await-in-loop -- Cancellation state changes invalidate conditional detail responses.
-      await this.db.getRepository(AiJobEntity).increment({ id: jobId, ownerId }, "revision", 1);
+      await retryTransaction(() =>
+        this.db
+          .getRepository(AiJobEntity)
+          .increment({ id: jobId, ...afterPrimary(this.db, { ownerId }) }, "revision", 1)
+      );
     }
   }
 
@@ -279,7 +336,9 @@ export class AiUsageService {
       { ...pending, lifecycle: In(["legacy", "dispatching", "pending"]) },
       { cancellation: "failed", cancellationError: errorCode.slice(0, 80) }
     );
-    await this.db.getRepository(AiJobEntity).increment({ id: jobId, ownerId }, "revision", 1);
+    await retryTransaction(() =>
+      this.db.getRepository(AiJobEntity).increment({ id: jobId, ...afterPrimary(this.db, { ownerId }) }, "revision", 1)
+    );
   }
 
   async generations(ownerId: number, jobId: string) {
@@ -361,17 +420,61 @@ export class AiUsageService {
   }
 
   private async record(ownerId: number, jobId: string | undefined, record: AiUsageRecord, reservationId?: string) {
-    const { responseId, pendingResponseId, completedResponse, accountBinding, ...metadata } = record;
+    const {
+      responseId,
+      pendingResponseId,
+      completedResponse,
+      accountBinding,
+      backgroundRequestHash,
+      ...originalMetadata
+    } = record;
     const handle = responseId || pendingResponseId;
     const stableGeneration = record.requestAttempt != null ? record.generationId : undefined;
     const responseHash = handle ? aiResponseHash(jobId, record.host, handle, accountBinding, stableGeneration) : null;
-    await this.db.transaction(async manager => {
+    const saved = await transactionWithRetry(this.db, undefined, async manager => {
+      // Recompute deltas from the provider snapshot on every attempt.
+      const metadata = { ...originalMetadata };
+      // A POST may return after cancellation or takeover. Record its handle with the metering
+      // transaction using immutable dispatch identity, without restoring execution authority.
+      if (
+        jobId &&
+        backgroundRequestHash &&
+        handle &&
+        record.provider === "responses" &&
+        record.operation === "generate" &&
+        stableGeneration &&
+        accountBinding
+      ) {
+        await manager.findOne(AiJobEntity, {
+          where: { id: jobId },
+          select: ["id"],
+          lock: { mode: "pessimistic_write" }
+        });
+        await manager.update(
+          AiResponseCheckpointEntity,
+          {
+            ownerId,
+            jobId,
+            // A confirmed uncertain retry archives the previous dispatch under SHA2(hash:generation).
+            requestHash: In([
+              backgroundRequestHash,
+              createHash("sha256").update(`${backgroundRequestHash}:${stableGeneration}`).digest("hex")
+            ]),
+            generationId: stableGeneration,
+            bindingHash: accountBinding,
+            lifecycle: "dispatching",
+            responseId: ""
+          },
+          { lifecycle: "pending", responseId: handle }
+        );
+      }
       // Serializing one owner's metering also prevents counting a recovered response's tokens twice.
       await manager.findOne(UserEntity, { where: { id: ownerId }, lock: { mode: "pessimistic_write" } });
       const repository = manager.getRepository(AiUsageEntity);
       // Whether the provider reported what this request used, so that its budget reservation can be released.
       const confirmed =
         completedResponse !== false &&
+        metadata.accounting?.terminal !== false &&
         !pendingResponseId &&
         metadata.usageReported &&
         (metadata.target === "search" || (metadata.inputTokens != null && metadata.outputTokens != null));
@@ -399,20 +502,30 @@ export class AiUsageService {
           }
         }
       }
-      await repository.insert({ id: randomUUID(), ownerId, jobId: jobId || null, ...metadata, responseHash });
+      const task = taskRequest.getStore();
+      const unsent = !!task && !task.sent && ["generate", "search", "tools/call"].includes(metadata.operation);
+      await settleTask(manager, ownerId, jobId, metadata, confirmed, unsent);
+      if (!unsent)
+        await repository.insert({ id: randomUUID(), ownerId, jobId: jobId || null, ...metadata, responseHash });
       await this.admission?.settle(
         manager,
         ownerId,
         jobId,
         { ...record, ...metadata },
         reservationId,
-        confirmed,
+        confirmed || unsent,
         responseHash
       );
+      return metadata;
     });
     // Keep the metering owner lock out of the job/permission lock order used by publication.
-    if (jobId) await this.db.getRepository(AiJobEntity).increment({ id: jobId, ownerId }, "revision", 1);
-    Object.assign(record, metadata);
+    if (jobId)
+      await retryTransaction(() =>
+        this.db
+          .getRepository(AiJobEntity)
+          .increment({ id: jobId, ...afterPrimary(this.db, { ownerId }) }, "revision", 1)
+      );
+    Object.assign(record, saved);
   }
 
   /** What each of the owner's jobs used, as the requests were recorded (review Part III, §8.4). */
@@ -501,8 +614,29 @@ export class AiUsageService {
       ),
       this.usage.find({ where: { ownerId }, order: { createdAt: "DESC" }, take: 50 })
     ]);
+    const count = Number(totals[0]?.requests);
+    const sample = recent.filter(row => row.createdAt >= since);
+    const accountingRows =
+      count > 50 && count <= 2000
+        ? await this.usage.find({
+            where: { ownerId, createdAt: MoreThanOrEqual(since) },
+            select: [
+              "id",
+              "target",
+              "operation",
+              "generationId",
+              "responseHash",
+              "requestAttempt",
+              "createdAt",
+              "accounting"
+            ],
+            order: { createdAt: "DESC" },
+            take: 2001
+          })
+        : sample;
     return {
       periodDays: days,
+      accounting: accountRequests(accountingRows, accountingRows.length !== count),
       totals: normalize(totals[0]),
       byProvider: providers.map(normalize),
       daily: daily.map(normalize),

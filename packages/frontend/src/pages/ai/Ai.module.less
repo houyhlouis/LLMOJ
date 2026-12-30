@@ -361,6 +361,19 @@
   margin: 8px 0 !important;
 }
 
+.assurance {
+  display: inline-block;
+  padding: 0 7px;
+  border: 1px solid currentColor;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 17px;
+
+  &[data-assurance="active"] {
+    font-weight: 700;
+  }
+}
+
 // Start options (review Part V, R3/R5)
 .startOptions {
   margin: 12px 0;
@@ -500,8 +513,185 @@
   }
 }
 
+// What a job is doing: one line that says it, what is measured, and its steps
+.jobProgress {
+  margin: 14px 0;
+}
+
+.jobHeadline {
+  margin: 0 0 4px !important;
+  font-size: 1.1em;
+}
+
+// The text keeps the color of the page's text: some of the status colors are too light to read
+.jobBadge {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 2px 10px;
+  border: 2px solid var(--theme-status-running);
+  border-radius: 999px;
+  font-weight: bold;
+
+  &[data-tone="failed"] {
+    border-color: var(--theme-status-runtime-error);
+  }
+  &[data-tone="completed"] {
+    border-color: var(--theme-status-accepted);
+  }
+  &[data-tone="cancelled"] {
+    border-color: var(--theme-status-canceled);
+  }
+  &[data-tone="attention"] {
+    border-color: var(--theme-status-time-limit-exceeded);
+  }
+}
+
+.jobMeasured {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 16px;
+  margin: 0 0 6px !important;
+
+  > span {
+    white-space: nowrap;
+  }
+}
+
+.jobSteps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  max-width: 960px;
+  margin: 10px 0;
+  padding: 0;
+  list-style: none;
+
+  > li {
+    display: flex;
+    gap: 4px;
+    color: var(--theme-foreground-transparent);
+  }
+
+  > li[data-state="current"],
+  > li[data-state="stopped"] {
+    font-weight: bold;
+    color: var(--theme-foreground);
+  }
+  > li[data-state="current"] :global(.icon) {
+    color: var(--theme-status-running);
+  }
+  > li[data-state="stopped"] :global(.icon) {
+    color: var(--theme-status-runtime-error);
+  }
+  > li[data-state="done"] :global(.icon) {
+    color: var(--theme-status-accepted);
+  }
+
+  small {
+    display: block;
+    font-weight: normal;
+  }
+
+  @media (max-width: 720px) {
+    flex-direction: column;
+
+    small {
+      display: inline;
+      margin-left: 8px;
+    }
+  }
+}
+
+.jobBlocker,
+.jobOutcome {
+  margin: 8px 0 !important;
+}
+
+.jobOutcome {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+
+  &[data-state="active"] strong {
+    color: var(--theme-status-accepted);
+  }
+}
+
+// The access is being checked: what's private disappears unless the answer is there at once
+.jobChecking {
+  visibility: hidden;
+  transition: visibility 0s 1s;
+}
+
+.confirmation {
+  max-width: 850px;
+  margin: 14px 0;
+  padding: 12px 16px;
+  border: 1px solid var(--theme-border);
+  border-radius: 4px;
+
+  h2 {
+    margin: 0 0 8px;
+    font-size: 1.1em;
+  }
+
+  > :global(.message) {
+    margin: 8px 0;
+  }
+}
+
+.confirmationCheck {
+  display: flex;
+  gap: 8px;
+  margin: 8px 0;
+  font-weight: bold;
+}
+
+.otherRetries {
+  max-width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--theme-border);
+  border-radius: 4px;
+  color: var(--theme-foreground);
+  background: var(--theme-background);
+}
+
+.jobFiles {
+  margin: 8px 0;
+  padding: 0;
+  list-style: none;
+
+  > li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 12px;
+    padding: 4px 0;
+  }
+
+  strong {
+    min-width: 12em;
+  }
+}
+
+// Decisions fill a phone's width and are easy to hit
+@media (max-width: 720px) {
+  .jobPage .jobPageActions {
+    flex-direction: column;
+
+    > :global(.button),
+    > .otherRetries {
+      width: 100%;
+      min-height: 44px;
+    }
+  }
+}
+
 .detailSection {
   margin: 18px 0;
+
+  > section {
+    margin-top: 16px;
+  }
 
   > summary {
     cursor: pointer;
@@ -535,9 +725,28 @@
   }
 }
 
+// Counts and times: short enough to stay beside their names on a phone
+.shortFacts {
+  @media (max-width: 640px) {
+    grid-template-columns: minmax(0, 1fr) auto;
+
+    dt {
+      font-weight: normal;
+    }
+    dd {
+      margin: 0;
+      text-align: right;
+    }
+  }
+}
+
 .tableScroll {
   max-width: 100%;
   overflow-x: auto;
+
+  :global(th) {
+    overflow-wrap: normal;
+  }
 }
 
 .workflow > section {
@@ -561,6 +770,43 @@
   list-style: circle;
 }
 
+// Where a job's time and cost went: the summary beside the milestones, one below the other on a phone
+.measurements {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 8px 28px;
+
+  .notes {
+    margin: 0;
+  }
+
+  @media (max-width: 900px) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.milestones {
+  margin: 4px 0;
+  padding-left: 20px;
+  line-height: 1.7;
+
+  > li[data-reached="false"] {
+    color: var(--theme-foreground-transparent);
+  }
+}
+
+.measurementDetails {
+  margin: 8px 0;
+
+  > summary {
+    cursor: pointer;
+  }
+
+  .notes {
+    margin: 0;
+  }
+}
+
 // What an import will be given, each with a way to take it back
 .inputList {
   margin: 0 0 1em;
@@ -582,4 +828,519 @@
   max-height: 160px;
   margin: 0.4em 0;
   border: 1px solid var(--theme-border);
+}
+
+// The files of an uploaded archive, before an import starts: names can be long paths without a space
+.attachmentReview {
+  margin: 1em 0;
+  overflow-wrap: anywhere;
+
+  h4 {
+    margin: 0 0 4px;
+  }
+
+  fieldset {
+    min-width: 0;
+    margin: 12px 0;
+    padding: 0;
+    border: 0;
+  }
+
+  legend,
+  summary {
+    font-weight: bold;
+  }
+
+  summary {
+    cursor: pointer;
+  }
+
+  details {
+    margin: 8px 0;
+  }
+
+  ul {
+    max-height: 16em;
+    margin: 4px 0 0;
+    padding-left: 20px;
+    overflow-y: auto;
+  }
+
+  fieldset > :global(.ui.checkbox) {
+    display: block;
+    margin-top: 8px;
+  }
+}
+
+// Models beyond the basic form: compatibility check, roles, retention and limits
+.modelSettings {
+  margin-top: 28px;
+}
+
+.modelCheck {
+  margin: 8px 0 16px;
+}
+
+.modelCheckLine {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
+.checkTarget {
+  overflow-wrap: anywhere;
+}
+
+.foldout {
+  margin: 12px 0;
+
+  > summary {
+    cursor: pointer;
+    font-weight: bold;
+  }
+
+  > section {
+    margin-top: 14px;
+  }
+}
+
+.capabilities {
+  columns: 2 250px;
+  column-gap: 32px;
+  margin: 10px 0;
+  padding: 0;
+  list-style: none;
+
+  > li {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 4px 0;
+    break-inside: avoid;
+  }
+
+  [data-result] {
+    white-space: nowrap;
+  }
+
+  [data-result="passed"] {
+    color: var(--theme-status-accepted);
+  }
+
+  [data-result="failed"] {
+    color: var(--theme-message-error-foreground);
+  }
+}
+
+.settingsGroup {
+  min-width: 0;
+  margin: 18px 0 0;
+  padding: 0;
+  border: 0;
+
+  > legend {
+    padding: 0;
+    font-weight: bold;
+  }
+
+  > .notes {
+    margin: 4px 0 12px;
+  }
+}
+
+.overrides {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 12px;
+  padding: 0;
+  list-style: none;
+
+  :global(.button) {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+}
+
+.limits {
+  > [role="row"] {
+    display: grid;
+    grid-template-columns: minmax(150px, 1.7fr) repeat(3, minmax(90px, 1fr));
+    align-items: center;
+    gap: 8px 12px;
+    padding: 5px 0;
+  }
+
+  [role="columnheader"] {
+    font-size: 13px;
+    font-weight: bold;
+  }
+
+  :global(.field) {
+    margin: 0 !important;
+  }
+}
+
+@media (max-width: 600px) {
+  .limits {
+    > [role="row"] {
+      grid-template-columns: 1fr 1fr;
+      padding: 10px 0;
+    }
+
+    > [role="row"]:first-child {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+
+    [role="rowheader"],
+    [role="cell"]:not([data-label]) {
+      grid-column: 1 / -1;
+    }
+
+    // Two short values side by side below the field, each with its name
+    [role="cell"][data-label] {
+      order: 1;
+      font-size: 13px;
+
+      &::before {
+        content: attr(data-label) ": ";
+      }
+    }
+  }
+}
+
+.costs {
+  max-width: 420px;
+
+  :global(th) {
+    font-weight: normal !important;
+  }
+}
+
+// Asking for work on a solution: what it's about, and what it may take
+.workProblem {
+  margin-top: 4px;
+  font-size: 14px;
+  font-weight: normal;
+}
+
+.workSource textarea {
+  font-family: monospace;
+  font-size: 13px;
+  // Long lines scroll, as in an editor
+  white-space: pre;
+  overflow: auto;
+}
+
+.workCount input {
+  max-width: 120px;
+}
+
+.workEstimate {
+  margin: 8px 0;
+
+  &[aria-busy="true"] {
+    opacity: 0.45;
+  }
+  padding-left: 20px;
+  line-height: 1.7;
+
+  small {
+    display: block;
+    text-decoration: line-through;
+  }
+}
+
+.solutionOutcome {
+  margin: 14px 0;
+
+  h2 {
+    margin: 0 0 6px;
+    font-size: 18px;
+  }
+
+  &[data-verdict="passed"] h2 {
+    color: var(--theme-status-accepted);
+  }
+
+  &[data-verdict="counterexample"] h2,
+  &[data-verdict="rejected"] h2 {
+    color: var(--theme-message-error-foreground);
+  }
+}
+
+.witness {
+  display: grid;
+  gap: 4px;
+  margin: 8px 0;
+
+  pre {
+    margin: 0;
+    padding: 8px;
+    max-height: 240px;
+    overflow: auto;
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre;
+    // What a program printed can't reorder the page around it
+    unicode-bidi: isolate;
+    border: 1px solid var(--theme-border-light);
+    border-radius: 4px;
+  }
+}
+
+.solutionChecks {
+  margin: 8px 0;
+  padding-left: 28px;
+  line-height: 1.6;
+}
+
+.solutionNotes {
+  margin: 10px 0;
+
+  p {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+}
+
+// Native radio buttons and checkboxes in a group, each with room for a finger
+.choices {
+  margin: 10px 0;
+  padding: 0;
+  border: 0;
+
+  > legend {
+    padding: 0;
+    font-weight: bold;
+  }
+
+  > label {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    padding: 6px 0;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+  }
+}
+
+.ambiguity {
+  margin: 12px 0;
+
+  p,
+  span {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    unicode-bidi: isolate;
+  }
+}
+
+.solutionReading {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+// Importing a problem: the material and the work on the left, what comes of it on the right, one below the other on a
+// narrow screen
+.importLayout:global(.ui.form) {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(280px, 2fr);
+  gap: 24px;
+  align-items: start;
+  margin-bottom: 24px;
+
+  @media (max-width: 720px) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+}
+
+.importGoals {
+  margin-top: 18px;
+
+  &:focus {
+    outline: none;
+  }
+}
+
+.authoringReview {
+  &[aria-busy="true"] > :not(p):not(div) {
+    opacity: 0.6;
+  }
+
+  > h2 {
+    margin: 4px 0;
+    font-size: 16px;
+
+    &:focus {
+      outline: none;
+    }
+  }
+}
+
+// A problem that was read from its link: facts first, the whole of it on demand
+.urlReview {
+  margin: 8px 0 14px;
+  overflow-wrap: anywhere;
+
+  > details {
+    margin: 8px 0;
+
+    > summary {
+      padding: 6px 0;
+      cursor: pointer;
+      font-weight: bold;
+    }
+  }
+
+  h4 {
+    margin: 12px 0 4px;
+  }
+}
+
+// Links have no place to break by themselves
+.urlHelp {
+  overflow-wrap: anywhere;
+
+  p {
+    margin: 0 0 6px;
+  }
+}
+
+.urlSample {
+  margin-bottom: 14px;
+
+  h5 {
+    margin: 8px 0 4px;
+
+    small {
+      font-weight: normal;
+    }
+  }
+
+  pre {
+    margin: 0;
+    padding: 8px;
+    max-height: 240px;
+    overflow: auto;
+    font-size: 12px;
+    white-space: pre;
+    border: 1px solid var(--theme-border-light);
+  }
+}
+
+.urlReading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.authoringConfirm {
+  margin: 14px 0;
+
+  // The one action stays in reach while the review above it is read
+  @media (max-width: 720px) {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    margin: 14px -4px 0;
+    padding: 10px 4px calc(10px + env(safe-area-inset-bottom));
+    background: var(--theme-background);
+    border-top: 1px solid var(--theme-border);
+  }
+}
+
+.linkButton {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--theme-hyperlink);
+  font: inherit;
+  cursor: pointer;
+}
+
+// Work on an existing problem, reviewed below the buttons that ask for it
+.authoringPanel {
+  margin: 14px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--theme-border);
+  border-radius: 4px;
+
+  > h3 {
+    margin: 0 0 8px;
+    font-size: 16px;
+  }
+}
+
+// Examples of one subtask, as their author typed them
+.workExample {
+  margin: 0 0 14px;
+  padding: 8px 12px 12px;
+  border: 1px solid var(--theme-border);
+  border-radius: 4px;
+
+  > legend {
+    padding: 0 4px;
+    font-weight: 700;
+  }
+
+  textarea {
+    font-family: monospace;
+  }
+}
+
+.workExampleTexts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  gap: 0 12px;
+}
+
+.attention {
+  color: var(--theme-status-runtime-error);
+  font-weight: 700;
+}
+
+.helperSource {
+  max-height: 60vh;
+  overflow: auto;
+  font-size: 13px;
+}
+
+// What was checked and what came of it. Small enough for a phone, so it's never taken apart there.
+.checkTable:global(.ui.table) {
+  margin: 14px 0;
+  overflow-wrap: anywhere;
+
+  small {
+    display: block;
+    opacity: 0.75;
+  }
+
+  th,
+  td + td {
+    white-space: nowrap;
+  }
+
+  td + td {
+    vertical-align: top;
+  }
+
+  [data-outcome="fail"] {
+    color: var(--theme-status-runtime-error);
+    font-weight: 700;
+  }
+
+  [data-outcome="inconclusive"] {
+    font-weight: 700;
+  }
 }

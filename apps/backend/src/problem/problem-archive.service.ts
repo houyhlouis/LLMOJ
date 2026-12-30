@@ -31,6 +31,12 @@ import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.
 import { UserEntity } from "../user/user.entity";
 import { AuditService, AuditLogObjectType } from "../audit/audit.service";
 
+class InvalidArchiveAllocation extends ArchiveError {
+  constructor(readonly judgeInfoError: (string | number)[]) {
+    super("INVALID_JUDGE_INFO");
+  }
+}
+
 @Injectable()
 export class ProblemArchiveService {
   constructor(
@@ -51,7 +57,6 @@ export class ProblemArchiveService {
     user: UserEntity,
     request: ImportTestDataZipRequestDto
   ): Promise<ImportTestDataZipResponseDto> {
-    let judgeInfoError: (string | number)[];
     try {
       if (!user) throw new ArchiveError("PERMISSION_DENIED");
       if (!/\.zip$/i.test(request.filename)) throw new ArchiveError("INVALID_ZIP_FILENAME");
@@ -61,7 +66,6 @@ export class ProblemArchiveService {
         request.uploadInfo.size > ZIP_LIMITS.archiveBytes
       )
         throw new ArchiveError("ZIP_SIZE_LIMIT");
-      let noLimit = false;
       const authorize = async (manager?: EntityManager) => {
         const problem = manager
           ? await manager.findOne(ProblemEntity, {
@@ -73,9 +77,14 @@ export class ProblemArchiveService {
           ? await manager.findOne(UserEntity, { where: { id: user.id }, lock: { mode: "pessimistic_read" } })
           : await this.userService.findUserById(user.id);
         if (!problem) throw new ArchiveError("NO_SUCH_PROBLEM");
-        noLimit = await this.userPrivilegeService.userHasPrivilege(freshUser, UserPrivilegeType.ManageProblem, manager);
+        const noLimit = await this.userPrivilegeService.userHasPrivilege(
+          freshUser,
+          UserPrivilegeType.ManageProblem,
+          manager
+        );
         if (
           !freshUser ||
+          !(await this.userPrivilegeService.userHasPrivilege(freshUser, UserPrivilegeType.ViewSite, manager)) ||
           !(await this.problemAccess.userHasPermission(
             freshUser,
             problem,
@@ -91,9 +100,9 @@ export class ProblemArchiveService {
           ))
         )
           throw new ArchiveError("PERMISSION_DENIED");
-        return problem;
+        return { problem, noLimit };
       };
-      const problem = await authorize();
+      const { problem } = await authorize();
       const lease = {
         ownerId: user.id,
         problemId: problem.id,
@@ -148,19 +157,19 @@ export class ProblemArchiveService {
                 authorize: async () => {
                   await authorize();
                 },
-                noLimit: async manager => {
-                  await authorize(manager);
-                  return noLimit;
-                },
+                noLimit: async manager => (await authorize(manager)).noLimit,
                 replaceExisting: !!request.replaceExisting,
-                authorizeCommit: async (manager, currentProblem) => {
+                authorizeCommit: async (manager, currentProblem, afterCommit) => {
                   const options = testcasePairingOptions(currentProblem.type);
-                  detectedTestcases = detectArchivePairs(extracted.files, options);
+                  const pairs = detectArchivePairs(extracted.files, options);
+                  afterCommit(() => {
+                    detectedTestcases = pairs;
+                  });
                   const [settings] = await this.problemService.getProblemJudgeInfo(currentProblem, manager);
                   const { subtasks } = settings as ProblemJudgeInfoTraditional;
                   if (subtasks) {
-                    judgeInfoError = judgeInfoAllocationError(subtasks);
-                    if (judgeInfoError) throw new ArchiveError("INVALID_JUDGE_INFO");
+                    const judgeInfoError = judgeInfoAllocationError(subtasks);
+                    if (judgeInfoError) throw new InvalidArchiveAllocation(judgeInfoError);
                   } else {
                     // A new .out can make an existing .in/.ans pair ambiguous. Check the merged names before registration.
                     const current = await this.problemFiles.getProblemFiles(
@@ -222,7 +231,7 @@ export class ProblemArchiveService {
       if (error instanceof LockLeaseLostError) throw error;
       return {
         error: error instanceof ArchiveError ? error.code : "INVALID_ZIP",
-        ...(judgeInfoError ? { judgeInfoError } : {})
+        ...(error instanceof InvalidArchiveAllocation ? { judgeInfoError: error.judgeInfoError } : {})
       };
     }
   }

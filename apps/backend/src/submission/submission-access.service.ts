@@ -1,7 +1,7 @@
 import { Injectable, Inject, forwardRef } from "@nestjs/common";
 import { InjectRepository, InjectDataSource } from "@nestjs/typeorm";
 
-import { Repository, DataSource, IsNull } from "typeorm";
+import { Repository, DataSource, EntityManager, IsNull } from "typeorm";
 
 import { SubmissionStatus } from "@libreoj/judge-protocol";
 
@@ -49,9 +49,15 @@ export class SubmissionAccessService {
     submission: SubmissionEntity,
     type: SubmissionPermissionType,
     problem?: ProblemEntity,
-    hasPrivilege?: boolean
+    hasPrivilege?: boolean,
+    transaction?: EntityManager
   ): Promise<boolean> {
-    if (!(await this.userHasTeamResourceAccess(user, submission))) return false;
+    if (
+      type === SubmissionPermissionType.View &&
+      !(await this.userPrivilegeService.userHasPrivilege(user, UserPrivilegeType.ViewSubmission, transaction))
+    )
+      return false;
+    if (!(await this.userHasTeamResourceAccess(user, submission, transaction))) return false;
     // Recheck disqualification authority before allowing a fake to be restored.
     if (
       type === SubmissionPermissionType.Rejudge &&
@@ -61,10 +67,15 @@ export class SubmissionAccessService {
       return false;
 
     if (submission.contestId) {
-      const contest = await this.connection.getRepository(ContestEntity).findOneBy({ id: submission.contestId });
-      if (!contest || !user || !(await this.userPrivilegeService.userHasPrivilege(user, UserPrivilegeType.ViewContest)))
+      const source = transaction ?? this.connection;
+      const contest = await source.getRepository(ContestEntity).findOneBy({ id: submission.contestId });
+      if (
+        !contest ||
+        !user ||
+        !(await this.userPrivilegeService.userHasPrivilege(user, UserPrivilegeType.ViewContest, transaction))
+      )
         return false;
-      const manager = await isContestManager(this.connection, this.userPrivilegeService, user, contest);
+      const manager = await isContestManager(this.connection, this.userPrivilegeService, user, contest, transaction);
       // Contest endpoints expose only the feedback permitted by the contest rule.
       if (manager) {
         if (type === SubmissionPermissionType.Rejudge)
@@ -92,7 +103,7 @@ export class SubmissionAccessService {
         return false;
       if (user.id !== submission.submitterId) return false;
       const now = Date.now();
-      const run = await findActiveVirtualRun(this.connection, user, contest, manager, now);
+      const run = await findActiveVirtualRun(source, user, contest, manager, now);
       // A virtual run uses the contest's filtered feedback endpoint too. Raw details and live
       // progress become available when the run ends. Only submissions inside it can be canceled.
       if (run)
@@ -107,28 +118,33 @@ export class SubmissionAccessService {
       // Everyone can read a public submission
       // Submitter and those who has the Modify permission of the submission's problem can View a non-public submission
       case SubmissionPermissionType.View:
-        if (!(await this.userPrivilegeService.userHasPrivilege(user, UserPrivilegeType.ViewSubmission))) return false;
         if (!user) return submission.isPublic;
         if (user.id === submission.submitterId) return true;
         if (
           await this.userPrivilegeService.permissionDecision(
             user,
             UserPrivilegeType.ReadAnySubmissionCode,
-            submission.isPublic
+            submission.isPublic,
+            transaction
           )
         )
           return true;
         if (
           submission.isPublic &&
-          (await this.userPrivilegeService.userHasPrivilege(user, UserPrivilegeType.ReadCodeAfterAccepted)) &&
-          (await this.getUserProblemAcceptedSubmissionCount(user.id, submission.problemId))
+          (await this.userPrivilegeService.userHasPrivilege(
+            user,
+            UserPrivilegeType.ReadCodeAfterAccepted,
+            transaction
+          )) &&
+          (await this.getUserProblemAcceptedSubmissionCount(user.id, submission.problemId, transaction))
         )
           return true;
         return await this.problemAccess.userHasPermission(
           user,
           problem ?? (await this.problemService.findProblemById(submission.problemId)),
           ProblemPermissionType.Modify,
-          hasPrivilege
+          hasPrivilege,
+          transaction
         );
 
       // Submitter and those who has the Modify permission of the submission's problem can Cancel a submission
@@ -197,15 +213,16 @@ export class SubmissionAccessService {
     }
   }
 
-  async userHasTeamResourceAccess(user: UserEntity, submission: SubmissionEntity): Promise<boolean> {
+  async userHasTeamResourceAccess(user: UserEntity, submission: SubmissionEntity, transaction?: EntityManager) {
     const resourceKind = submission.contestId ? "contest" : "problem";
     const resourceId = submission.contestId || submission.problemId;
-    return (await teamResourceAccess(this.connection, user, resourceKind, resourceId)) !== false;
+    return (await teamResourceAccess(transaction ?? this.connection, user, resourceKind, resourceId)) !== false;
   }
 
   /** Accepted submissions of the user to the problem outside contests (to read others' code after accepting it). */
-  async getUserProblemAcceptedSubmissionCount(userId: number, problemId: number): Promise<number> {
-    return await this.submissionRepository.countBy({
+  async getUserProblemAcceptedSubmissionCount(userId: number, problemId: number, transaction?: EntityManager) {
+    const submissions = transaction?.getRepository(SubmissionEntity) ?? this.submissionRepository;
+    return await submissions.countBy({
       submitterId: userId,
       problemId,
       status: SubmissionStatus.Accepted,

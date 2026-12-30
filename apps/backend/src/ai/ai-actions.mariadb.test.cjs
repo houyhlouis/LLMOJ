@@ -45,11 +45,13 @@ const sourceSearch = backendRequire("./ai-source-search.ts");
 const { signAiAttachment } = backendRequire("./ai-attachment.ts");
 const { aiServices } = backendRequire("./ai-test-services.cjs");
 const { AiJobEntity } = backendRequire("./ai.entity.ts");
+const { AiObservationEntity } = backendRequire("./ai-observation.entity.ts");
 const { UserEntity } = backendRequire("../user/user.entity.ts");
 const { TeamResourceEntity } = backendRequire("../team/team.entity.ts");
 const { bareProblemServices } = backendRequire("../problem/problem-test-services.cjs");
 const { ProblemEntity } = backendRequire("../problem/problem.entity.ts");
 const { ProblemJudgeInfoEntity } = backendRequire("../problem/problem-judge-info.entity.ts");
+const { ProblemStatementRevisionEntity } = backendRequire("../problem/problem-statement-revision.entity.ts");
 const { ProblemSampleEntity } = backendRequire("../problem/problem-sample.entity.ts");
 const { ProblemTagMapEntity } = backendRequire("../problem/problem-tag-map.entity.ts");
 const { LocalizedContentEntity, LocalizedContentType } = backendRequire(
@@ -143,6 +145,7 @@ test(
           type: text,
           ownerId: integer,
           isPublic: { type: Boolean },
+          privateTestData: { type: Boolean, nullable: true },
           difficulty: { ...integer, nullable: true },
           originalProblem: text,
           originalProblemTitle: {...text, default: ""},
@@ -154,6 +157,7 @@ test(
         "judge",
         { problemId: { ...integer, primary: true }, judgeInfo: json, submittable: { type: Boolean, default: false } }
       ],
+      [ProblemStatementRevisionEntity, "statement_revision", {problemId:{...integer,primary:true},revision:{type:"bigint"},digest:{type:String},updatedAt:{type:Date}}],
       [ProblemSampleEntity, "sample", { problemId: { ...integer, primary: true }, data: json }],
       [
         ProblemTagMapEntity,
@@ -171,18 +175,19 @@ test(
         }
       ],
       [ProblemTagEntity, "tag", {id: {...integer, primary: true, generated: true}, color: text, locales: json}],
-      [DiscussionEntity, "discussion", {id: {...integer, primary: true, generated: true}, title: text,
+      [DiscussionEntity, "discussion", {id: {...integer, primary: true, generated: true}, title: text, type: {...text,default:"Discussion"}, editTime:{type:Date,nullable:true},
         publishTime: {type: Date}, sortTime: {type: Date}, replyCount: integer, isPublic: {type: Boolean},
         publisherId: integer, problemId: integer}],
       [DiscussionContentEntity, "discussion_content", {discussionId: {...integer, primary: true}, content: {type: "text"}}],
       [ProblemFileEntity, "problem_file", {problemId: {...integer, primary: true}, type: {...text, primary: true},
         filename: {...text, primary: true}, uuid: text}],
       [FileEntity, "file", {id: {...integer, primary: true, generated: true}, uuid: {...text, unique: true},
-        size: integer, uploadTime: {type: Date}}],
+        size: integer, sha256: {...text, nullable: true}, uploadTime: {type: Date}}],
       // ProblemService.userHasPermission consults team ACLs first; no row means an ordinary problem.
       [TeamResourceEntity, "team_resource", {id: {...integer, primary: true, generated: true}, teamId: integer,
         kind: {type: String, length: 16}, resourceId: integer, visibility: {type: String, length: 16, default: "private"},
         invitedUserIds: json, inviteCode: {type: String, length: 36, nullable: true}, archived: {type: Boolean, default: false}}],
+      [AiObservationEntity, "observation", { id: { ...text, primary: true }, jobId: text, kind: text }],
       [
         AiJobEntity,
         "job",
@@ -204,6 +209,7 @@ test(
     for (const [entity, , columns] of definitions) {
       if (entity === AiJobEntity) Object.assign(columns, {
         revision: { type: Number, version: true, default: 1 }, attempt: { type: Number, default: 0 },
+        createdAt: {type: Date, createDate:true}, updatedAt: {type: Date, updateDate:true},
         projection: { type: "json", nullable: true }, timeline: { type: "json", nullable: true },
         stageStartedAt: { type: Date, nullable: true }, stageEndedAt: { type: Date, nullable: true }
       });
@@ -234,6 +240,7 @@ test(
             type: "Traditional",
             ownerId: user.id,
             isPublic: false,
+            privateTestData: false,
             difficulty: null,
             originalProblem: "",
             locales: ["zh_CN"]
@@ -263,6 +270,7 @@ test(
         const cache = new Map();
         const redis = {generationCache: {invalidate: async () => {}}, cacheDelete: async key => cache.delete(key), cacheGet: async key => cache.get(key), cacheSet: async (key, value) => cache.set(key, value)};
         const problems = bareProblemServices();
+        problems.auditService={logInTransaction:async()=>{}};
         Object.assign(problems, {
           connection: db,
           problemRepository: db.getRepository(ProblemEntity),
@@ -297,7 +305,8 @@ test(
         Object.assign(discussions, {connection: db, configService: problems.configService, userPrivilegeService: privileges});
         const uploaded = new Map(), removed = [];
         const files = {
-          uploadFile: async (uuid, input) => {const chunks=[]; for await (const chunk of input) chunks.push(chunk); uploaded.set(uuid, Buffer.concat(chunks));},
+          uploadFile: async (uuid, input) => {const chunks=[]; for await (const chunk of input) chunks.push(chunk); uploaded.set(uuid, Buffer.concat(chunks)); return crypto.createHash('sha256').update(uploaded.get(uuid)).digest('hex');},
+          hashStoredObject: async uuid => ({size:uploaded.get(uuid).length,sha256:crypto.createHash('sha256').update(uploaded.get(uuid)).digest('hex')}),
           getFileSizes: async (uuids, manager) => Promise.all(uuids.map(async uuid => (await manager.findOneBy(FileEntity, {uuid})).size)),
           deleteUnfinishedUploadedFile: uuid => {uploaded.delete(uuid); removed.push(uuid);},
           discardUploads: async () => {}
@@ -315,6 +324,134 @@ test(
           );
         return { user, problem, job, service, problems, discussions, files, uploaded, removed, cache, snapshot, read, publish };
       }
+      await t.test('an incomplete translation fails once and leaves the statement and receipt unchanged', async () => {
+        const f = await fixture();
+        f.job.action = f.job.step = 'translate';
+        await db.getRepository(AiJobEntity).update(f.job.id,{action:'translate',step:'translate'});
+        let calls = 0;
+        f.service.model = async () => {
+          calls++;
+          return {locale:'en_US',title:'Translated',description:'   '};
+        };
+        f.service.execute = () => f.service.edit(f.job,f.user,f.problem,{llm:{},search:{}},f.snapshot,'translate');
+        await f.service.runJob(f.job);
+        const row = await db.getRepository(AiJobEntity).findOneByOrFail({id:f.job.id});
+        assert.equal(calls,1);
+        assert.equal(row.status,'failed');
+        assert.equal(row.error,'MODEL_OUTPUT_INCOMPLETE');
+        assert.equal(row.state.translationReceipt,undefined);
+        assert.equal(row.state.translationReview,undefined);
+        assert.deepEqual(await f.service.snapshot(f.problem),f.snapshot);
+      });
+      await t.test("a real deny keeps review suggestions readable while both owner routes omit test information",async()=>{
+        const f=await fixture();
+        const {AiJobViewService}=backendRequire("./ai-job-view.service.ts");
+        const {coordinator,workflow,facade}=f.service.services;
+        coordinator.problems.findProblemById=async()=>f.problem;
+        coordinator.policy=async()=>({paused:false});
+        const usage={jobTotals:async()=>new Map(),stageTotals:async()=>new Map(),generations:async()=>[],
+          generationCounts:async()=>({}),recentFailures:async()=>[]};
+        facade.usage=usage;
+        const views=Object.assign(Object.create(AiJobViewService.prototype),{
+          coordinator,workflow,db,usage,problemRows:async()=>new Map()
+        });
+        const jobs=db.getRepository(AiJobEntity);
+        const data={helpers:{checker:crypto.randomUUID()},count:4};
+        await db.getRepository(AiObservationEntity).insert(
+          ["invalid_challenge", "time_limit", "time_limit", "infrastructure_error"].map(kind =>
+            ({ id: crypto.randomUUID(), jobId: f.job.id, kind }))
+        );
+        await jobs.update(f.job.id,{state:{...f.job.state,generated:data}});
+        await db.getRepository(UserPermissionRuleEntity).save({userId:f.user.id,permission:"ReadProblemData",allowed:false});
+        const read=async()=>{
+          const detail=await views.detail(f.user,{id:f.job.id});
+          const list=await facade.listJobs(f.user,f.problem.id);
+          const query={problemId:f.problem.id,section:"active"};
+          const summary=await views.summaries(f.user,query);
+          assert.equal(summary.jobs[0].action,detail.job.action);
+          assert.equal((await views.summaries(f.user,{...query,ifVersion:summary.version})).unchanged,true);
+          const poll=await views.detail(f.user,{id:f.job.id,ifRevision:detail.revision});
+          assert.equal(poll.unchanged,false);
+          assert.equal(detail.testDataWithheld,true);
+          assert.equal(list.jobs.length,1);
+          assert.deepEqual(detail.job,list.jobs[0]);
+          assert(!JSON.stringify([list,detail,summary,poll]).includes(data.helpers.checker));
+          return detail;
+        };
+        const restricted = await read();
+        assert.equal(restricted.job.result.generatedCount,4);
+        assert.equal(restricted.counters.invalidCandidates,1);
+        assert.equal(restricted.counters.failedQualifications,2);
+        assert.deepEqual(restricted.failures,[]);
+        await db.transaction(async manager=>{
+          await assert.rejects(coordinator.assertCandidateAccess(f.user,f.job,f.problem,manager),/PERMISSION_DENIED/);
+        });
+        f.job.action=f.job.step="translate";
+        f.job.input.translationMode="review";
+        await jobs.update(f.job.id,{action:"translate",step:"translate",input:f.job.input,state:f.job.state});
+        f.service.model=async()=>({locale:"en_US",title:"Suggested text",description:"Output the input integer."});
+        await f.service.edit(f.job,f.user,f.problem,{llm:{},search:{}},f.snapshot,"translate");
+        const detail=await read();
+        assert.equal(detail.translationReview.changes[0].proposed,"Suggested text");
+        assert.deepEqual(await f.service.snapshot(f.problem),f.snapshot);
+      });
+      await t.test("an explicit data read denial wins over Modify and EditProblemData at replay admission",async()=>{
+        const f=await fixture(), coordinator=f.service.services.coordinator;
+        coordinator.problems.findProblemById=async()=>f.problem;
+        const rules=db.getRepository(UserPermissionRuleEntity);
+        await coordinator.assertEvidenceAccess(f.user,f.job);
+        await rules.save({userId:f.user.id,permission:"ReadProblemData",allowed:false});
+        await assert.rejects(coordinator.assertEvidenceAccess(f.user,f.job),/PERMISSION_DENIED/);
+        await assert.rejects(coordinator.assertReplayAccess(f.job.id),/PERMISSION_DENIED/);
+        assert.equal(await f.problems.userHasPermission(f.user,f.problem,"Modify"),true);
+        assert.equal(await f.problems.userPrivilegeService.permissionDecision(f.user,"EditProblemData",false),true);
+        await assert.rejects(coordinator.admitJobAction(f.user,f.job,"replay",()=>assert.fail("replayed")),/PERMISSION_DENIED/);
+      });
+      await t.test("tutorial correction fences both discussion rows and owners recheck implementations in one batch",async()=>{
+        const {AI_TUTORIAL_CODE_PLACEHOLDER,sha256Of}=backendRequire("./ai-tutorial-binding.ts");
+        const {serializeAiJobs}=backendRequire("./ai-job-serialization.ts");
+        const f=await fixture();
+        const reference="#include <cstdio>\nint main(){int a;scanf(\"%d\",&a);printf(\"%d\",a);}";
+        const wrong=reference.replace('",a);','",a+1);');
+        const code=source=>"Explanation.\n\n```cpp\n"+source+"\n```";
+        const discussion=db.getRepository(DiscussionEntity),content=db.getRepository(DiscussionContentEntity);
+        const row=await discussion.save({title:"Author title",type:"Solution",problemId:f.problem.id,
+          publisherId:f.user.id,publishTime:new Date(),sortTime:new Date(),replyCount:0,isPublic:false});
+        await content.insert({discussionId:row.id,content:code(wrong)});
+        f.discussions.discussionContentRepository=content;
+        f.discussions.userHasPermission=async()=>true;
+        const proof={publication:{state:"active",activated:5},reference:sha256Of(reference)};
+        f.service.publications=async jobs=>new Map(jobs.map(job=>[job.id,proof]));
+        Object.assign(f.job.state,{testdataManifestId:crypto.randomUUID(),stdCode:reference,
+          tutorialBindings:[{discussionId:row.id,locale:"zh_CN",sha256:sha256Of(wrong)}],
+          tutorialCorrection:{reference:proof.reference},completed:["testdata"]});
+        for (const key of ["title","content"]) {
+          f.service.model=async()=>{
+            if (key==="title") await discussion.update(row.id,{title:"Concurrent title"});
+            else await content.update(row.id,{content:"Edited by an author"+code(wrong)});
+            return {zh_CN:"Revised explanation.\n\n"+AI_TUTORIAL_CODE_PLACEHOLDER};
+          };
+          await assert.rejects(f.service.edit(f.job,f.user,f.problem,{},f.snapshot,"tutorial"),/DISCUSSION_CHANGED_DURING_AI/);
+          assert.equal((await discussion.findOneByOrFail({id:row.id})).title,"Concurrent title");
+          assert.equal((await content.findOneByOrFail({discussionId:row.id})).content,
+            (key==="content"?"Edited by an author":"")+code(wrong));
+        }
+        const jobs=Array.from({length:20},()=>({...f.job,id:crypto.randomUUID(),status:"completed"}));
+        for (const job of jobs) job.state={...job.state,tutorialBindings:[{discussionId:row.id,locale:"zh_CN",sha256:proof.reference}]};
+        const list=()=>serializeAiJobs(f.user,jobs,{workflow:f.service.services.workflow});
+        await content.update(row.id,{content:code(reference)});
+        const original=db.logger.logQuery;
+        let reads=0;
+        db.logger.logQuery=function(sql,...args){if(sql.includes("discussion_content")) reads++;return original.call(this,sql,...args);};
+        try {
+          assert((await list()).every(item=>item.result.tutorials[0].status==="qualified"));
+          assert.equal(reads,1);
+          await content.update(row.id,{content:code(wrong)});
+          assert((await list()).every(item=>item.result.tutorials[0].status==="unchecked"));
+          await content.update(row.id,{content:"No implementation"});
+          assert((await list()).every(item=>item.result.tutorials[0].status==="no-code"));
+        } finally {db.logger.logQuery=original;}
+      });
       const scenarios = [
         {mode:'success', phase:'none'},
         {mode:'cancel', phase:'model'},
@@ -334,6 +471,7 @@ test(
           await db.getRepository(ProblemEntity).update({id:f.problem.id},{ownerId:200});
           await db.getRepository(PermissionForUserEntity).save({userId:99,objectId:f.problem.id,objectType:PermissionObjectType.Problem,permissionLevel:2});
           Object.assign(f.snapshot,await f.service.snapshot(f.problem));
+          await f.service.assertSnapshot(f.job, f.snapshot);
         }
         async function mutate(){
           if(scenario.mode==='cancel') {
@@ -351,12 +489,13 @@ test(
             timeline.push('new worker lease committed');
           } else if(scenario.mode==='human-edit') {
             const p=await db.getRepository(ProblemEntity).findOneBy({id:f.problem.id});
-            await f.problems.updateProblemStatement(p,{problemId:p.id,localizedContents:[{locale:'zh_CN',title:'Human updated title',contentSections:[]}],samples:[],problemTagIds:[]},[]);
+            await f.problems.updateProblemStatement(p,{problemId:p.id,localizedContents:[{locale:'zh_CN',title:'Human updated title',contentSections:[]}],samples:[],problemTagIds:[]},f.user);
             assert.equal((await f.problems.getProblemAllLocalizedContents(p))[0].title,'Human updated title');
             timeline.push('actual updateProblemStatement human edit committed');
           }
           if(scenario.mode!=='success') {
-            await assert.rejects(f.service.assertSnapshot(f.job,f.snapshot));
+            await assert.rejects(f.service.assertSnapshot(f.job,f.snapshot),
+              scenario.mode === 'object-ACL' ? /PERMISSION_DENIED/ : undefined);
             timeline.push('actual fresh assertSnapshot rejects before translation write');
           }
         }
@@ -366,15 +505,11 @@ test(
         };
         const originalAssert=f.service.assertSnapshot.bind(f.service);
         f.service.assertSnapshot=async(...args)=>{const result=await originalAssert(...args);timeline.push('actual external assertSnapshot accepted');return result;};
-        // Product awaits this normal metadata lookup after its last assertion.
-        // The isolated schema has no tags; empty lookup plus deterministic scheduling is synthetic.
-        f.problems.getProblemTagsByProblem=async()=>{
-          timeline.push('normal awaited tag lookup entered after last external assertion');
+        const commit=f.service.commitProblem.bind(f.service);
+        f.service.commitProblem=async(...args)=>{
           if(scenario.phase==='after-snapshot') await mutate();
-          return [];
+          return commit(...args);
         };
-        const originalUpdate=f.problems.updateProblemStatement.bind(f.problems);
-        f.problems.updateProblemStatement=async(...args)=>{const result=await originalUpdate(...args);timeline.push('actual updateProblemStatement transaction committed');return result;};
         f.service.execute=()=>f.service.edit(f.job,f.user,f.problem,{llm:{},search:{}},f.snapshot,'translate');
         await f.service.runJob(f.job);
         const row=await db.getRepository(AiJobEntity).findOneBy({id:f.job.id});
@@ -415,7 +550,7 @@ test(
           const p = await db.getRepository(ProblemEntity).findOneBy({id: f.problem.id});
           await f.problems.updateProblemStatement(p, {problemId: p.id, localizedContents: [
             {locale: 'zh_CN', title: 'Human updated title', contentSections: []}
-          ], samples: [], problemTagIds: []}, []);
+          ], samples: [], problemTagIds: []}, f.user);
         } else if (mode === 'source-title') await db.getRepository(ProblemEntity).update({id: f.problem.id}, {originalProblemTitle: 'Human source title'});
         else await db.getRepository(UserPermissionRuleEntity).save({userId: 99, permission: mode, allowed: false});
         timeline.push(`${mode} invalidation committed before publication transaction`);
@@ -425,7 +560,7 @@ test(
       function interceptTransactions(target, field, before) {
         const wrapped = Object.create(db);
         wrapped.transaction = async (...args) => {
-          await before();
+          if(args[0]!=="REPEATABLE READ") await before();
           return db.transaction(...args);
         };
         target[field] = wrapped;
@@ -502,14 +637,14 @@ test(
           } finally {sourceSearch.discoverProblemSource = originalDiscovery;}
         });
       }
-      // Exercise the signed attachment token, actual safe ZIP extraction, both
+      // Exercise the signed attachment token, actual safe ZIP extraction, all
       // registration methods, immutable-file preparation, flags and DB guard.
       const archiveRoot = fs.mkdtempSync(path.join(path.dirname(process.env.HYHOJ_AI_TEST_RESULTS || path.join(os.tmpdir(), 'hyhoj-ai-actions-results.json')), 'hyhoj-ai-attachment-actions-'));
       const oldArchiveRoot = process.env.HYHOJ_ARCHIVE_WORK_DIRECTORY;
       process.env.HYHOJ_ARCHIVE_WORK_DIRECTORY = archiveRoot;
       const archive = path.join(archiveRoot, 'fixture.zip');
       backendRequire('node:child_process').execFileSync('python3', ['-c',
-        'import sys,zipfile\nwith zipfile.ZipFile(sys.argv[1],"w") as z:\n z.writestr("sample.in","7\\n")\n z.writestr("sample.out","7\\n")', archive]);
+        'import sys,zipfile\nwith zipfile.ZipFile(sys.argv[1],"w") as z:\n z.writestr("sample.in","7\\n")\n z.writestr("sample.out","7\\n")\n z.writestr("guide.pdf","selected document")', archive]);
       try {
         await t.test('archive work directory has the free space ZIP extraction requires', () => {
           // safe-zip refuses to extract unless 2 GiB stay free (ZIP_INSUFFICIENT_STORAGE).
@@ -517,7 +652,7 @@ test(
           assert(bavail * bsize > 2 * 1024 ** 3 + 1024 ** 2,
             `${archiveRoot} has under 2 GiB free; set TMPDIR (or HYHOJ_AI_TEST_RESULTS) to a larger filesystem`);
         });
-        for (const stage of ['additional', 'hidden']) {
+        for (const stage of ['original', 'additional', 'hidden']) {
           for (const mode of ['success', 'cancel', 'UseAi', 'ImportProblem', 'CreateProblem', 'GenerateTestdata',
             'EditProblemData', 'object-ACL', 'lease', 'human-edit']) await t.test(`attachment ${stage} ${mode} at registration`, async () => {
             const f = await actionFixture('import', mode), timeline = [];
@@ -526,10 +661,16 @@ test(
               size: fs.statSync(archive).size, expires: Date.now() + 60000};
             f.job.input.attachmentToken = signAiAttachment(f.service.key, attachment);
             f.files.downloadUploadToPath = async (_uuid, destination) => {fs.copyFileSync(archive, destination); return attachment.size;};
+            if (stage === 'additional') {
+              const review = await f.service.reviewAttachment(f.user, f.job.input);
+              const document = review.entries.find(entry => entry.filename === 'guide.pdf');
+              assert(document.selectable);
+              f.job.input.attachmentSelection = {digest: review.digest, publicFileIds: [document.id]};
+            }
             let transactions = 0, injected = false;
             const before = async () => {
               transactions++;
-              if (transactions !== (stage === 'additional' ? 1 : 2)) return;
+              if (transactions !== (stage === 'original' ? 1 : 2)) return;
               injected = true;
               timeline.push('external attachment authorization accepted and immutable files prepared');
               if (mode !== 'success') {
@@ -549,9 +690,18 @@ test(
             const additionalCount = registered.filter(file => file.type === ProblemFileType.AdditionalFile).length;
             const testdataCount = registered.filter(file => file.type === ProblemFileType.TestData).length;
             const hiddenCount = (info.hiddenSamples || []).length;
-            const expectedAdditional = mode === 'success' || stage === 'hidden' ? 3 : 0;
+            const expectedAdditional = Number(mode === 'success' && stage === 'additional');
+            const expectedOriginal = mode === 'success' || stage !== 'original';
+            if (expectedAdditional) {
+              const selected = registered.find(file => file.type === ProblemFileType.AdditionalFile);
+              assert.equal(selected.filename, 'guide.pdf');
+              assert.equal(f.uploaded.get(selected.uuid).toString(), 'selected document');
+            }
             assert.equal(additionalCount, expectedAdditional);
-            assert.equal(testdataCount, mode === 'success' ? 2 : 0);
+            assert.equal(testdataCount, mode === 'success' ? 3 : Number(expectedOriginal));
+            assert.equal(!!row.state.attachmentOriginalDone, expectedOriginal);
+            assert.equal((await db.getRepository(ProblemEntity).findOneByOrFail({id: f.problem.id})).privateTestData, expectedOriginal);
+            if(expectedOriginal) assert.deepEqual(f.uploaded.get(registered.find(x=>x.filename.endsWith('.zip')).uuid), fs.readFileSync(archive));
             assert.equal(hiddenCount, mode === 'success' ? 1 : 0);
             assert.equal(f.uploaded.size, registered.length, 'unregistered immutable objects must be cleaned');
             assert.equal(!!row.state.attachmentAdditionalDone, expectedAdditional > 0);
@@ -578,7 +728,7 @@ test(
         if (missingRule) await db.getRepository(UserPermissionRuleEntity).delete({userId: 99, permission: 'UseAi'});
         const originalGuard = f.service.authorizeProblemCommit.bind(f.service);
         f.service.authorizeProblemCommit = async (...args) => {const user = await originalGuard(...args); entered.resolve(); await release.promise; return user;};
-        f.service.model = async () => ({locale: 'en_US', title: 'AI translated title', description: 'Output the input integer.', input: '', output: '', limitsAndHints: ''});
+        f.service.model = async () => ({locale: 'en_US', title: 'AI translated title', description: 'Output the input integer.'});
         const edit = f.service.edit(f.job, f.user, f.problem, {llm: {}, search: {}}, f.snapshot, 'translate');
         await entered.promise;
         let denied = false;
@@ -586,7 +736,12 @@ test(
         await pause(100);
         assert.equal(denied, false, 'concurrent deny waits on current locking permission read');
         release.resolve(); await edit; await deny;
-        assert((await f.problems.getProblemAllLocalizedContents(f.problem)).some(x => x.locale === 'en_US'));
+        const committed=await db.getRepository(ProblemEntity).findOneByOrFail({id:f.problem.id});
+        const translated=(await f.problems.getProblemAllLocalizedContents(committed)).find(x=>x.locale==='en_US');
+        assert.equal(translated?.title,'AI translated title');
+        assert(translated.contentSections.some(s=>s.text==='Output the input integer.'));
+        const row=await db.getRepository(AiJobEntity).findOneByOrFail({id:f.job.id});
+        assert.equal(row.state.translationReceipt.after,(await f.service.snapshot(committed)).statementRevision);
         evidence.push({action: 'translate', mode: missingRule ? 'deny-insert-blocked' : 'deny-update-blocked',
           phase: 'during-guard', expectation: 'authorized publication commits before waiting deny', translationPersisted: true});
       });
@@ -614,12 +769,12 @@ test(
           const row = await db.getRepository(AiJobEntity).findOneBy({id: f.job.id});
           assert(changed); assert.equal(row.status, 'failed'); assert.equal(row.error, 'PROBLEM_CHANGED_DURING_AI');
           const files = await db.getRepository(ProblemFileEntity).findBy({problemId: f.problem.id});
-          assert.equal(files.filter(x => x.type === ProblemFileType.AdditionalFile).length, phase === 'download' ? 0 : 3);
-          assert.equal(files.filter(x => x.type === ProblemFileType.TestData).length, 0);
+          assert.equal(files.filter(x => x.type === ProblemFileType.AdditionalFile).length, 0);
+          assert.equal(files.filter(x => x.type === ProblemFileType.TestData).length, phase === 'download' ? 0 : 1);
           assert.equal((await f.read()).hiddenSamples, undefined);
           assert.equal(f.uploaded.size, files.length);
           evidence.push({action: 'attachment', mode: 'problem-type', phase, jobStatus: row.status, error: row.error,
-            additionalCount: files.length, testdataCount: 0});
+            additionalCount: 0, testdataCount: files.length});
         } finally {
           if (oldRoot === undefined) delete process.env.HYHOJ_ARCHIVE_WORK_DIRECTORY; else process.env.HYHOJ_ARCHIVE_WORK_DIRECTORY = oldRoot;
           fs.rmSync(root, {recursive: true, force: true});
@@ -640,8 +795,7 @@ test(
         f.problems.connection = wrapped;
         await f.problems.updateProblemStatement(f.problem, {problemId: f.problem.id, localizedContents: [
           {locale: 'zh_CN', title: 'New authorized title', contentSections: f.snapshot.statements[0].contentSections}
-        ], samples: [], problemTagIds: []}, [], (manager, currentProblem) =>
-          f.service.authorizeProblemCommit(f.job, f.snapshot, manager, currentProblem));
+        ], samples: [], problemTagIds: []}, f.user);
         assert(refilled); assert.equal(f.cache.size, 0, 'post-commit eviction removes the refilled old title');
         assert.equal(await f.problems.getProblemLocalizedTitle(f.problem, 'zh_CN'), 'New authorized title');
         evidence.push({action: 'statement-cache', mode: 'precommit-refill', staleCacheEvicted: true, freshTitle: 'New authorized title'});
@@ -699,7 +853,7 @@ test(
         assert.equal(row.state.discussionIds, undefined);
         evidence.push({action: 'tutorial', mode: 'late-callback-failure', rolledBackDiscussionAndBinding: true});
       });
-      for (const stage of ['additional', 'hidden']) await t.test(`attachment ${stage} files and durable flag roll back on callback failure`, async () => {
+      for (const stage of ['original', 'hidden']) await t.test(`attachment ${stage} files and durable flag roll back on callback failure`, async () => {
         const f = await actionFixture('import', 'success');
         const root = fs.mkdtempSync(path.join(path.dirname(process.env.HYHOJ_AI_TEST_RESULTS || path.join(os.tmpdir(), 'hyhoj-ai-actions-results.json')), 'hyhoj-ai-rollback-'));
         const oldRoot = process.env.HYHOJ_ARCHIVE_WORK_DIRECTORY;
@@ -716,7 +870,7 @@ test(
         f.problems.addProblemFilesFromDisk = (problem, type, files, options) => add(problem, type, files, {
           ...options, onRegistered: async manager => {
             await options.onRegistered(manager);
-            if (type === (stage === 'additional' ? ProblemFileType.AdditionalFile : ProblemFileType.TestData)) {
+            if ((stage === 'original') === files[0].filename.endsWith('.zip')) {
               wrote = true; throw new Error('Synthetic registration callback failure');
             }
           }
@@ -727,10 +881,11 @@ test(
           const row = await db.getRepository(AiJobEntity).findOneBy({id: f.job.id});
           const registered = await db.getRepository(ProblemFileEntity).findBy({problemId: f.problem.id});
           assert(wrote); assert.equal(row.status, 'failed'); assert.equal(row.error, 'INTERNAL_ERROR');
-          assert.equal(registered.length, stage === 'additional' ? 0 : 3);
+          assert.equal(registered.length, stage === 'original' ? 0 : 1);
+          assert.equal((await db.getRepository(ProblemEntity).findOneByOrFail({id: f.problem.id})).privateTestData, stage !== "original");
           assert.equal(f.uploaded.size, registered.length);
           assert.equal((await f.read()).hiddenSamples, undefined);
-          assert.equal(!!row.state.attachmentAdditionalDone, stage === 'hidden');
+          assert.equal(!!row.state.attachmentOriginalDone, stage === 'hidden');
           assert.equal(row.state.attachmentHiddenDone, undefined);
           evidence.push({action: 'attachment', stage, mode: 'late-callback-failure', rolledBackFilesSamplesAndFlag: true,
             retainedAuthorizedAdditionalFiles: registered.length, preparedObjectsRemaining: f.uploaded.size});

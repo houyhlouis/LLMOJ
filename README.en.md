@@ -30,14 +30,16 @@
 
 ### AI-assisted problem setting
 
-- **Statements and solutions:** tidy up imported statements, translate them, suggest tags and difficulty, and draft solutions.
-- **Finding sources:** combine search results with semantic comparison to help find a problem's original source.
+- **Statements and solutions:** start with a private draft and choose source lookup, translation (fill missing or review suggestions), tags, difficulty and bilingual tutorials; statements in the site's Markdown format need no model call. When enabled by administrators, statements can also be read and previewed from AtCoder, Codeforces, Luogu, QOJ or UOJ links without a model call.
+- **Finding sources:** combine search results with semantic comparison to help find a problem's original source (a similar problem does not prove origin).
 - **Test data:** for traditional problems, at least 64 small cases are first checked against an independent reference algorithm, then all the data is cross-checked with a second correct solution, and prepared wrong or too-slow programs must actually fail on it. Validated data is staged atomically and can be held for [owner review](wiki/AI.md#reviewing-generated-test-data) with private shadow score comparisons before activation. Interactive and communication problems are checked by simulating their protocol.
-- **Job management:** confirm imports before any model call, preview retries, inspect per-role usage metrics, follow progress, cancel or retry; before writing to a problem, AI jobs check the permissions again and whether the problem has changed.
+- **Job management:** preview permissions, scope, released files and expected generations before confirming an import or authoring job, preview retries, inspect per-role usage metrics, follow progress, cancel or retry; before writing to a problem, AI jobs check the permissions again and whether the problem has changed.
 - **Your own services:** each user enters their own model and search services (Tavily / MCP); API keys are stored encrypted. Site administrators approve the addresses accounts may use under **Site management** → **AI addresses**, and can allow only approved ones; private-network and local addresses need their approval (or, on the server, `HYHOJ_AI_PRIVATE_HOSTS`).
 - **Site limits:** administrators can pause AI for the whole site, and limit each account's tokens and requests per 24 hours, each job's requests, and how many AI requests run at once. Every request is checked before it's sent.
 
 Review everything AI generates. Model and search requests always go out from the backend. The programs that validating reference solutions and generating test data write (reference solutions, generators, validators, checkers) run in a sandbox: on a full installation (`all`) its own judge runs them through the local AI worker, and a website-only installation (`web`) sends them to remote judges of protocol 9 or later. See the [AI guide](wiki/AI.md) and [Distributed judging](wiki/Distributed-Judging.md#ai).
+
+With the new engine and the agent, which an administrator opens step by step, generating test data took 42% of the time and 61% of the tokens of the version before in a comparison with a simulated provider. See [AI jobs before and after the changes of December 2026](wiki/Capacity.md#ai-jobs-before-and-after-the-changes-of-december-2026).
 
 ## Installation
 

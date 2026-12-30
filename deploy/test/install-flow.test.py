@@ -54,6 +54,8 @@ download https://origin.invalid "$2" archive https://mirror.invalid
         else:
             start = source.index("step 'Initialize this instance database, Redis and object storage'")
             fragment = source[start:]
+        probe = source.index("report_time_zones() {")
+        fragment = source[probe:source.index("\n}", probe) + 2] + "\n" + fragment
         with tempfile.TemporaryDirectory(prefix="llmoj-install-flow-") as temporary:
             directory = Path(temporary)
             project = directory / "existing-installation"
@@ -132,7 +134,12 @@ wait_judge() {
     trace wait_judge "$@"
     if [[ "$FLOW_FAIL" == judge ]]; then return 25; fi
 }
-mariadb() { trace mariadb "$@"; }
+mariadb() {
+    trace mariadb "$@"
+    if [[ "$*" == *CONVERT_TZ* ]]; then
+        if [[ "$INSTALL_ROLE" == all ]]; then echo '2025-01-01 08:00:00'; else echo NULL; fi
+    fi
+}
 mariadb-install-db() { trace mariadb-install-db "$@"; }
 cd "$PROJECT_ROOT"
 '''
@@ -148,6 +155,8 @@ cd "$PROJECT_ROOT"
                     result, events, project, source = self.run_flow(branch, role)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout.count("SYNTHETIC_VERIFIED_ADMIN_PASSWORD"), 1)
+                    state = "available" if role == "all" else "unavailable"
+                    self.assertIn(f"MariaDB named time zones are {state}.", result.stdout)
                     setting = [event for event in events if event.startswith("python|")]
                     expected = [f"python|{source if branch == 'complete' else project}/deploy/configure-redis-host.py"]
                     if branch == "first":

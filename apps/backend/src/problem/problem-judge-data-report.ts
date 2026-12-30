@@ -54,7 +54,7 @@ function pointShares(items: { points?: number }[]) {
   }));
   const shares = allocatedPoints(numeric);
   const error = allocationError(numeric);
-  return { shares, total: error ? shares.reduce((sum, p) => sum + p, 0) : items.length ? 100 : 0 };
+  return { shares, total: error ? error.sum : items.length ? 100 : 0 };
 }
 
 export const JUDGE_DATA_REPORT_LIMIT = 500;

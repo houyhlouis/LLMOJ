@@ -12,6 +12,7 @@ import { defineRoute, RouteError } from "@/AppRouter";
 import { onEnterPress } from "@/utils/onEnterPress";
 import { EmojiRenderer } from "@/components/EmojiRenderer";
 
+import JudgeCapacityPanel from "./JudgeCapacityPanel";
 import JudgeQueuePanel from "./JudgeQueuePanel";
 import { actsAsButton } from "@/utils/keyboard";
 
@@ -369,7 +370,7 @@ let JudgeMachinePage: React.FC<JudgeMachinePageProps> = props => {
         </Segment>
       ) : (
         <div className={style.tableScroll} tabIndex={0} role="region" aria-label={_(".title")}>
-          <Table>
+          <Table unstackable>
             <Table.Header>
               <Table.Row>
                 <Table.HeaderCell className={style.nowrap}>{_(".status")}</Table.HeaderCell>
@@ -485,6 +486,7 @@ let JudgeMachinePage: React.FC<JudgeMachinePageProps> = props => {
         </div>
       )}
       {props.hasManagePermission && <JudgeQueuePanel judgeClients={props.judgeClients} />}
+      {appState.currentUser?.isAdmin && <JudgeCapacityPanel />}
     </>
   );
 };

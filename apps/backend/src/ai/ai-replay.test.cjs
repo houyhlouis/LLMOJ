@@ -199,7 +199,11 @@ function replayFixture({ job: jobChanges = {}, paused = false, run } = {}) {
     jobId: "job",
     evidence: "stored",
     expiresAt: new Date(Date.now() + 60000),
-    observation: observation({ sourceHashes: { std: sha256("std"), "quality-oracle": sha256("oracle") } })
+    observation: observation({
+      phase: "development", caseOrigin: "development",
+      artifacts: ["input", "actual", "expected"].map(role => artifact(role, "fixture", {classification: "author-private"})),
+      sourceHashes: { std: sha256("std"), "quality-oracle": sha256("oracle") }
+    })
   };
   const job = {
     id: "job",
@@ -414,7 +418,7 @@ test("a replay's request: the job's programs now, compared as its plan compares,
     repeat: 3,
     programs
   });
-  assert.deepEqual(request.checker, { type: "lines", caseSensitive: false });
+  assert.equal(request.checker, undefined, "A custom checker has no second built-in comparison");
   assert.equal(request.graderCode, undefined, "a grader only for a communication problem");
   assert.equal(request.profiles.roles.checker.origin, "ai");
   assert.deepEqual(request.cases, []);
@@ -456,7 +460,12 @@ test("retry and replay share admission even when each original request has alrea
         reservations.clear(); for (const [key, row] of snapshot) reservations.set(key, row); throw error;
       }
     } };
-    const coordinator = new AiJobCoordinator(db, jobs, { userHasPrivilege: async () => true },
+    const coordinator = new AiJobCoordinator(db, jobs, { userHasPrivilege: async () => true,
+      permissionDecision: async (_user,right,fallback,tx) => {
+        assert.equal(right,"ReadProblemData");
+        assert.equal(tx,manager);
+        return fallback;
+      } },
       { findProblemById: async () => f.problem }, { userHasPermission: async () => true }, {});
     coordinator.wake = () => {};
     const admit = coordinator.admitJobAction.bind(coordinator);
@@ -466,7 +475,7 @@ test("retry and replay share admission even when each original request has alrea
     };
     f.service.coordinator = coordinator;
     const ai = Object.assign(Object.create(AiService.prototype), { coordinator, jobs, replays: f.service,
-      workflow: { retryState: () => ({}) } });
+      workflow: { planRetry: async () => ({ state: {} }) } });
     const contenders = { retry: () => ai.retry(user, job.id),
       replay: () => f.service.start(user, { ...job }, f.problem, f.row.id) };
     const loser = assert.rejects(contenders[first === "retry" ? "replay" : "retry"](), /AI_JOB_BUSY/);

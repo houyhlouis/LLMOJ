@@ -89,3 +89,25 @@ test("a failed save keeps the draft and the last confirmed policy", async () => 
   assert.equal(input(h, "userDailyRequests").props.value, "300");
   assert.equal(saveButton(h).props.disabled, false);
 });
+
+test("settings that somebody else has changed meanwhile aren't saved over, e.g. a pause", async () => {
+  let current = policy({ revision: "7", userDailyTokens: 5000 });
+  const h = componentHarness(page, {
+    admin: true,
+    api: name =>
+      name === get
+        ? { response: current }
+        : { requestError: _ => "409", requestErrorStatus: 409, requestErrorCode: "AI_POLICY_CHANGED" }
+  });
+  await h.settle();
+  current = policy({ revision: "8", paused: true });
+  await type(h, "userDailyTokens", "6000");
+  await h.click("Button", p => p.children.flat(Infinity).includes(".save"));
+  assert.equal(h.calls.find(call => call.name === post).body.revision, "7");
+  assert.equal(saveButton(h).props.disabled, true);
+  await h.click("Button", p => p.children.flat(Infinity).includes(".rollout.reload"));
+  await h.settle();
+  assert.equal(h.find("Form.Checkbox").props.checked, true);
+  assert.equal(input(h, "userDailyTokens").props.value, "0");
+  assert.equal(h.calls.filter(call => call.name === post).length, 1);
+});

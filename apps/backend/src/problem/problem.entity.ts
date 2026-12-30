@@ -39,6 +39,13 @@ export class ProblemEntity {
   @Column({ type: "boolean" })
   isPublic: boolean;
 
+  @Column({ type: "boolean", default: false })
+  isArchived: boolean;
+
+  // A historical receipt protects even superseded data. NULL is unclassified until the upgrade backfill.
+  @Column({ type: "boolean", nullable: true })
+  privateTestData?: boolean;
+
   @Column({ type: "datetime", nullable: true })
   publicTime: Date;
 

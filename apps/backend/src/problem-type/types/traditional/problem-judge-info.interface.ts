@@ -10,6 +10,7 @@ export interface ProblemJudgeInfoTraditional extends ProblemJudgeInfo {
   /** Immutable copies of the same programs that produced active formal data. */
   selfEval?: {
     generatorFile: string;
+    caseValueVersion?: 1;
     standardFile: string;
     validatorFile?: string;
     generatorSha256: string;

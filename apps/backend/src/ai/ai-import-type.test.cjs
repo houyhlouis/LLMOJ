@@ -33,12 +33,17 @@ test('unsupported admission still rejects before configuration or any provider/j
 function fixture(result){
  const svc=bareAiServices(),created=[];
  svc.requirePrivilege=svc.checkpoint=async()=>{};svc.assertJob=async()=>({id:4});svc.installAttachment=async()=>{};svc.resolveImportedFileIo=async()=>null;svc.model=async()=>structuredClone(result);
- svc.problems={userHasCreateProblemPermission:async()=>true,createProblem:async(user,type,statement,_tags,commit)=>{created.push({type,statement});await commit({id:9},{findOneBy:async()=>({judgeInfo:{timeLimit:1000,memoryLimit:256}}),update:async()=>({affected:1})});return{id:9,type};}};
+ svc.problems={userHasCreateProblemPermission:async()=>true,createProblem:async(user,type,statement,_tags,commit)=>{created.push({type,statement});await commit({id:9},{findOneBy:async()=>({judgeInfo:{timeLimit:1000,memoryLimit:256}}),update:async()=>({affected:1})},undefined,publish=>publish());return{id:9,type};}};
  return {svc,created};
 }
-const extracted=(problemType)=>({problemType,localizedContents:[{locale:'en_US',title:'Protocol fixture',description:'Preserve the original public protocol.',input:'Input rules.',output:'Output rules.',limitsAndHints:'Constraints.'}],samples:[{inputData:'hidden state\n',outputData:''}]});
+const extracted=(problemType)=>({problemType,communicationMode:problemType==='Communication'?'run-twice':undefined,localizedContents:[{locale:'en_US',title:'Protocol fixture',description:'Preserve the original public protocol.',input:'Input rules.',output:'Output rules.',limitsAndHints:'Constraints.'}],samples:[{inputData:'hidden state\n',outputData:''}]});
 test('image or Markdown extraction creates Interaction and Communication rather than Traditional',async()=>{
  for(const type of ['Interaction','Communication']){const {svc,created}=fixture(extracted(type)),job={input:{image:'synthetic-image'},state:{}};await svc.importProblem(job,{id:4},{});assert.equal(created[0].type,type);assert.equal(job.state.importStatement.problemType,type);assert.equal(job.problemId,9);assert.deepEqual(job.state.protocolSamples,[]);}
+});
+test('a communication extraction without the calling convention is refused before a draft exists',async()=>{
+ const {svc,created}=fixture({...extracted('Communication'),communicationMode:null});
+ await assert.rejects(svc.importProblem({input:{image:'fixture'},state:{}},{id:4},{}),/INVALID_AI_PROTOCOL/);
+ assert.equal(created.length,0);
 });
 test('grader mode and original hidden sample indices survive extraction without invented samples',async()=>{
  const result={...extracted('Communication'),communicationMode:'grader',protocolSampleIndices:[0]}, {svc}=fixture(result),job={input:{markdown:'This is a communication problem.'},state:{}};await svc.importProblem(job,{id:4},{});assert.equal(job.state.communicationMode,'grader');assert.deepEqual(job.state.protocolSamples,[{input:'hidden state\n'}]);

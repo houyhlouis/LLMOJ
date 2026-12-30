@@ -5,7 +5,7 @@ export const JUDGE_JOB_CREATE_SQL = "CREATE TABLE `judge_job` (`taskId` char(36)
   "`availableAt` datetime(3) NOT NULL, `fence` int UNSIGNED NOT NULL, `leaseOwner` varchar(40) NULL, " +
   "`judgeClientId` int NULL, `leaseUntil` datetime(3) NULL, `unfinishedLeases` smallint UNSIGNED NOT NULL, " +
   "`preparationFailures` smallint UNSIGNED NOT NULL, `lastError` varchar(255) NULL, `resultHash` char(64) NULL, " +
-  "`finishedAt` datetime(3) NULL, INDEX `IDX_d78633726d8ce6f8afb263b595` (`state`, `leaseUntil`), " +
+  "`finishedAt` datetime(3) NULL, `requirements` varchar(255) NULL, INDEX `IDX_d78633726d8ce6f8afb263b595` (`state`, `leaseUntil`), " +
   "INDEX `IDX_0c3cfd47a2e867e8b2854b43f6` (`state`, `priority`, `createdAt`), PRIMARY KEY (`taskId`)) ENGINE=InnoDB";
 // Created with its judge runtime column (runtime-identity-schema.mjs adds it to an existing table)
 export const JUDGE_JOB_ATTEMPT_CREATE_SQL = "CREATE TABLE `judge_job_attempt` (`id` int NOT NULL AUTO_INCREMENT, " +

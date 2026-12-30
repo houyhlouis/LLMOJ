@@ -36,6 +36,24 @@
   height: 44px;
 }
 
+// Columns that have their place below the first one on a phone
+.narrow {
+  display: none;
+}
+
+@media only screen and (max-width: 767px) {
+  :global(.ui.table) .wide {
+    display: none;
+  }
+
+  .narrow {
+    display: block;
+    color: var(--theme-secondary-title);
+    font-size: 0.92em;
+    overflow-wrap: anywhere;
+  }
+}
+
 .nowrap {
   white-space: nowrap;
 }

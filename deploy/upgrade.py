@@ -118,7 +118,8 @@ JUDGE_REGRESSIONS = ('apps/judge/src/task/hack/hack.test.cjs', 'apps/judge/src/t
                      'apps/judge/src/selfTestConfig.test.cjs', 'apps/judge/src/fileContent.test.cjs',
                      'apps/judge/src/task/ai-execution/ai-execution.test.cjs', 'apps/judge/src/launcher/policy.test.cjs',
                      'apps/judge/src/checkers/builtin.test.cjs', 'apps/judge/src/checkers/score.test.cjs',
-                     'apps/judge/src/task/submission/submissionFile.test.cjs', 'apps/judge/src/architecture.test.cjs')
+                     'apps/judge/src/task/submission/submissionFile.test.cjs',
+                     'apps/judge/src/task/submission/testcaseResources.test.cjs', 'apps/judge/src/architecture.test.cjs')
 # A judge with the sandbox launcher runs as this account; only the launcher runs as root.
 LAUNCHER = 'apps/judge/src/launcher/main.ts'
 JUDGE_ACCOUNT = 'libreoj-judge'
@@ -917,7 +918,8 @@ class Upgrade:
         self.port = int(backend['server']['port'])
         self.site_name = backend.get('preference', {}).get('siteName', state.get('siteName', 'LLMOJ'))
         self.config_before = snapshot(self.root/'config')
-        self.key_before = digest(self.root/'data/ai/master.key') if (self.root/'data/ai/master.key').exists() else None
+        self.private_keys = self.service_key_hashes()
+        self.key_before = self.private_keys.get('master.key')
         self.node = self.root/'runtime/node/bin/node'
         self.pnpm = self.root/'runtime/tooling/node_modules/.bin/pnpm'
         if not self.node.is_file() or not self.pnpm.is_file():
@@ -927,10 +929,29 @@ class Upgrade:
         if not self.node_version.startswith('v24.') or self.pnpm_version != '11.13.1':
             fail('This upgrader supports Node 24 and pnpm 11.13.1 only')
         tables = self.sql("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA='libreoj' AND TABLE_TYPE <> 'BASE TABLE'")
-        extras = self.sql("SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA='libreoj'")+self.sql("SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA='libreoj'")+self.sql("SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA='libreoj'")
+        # Only the named invalidation triggers may reach the schema preflight.
+        # It verifies each event, table, timing and exact statement before the dump.
+        guards = ','.join(f"'invalidate_problem_{table}_{event}'" for table in ('judge_info', 'sample', 'file')
+                          for event in ('insert', 'update', 'delete'))
+        guards += ",'invalidate_problem_data_version_update'"
+        extras = self.sql(f"SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA='libreoj' AND BINARY TRIGGER_NAME NOT IN ({guards})")+self.sql("SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA='libreoj'")+self.sql("SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA='libreoj'")
         nontransactional = self.sql("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='libreoj' AND TABLE_TYPE='BASE TABLE' AND ENGINE <> 'InnoDB'")
         if tables or extras != '000' or nontransactional != '0':
             fail('Custom database views, triggers, routines or events require manual upgrade')
+        if not recovery:
+            # Physical backups include privilege tables. A logical import can leave
+            # an orphan that breaks every write, even when the fast path is off.
+            orphan = self.sql("SELECT COUNT(*) FROM information_schema.TRIGGERS t WHERE TRIGGER_SCHEMA='libreoj' "
+                              "AND NOT EXISTS (SELECT 1 FROM mysql.global_priv p WHERE BINARY CONCAT(p.User,'@',p.Host)=BINARY t.DEFINER)")
+            if orphan != '0':
+                fail('Missing trigger DEFINER. Restore a portable dump (--skip-triggers) and rerun the schema upgrade.')
+            restricted = self.sql("SELECT COUNT(*) FROM (SELECT 1) AS policy WHERE @@GLOBAL.log_bin=1 "
+                                  "AND @@GLOBAL.log_bin_trust_function_creators=0 AND NOT EXISTS "
+                                  "(SELECT 1 FROM information_schema.USER_PRIVILEGES WHERE PRIVILEGE_TYPE='SUPER' "
+                                  "AND GRANTEE=CONCAT(QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',1)),'@',QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',-1))))")
+            if restricted != '0':
+                self.progress.say('MariaDB 1419 risk (log_bin_trust_function_creators=0). Skipping new judging triggers. Missing guards force full reconstruction.',
+                                  '二进制日志策略可能导致 MariaDB 1419 错误。跳过新评测触发器，缺少触发器时将完整重建数据。')
         self.database_bytes = int(self.sql("SELECT COALESCE(SUM(DATA_LENGTH+INDEX_LENGTH),0) FROM information_schema.TABLES WHERE TABLE_SCHEMA='libreoj'"))
         if not recovery:
             unfinished = self.unfinished_upgrade()
@@ -1009,6 +1030,11 @@ class Upgrade:
         tooling = {name for name in changed if TOOLING_CONFIGURATION.search(name)}
         changed -= tooling
         changed -= {name for name in changed if name.startswith(FRONTEND_BUILD_INPUTS)}
+        # The reviewed response-only transition. Keep every other bootstrap input frozen.
+        handler = 'packages/bootstrap-core/src/index.ts'
+        if (old_map.get(handler) == 'a68ac615d90b4b0696464d3556b20cdc0c1d2a1f4747c6881536942b6fb57b73' and
+                source_map.get(handler) == '078a0482f57b920590be2c30d20e3c16a61c8bb7f7b95871148e46b0e51eced8'):
+            changed.discard(handler)
         self.rootfs_recipe_changes = sorted(name for name in changed if name.startswith(ROOTFS_RECIPES))
         if self.rootfs_recipe_changes:
             self.check_rootfs_recipe(source)
@@ -1161,7 +1187,12 @@ class Upgrade:
             if self.key_before:
                 shutil.copy2(self.root/'data/ai/master.key', self.backup/'ai-master.key')
                 (self.backup/'ai-master.key').chmod(0o600)
-            self.manifest = {'version': 1, 'prefix': str(self.root), 'provenance': provenance, 'status': 'building', 'states': self.states,
+            for name in self.private_keys:
+                if name != 'master.key':
+                    shutil.copy2(self.root/'data/ai'/name, self.backup/name)
+                    (self.backup/name).chmod(0o600)
+            self.manifest = {'version': 1, 'prefix': str(self.root), 'provenance': provenance,
+                             'serviceKeySha256': self.private_keys, 'status': 'building', 'states': self.states,
                              'config': self.config_before, 'aiMasterKeySha256': self.key_before, 'unitHashes': self.unit_fingerprint,
                              'guardBefore': self.guard_before, 'entries': [], 'port': self.port, 'dependencyChanges': self.dependency_changes}
             self.save()
@@ -1277,7 +1308,7 @@ class Upgrade:
     def dump(self, output):
         fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, 'wb') as stream:
-            self.host.run(['mariadb-dump', '--protocol=socket', f'--socket={self.root}/data/mariadb/mysql.sock', '--user=root', '--single-transaction', '--quick', '--skip-lock-tables', '--hex-blob', '--skip-add-locks', 'libreoj'], output=stream, timeout=1800)
+            self.host.run(['mariadb-dump', '--protocol=socket', f'--socket={self.root}/data/mariadb/mysql.sock', '--user=root', '--single-transaction', '--quick', '--skip-lock-tables', '--hex-blob', '--skip-add-locks', '--skip-triggers', 'libreoj'], output=stream, timeout=1800)
             stream.flush()
             os.fsync(stream.fileno())
         if output.stat().st_size < 100:
@@ -1330,12 +1361,24 @@ class Upgrade:
         finally:
             self.sql(f'DROP DATABASE `{database}`')
 
+    def service_key_hashes(self):
+        state = self.root/'data/ai'
+        if state.is_symlink():
+            fail('Linked service key directory is outside the managed backup')
+        keys = {}
+        for name in ('master.key', 'two-factor.key', 'dataset-v1.key'):
+            key = state/name
+            if key.is_symlink() or (key.exists() and (not key.is_file() or key.stat().st_nlink != 1)):
+                fail('Unsafe service key path')
+            if key.exists():
+                keys[name] = digest(key)
+        return keys
+
     def assert_preserved(self):
+        if self.service_key_hashes() != self.private_keys:
+            fail('Service keys changed during preparation')
         if snapshot(self.root/'config') != self.config_before:
             fail('Configuration changed during preparation; refusing cutover')
-        key = digest(self.root/'data/ai/master.key') if (self.root/'data/ai/master.key').exists() else None
-        if key != self.key_before:
-            fail('AI master key changed during preparation')
         for unit, expected in self.dropins.items():
             current = shlex.split(self.host.prop(unit, 'DropInPaths'))
             if set(current)-{str(self.guard)} != set(expected)-{str(self.guard)}:
@@ -1357,6 +1400,17 @@ class Upgrade:
         exists = self.sql("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='libreoj' AND TABLE_NAME='judge_job'")
         if exists == '1' and int(self.sql("SELECT COUNT(*) FROM `judge_job` WHERE state IN ('Queued','Leased')", 'libreoj')):
             fail('Active or queued judge work remains; drain it before maintenance')
+        for table, condition in (
+            ('object_deletion', 'completedAt IS NULL AND leaseUntil > CURRENT_TIMESTAMP(3)'),
+            # Runnable owners are already counted above. Failed owners keep their
+            # ready records for a deliberate retry, even after the deadline.
+            ('ai_operation', 'leaseUntil > CURRENT_TIMESTAMP(3)'),
+            ('file_pin', "kind='ai-upload' AND expiresAt > CURRENT_TIMESTAMP(3)"),
+            ('ai_execution', "state IN ('Queued','Running')"),
+        ):
+            exists = self.sql(f"SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='libreoj' AND TABLE_NAME='{table}'")
+            if exists == '1' and int(self.sql(f'SELECT COUNT(*) FROM `{table}` WHERE {condition}', 'libreoj')):
+                fail(f'Active work in {table}; drain it or wait for the lease to expire')
         # A cancelled/completed AI row may still be unwinding its worker. Its
         # existing database-scoped advisory lease spans those final side effects.
         lock = 'hyhoj_ai_worker:'+hashlib.sha256(b'libreoj').hexdigest()[:48]
@@ -1589,14 +1643,17 @@ class Upgrade:
             live_audit = self.schema('libreoj')
             # Catalog enumeration can differ after restore. Compare exact SQL strings and counts,
             # without sorting or replacing the plan each database audits and applies for itself.
-            if Counter(live_audit['queries']) != Counter(self.manifest['schemaQueries']) or live_audit.get('migration', {}) != self.manifest['registrationMigration'] or live_audit.get('solutions', {}) != self.manifest.get('solutionMigration', {}) or live_audit.get('teamStorage', {}) != self.manifest.get('teamStorageMigration', {}):
+            # The portable clone has no source-account DEFINER. Add back exactly
+            # the validated triggers already installed on the live database.
+            existing = live_audit.get('installedJudgingGuards', [])
+            if Counter(live_audit['queries'] + existing) != Counter(self.manifest['schemaQueries']) or live_audit.get('migration', {}) != self.manifest['registrationMigration'] or live_audit.get('solutions', {}) != self.manifest.get('solutionMigration', {}) or live_audit.get('teamStorage', {}) != self.manifest.get('teamStorageMigration', {}):
                 fail('Database schema changed since the restored-copy audit')
         with self.progress.step('database'):
             # MariaDB DDL can commit before a later statement fails. Install and
             # record the guard before the first mutation so rollback cannot let an
             # older backend synchronize away a partially applied schema.
-            self.manifest['communitySchemaApplied'] = any(
-                re.search(r'`(?:team(?:_[a-z]+)*|file|discussion|submission|hack(?:_[a-z]+)*|self_eval(?:_[a-z]+)*|contest|user_privilege|user_permission_rule|user_two_factor|user_passkey|judge_job(?:_attempt)?|judge_client|problem_data_version(?:_keep)?|deferred_file_deletion|submission_result_history|statistics_outbox|ai_reservation|ai_observation)`', query)
+            self.manifest['communitySchemaApplied'] = bool(existing) or any(
+                re.search(r'CREATE TRIGGER invalidate_problem_|`(?:team(?:_[a-z]+)*|file|discussion|submission|hack(?:_[a-z]+)*|self_eval(?:_[a-z]+)*|contest|user_privilege|user_permission_rule|user_two_factor|user_passkey|judge_job(?:_attempt)?|judge_client|problem_active_data|problem_data_version(?:_keep)?|deferred_file_deletion|submission_result_history|statistics_outbox|ai_reservation|ai_observation)`', query)
                 for query in self.manifest['schemaQueries']
             )
             self.save()
@@ -1664,20 +1721,114 @@ class Upgrade:
 
         # An earlier backend would accept a session awaiting revocation and
         # could admit a second operator while the first still holds a reservation.
+        if not supports('dist/problem/problem-lifecycle.service.js') and requires('problem', 'isArchived=1', 'isArchived'):
+            fail('Rollback refused: archived problems require a backend that enforces their submission and visibility rules')
+        if not supports('dist/problem/problem-cleanup.service.js') and requires('problem_cleanup'):
+            fail('Rollback refused: wait for problem cleanup to finish')
+        if not supports('dist/file/object-deletion.js'):
+            if requires('object_deletion', 'completedAt IS NULL'):
+                fail('Rollback refused: wait for pending object deletion to finish, including unconfirmed attempts')
+            if requires('file_pin'):
+                fail('Rollback refused: the target cannot honor file pins, including those pending review')
+        # Keep the additive rows in place. Terminal receipts and accounting
+        # are history. A writer for a recoverable attempt still needs its reader.
+        def recoverable(job):
+            return (f"EXISTS (SELECT 1 FROM ai_job j WHERE j.id={job} AND "
+                    "j.status IN ('queued','running','failed') AND "
+                    "COALESCE(JSON_VALUE(j.state,'$.graphRetired'),'false') NOT IN ('true','1'))")
+        unsettled = ("NOT (JSON_VALUE(ledger,'$.version') <=> 1) OR "
+                     "NOT (JSON_TYPE(JSON_EXTRACT(ledger,'$.entries')) <=> 'ARRAY') OR "
+                     "EXISTS (SELECT 1 FROM JSON_TABLE(ledger, '$.entries[*]' COLUMNS("
+                     "ix FOR ORDINALITY)) b WHERE NOT (JSON_EXTRACT(ledger, "
+                     "CONCAT('$.entries[',b.ix-1,'].confirmed')) <=> 'true'))")
+        for table, reader, condition in (
+            ('ai_operation', 'dist/ai/graph/admission.js', "leaseUntil>CURRENT_TIMESTAMP(3) OR " + recoverable("ai_operation.jobId")),
+            ('ai_artifact', 'dist/ai/graph/admission.js', '1=1'),
+            ('ai_session', 'dist/ai/model/continuation.js', "continuationArtifactId IS NOT NULL OR " + recoverable("ai_session.jobId")),
+            ('ai_operation_dependency', 'dist/ai/operation/operation-store.js',
+             "EXISTS (SELECT 1 FROM ai_operation o WHERE o.id=ai_operation_dependency.operationId AND " + recoverable("o.jobId") + ")"),
+            ('ai_verification_receipt', 'dist/ai/ai-execution-receipts.js', recoverable("ai_verification_receipt.jobId")),
+            ('ai_execution', 'dist/ai/ai-bundle.js', "JSON_EXTRACT(result, '$.bundle') IS NOT NULL OR JSON_EXTRACT(result, '$.payload') IS NOT NULL"),
+            ('ai_dataset_seed', 'dist/ai/ai-dataset.js', 'retiredAt IS NULL'),
+            ('ai_model_budget', 'dist/ai/model/budget.js', unsettled),
+            ('ai_reservation', 'dist/ai/model/budget.js', 'settledAt IS NULL'),
+        ):
+            if not supports(reader) and requires(table, condition):
+                fail(f'Rollback refused: {table} contains recoverable work or protected state. Keep the compatible reader.')
+        if not supports('dist/ai/configuration/site.js') and requires(
+            'ai_job', "status IN ('queued','running','failed') AND JSON_EXTRACT(input,'$.settings') IS NOT NULL "
+                      "AND COALESCE(JSON_EXTRACT(state,'$.graphRetired'),'false') NOT IN ('true','1')"
+        ):
+            fail('Rollback refused: admitted AI job settings need the current reader. Finish or cancel these jobs first.')
+        for field, reader in (('verification', 'dist/ai/verification/package-proof.js'),
+                              ('protocol', 'dist/ai/protocol/job.js')):
+            if supports(reader):
+                continue
+            # A completed job can still have a candidate awaiting the locked proof check.
+            selected = f"JSON_EXTRACT(input,'$.{field}') IS NOT NULL"
+            if requires('ai_job', selected + " AND status IN ('queued','running','failed') "
+                        "AND COALESCE(JSON_EXTRACT(state,'$.graphRetired'),'false') NOT IN ('true','1')") or requires(
+                    'ai_testdata_manifest', "(state IN ('staging','sealed','pending') OR invalidate=1) AND EXISTS "
+                    f"(SELECT 1 FROM ai_job WHERE id=ai_testdata_manifest.jobId AND {selected})"):
+                fail(f'Rollback refused: finish or cancel AI {field} work and resolve pending candidates first.')
+        if not supports('dist/ai/rollout/policy.js') and requires(
+            'settings', "`key`='ai-rollout' AND (JSON_LENGTH(JSON_EXTRACT(value,'$.stops'))>0 OR "
+                        "JSON_CONTAINS(JSON_EXTRACT(value,'$.rules[*].enabled'),'true')=1)"
+        ):
+            fail('Rollback refused: AI rollout rules or safety stops would be ignored. Review these controls first.')
+        if not supports('dist/ai/model/continuation.js','LLMOJ-C1') and requires(
+            'ai_session', 'continuationArtifactId IS NOT NULL'
+        ):
+            fail('Rollback refused: sealed model continuations still need their session reader.')
+        if not supports('dist/ai/model/budget.js') and requires(
+            'ai_response_checkpoint', "lifecycle IN ('dispatching','pending') OR cancellation IN ('requested','failed')", 'lifecycle'
+        ):
+            fail('Rollback refused: reconcile pending AI provider requests and cancellations.')
+        if not supports('dist/common/create-operation.js') and requires(
+            'site_operation', 'acceptedAt > CURRENT_TIMESTAMP(3) - INTERVAL 30 DAY'
+        ):
+            fail('Rollback refused: active creation receipts require a backend that can recover these operations.')
+        if not supports('dist/submission/operation-receipt.js') and requires(
+            'submission_operation', 'acceptedAt > CURRENT_TIMESTAMP(3) - INTERVAL 30 DAY'
+        ):
+            fail('Rollback refused: active submission receipts (including Hack and Self Eval) require '
+                 'a backend with shared operation receipts. Keep this version or wait for the last receipt to expire (30 days).')
+        if not supports('dist/problem/problem-statement-revision.entity.js') and requires(
+            'submission_operation', "resource='problem-create' AND acceptedAt > CURRENT_TIMESTAMP(3) - INTERVAL 30 DAY"
+        ):
+            fail('Rollback refused: active problem creation receipts require a backend that can recover those creates.')
         if not supports('dist/auth/session-revocation.entity.js') and requires('session_revocation'):
             fail('Rollback refused: wait for pending session revocations to finish')
         if not supports('dist/ai/ai-job-action.entity.js') and requires('ai_job_action', 'expiresAt > CURRENT_TIMESTAMP(3)'):
             fail('Rollback refused: finish pending AI job actions or wait for their reservations to expire')
+        # An old worker publishes every archive member. A failed import can be
+        # retried long after upload, but both workers skip an installed archive.
+        if not supports('dist/ai/ai-attachment-review.js') and requires(
+            'ai_job', "action='import' AND status IN ('queued','running','failed') "
+            "AND JSON_EXTRACT(`input`, '$.attachmentToken') NOT IN ('null', '\"\"') "
+            "AND COALESCE(JSON_EXTRACT(`state`, '$.attachmentInstalled'), 'false') <> 'true'"
+        ):
+            fail('Rollback refused: finish or cancel queued, running or failed AI imports with attachments '
+                 'on this release before rolling back. Retry failed imports here or cancel them.')
         if not features.get('aiTestdataManifest') and (
             requires('ai_testdata_manifest', "state IN ('staging','sealed','pending') OR invalidate=1") or
             requires('ai_candidate_score', 'active=1')
         ):
             fail('Rollback refused: finish or discard AI data manifests, drain comparisons and finish cache invalidation')
+        if not supports('dist/contest/contest-publication.js') and requires('contest_grade_release'):
+            fail('Rollback refused: wait for contest grade publication to finish copying reviewed results')
         if not features.get('contestCandidateRejudge') and requires(
             'contest_rejudge_candidate', "phase='pending' OR EXISTS (SELECT 1 FROM contest_rejudge_item i "
             "WHERE i.batchId=contest_rejudge_candidate.batchId AND i.status IN ('queued','failed','dispatched'))"
         ):
             fail('Rollback refused: finish or discard candidate rejudges and drain their outstanding work')
+        if features.get('contestCandidateRejudge', 0) < 2 and requires(
+            'contest_rejudge_candidate', "(phase='pending' AND baseline LIKE 'v2:%') "
+            "OR (phase='applied' AND published LIKE 'v2:%')"
+        ):
+            fail('Rollback refused: the target cannot verify revision-bearing candidate rejudges. '
+                 'Discard pending candidates and revert applied candidates on this release first, '
+                 'or retain a backend with contestCandidateRejudge version 2 or newer.')
         if not features.get('nativeProblemPackage') and (
             requires('problem_archive_upload', 'problemId=0') or
             requires('problem_archive_plan', 'problemId=0 AND receipt IS NULL AND expiresAt > CURRENT_TIMESTAMP(3)')
@@ -1750,6 +1901,12 @@ class Upgrade:
             overrides = self.sql("SELECT COUNT(*) FROM `settings` WHERE `key`='registration-policy' AND (COALESCE(JSON_TYPE(`value`), '') <> 'OBJECT' OR COALESCE(JSON_TYPE(JSON_EXTRACT(`value`, '$.registrationMode')), 'MISSING') <> 'NULL')", 'libreoj')
             if int(overrides):
                 fail('Rollback refused: the saved website registration policy requires this release; restore server configuration in Website Management before downgrading, or recover the new release')
+        # The marker is outside the encrypted payload. Never read credentials in a rollback check.
+        if not (supports('dist/ai/ai-configuration.service.js', 'models1:') and
+                supports('dist/ai/model/retention.js', 'requireRetention')) and requires(
+                'ai_configuration', "encrypted LIKE 'models1:%'", 'encrypted'):
+            fail(say('Rollback refused: the older backend cannot preserve the saved AI model preferences or enforce provider retention',
+                     '拒绝回滚：旧版后端无法保留已保存的 AI 模型偏好或执行服务商留存限制'))
         # An older backend ignores the AI pause and budgets: AI would resume, unlimited, after the downgrade.
         if previous_backend.exists() and not (previous_backend/'dist/settings/ai-policy.service.js').is_file():
             limited = self.sql("SELECT COUNT(*) FROM `settings` WHERE `key`='ai-policy' AND (COALESCE(JSON_TYPE(`value`), '') <> 'OBJECT' OR COALESCE(JSON_EXTRACT(`value`, '$.paused'), 'false') <> 'false' OR COALESCE(JSON_EXTRACT(`value`, '$.userDailyTokens'), '0') <> '0' OR COALESCE(JSON_EXTRACT(`value`, '$.userDailyRequests'), '0') <> '0')", 'libreoj')

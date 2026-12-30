@@ -147,14 +147,19 @@ export class UserController {
     if (!(await this.authSessionService.isRecentlyAuthenticated(currentUser.id, req.session?.sessionId)))
       return { error: SetUserPrivilegesResponseError.REAUTHENTICATION_REQUIRED };
 
-    const oldPrivileges = await this.userPrivilegeService.getUserPrivileges(request.userId);
-
-    const error = await this.userPrivilegeService.setUserPrivileges(request.userId, request.privileges);
-
-    await this.auditService.log("user.set_privileges", AuditLogObjectType.User, request.userId, {
-      oldPrivileges,
-      newPrivileges: request.privileges
-    });
+    const error = await this.userPrivilegeService.setUserPrivileges(
+      request.userId,
+      request.privileges,
+      async (manager, oldPrivileges) => {
+        await this.auditService.logInTransaction(
+          manager,
+          currentUser.id,
+          "user.set_privileges",
+          { oldPrivileges, newPrivileges: request.privileges },
+          { type: AuditLogObjectType.User, id: request.userId }
+        );
+      }
+    );
 
     return {
       error
@@ -228,9 +233,6 @@ export class UserController {
     )
       return { error: UpdateUserProfileResponseError.REAUTHENTICATION_REQUIRED };
 
-    const oldUsername = user.username;
-    const oldEmail = user.email;
-
     const error = await this.userService.updateUserProfile(
       user,
       request.username,
@@ -239,36 +241,9 @@ export class UserController {
       request.avatarInfo,
       request.nickname,
       request.bio,
-      request.information
+      request.information,
+      currentUser.id
     );
-
-    if (oldUsername !== request.username) {
-      if (user.id === currentUser.id) {
-        await this.auditService.log("user.change_username", {
-          oldUsername,
-          newUsername: request.username
-        });
-      } else {
-        await this.auditService.log("user.change_others_username", AuditLogObjectType.User, user.id, {
-          oldUsername,
-          newUsername: request.username
-        });
-      }
-    }
-
-    if (oldEmail !== request.email) {
-      if (user.id === currentUser.id) {
-        await this.auditService.log("user.change_email", {
-          oldEmail,
-          newEmail: request.email
-        });
-      } else {
-        await this.auditService.log("user.change_others_email", AuditLogObjectType.User, user.id, {
-          oldEmail,
-          newEmail: request.email
-        });
-      }
-    }
 
     return {
       error
@@ -289,10 +264,17 @@ export class UserController {
         error: GetUserListResponseError.TAKE_TOO_MANY
       };
 
-    const [users, count] = await this.userService.getUserList(request.sortBy, request.skipCount, request.takeCount);
+    const [users, count, nextCursor, previousCursor] = await this.userService.getUserList(
+      request.sortBy,
+      request.skipCount ?? 0,
+      request.takeCount,
+      request.cursor
+    );
 
     return {
-      userMetas: await Promise.all(users.map(user => this.userService.getUserMeta(user, currentUser))),
+      nextCursor,
+      previousCursor,
+      userMetas: await this.userService.getRankedUserMetas(users, currentUser),
       count
     };
   }
@@ -334,7 +316,8 @@ export class UserController {
         qq: userInformation.qq,
         github: userInformation.github
       },
-      submissionCountPerDay,
+      submissionCountPerDay: submissionCountPerDay ?? [],
+      activityAvailable: submissionCountPerDay != null,
       rank,
       hasPrivilege
     };
@@ -521,22 +504,34 @@ export class UserController {
       };
 
     if (
-      (request.username ? currentUser.username !== request.username : currentUser.id !== request.userId) &&
+      (request.username != null ? currentUser.username !== request.username : currentUser.id !== request.userId) &&
       !(await this.userPrivilegeService.userHasPrivilege(currentUser, UserPrivilegeType.ManageUser))
     )
       return {
         error: QueryAuditLogsResponseError.PERMISSION_DENIED
       };
 
-    const user = request.username
-      ? await this.userService.findUserByUsername(request.username)
-      : await this.userService.findUserById(request.userId);
-    if (request.username != null && request.userId != null && !user)
-      return {
-        error: QueryAuditLogsResponseError.NO_SUCH_USER
-      };
+    if (request.detailId != null && !currentUser.isAdmin)
+      return { error: QueryAuditLogsResponseError.PERMISSION_DENIED };
+    const user =
+      request.username != null
+        ? await this.userService.findUserByUsername(request.username)
+        : request.userId != null
+          ? await this.userService.findUserById(request.userId)
+          : null;
+    if (
+      ((request.username != null || request.userId != null) && !user) ||
+      (request.userId != null && user?.id !== request.userId)
+    )
+      return { error: QueryAuditLogsResponseError.NO_SUCH_USER };
 
-    const [results, count] = await this.auditService.query(
+    if (
+      user &&
+      user.id !== currentUser.id &&
+      !(await this.userPrivilegeService.userHasPrivilege(currentUser, UserPrivilegeType.ManageUser))
+    )
+      return { error: QueryAuditLogsResponseError.PERMISSION_DENIED };
+    const [results, count, nextCursor, previousCursor] = await this.auditService.query(
       user?.id,
       request.actionQuery,
       request.ip,
@@ -544,17 +539,27 @@ export class UserController {
       request.secondObjectId,
       request.locale,
       currentUser,
-      request.skipCount,
-      request.takeCount
+      request.skipCount ?? 0,
+      request.takeCount,
+      request.cursor,
+      request
+    );
+    const actors = new Map(
+      (user ? [user] : await this.userService.findUsersByExistingIds([...new Set(results.map(r => r.userId))]))
+        .filter(Boolean)
+        .map(actor => [actor.id, actor])
     );
 
     return {
+      nextCursor,
+      previousCursor,
       results: await Promise.all(
         results.map(async result => ({
-          user: await this.userService.getUserMeta(
-            result.userId === user?.id ? user : await this.userService.findUserById(result.userId),
-            currentUser
-          ),
+          id: result.id,
+          canViewDetails: result.canViewDetails,
+          user: actors.has(result.userId)
+            ? await this.userService.getUserMeta(actors.get(result.userId), currentUser)
+            : null,
           ip: result.ip,
           ipLocation: this.authIpLocationService.query(result.ip),
           time: result.time,
@@ -620,20 +625,16 @@ export class UserController {
     )
       return { error: UpdateUserPasswordResponseError.REAUTHENTICATION_REQUIRED };
 
-    if (this.authService.checkUserMigrated(userAuth)) await this.authService.changePassword(userAuth, request.password);
-    else {
-      // If the user has NOT been migrated, change its "password in old system"
-      const userMigrationInfo = await this.userMigrationService.findUserMigrationInfoByUserId(user.id);
-      await this.userMigrationService.changeOldPassword(userMigrationInfo, request.password);
-    }
+    await this.userService.savePasswordChange(currentUser.id, user.id, async manager => {
+      if (this.authService.checkUserMigrated(userAuth))
+        await this.authService.changePassword(userAuth, request.password, manager);
+      else {
+        const info = await this.userMigrationService.findUserMigrationInfoByUserId(user.id);
+        await this.userMigrationService.changeOldPassword(info, request.password, manager);
+      }
+    });
     // Second-factor checks started with the old password can no longer finish.
     await this.twoFactorService.endPendingChallenges(user.id);
-
-    if (request.userId === user.id) {
-      await this.auditService.log("auth.change_password");
-    } else {
-      await this.auditService.log("auth.change_others_password", AuditLogObjectType.User, user.id);
-    }
 
     return {};
   }
@@ -659,18 +660,11 @@ export class UserController {
     // The email address can reset the password, so changing it needs a recent sign-in or re-authentication.
     if (!(await this.authSessionService.isRecentlyAuthenticated(currentUser.id, req.session?.sessionId)))
       return { error: UpdateUserSelfEmailResponseError.REAUTHENTICATION_REQUIRED };
-    const oldEmail = currentUser.email;
 
     const error = await this.userService.updateUserSelfEmail(currentUser, request.email, request.emailVerificationCode);
 
     if (error === UpdateUserSelfEmailResponseError.INVALID_EMAIL_VERIFICATION_CODE)
       await this.auditService.log("auth.change_email_failed.wrong_code", { newEmail: request.email });
-    else if (!error && oldEmail !== request.email) {
-      await this.auditService.log("auth.change_email", {
-        oldEmail,
-        newEmail: request.email
-      });
-    }
 
     if (!error) return {};
     return {

@@ -19,6 +19,8 @@ import { ProblemDataVersionService } from "./problem-data-version.service";
 import { ProblemDataVersionEntity } from "./problem-data-version.entity";
 import { TestDataRetentionService } from "./test-data-retention.service";
 
+import { ProblemLifecycleService } from "./problem-lifecycle.service";
+import { ProblemCleanupService } from "./problem-cleanup.service";
 import { ProblemController } from "./problem.controller";
 
 import { ProblemTagMapEntity } from "./problem-tag-map.entity";
@@ -38,11 +40,14 @@ import { UserModule } from "../user/user.module";
 import { GroupModule } from "../group/group.module";
 import { PermissionModule } from "../permission/permission.module";
 import { FileModule } from "../file/file.module";
+import { ProofOfWorkModule } from "../proof-of-work/proof-of-work.module";
 import { RedisModule } from "../redis/redis.module";
 import { SubmissionModule } from "../submission/submission.module";
 import { ProblemTypeModule } from "../problem-type/problem-type.module";
 import { AuditModule } from "../audit/audit.module";
 import { DiscussionModule } from "../discussion/discussion.module";
+import { JudgeModule } from "../judge/judge.module";
+import { MetricsModule } from "../metrics/metrics.module";
 import { SettingsModule } from "../settings/settings.module";
 
 @Module({
@@ -64,9 +69,14 @@ import { SettingsModule } from "../settings/settings.module";
     forwardRef(() => ProblemTypeModule),
     forwardRef(() => AuditModule),
     forwardRef(() => DiscussionModule),
-    SettingsModule
+    forwardRef(() => JudgeModule),
+    ProofOfWorkModule,
+    SettingsModule,
+    MetricsModule
   ],
   providers: [
+    ProblemLifecycleService,
+    ProblemCleanupService,
     ProblemAccessService,
     ProblemLockService,
     ProblemTagService,

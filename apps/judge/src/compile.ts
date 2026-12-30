@@ -24,6 +24,7 @@ import { COMPILE_RESERVATION } from "./executionScheduler";
 import { getFile, getFileHash } from "./file";
 import * as fsNative from "./fsNative";
 import { isRegularFile } from "./safeFile";
+import { waitForAll } from "./waitForAll";
 
 export interface CompilationConfig extends SandboxConfigBase {
   messageFile?: string; // The file contains the message to display for user (in the binary directory)
@@ -118,11 +119,11 @@ class CompileResultCache {
   private readonly lruCache = new LruCache<string, CompileResultSuccess>({
     maxSize: config.binaryCacheMaxSize,
     sizeCalculation: result => result.binaryDirectorySize,
-    dispose: (result, compileTaskHash) => {
-      winston.verbose(`dispose() from compile result cache: ${compileTaskHash}`);
+    dispose: result => {
+      winston.verbose("Evicting a cached compilation");
       setImmediate(() => {
         // It's safe NOT to await it..
-        result.dereference().catch(e => winston.error(`Failed to remove compile result on evicting cache: ${e.stack}`));
+        result.dereference().catch(() => winston.error("Failed to remove a cached compilation"));
       });
     }
   });
@@ -147,14 +148,8 @@ class CompileResultCache {
   }
 }
 
-interface PendingCompileTask {
-  resultConsumers: ((compileResult: CompileResult) => void)[];
-  promise: Promise<void>;
-}
-
-// If there're multiple calls to compile() with the same compileTask, it's to prevent the task to be compiled multiple times
-// compileTaskHash -> Promise of task
-const pendingCompileTasks: Map<string, PendingCompileTask> = new Map();
+// Keep the result available to every caller through slot cleanup.
+const pendingCompileTasks = new Map<string, Promise<CompileResult>>();
 const compileResultCache = new CompileResultCache();
 
 export async function compile(compileTask: CompileTask): Promise<CompileResult> {
@@ -187,46 +182,24 @@ export async function compile(compileTask: CompileTask): Promise<CompileResult> 
 
   const cachedResult = compileResultCache.get(compileTaskHash);
   if (cachedResult) {
-    winston.verbose(`Use cached compile reslt for ${compileTaskHash}`);
+    winston.verbose("Using a cached compilation");
     return cachedResult;
   }
 
-  let pendingCompileTask = pendingCompileTasks.get(compileTaskHash);
-  if (!pendingCompileTask) {
-    // Use a array of functions to ensure every calls to compile() of this task could get
-    // a valid CompileResultSuccess object (with positive referenceCount)
-    // I don't think "await promise" is guaranteed to return in a synchronous flow after the promise resolved
-    const resultConsumers = [];
-    pendingCompileTasks.set(
-      compileTaskHash,
-      (pendingCompileTask = {
-        resultConsumers,
-        promise: runTaskQueued({ memory: COMPILE_RESERVATION }, async taskWorkingDirectory => {
-          // The compileResult is already reference()-ed
-          const compileResult = await doCompile(
-            compileTask,
-            compileTaskHash,
-            languageConfig,
-            taskWorkingDirectory,
-            testlibHeader
-          );
-          winston.verbose(`Compile result: ${JSON.stringify(compileResult)}`);
-
-          for (const resultConsumer of resultConsumers)
-            resultConsumer(compileResult instanceof CompileResultSuccess ? compileResult.reference() : compileResult);
-
-          if (compileResult instanceof CompileResultSuccess) await compileResult.dereference();
-        }).finally(() => pendingCompileTasks.delete(compileTaskHash))
-      })
-    );
+  const pending = pendingCompileTasks.get(compileTaskHash);
+  if (pending) {
+    const result = await pending;
+    return result instanceof CompileResultSuccess ? result.reference() : result;
   }
 
-  let result: CompileResult;
-  pendingCompileTask.resultConsumers.push(r => {
-    result = r;
-  });
-  await pendingCompileTask.promise;
-
+  // The first caller owns doCompile's reference. Close registration before
+  // any caller can receive (and release) the result.
+  const compilation = runTaskQueued({ memory: COMPILE_RESERVATION }, directory =>
+    doCompile(compileTask, compileTaskHash, languageConfig, directory, testlibHeader)
+  ).finally(() => pendingCompileTasks.delete(compileTaskHash));
+  pendingCompileTasks.set(compileTaskHash, compilation);
+  const result = await compilation;
+  winston.verbose(result.success ? "Compilation succeeded" : "Compilation failed");
   return result;
 }
 
@@ -251,15 +224,15 @@ async function doCompile(
 
   const tempDirectoryOutside = safelyJoinPath(taskWorkingDirectory, "temp");
 
-  await Promise.all([
+  await waitForAll([
     ensureDirectoryEmpty(sourceDirectory.outside),
     ensureDirectoryEmpty(binaryDirectory.outside),
     ensureDirectoryEmpty(tempDirectoryOutside)
   ]);
 
-  await Promise.all(
-    Object.entries(compileTask.extraSourceFiles || {}).map(([dst, src]) =>
-      fs.promises.copyFile(getFile(src), safelyJoinPath(sourceDirectory.outside, dst))
+  await waitForAll(
+    Object.entries(compileTask.extraSourceFiles || {}).map(
+      async ([dst, src]) => await fs.promises.copyFile(getFile(src), safelyJoinPath(sourceDirectory.outside, dst))
     )
   );
 
@@ -298,7 +271,7 @@ async function doCompile(
 
   const messageFile = safelyJoinPath(binaryDirectory, compileConfig.messageFile);
   const extraInfoFile = compileConfig.extraInfoFile && safelyJoinPath(binaryDirectory, compileConfig.extraInfoFile);
-  const [message, extraInfo] = await Promise.all([
+  const [message, extraInfo] = await waitForAll([
     readFileOmitted(messageFile.outside, serverSideConfig.limit.compilerMessage).then(result => result || ""),
     extraInfoFile
       ? isRegularFile(extraInfoFile.outside).then(exists =>
@@ -306,7 +279,7 @@ async function doCompile(
         )
       : null
   ]);
-  await Promise.all([
+  await waitForAll([
     fsNative.remove(messageFile.outside),
     extraInfoFile ? fsNative.remove(extraInfoFile.outside) : null
   ]);

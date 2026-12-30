@@ -572,19 +572,25 @@ test("approved AI endpoints: stored form, matching and the refusal rules", () =>
   );
 });
 
-test("approved AI endpoints are enforced for every provider request of an account", { timeout: 15000 }, async () => {
+function accountRuntime() {
   const { AiJobCoordinator } = require(path.join(backendRoot, "src/ai/ai-job-coordinator.service.ts"));
+  const account = { policy: { customEndpoints: "public", endpoints: [] }, administrator: false, site: true };
+  const coordinator = Object.assign(Object.create(AiJobCoordinator.prototype), {
+    usage: { context: ownerId => ({ ownerId, record: async () => {} }) },
+    endpointPolicies: { get: async () => account.policy, current: async () => assert.fail("cached endpoint policy") },
+    privileges: {
+      userHasPrivilege: async (user, name) =>
+        user.id === 2 && (name === "ViewSite" ? account.site : name === "ManageAiConfiguration")
+    },
+    db: { getRepository: () => ({ findOneBy: async ({ id }) => ({ id, isAdmin: account.administrator }) }) }
+  });
+  return { account, asAccount: work => coordinator.withRuntime(2, undefined, work) };
+}
+
+test("approved AI endpoints are enforced for every provider request of an account", { timeout: 15000 }, async () => {
   const f = await fixture();
   try {
-    let policy = { customEndpoints: "public", endpoints: [] };
-    let administrator = false;
-    // The coordinator's own runtime, with the services it reads stubbed
-    const coordinator = Object.assign(Object.create(AiJobCoordinator.prototype), {
-      usage: { context: ownerId => ({ ownerId, record: async () => {} }) },
-      endpointPolicies: { current: async () => policy },
-      db: { getRepository: () => ({ findOneBy: async () => ({ isAdmin: administrator }) }) }
-    });
-    const asAccount = work => coordinator.withRuntime(2, undefined, work);
+    const { account, asAccount } = accountRuntime();
     const config = syntheticConfig(f);
 
     await assert.rejects(
@@ -594,7 +600,7 @@ test("approved AI endpoints are enforced for every provider request of an accoun
     assert.equal(f.requests.length, 0, "A refused request must not reach the provider.");
 
     // Approving the address (here a path above the configured one) lets the account use it
-    policy = { customEndpoints: "approved", endpoints: [{ name: "Lab", type: "chat", baseUrl: f.origin }] };
+    account.policy = { customEndpoints: "approved", endpoints: [{ name: "Lab", type: "chat", baseUrl: f.origin }] };
     assert.deepEqual(await asAccount(() => listModels(config)), ["synthetic-model"]);
     assert.equal(
       await asAccount(() => generateText(config, "Synthetic local test.", "Reply synthetic-ok.")),
@@ -602,7 +608,7 @@ test("approved AI endpoints are enforced for every provider request of an accoun
     );
 
     // Another port of the same host isn't approved
-    policy = {
+    account.policy = {
       customEndpoints: "approved",
       endpoints: [{ name: "Lab", type: "chat", baseUrl: `http://127.0.0.1:${f.port === 1 ? 2 : 1}` }]
     };
@@ -617,9 +623,26 @@ test("approved AI endpoints are enforced for every provider request of an accoun
     await withPrivateHosts("127.0.0.1", async () =>
       assert.deepEqual(await asAccount(() => listModels(config)), ["synthetic-model"])
     );
-    administrator = true;
+    account.administrator = true;
     assert.deepEqual(await asAccount(() => listModels(config)), ["synthetic-model"]);
   } finally {
     await f.close();
   }
+});
+
+test("the same account runtime reads site permission and endpoint approval again before use", async () => {
+  const { currentAiRuntime } = require(path.join(backendRoot, "src/ai/ai-runtime.ts"));
+  const { account, asAccount } = accountRuntime();
+  const url = new URL("http://127.0.0.1:8123/v1");
+  await asAccount(async () => {
+    const runtime = currentAiRuntime();
+    await runtime.checkActive();
+    await assert.rejects(runtime.checkEndpoint(url, true), errorCode("PRIVATE_ENDPOINT_BLOCKED"));
+    account.policy = { customEndpoints: "approved", endpoints: [{ name: "Lab", type: "chat", baseUrl: url.origin }] };
+    await runtime.checkEndpoint(url, true);
+    account.policy.endpoints = [];
+    await assert.rejects(runtime.checkEndpoint(url, true), errorCode("PRIVATE_ENDPOINT_BLOCKED"));
+    account.site = false;
+    await assert.rejects(runtime.checkActive(), errorCode("PERMISSION_DENIED"));
+  });
 });

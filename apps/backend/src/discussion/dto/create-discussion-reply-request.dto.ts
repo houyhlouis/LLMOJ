@@ -2,7 +2,9 @@ import { ApiProperty } from "@nestjs/swagger";
 
 import { IsInt, IsOptional, IsString } from "class-validator";
 
-export class CreateDiscussionReplyRequestDto {
+import { CreateRequestDto } from "../../common/create-request.dto";
+
+export class CreateDiscussionReplyRequestDto extends CreateRequestDto {
   @IsInt()
   @ApiProperty()
   discussionId: number;

@@ -26,6 +26,15 @@ function prose(value: string): string {
   }
   return lines.join("\n");
 }
+// Protocol cues call for classification. They cannot by themselves choose a judge or a communication ABI.
+export function needsProtocolReview(value: string) {
+  // Code can demonstrate a protocol even though it cannot declare a problem type.
+  const text = value.replace(/\*\*|__/g, "");
+  if (/\bendl\b/i.test(text) && /\b(?:judge|jury|repl(?:y|ies))\b|裁判|评测|回复|应答/i.test(text)) return true;
+  return /\b(?:interactive|interactor|interaction|flush(?:es|ed|ing)?|fflush|grader|callbacks?|run[ -]twice|output[ -]only|submit[ -]answer|encoder|decoder)\b|(?:\bjudge\b|\bjury\b)[^\n]{0,80}\b(?:answers?|responds?|returns?|repl(?:y|ies)|quer(?:y|ies)|sends?)\b|\b(?:quer(?:y|ies)|ask|send|print|receive|read|talk|communicate)\b[^\n]{0,80}\b(?:judge|jury)\b|交互|评测(?:机|程序)|裁判[^\n]{0,40}(?:回答|回复|返回|应答)|交互库|刷新(?:输出|缓冲)|清空缓冲|回调|运行两次|通信题|通讯题|提交答案|编解码|编码器|解码器/i.test(
+    text
+  );
+}
 export function declaredAiProblemType(value: string): AiImportProblemType | "SubmitAnswer" | undefined {
   const text = prose(value);
   for (const [type, en, zh] of [

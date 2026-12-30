@@ -315,7 +315,8 @@ test("an email change code works for the account that asked for it, and failures
   const users = Object.assign(Object.create(UserService.prototype), {
     configService: { config: { preference: { security: { requireEmailVerification: true } } } },
     authEmailVerificationCodeService: main.codes,
-    userRepository: { update: async (criteria, patch) => saved.push({ id: criteria.id, ...patch }) }
+    connection:{transaction:async (_,write)=>write({findOneOrFail:async()=>jack,update:async (_,criteria,patch)=>saved.push({id:criteria.id,...patch})})},
+    auditService:{logInTransaction:async (_tx,_id,action)=>audit.push(action)}
   });
   const audit = [];
   const api = Object.assign(Object.create(UserController.prototype), {

@@ -53,3 +53,7 @@ export const correctTutorial = createPostApi<ApiTypes.AiJobIdDto, void>("ai/corr
 export const tutorialStatus = createPostApi<ApiTypes.AiTutorialStatusDto, void>("ai/tutorialStatus", {});
 export const replayFailure = createPostApi<ApiTypes.AiReplayFailureDto, void>("ai/replayFailure", {});
 export const repairChange = createPostApi<ApiTypes.AiRepairChangeDto, void>("ai/repairChange", {});
+export const modelSettings = createPostApi<void, void>("ai/modelSettings", {});
+export const saveModelSettings = createPostApi<ApiTypes.ModelPreferencesDto, void>("ai/saveModelSettings", {});
+export const previewModelCheck = createPostApi<ApiTypes.ModelCheckPreviewDto, void>("ai/previewModelCheck", {});
+export const checkModel = createPostApi<ApiTypes.ModelCheckDto, void>("ai/checkModel", {});

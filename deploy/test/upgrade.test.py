@@ -402,6 +402,20 @@ class UpgradeTests(unittest.TestCase):
     def test_preflight_is_read_only(self):
         before=u.snapshot(self.root); self.up.preflight(); self.up.compatibility(self.source)
         self.assertEqual(before,u.snapshot(self.root)); self.assertFalse(any(c[0]=='service' for c in self.host.calls))
+    def test_trigger_preflight_and_portable_dump(self):
+        before = u.snapshot(self.root)
+        original = self.up.sql
+        def policy(query, database=None):
+            return '1' if 'log_bin_trust_function_creators' in query else original(query, database)
+        with patch.object(self.up,'sql',side_effect=policy), patch.object(self.up.progress,'say') as warn:
+            self.up.preflight()
+            self.assertIn('1419',warn.call_args.args[0])
+        with patch.object(self.up,'sql',side_effect=lambda q: '1' if 'mysql.global_priv' in q else original(q)):
+            with self.assertRaisesRegex(u.UpgradeError,'DEFINER'):
+                self.up.preflight()
+        self.assertEqual(before,u.snapshot(self.root))
+        self.up.dump(self.root/'portable.sql')
+        self.assertIn('--skip-triggers',self.host.calls[-1])
     def test_wrong_prefix_effective_unit_rejected(self):
         self.host.override[('libreoj-backend.service','WorkingDirectory')]='/other/apps/backend'
         with self.assertRaises(u.UpgradeError): self.up.preflight()
@@ -612,6 +626,21 @@ class UpgradeTests(unittest.TestCase):
         (self.source/'packages/bootstrap-core/src').mkdir(parents=True)
         (self.source/'packages/bootstrap-core/src/index.ts').write_text('changed bootstrap code')
         with self.assertRaisesRegex(u.UpgradeError,'frozen runtime contract'): self.up.compatibility(self.source)
+    def test_reviewed_bootstrap_response_transition_is_exact(self):
+        self.up.preflight()
+        name='packages/bootstrap-core/src/index.ts'
+        for folder in [self.source,self.root]:
+            (folder/name).parent.mkdir(parents=True,exist_ok=True)
+        shutil.copyfile(MODULE.parents[1]/name,self.source/name)
+        (self.root/name).write_text('previous handler')
+        original=u.digest
+        with patch.object(u,'digest',side_effect=lambda p: 'a68ac615d90b4b0696464d3556b20cdc0c1d2a1f4747c6881536942b6fb57b73' if Path(p)==self.root/name else original(p)):
+            self.up.compatibility(self.source)
+            self.assertEqual((self.up.runtime_changes,self.up.native_rebuild),([],[]))
+            with (self.source/name).open('a') as handler:
+                handler.write(' // drift')
+            with self.assertRaisesRegex(u.UpgradeError,'frozen runtime contract'):
+                self.up.compatibility(self.source)
     def test_pairing_source_rebuilds_protocol_backend_and_frontend_without_install(self):
         pairing_upgrade_inputs(self.root, self.source)
         self.up.preflight()
@@ -1099,11 +1128,96 @@ class SchemaActivationFixture(u.Upgrade):
 
 
 class RecoverableWorkDowngradeTests(unittest.TestCase):
+    def test_rollback_preserves_encrypted_model_preferences(self):
+        import sqlite3
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE ai_configuration (encrypted TEXT)")
+        db.execute("INSERT INTO ai_configuration VALUES ('legacy')")
+        def sql(query, database=None):
+            if 'information_schema.' in query:
+                return str(int("TABLE_NAME='ai_configuration'" in query))
+            if 'FROM `ai_configuration`' in query:
+                return str(db.execute(query).fetchone()[0])
+            return '0'
+        with tempfile.TemporaryDirectory() as tmp:
+            up = object.__new__(u.Upgrade)
+            up.root, up.backup = Path(tmp)/'site', Path(tmp)/'backup'
+            up.role, up.manifest, up.sql = 'web', {}, sql
+            folder = up.backup/'previous/apps/backend/dist/ai'
+            (folder/'model').mkdir(parents=True)
+            up.assert_safe_downgrade()
+            db.execute("INSERT INTO ai_configuration VALUES ('models1:protected')")
+            with self.assertRaisesRegex(u.UpgradeError, 'AI model preferences'):
+                up.assert_safe_downgrade()
+            (folder/'ai-configuration.service.js').write_text('models1:')
+            with self.assertRaisesRegex(u.UpgradeError, 'AI model preferences'):
+                up.assert_safe_downgrade()
+            (folder/'model/retention.js').write_text('requireRetention')
+            up.assert_safe_downgrade()
+
+    def test_dormant_graph_retries_do_not_block_drain(self):
+        import sqlite3
+        db=sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE ai_job(status);
+            INSERT INTO ai_job VALUES ('failed');
+            CREATE TABLE ai_operation(status, leaseUntil, deadline);
+            INSERT INTO ai_operation VALUES ('ready',NULL,0);
+        """)
+        def sql(query, database=None):
+            if 'information_schema' in query:
+                return str(int("TABLE_NAME='ai_operation'" in query))
+            if 'FROM `ai_operation`' in query or 'FROM `ai_job`' in query:
+                return str(db.execute(query.replace("CURRENT_TIMESTAMP(3)", "100")).fetchone()[0])
+            return '0'
+        up = object.__new__(u.Upgrade)
+        up.sql=sql
+        up.assert_drained()
+        db.execute("UPDATE ai_operation SET leaseUntil=150")
+        with self.assertRaisesRegex(u.UpgradeError, 'ai_operation'):
+            up.assert_drained()
+        db.execute("UPDATE ai_operation SET leaseUntil=50")
+        up.assert_drained()
+        self.assertEqual(db.execute("SELECT status FROM ai_operation").fetchone()[0],"ready")
+        db.execute("UPDATE ai_job SET status='queued'")
+        with self.assertRaisesRegex(u.UpgradeError,'drain'):
+            up.assert_drained()
+
+    def test_active_storage_leases_prevent_drain(self):
+        up = object.__new__(u.Upgrade)
+        live = True
+        def sql(query, database=None):
+            if 'information_schema.TABLES' in query:
+                return str(int("TABLE_NAME='object_deletion'" in query))
+            if 'FROM `object_deletion`' in query:
+                self.assertIn('leaseUntil > CURRENT_TIMESTAMP', query)
+                return str(int(live))
+            return '0'
+        up.sql = sql
+        with self.assertRaisesRegex(u.UpgradeError, 'object_deletion'):
+            up.assert_drained()
+        live = False
+        up.assert_drained()
+
     def test_open_work_refuses_old_readers_until_drained(self):
         active = {}
         conditions = {
+            'problem_cleanup': '1=1',
+            'object_deletion': 'completedAt IS NULL',
+            'file_pin': '1=1',
+            'ai_operation': 'graphRetired',
+            'ai_artifact': '1=1',
+            'ai_session': 'graphRetired',
+            'ai_verification_receipt': 'graphRetired',
+            'ai_operation_dependency': 'graphRetired',
+            'ai_dataset_seed': 'retiredAt IS NULL',
+            'ai_model_budget': ".confirmed",
+            'submission_operation': 'acceptedAt > CURRENT_TIMESTAMP(3) - INTERVAL 30 DAY',
             'session_revocation': '1=1',
             'ai_job_action': 'expiresAt > CURRENT_TIMESTAMP(3)',
+            'contest_grade_release': '1=1',
             'contest_rejudge_batch': "state='running'",
             'contest_rejudge_item': "status='dispatched'",
             'problem_archive_plan': 'receipt IS NULL AND expiresAt > CURRENT_TIMESTAMP(3)',
@@ -1118,8 +1232,11 @@ class RecoverableWorkDowngradeTests(unittest.TestCase):
             # This fixture is an ordinary (positive-ID) D3 upload, outside the package scope.
             if 'problemId=0' in query:
                 return '0'
+            if "baseline LIKE 'v2:%'" in query:
+                return '0'
             for name, condition in conditions.items():
                 if f'FROM `{name}`' in query:
+                    if name=='ai_session' and 'graphRetired' not in query: return '0'
                     self.assertIn(condition, query)
                     return str(active.get(name, 0))
             return '0'
@@ -1134,6 +1251,138 @@ class RecoverableWorkDowngradeTests(unittest.TestCase):
                 active[table] = 0
             up.assert_safe_downgrade()
 
+
+    def test_rollout_and_unfinished_tasks_block_incompatible_workers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            up = object.__new__(u.Upgrade)
+            up.root, up.backup = Path(tmp)/'site', Path(tmp)/'backup'
+            up.role, up.manifest = 'web', {}
+            for table, flag, message in [
+                ('settings', "`key`='ai-rollout'",'AI rollout'),
+                ('ai_job', "$.settings",'admitted AI job settings'),
+                ('ai_job', "$.verification", 'AI verification'),
+                ('ai_job', "$.protocol", 'AI protocol'),
+                ('ai_testdata_manifest', "$.verification", 'AI verification'),
+                ('ai_testdata_manifest', "$.protocol", 'AI protocol'),
+                ('ai_execution', "$.bundle",'ai_execution'),
+                ('ai_response_checkpoint', "'dispatching'",'pending AI provider requests')
+            ]:
+                def sql(query, database=None):
+                    if 'information_schema' in query:
+                        return str(int(f"TABLE_NAME='{table}'" in query))
+                    return str(int(f'FROM `{table}`' in query and flag in query))
+                up.sql = sql
+                with self.subTest(table=table),self.assertRaisesRegex(u.UpgradeError,message):
+                    up.assert_safe_downgrade()
+
+    def test_unfinished_imports_with_attachments_need_a_review_aware_worker(self):
+        import sqlite3
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.execute('CREATE TABLE ai_job(action TEXT, status TEXT, input TEXT, state TEXT)')
+        # Match the MariaDB JSON representation of scalar strings and booleans.
+        def extract(document, path):
+            fields = json.loads(document)
+            key = path[2:]
+            return json.dumps(fields[key]) if key in fields else None
+        db.create_function('JSON_EXTRACT', 2, extract)
+        def sql(query, database=None):
+            if 'information_schema.TABLES' in query:
+                return str(int("TABLE_NAME='ai_job'" in query))
+            if 'FROM `ai_job`' in query:
+                return str(db.execute(query).fetchone()[0])
+            return '0'
+        with tempfile.TemporaryDirectory() as tmp:
+            up = object.__new__(u.Upgrade)
+            up.root, up.backup = Path(tmp)/'site', Path(tmp)/'backup'
+            up.role, up.manifest, up.sql = 'web', {}, sql
+            module = Path('apps/backend/dist/ai/ai-attachment-review.js')
+            (up.root/module).parent.mkdir(parents=True)
+            (up.root/module).touch()
+            target = up.backup/'previous'/module
+            target.parent.mkdir(parents=True)
+            upload = {'attachmentToken': 'fixture'}
+            for action, status, fields, state, blocked in [
+                ('import', 'queued', upload, {}, True),
+                ('import', 'running', upload, {'attachmentOriginalDone': True}, True),
+                ('import', 'failed', upload, {'attachmentInstalled': False}, True),
+                ('import', 'failed', upload, {'attachmentInstalled': True}, False),
+                ('import', 'cancelled', upload, {}, False),
+                ('import', 'completed', upload, {}, False),
+                ('import', 'queued', {}, {}, False),
+                ('import', 'queued', {'attachmentToken': None}, {}, False),
+                ('import', 'queued', {'attachmentToken': ''}, {}, False),
+                ('testdata', 'failed', upload, {}, False)
+            ]:
+                with self.subTest(action=action, status=status, state=state):
+                    db.execute('DELETE FROM ai_job')
+                    db.execute('INSERT INTO ai_job VALUES (?,?,?,?)',
+                               (action, status, json.dumps(fields), json.dumps(state)))
+                    if blocked:
+                        with self.assertRaisesRegex(u.UpgradeError, 'finish or cancel .*imports with attachments'):
+                            up.assert_safe_downgrade()
+                    else:
+                        up.assert_safe_downgrade()
+            db.execute("INSERT INTO ai_job VALUES ('import','queued',?,'{}')", (json.dumps(upload),))
+            target.touch()
+            up.assert_safe_downgrade()
+
+    def test_problem_receipt_needs_a_reader_even_when_ordinary_submission_replay_exists(self):
+        def sql(query, database=None):
+            if 'information_schema.TABLES' in query:
+                return str(int("TABLE_NAME='submission_operation'" in query))
+            if 'FROM `submission_operation`' in query:
+                self.assertIn("resource='problem-create'", query)
+                self.assertIn("acceptedAt > CURRENT_TIMESTAMP(3) - INTERVAL 30 DAY", query)
+                return '1'
+            return '0'
+        with tempfile.TemporaryDirectory() as tmp:
+            up = object.__new__(u.Upgrade)
+            up.root, up.backup = Path(tmp)/'site', Path(tmp)/'backup'
+            up.role, up.manifest, up.sql = 'web', {}, sql
+            dist = up.root/'apps/backend/dist'
+            (dist/'submission').mkdir(parents=True)
+            (dist/'submission/operation-receipt.js').touch()
+            with self.assertRaisesRegex(u.UpgradeError, 'active problem creation receipts'):
+                up.assert_safe_downgrade()
+            (dist/'problem').mkdir()
+            (dist/'problem/problem-statement-revision.entity.js').touch()
+            up.assert_safe_downgrade()
+
+    def test_revision_aware_candidate_reader_required_for_live_digests(self):
+        import sqlite3
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.execute('CREATE TABLE contest_rejudge_candidate(phase TEXT, baseline TEXT, published TEXT)')
+        def sql(query, database=None):
+            if 'information_schema.TABLES' in query:
+                return str(int("TABLE_NAME='contest_rejudge_candidate'" in query))
+            if 'FROM `contest_rejudge_candidate`' in query:
+                return str(db.execute(query).fetchone()[0])
+            return '0'
+        with tempfile.TemporaryDirectory() as tmp:
+            up = object.__new__(u.Upgrade)
+            up.root, up.backup = Path(tmp)/'site', Path(tmp)/'backup'
+            up.role, up.manifest, up.sql = 'web', {}, sql
+            cap = up.root/'apps/backend/dist/database/backend-capabilities.json'
+            cap.parent.mkdir(parents=True)
+            old, new = 'f'*64, 'v2:contest-revisions:'+'a'*43
+            for phase, baseline, published, blocked in [
+                ('pending', old, None, False), ('pending', new, None, True),
+                ('applied', old, old, False), ('applied', old, new, True),
+                ('discarded', new, None, False), ('reverted', new, new, False), ('stale', new, None, False)
+            ]:
+                with self.subTest(phase=phase, blocked=blocked):
+                    db.execute('DELETE FROM contest_rejudge_candidate')
+                    db.execute('INSERT INTO contest_rejudge_candidate VALUES (?,?,?)', (phase, baseline, published))
+                    cap.write_text('{"version":1,"features":{"contestCandidateRejudge":1}}')
+                    if blocked:
+                        with self.assertRaisesRegex(u.UpgradeError, 'Discard pending candidates and revert applied'):
+                            up.assert_safe_downgrade()
+                    else:
+                        up.assert_safe_downgrade()
+                    cap.write_text('{"version":1,"features":{"contestCandidateRejudge":2}}')
+                    up.assert_safe_downgrade()
 
     def test_package_scope_and_versioned_capabilities(self):
         live = {'table': None}
@@ -1254,6 +1503,16 @@ class SchemaAuditComparisonTests(unittest.TestCase):
         self.assertEqual((restored, live), before)
         fixture.guard_install.assert_called_once()
         fixture.switch.assert_called_once()
+
+    def test_portable_restore_rebinds_only_existing_guards_and_keeps_sync_off_on_rollback(self):
+        guard='CREATE TRIGGER invalidate_problem_file_update AFTER UPDATE'
+        live=self.audit([])
+        live['installedJudgingGuards']=[guard]
+        fixture=SchemaActivationFixture(self.audit([guard]),live)
+        fixture.run()
+        self.assertEqual(fixture.live_applied_queries,[])
+        self.assertTrue(fixture.manifest['communitySchemaApplied'])
+        self.refused(self.audit([guard+' changed']),live)
 
     def test_equal_multisets_with_duplicate_statements_pass(self):
         a, b = self.QUERIES[:2]

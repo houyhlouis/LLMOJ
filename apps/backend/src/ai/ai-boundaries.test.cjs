@@ -17,7 +17,8 @@ const FILES = {
   AiConfigurationService: "ai-configuration.service.ts",
   AiJobCoordinator: "ai-job-coordinator.service.ts",
   AiArtifactPublisher: "ai-artifact-publisher.service.ts",
-  AiWorkflowService: "ai-workflow.service.ts"
+  AiWorkflowService: "ai-workflow.service.ts",
+  ImportNodes: "graph/import-nodes.ts"
 };
 const read = name => fs.readFileSync(path.join(__dirname, FILES[name]), "utf8");
 function parse(name) {
@@ -45,8 +46,12 @@ test("dependencies point one way", () => {
   assert.deepEqual(aiServiceImports("AiWorkflowService"), [
     "./ai-artifact-publisher.service",
     "./ai-configuration.service",
-    "./ai-job-coordinator.service"
+    "./ai-job-coordinator.service",
+    "./graph/import-nodes"
   ]);
+  assert.match(read("AiWorkflowService"), /class AiWorkflowService extends ImportNodes/);
+  assert.match(read("ImportNodes"), /class ImportNodes extends TestdataNodes/);
+  assert.doesNotMatch(read("ImportNodes"), /from "\.\.\/ai\.service"/);
   assert.match(read("AiWorkflowService"), /coordinator\.registerWorkflow\(this\)/);
   // Outside the module only the controller uses AiService
   const users = fs
@@ -89,7 +94,8 @@ test("only the configuration service holds the AI key", () => {
 
 test("the workflow steps live in the workflow service", () => {
   for (const name of ["execute", "importProblem", "edit", "testdata", "model", "runSandbox"]) {
-    assert.ok(methods("AiWorkflowService").includes(name), name);
-    for (const other of others("AiWorkflowService")) assert.ok(!methods(other).includes(name), `${other} also has ${name}`);
+    const owner = name === "importProblem" ? "ImportNodes" : "AiWorkflowService";
+    assert.ok(methods(owner).includes(name), name);
+    for (const other of others(owner)) assert.ok(!methods(other).includes(name), `${other} also has ${name}`);
   }
 });

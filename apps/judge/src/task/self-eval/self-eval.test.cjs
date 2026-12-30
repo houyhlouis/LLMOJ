@@ -10,7 +10,7 @@ const ts = require("typescript");
 const protocol = require("@libreoj/judge-protocol");
 class ConfigurationError extends Error {}
 class CanceledError extends Error {}
-function fixture(root) {
+function fixture(root, scores = []) {
   const calls = [],
     downloads = [],
     compiles = [],
@@ -25,8 +25,8 @@ function fixture(root) {
         compiles.push(content);
         return { content, async dereference() {} };
       },
-      runProgram: async (_id, content, compiled, input, time, memory, _fileIo, parameters) => {
-        calls.push({ code: compiled.content.code, input, parameters, time, memory });
+      runProgram: async (_id, content, compiled, input, time, memory, _fileIo, parameters, privateCase) => {
+        calls.push({ code: compiled.content.code, input, parameters, time, memory, ...(privateCase && {privateCase}) });
         return {
           status: "OK",
           output: Buffer.from(compiled.content.code === "make" ? "hidden input" : "answer"),
@@ -58,7 +58,7 @@ function fixture(root) {
     "../../checkers/builtin": {
       runBuiltinChecker: async () => {
         checkerCalls.push("builtin");
-        return { score: 100 };
+        return { score: scores[checkerCalls.length - 1] ?? 100 };
       }
     },
     "../../checkers/custom": {
@@ -158,6 +158,26 @@ test("the official SPJ file and metadata are reused and checker diagnostics stay
     await fsp.rm(root, { recursive: true, force: true });
   }
 });
+test("the fixed prediction's rescaled cases and final score share the exact calculation", async t => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), "prediction-fraction-"));
+  t.after(() => fsp.rm(root, { recursive: true, force: true }));
+  const f = fixture(root, [92, 50, 48]);
+  const job = f.task({
+    judgeInfo: {
+      checker: { type: "binary" }, timeLimit: 1000, memoryLimit: 128,
+      subtasks: [0.5, 3, 46.5, 50].map(points => ({ points, scoringType: "Sum" }))
+    },
+    testData: {},
+    content: { language: "cpp", code: "participant", compileAndRunOptions: {} },
+    cases: [2, 3, 1].map(subtask => ({ subtask, input: "", output: "" }))
+  });
+  await f.onSelfEval(job);
+  const result = job.progress.at(-1);
+  assert.deepEqual([result.status, result.score], ["PartiallyCorrect", 53]);
+  assert.deepEqual(structuredClone(result.subtasks), [
+    { score: 5.52, fullScore: 6 }, { score: 46.5, fullScore: 93 }, { score: 0.48, fullScore: 1 }
+  ]);
+});
 test("source hash drift refuses preparation before any generator can run", async () => {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), "llmoj-selfeval-hash-unit-"));
   try {
@@ -204,4 +224,23 @@ test("the generator and validator run with the limits the AI job checked them wi
   } finally {
     await fsp.rm(root, { recursive: true, force: true });
   }
+});
+
+test("a versioned prediction recipe supplies a separate case value only to its generator",async t=>{
+  const root=await fsp.mkdtemp(path.join(os.tmpdir(),"llmoj-prediction-"));
+  t.after(()=>fsp.rm(root,{recursive:true,force:true}));
+  const f=fixture(root);
+  const job=f.task({scope:"practice",
+    judgeInfo:{timeLimit:1000,memoryLimit:128,selfEval:{...f.recipe,caseValueVersion:1}},
+    testData:{"generator.cpp":"generator.cpp","standard.cpp":"standard.cpp"}
+  });
+  await f.onSelfEvalPrepare(job);
+  assert.equal(job.progress.at(-1).status,"Ready");
+  const [subtask,index,value,ordinal]=f.calls[0].input.trim().split(" ");
+  assert.equal(f.calls[0].parameters.join(" "),subtask+" "+index);
+  assert.equal(ordinal,"0");
+  assert.ok(f.calls[0].privateCase);
+  assert.ok(f.calls.slice(1).every(call => !call.privateCase));
+  assert.match(value,/^[0-9a-f]{64}$/);
+  assert.equal(JSON.stringify([f.calls.slice(1),job.progress]).includes(value),false);
 });

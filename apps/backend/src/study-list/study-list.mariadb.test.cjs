@@ -65,8 +65,10 @@ test("study lists: owner only, saved on top of the loaded version, notes kept (r
   try {
     // Problem 1 is public; 2 is private to its owner (user 7); 3 doesn't exist
     const viewable = { 1: () => true, 2: user => user.id === 7 };
+    const archived = new Set();
     const problems = {
-      findProblemById: async id => (viewable[id] ? { id } : null),
+      archivedProblemIds: async ids => new Set(ids.filter(id => archived.has(id))),
+      findProblemsByExistingIds: async (ids, {visibleTo}) => ids.map(id => viewable[id]?.(visibleTo) ? {id, isArchived: archived.has(id)} : null),
       userHasPermission: async (user, problem) => viewable[problem.id](user)
     };
     const service = new StudyListService(db, problems, problems, {});
@@ -121,6 +123,13 @@ test("study lists: owner only, saved on top of the loaded version, notes kept (r
     assert.deepEqual(await service.save(owner, old.id, before, changes("Old", [item(2, "edited note"), item(1)])), {
       id: old.id
     });
+    assert.deepEqual((await service.findOwned(owner, old.id)).items, [item(2, "edited note"), item(1)]);
+
+    archived.add(2);
+    const prior = await service.findOwned(owner, old.id);
+    assert.deepEqual(await service.save(owner, old.id, prior.version, changes("Now hidden", [item(1)])), { id: old.id });
+    assert.deepEqual((await service.listOwned(owner)).find(list => list.id === old.id).items, [item(1)]);
+    archived.clear();
     assert.deepEqual((await service.findOwned(owner, old.id)).items, [item(2, "edited note"), item(1)]);
 
     // Invalid lists aren't saved

@@ -2,15 +2,29 @@ import type { AiRunFailure } from "./ai-observation";
 
 // Failed AI runs and their evidence, as judges report them and the backend checks them
 export * from "./ai-observation";
+export * from "./ai-compiler";
 // How an AI run's programs are compiled and run, by role
 export * from "./ai-profile";
 // How a completed AI run was made (its contract, runtime and reuse) and its cases; replays of kept failures
 export * from "./ai-operation";
+export * from "./ai-build";
+export * from "./ai-verification";
+export * from "./ai-domain";
+export * from "./ai-transfer";
+export * from "./ai-dataset";
+export * from "./ai-frames";
 export * from "./ai-progress";
+export * from "./ai-telemetry";
 export * from "./ai-task-contract";
+export * from "./ai-development";
+export * from "./ai-controls";
+export * from "./ai-protocol";
 export * from "./ai-abi";
 export * from "./testcase-pairing";
 export * from "./point-allocation";
+export * from "./submission-samples";
+export * from "./execution-scheduling";
+export * from "./statement-template";
 
 export enum JudgeTaskType {
   Submission = "Submission",
@@ -56,6 +70,12 @@ export interface JudgeRuntimeInfo {
 /** Sent by a judge client after "ready", as the "capabilities" event. */
 export interface JudgeClientCapabilities {
   protocolVersion: number;
+  /** Uses exact unrounded scores for early exits and dependency checks. */
+  exactSubmissionScoring?: true;
+  /** Per-class execution reservations and optional executionStatus reports. */
+  executionScheduling?: 1;
+  /** Acknowledges an AI assignment after its temporary files are removed. */
+  aiCleanupAck?: 1;
   aiCapabilities?: import("./ai-task-contract").AiRunnerCapabilities;
   aiQualityPolicyVersions?: number[];
   aiReceiptVersions?: number[];
@@ -87,8 +107,20 @@ export interface JudgeTaskPayload<ExtraInfo> extends JudgeTaskMeta {
   fileHashes?: Record<string, string>;
 }
 
+/** Wire priority classes are stable across protocol 9. Shadow comparisons are lowest-priority submissions. */
+export function judgeWorkClass(
+  task: Pick<JudgeTaskPayload<unknown>, "type" | "priorityType">
+): import("./execution-scheduling").JudgeWorkClass {
+  if (task.type === JudgeTaskType.AiExecution || task.priorityType === 4) return "background";
+  if (task.type !== JudgeTaskType.Submission || task.priorityType >= 2) return "verification";
+  return task.priorityType === 0 ? "live_contest" : "ordinary";
+}
+
 /** The progress of an AiExecution task; the final one has `finished`. */
 export interface AiExecutionProgress {
+  storage?: import("./ai-transfer").AiStorage;
+  bundle?: import("./ai-transfer").AiBundle;
+  telemetry?: import("./ai-telemetry").AiJudgeTelemetry;
   receipts?: import("./ai-operation").AiReceiptCounts;
   finished: boolean;
   // While running: the AI runner's phase (e.g. "compile-make", "generate") and its count
@@ -101,7 +133,8 @@ export interface AiExecutionProgress {
   result?: Record<string, unknown>;
   // Complete: the files it generated, each uploaded to the target the server gave for its name
   files?: { name: string; size: number; sha256: string }[];
-  // Failed
+  // Failed. Partial observations may count work but never establish success.
+  partialExecution?: import("./ai-operation").AiExecutionRecord;
   message?: string;
   // Failed: the program under test (e.g. a reference solution) failed, not the run itself
   candidateFailure?: boolean;

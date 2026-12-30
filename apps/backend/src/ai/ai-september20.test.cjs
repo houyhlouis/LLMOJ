@@ -339,7 +339,7 @@ function importFixture(markdown, judgeInfo = { timeLimit: 1000, memoryLimit: 64,
         }
       };
       await authorizeCommit(manager);
-      await onCreated({ id: 99 }, manager);
+      await onCreated({ id: 99 }, manager, undefined, publish => publish());
       return { id: 99 };
     }
   };
@@ -373,30 +373,45 @@ test("attachment preparation enforces all import privileges before creating a si
   const service = bareAiServices(),
     checked = [];
   service.key = crypto.randomBytes(32);
-  service.requirePrivilege = async (_user, privilege) => checked.push(privilege);
-  service.problems = { userHasCreateProblemPermission: async () => true };
+  const required = [
+    UserPrivilegeType.ViewSite,
+    UserPrivilegeType.UseAi,
+    UserPrivilegeType.ImportProblem,
+    UserPrivilegeType.CreateProblem,
+    UserPrivilegeType.ViewProblem,
+    UserPrivilegeType.EditOwnProblem,
+    UserPrivilegeType.EditProblemData
+  ];
+  let denied;
+  const allow = async (_user, privilege) => {
+    checked.push(privilege);
+    return privilege !== denied;
+  };
+  service.privileges = { userHasPrivilege: allow, permissionDecision: allow };
+  service.problems = {
+    userHasCreateProblemPermission: async (user, _manager, purpose) => {
+      assert.equal(purpose, "ordinary");
+      return allow(user, UserPrivilegeType.CreateProblem);
+    }
+  };
   const uuid = crypto.randomUUID();
   service.files = {
     prepareUploadRequest: async (size, validate) => {
+      assert.deepEqual(checked, required);
       assert.equal(validate(size), null);
       return { uuid, uploadUrl: "http://127.0.0.1/synthetic-only" };
     }
   };
   const result = await service.prepareAttachment({ id: 7 }, { filename: "samples.zip", size: 123 });
-  assert.deepEqual(checked, [
-    UserPrivilegeType.UseAi,
-    UserPrivilegeType.ImportProblem,
-    UserPrivilegeType.GenerateTestdata
-  ]);
+  assert.deepEqual(checked, required);
   assert.equal(readAiAttachment(service.key, result.attachmentToken, 7).uuid, uuid);
-  service.requirePrivilege = async () => {
-    throw new AiError("PERMISSION_DENIED");
-  };
-  service.files.prepareUploadRequest = () => {
-    throw Error("must not create upload");
-  };
-  await assert.rejects(
-    service.prepareAttachment({ id: 7 }, { filename: "samples.zip", size: 123 }),
-    /PERMISSION_DENIED/
-  );
+  service.files.prepareUploadRequest = () => assert.fail("must not create upload");
+  for (denied of required) {
+    checked.length = 0;
+    await assert.rejects(
+      service.prepareAttachment({ id: 7 }, { filename: "samples.zip", size: 123 }),
+      /PERMISSION_DENIED/
+    );
+    assert(checked.includes(denied));
+  }
 });

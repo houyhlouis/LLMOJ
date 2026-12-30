@@ -1,11 +1,14 @@
-import React, { useEffect, useState } from "react";
-import { Button, Comment, Dropdown, Form, Header, Label, Message, Segment } from "semantic-ui-react";
+import React, { useEffect, useRef, useState } from "react";
+import { Button, Comment, Dropdown, Form, Header, Label, Loader, Message, Segment } from "semantic-ui-react";
+import { observer } from "mobx-react";
 
 import { appState } from "@/appState";
 import { defineRoute } from "@/AppRouter";
+import { askForSession, SessionAnswer, usePoll, useSessionState } from "@/utils/hooks";
 import { actsAsButton } from "@/utils/keyboard";
+import type { RequestOptions } from "@/utils/transport";
 import ContestFrame from "./ContestFrame";
-import { callContest, contestRequest, formatDate, problemLetter, tr } from "./api";
+import { callContest, contestFailure, contestRequest, formatDate, isDenied, problemLetter, tr } from "./api";
 
 interface Clarification {
   id: number;
@@ -33,6 +36,10 @@ interface ClarificationList {
   unread: number;
 }
 
+/** Whether two answers are for somebody with the same rights */
+const seesTheSame = (one: ClarificationList, other: ClarificationList) =>
+  one.canAnswer === other.canAnswer && one.canAsk === other.canAsk;
+
 const errors: Record<string, [string, string]> = {
   CLARIFICATIONS_DISABLED: ["这场比赛没有开放提问。", "Questions aren't enabled for this contest."],
   CLARIFICATIONS_CLOSED: ["现在不能提问。", "You can't ask questions now."],
@@ -43,14 +50,15 @@ const errors: Record<string, [string, string]> = {
   NO_SUCH_PROBLEM: ["这道题不属于本场比赛。", "That problem isn't part of this contest."]
 };
 
-async function call(action: string, body: unknown) {
-  const { requestError, requestErrorCode, response } = await contestRequest(action)(body);
+async function call(action: string, body: unknown, options?: RequestOptions) {
+  const result = await contestRequest(action)(body, options);
+  const { requestCancelled, requestError, requestErrorCode, response } = result;
+  if (requestCancelled) throw new DOMException("Request cancelled.", "AbortError");
   const code = requestErrorCode ?? response?.error;
   if (requestError || code)
-    throw new Error(
-      errors[code]
-        ? tr(...errors[code])
-        : code || tr("请求失败，请稍后重试。", "Request failed. Please try again later.")
+    throw Object.assign(
+      new Error(errors[code] ? tr(...errors[code]) : result.requestFailure || code || contestFailure(result)),
+      { denied: isDenied(result) }
     );
   return response;
 }
@@ -113,42 +121,75 @@ function AnswerForm({
   );
 }
 
-function ContestClarificationsPage({ detail }: { detail: any }) {
-  const contestId: number = detail.contest.id;
-  const problems: any[] = detail.problems ?? [];
-  const [list, setList] = useState<ClarificationList>(null),
-    [error, setError] = useState(""),
+const ContestClarificationsPage = observer(function ContestClarificationsPage({
+  contestId,
+  detail: initialDetail
+}: {
+  contestId: number;
+  detail: SessionAnswer<any>;
+}) {
+  const [detail, setDetail] = useSessionState<any>(initialDetail),
+    [list, setList] = useSessionState<ClarificationList>();
+  const problems: any[] = detail?.problems ?? [];
+  const [error, setError] = useState(""),
+    [pollError, setPollError] = useState(""),
     [question, setQuestion] = useState(""),
     [questionProblem, setQuestionProblem] = useState<number>(null),
     [announcement, setAnnouncement] = useState({ en_US: "", zh_CN: "" }),
     [pending, setPending] = useState(false),
     [answering, setAnswering] = useState<number>(null);
 
-  async function load(cursor?: string) {
-    try {
-      const page: ClarificationList = await call("clarifications", {
-        id: contestId,
-        locale: appState.locale,
-        ...(cursor ? { cursor } : {})
-      });
-      setList(current =>
-        cursor && current ? { ...page, clarifications: current.clarifications.concat(page.clarifications) } : page
+  /** How many entries somebody wants to see. The server gives them in pages. */
+  const wanted = useRef(1);
+  const [readingOn, setReadingOn] = useState(false);
+
+  /** Everything that's shown comes from one reading, one at a time, for somebody who might see all of it throughout */
+  async function read(signal: AbortSignal): Promise<ClarificationList> {
+    let whole: ClarificationList = null;
+    while (!whole || (whole.nextCursor && whole.clarifications.length < wanted.current)) {
+      const cursor = whole?.nextCursor;
+      const page: ClarificationList = await call(
+        "clarifications",
+        { id: contestId, locale: appState.locale, ...(cursor ? { cursor } : {}) },
+        { signal }
       );
-    } catch (e) {
-      setError(e.message);
+      // What only the jury may see goes at once, whatever becomes of the rest of this reading
+      setList(current => (current && seesTheSame(current, page) ? current : cursor ? null : page));
+      if (!whole) whole = page;
+      // Somebody who manages the contest no longer, or only now, starts again from the top
+      else if (!seesTheSame(whole, page)) whole = null;
+      else whole = { ...page, clarifications: [...whole.clarifications, ...page.clarifications] };
     }
+    return whole;
   }
-  useEffect(() => {
-    load();
-    const timer = setInterval(() => load(), 30000);
-    return () => clearInterval(timer);
-  }, [contestId, appState.locale]);
+  const load = usePoll(
+    async signal => {
+      try {
+        const next = await read(signal);
+        setList(next);
+        if (!detail || detail.manager !== next.canAnswer)
+          setDetail(await callContest("detail", { id: contestId }, { signal }));
+        setPollError("");
+      } catch (e) {
+        if (signal.aborted) return;
+        // Private questions of somebody who may no longer see them
+        if (e.denied) setList(null);
+        setPollError(e.message);
+      }
+      setReadingOn(false);
+    },
+    [contestId, appState.locale, appState.token],
+    { intervalMs: 30000 }
+  );
 
   const replace = (item: Clarification) =>
-    setList(current => ({
-      ...current,
-      clarifications: current.clarifications.map(old => (old.id === item.id ? item : old))
-    }));
+    setList(
+      current =>
+        current && {
+          ...current,
+          clarifications: current.clarifications.map(old => (old.id === item.id ? item : old))
+        }
+    );
 
   async function act(action: () => Promise<void>) {
     if (pending) return;
@@ -168,9 +209,11 @@ function ContestClarificationsPage({ detail }: { detail: any }) {
     return index < 0 ? `#${problemId}` : `${problemLetter(index)}. ${problems[index].title}`;
   };
 
+  if (!detail)
+    return pollError ? <Message negative role="alert" content={pollError} /> : <Loader active inline="centered" />;
   return (
     <ContestFrame detail={detail} tab="clarifications">
-      {error && <Message negative>{error}</Message>}
+      {(error || pollError) && <Message negative>{error || pollError}</Message>}
       {list?.canAnswer && (
         <Segment>
           <Header as="h4">{tr("发布公告", "Post an announcement")}</Header>
@@ -180,7 +223,7 @@ function ContestClarificationsPage({ detail }: { detail: any }) {
                 const contents = Object.fromEntries(Object.entries(announcement).filter(([, text]) => text.trim()));
                 await call("announce", { id: contestId, contents });
                 setAnnouncement({ en_US: "", zh_CN: "" });
-                await load();
+                load();
               })
             }
           >
@@ -219,7 +262,7 @@ function ContestClarificationsPage({ detail }: { detail: any }) {
                   ...(questionProblem ? { problemId: questionProblem } : {})
                 });
                 setQuestion("");
-                await load();
+                load();
               })
             }
           >
@@ -332,16 +375,25 @@ function ContestClarificationsPage({ detail }: { detail: any }) {
         ))}
       </Comment.Group>
       {list?.nextCursor && (
-        <Button size="small" onClick={() => load(list.nextCursor)}>
+        <Button
+          size="small"
+          loading={readingOn}
+          disabled={readingOn}
+          onClick={() => {
+            wanted.current = list.clarifications.length + 1;
+            setReadingOn(true);
+            load();
+          }}
+        >
           {tr("更多", "More")}
         </Button>
       )}
     </ContestFrame>
   );
-}
+});
 
 export default defineRoute(async req => {
   const id = Number(req.params.contestId);
-  const detail = await callContest("detail", { id });
-  return <ContestClarificationsPage key={id} detail={detail} />;
+  const detail = await askForSession(() => callContest("detail", { id }));
+  return <ContestClarificationsPage key={id} contestId={id} detail={detail} />;
 });

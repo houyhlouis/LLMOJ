@@ -3,6 +3,7 @@ import { createHash } from "crypto";
 import { PLAN_LIMITS, qualityPlanSchema } from "./ai-plan-definition";
 
 import { AiError } from "./ai.types";
+import { selectionRows } from "./verification/selection";
 
 export { PLAN_LIMITS } from "./ai-plan-definition";
 
@@ -23,6 +24,8 @@ export interface AiQualityPlan {
 }
 export interface AiQualityRequest {
   version: 1;
+  smallGeneratorSearch?: 1;
+  searchBatches?: 1;
   oracleDomain?: { maxBytes: number; method: string; description: string };
   fuzzCases: { subtask: number; seed: number }[];
   smallMakeCode: string;
@@ -274,6 +277,7 @@ export function normalizeAiQualityPlan(value: unknown, subtasks: { id: number }[
  * repair it instead of asking for a new analysis. `rejected` counts the job's rejected proposals.
  */
 export interface AiPlanProposal {
+  caseOrigin?: "development";
   hash: string;
   issues: AiPlanIssue[];
   candidate?: unknown;
@@ -284,6 +288,7 @@ export interface AiPlanProposal {
 export function aiPlanProposal(candidate: unknown, issues: AiPlanIssue[], rejected: number): AiPlanProposal {
   const text = JSON.stringify(candidate ?? null);
   return {
+    caseOrigin: "development",
     hash: createHash("sha256").update(text).digest("hex").slice(0, 32),
     issues: issues.slice(0, PLAN_LIMITS.issues),
     ...(Buffer.byteLength(text) <= PLAN_LIMITS.candidateBytes ? { candidate } : {}),
@@ -329,7 +334,8 @@ function assertAiCoverage(result: any, request: AiQualityRequest, cases: { subta
     Array.isArray(value) &&
     new Set(value).size === value.length &&
     value.every(id => challenges.has(id) && (subtask == null || challenges.get(id).subtasks.includes(subtask)));
-  if (result.fuzzDistinct !== undefined && !count(result.fuzzDistinct, result.fuzzPassed, 1)) fail();
+  if (result.fuzzDistinct !== undefined && !count(result.fuzzDistinct, result.fuzzPassed, result.fuzzPassed ? 1 : 0))
+    fail();
   for (const item of result.challengeResults) {
     if (item.tested === undefined && item.kills === undefined) continue;
     if (!count(item.tested, cases.length, 1) || !count(item.kills, item.tested, 1)) fail();
@@ -380,7 +386,12 @@ function assertAiCoverage(result: any, request: AiQualityRequest, cases: { subta
 }
 
 /** Reject old/partial runner receipts before uploading or activating any generated data. */
-export function assertAiQualityResult(value: unknown, request: AiQualityRequest, cases: { subtask: number }[]): void {
+export function assertAiQualityResult(
+  value: unknown,
+  request: AiQualityRequest,
+  cases: { subtask: number; seed?: number }[],
+  complete = false
+) {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Validate the runner's untrusted JSON receipt here.
   const result = value as any;
   if (
@@ -415,4 +426,5 @@ export function assertAiQualityResult(value: unknown, request: AiQualityRequest,
     ids.add(item.id);
   }
   assertAiCoverage(result, request, cases);
+  return complete || result.matrix ? selectionRows(result, request.challenges, cases, complete) : null;
 }

@@ -18,6 +18,25 @@ const WRITE_IF_HELD = `
     end
   end
   local command = ARGV[2 * n + 2]
+  if command == "session" then
+    if redis.call("GET", KEYS[n+1]) ~= ARGV[2*n+3] then return 0 end
+    redis.call("MSET", KEYS[n+2], ARGV[2*n+4], KEYS[n+3], ARGV[2*n+5])
+    return 0
+  end
+  if command == "progress" then
+    local key = KEYS[n+1]
+    local packet = ARGV[2*n+3]
+    local previous = redis.call("GET",key)
+    if previous then
+      local old = cjson.decode(previous).attempt
+      local next = cjson.decode(packet).attempt
+      if old.taskId == next.taskId and (old.fence > next.fence or
+        (old.fence == next.fence and old.sequence >= next.sequence)) then return 0 end
+    end
+    redis.call("SET",key,packet,"EX",ARGV[2*n+4])
+    redis.call("PUBLISH",KEYS[n+2],packet)
+    return 0
+  end
   local args = {}
   for i = n + 1, #KEYS do
     table.insert(args, KEYS[i])
@@ -27,14 +46,14 @@ const WRITE_IF_HELD = `
   return 0
 `;
 
-/** SET/MSET key-value pairs, DEL keys or PUBLISH channel-message, under the current operation's leases. */
+/** A session write compares the first key/value before publishing the two remaining pairs. */
 export async function writeWithLockLeases(
   client: Redis,
-  command: "set" | "mset" | "del" | "publish",
+  command: "set" | "mset" | "del" | "publish" | "progress" | "session",
   ...args: string[]
 ): Promise<void> {
   const leases = currentLockLeases();
-  if (!leases.length) {
+  if (!leases.length && command !== "progress" && command !== "session") {
     await (client[command] as (...values: string[]) => Promise<unknown>)(...args);
     return;
   }

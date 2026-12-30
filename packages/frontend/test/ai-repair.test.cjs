@@ -4,6 +4,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { componentHarness } = require("./helpers/component-harness.cjs");
+const { aiModules } = require("./helpers/transport.cjs");
 
 const text = node =>
   node == null || typeof node === "boolean"
@@ -15,11 +16,7 @@ const text = node =>
         : text(node.props?.children);
 
 // The modules the AI API module imports; no request is made here
-const deps = {
-  axios: { post: async () => assert.fail("no request"), isCancel: () => false },
-  "@/utils/callApiWithFileUpload": { callApiWithFileUpload: async () => ({}) },
-  "@/utils/session": { noteSessionEnded() {}, responseRequestId() {}, sessionHeaders: () => ({}) }
-};
+const deps = aiModules(() => assert.fail("no request"));
 const page = "pages/ai/AiRepairs.tsx";
 const revision = (overrides = {}) => ({
   round: 1,
@@ -151,6 +148,21 @@ test("the repairs say which program changed, for what, who chose it, and what ca
     "std.cpp · Compilation failed · you chose it · still fails the kept failure",
     "challenge 2 · Compilation failed · made by the job · not used: the program was unchanged"
   ]);
+});
+
+test("a repair for a protected case says so, and has no change to open", () => {
+  const { from: _from, to: _to, ...status } = revision({ protected: true });
+  const h = componentHarness(page, {
+    deps,
+    props: { job: job({ revisions: [status, revision({ round: 2, diff: { added: 3, removed: 1 } })] }), busy: false }
+  });
+  const [guarded, open] = h.all(node => node.type === "li");
+  assert.match(text(guarded), /Compilation failed.* · about a protected validation case, so the change isn't shown/);
+  assert.doesNotMatch(text(open), /protected/);
+  assert.deepEqual(
+    h.all(node => node.type?.name === "RepairChange").map(node => node.props.revision.round),
+    [2]
+  );
 });
 
 test("a job without repairs shows nothing; a queued owner's repair says what happens next", () => {

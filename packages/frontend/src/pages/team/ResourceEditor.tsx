@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Button, Form, Message, Modal, Table } from "semantic-ui-react";
 import ProblemSearch from "@/components/ProblemSearch";
+import { MemberPicker, TeamProblemPicker } from "./TeamPicker";
 import { localDateInput, parseIds, tr } from "./api";
 import { ruleChoices } from "@/pages/contest/contest-rules";
 
@@ -8,8 +9,7 @@ export default function ResourceEditor({
   mode,
   initial,
   groups,
-  members,
-  problems = [],
+  teamId,
   busy,
   error,
   onClose,
@@ -18,8 +18,7 @@ export default function ResourceEditor({
   mode: string;
   initial?: any;
   groups: any[];
-  members: any[];
-  problems?: any[];
+  teamId: number;
   busy: boolean;
   error: string;
   onClose: () => void;
@@ -117,37 +116,22 @@ export default function ResourceEditor({
     </>
   );
   const items = form.items || [];
-  const teamProblems = problems.filter(problem => !problem.archived);
-  function selectTeamProblem(id: number) {
-    const problem = teamProblems.find(item => item.id === id);
-    if (!problem) return;
-    if (mode === "assignment") {
-      if (!items.some(item => item.problemId === id))
-        change("items", [...items, { problemId: id, title: problem.title, section: "", note: "" }]);
-    } else {
-      change(mode === "problem" ? "sourceProblemId" : "problemId", id);
-      setSourceTitle(problem.title || "#" + id);
-    }
-  }
-  const teamProblemPicker = teamProblems.length > 0 && (
-    <Form.Select
-      search
-      clearable
+  // The text of a choice ends with its number, which a title of its own doesn't need
+  const titleOf = (text: string) => text.replace(/ \(#\d+\)$/, "");
+  const sourceField = mode === "problem" ? "sourceProblemId" : "problemId";
+  const teamProblemPicker = (
+    <TeamProblemPicker
+      teamId={teamId}
       label={tr("从团队题库选择", "Choose from team problems")}
-      value={mode === "assignment" ? "" : (form[mode === "problem" ? "sourceProblemId" : "problemId"] ?? "")}
-      options={teamProblems.map(problem => ({
-        value: problem.id,
-        text: (problem.title || "#" + problem.id) + " (#" + problem.id + ")"
-      }))}
-      onChange={(_, value) => {
-        if (!value.value) {
-          if (mode !== "assignment") {
-            change(mode === "problem" ? "sourceProblemId" : "problemId", undefined);
-            setSourceTitle("");
-          }
-          return;
+      value={mode === "assignment" || !form[sourceField] ? [] : [form[sourceField]]}
+      onChange={([problem]) => {
+        if (mode === "assignment") {
+          if (problem && !items.some(item => item.problemId === problem.id))
+            change("items", [...items, { problemId: problem.id, title: titleOf(problem.text), section: "", note: "" }]);
+        } else {
+          change(sourceField, problem?.id);
+          setSourceTitle(problem ? titleOf(problem.text) : "");
         }
-        selectTeamProblem(Number(value.value));
       }}
     />
   );
@@ -266,22 +250,20 @@ export default function ResourceEditor({
                     value={form.deadline}
                     onChange={(_, d) => change("deadline", d.value)}
                   />
-                  <Form.Select
+                  <MemberPicker
+                    teamId={teamId}
                     multiple
-                    search
-                    clearable
                     label={tr(
-                      "指定成员（成员和分组均留空时面向全体）",
+                      "指定成员（两项均为空时面向所有成员）",
                       "Assigned members (all members when both lists are empty)"
                     )}
                     value={form.assignedUserIds || []}
-                    options={members
-                      .filter(m => m.status === "member")
-                      .map(m => ({
-                        value: m.userId,
-                        text: (m.note || m.userMeta?.username || String(m.userId)) + " (#" + m.userId + ")"
-                      }))}
-                    onChange={(_, d) => change("assignedUserIds", d.value)}
+                    onChange={members =>
+                      change(
+                        "assignedUserIds",
+                        members.map(({ id }) => id)
+                      )
+                    }
                   />
                   <Form.Select
                     multiple

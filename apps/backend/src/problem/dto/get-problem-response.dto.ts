@@ -57,6 +57,9 @@ class ProblemLastSubmissionDto {
 }
 
 export class GetProblemResponseDto {
+  @ApiProperty({ required: false })
+  statementRevision?: string;
+
   @ApiProperty({ enum: GetProblemResponseError })
   error?: GetProblemResponseError;
 

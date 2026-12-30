@@ -3,7 +3,7 @@ import { observer } from "mobx-react";
 import { Button, Form, Header, Icon, Message, Segment, Table } from "semantic-ui-react";
 import { defineRoute } from "@/AppRouter";
 import { appState } from "@/appState";
-import { Link, useNavigationChecked, useScreenWidthWithin } from "@/utils/hooks";
+import { Link, useNavigationChecked, usePoll, useScreenWidthWithin } from "@/utils/hooks";
 import { isValidUsername } from "@/utils/validators";
 import formatFileSize from "@/utils/formatFileSize";
 import { friendlyFormatDateTime } from "@/utils/formatDateTime";
@@ -69,22 +69,25 @@ const HacksPage = observer(function HacksPage({
   useEffect(() => {
     if (!detail) appState.enterNewPage(tr("Hack 记录", "Hacks"), "hacks");
   }, [appState.locale]);
-  async function refresh() {
+  async function refresh(signal?: AbortSignal) {
     setBusy(true);
     try {
-      setData(await hackApi("list", { ...query, contestId }));
+      setData(await hackApi("list", { ...query, contestId }, { signal }));
       setError("");
     } catch (e) {
-      setError(errorText(e));
+      if (!signal?.aborted) setError(errorText(e));
     } finally {
       setBusy(false);
     }
   }
-  useEffect(() => {
-    if (!data.hacks.some(record => record.status === "Pending" || record.status === "Running")) return;
-    const interval = setInterval(refresh, 4000);
-    return () => clearInterval(interval);
-  }, [data.hacks, contestId]);
+  const unfinished = data.hacks.some(record => record.status === "Pending" || record.status === "Running");
+  usePoll(
+    async (signal, first) => {
+      if (!first) await refresh(signal);
+    },
+    [unfinished, contestId],
+    { intervalMs: unfinished ? 4000 : null }
+  );
   function queryUrl(next: HackQuery) {
     return {
       pathname: contestId ? `/contest/${contestId}/hacks` : "/hacks",
@@ -186,7 +189,7 @@ const HacksPage = observer(function HacksPage({
               onClick={() => filter(true)}
             />
           )}
-          <Button type="button" icon="refresh" loading={busy} onClick={refresh} title={tr("刷新", "Refresh")} />
+          <Button type="button" icon="refresh" loading={busy} onClick={() => refresh()} title={tr("刷新", "Refresh")} />
         </Form.Group>
       </Form>
       {data.hacks.length === 0 ? (

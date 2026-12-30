@@ -598,3 +598,361 @@ test('a resource verdict that fails to repeat cannot establish a novel witness',
   assert.equal(times,2);
   assert.throws(()=>quality.result(),/survived/);
 });
+
+test("independent groups hold no scheduler permit while waiting for siblings or deferred comparisons", async () => {
+  const { developmentChecks } = require("./aiBatch.ts");
+  const { ExecutionScheduler, AGING_MS } = require("./executionScheduler.ts");
+  let clock = 0;
+  const scheduler = new ExecutionScheduler(3, 1536, 2, 512, () => clock);
+  const finished = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  const compare = Promise.withResolvers();
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const work = [false, true].map(slow => async () => {
+    const release = await scheduler.acquire({ai: true, memory: 512});
+    try {
+      if (slow) {
+        entered.resolve();
+        await finished.promise;
+      }
+    } finally {
+      release();
+    }
+    return () => compare.promise;
+  });
+  const pending = developmentChecks(work, 2);
+  await entered.promise;
+  await flush();
+  assert.equal(scheduler.status.runningAi, 1);
+  const other = await scheduler.acquire({ ai: true, memory: 512 });
+  const waiting = scheduler.acquire({ ai: true, memory: 512 });
+  clock += AGING_MS + 1;
+  const official = await scheduler.acquire({workClass: "live_contest", memory: 512});
+  assert.equal(scheduler.status.freeSlots, 0);
+  finished.resolve();
+  const done = await waiting;
+  done();
+  other();
+  await flush();
+  assert.equal(scheduler.status.runningAi, 0);
+  assert.equal(scheduler.status.freeSlots, 2);
+  compare.resolve();
+  await pending;
+  official();
+  assert.equal(scheduler.status.freeSlots, 3);
+});
+
+test("a final differential resource retry waits for the publication link checks", async () => {
+  const { duringPreparation, developmentRuns, isolatedRetry } = require("./aiBatch.ts");
+  const prepared = Promise.withResolvers();
+  const failed = Promise.withResolvers();
+  const starts = [];
+  const operation = duringPreparation(
+    () => prepared.promise,
+    () => developmentRuns([
+      async () => {
+        starts.push(isolatedRetry() ? "retry" : "initial");
+        if (!isolatedRetry()) {
+          failed.resolve();
+          throw Object.assign(new Error("timed out"), { qualityVerdict: "TLE" });
+        }
+      },
+      async () => starts.push("sibling")
+    ], 2)
+  );
+  await failed.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(starts, ["initial", "sibling"]);
+  prepared.resolve();
+  await operation;
+  assert.deepEqual(starts, ["initial", "sibling", "retry"]);
+});
+
+test("fixed qualification rows share slots, adaptive rows stop at the first pass, and custom checkers stay serial", async () => {
+  for (const customChecker of [false, true]) {
+    const log = [],
+      peaks = new Map(),
+      active = new Map();
+    const observe = async role => {
+      const n = (active.get(role) || 0) + 1;
+      active.set(role, n);
+      peaks.set(role, Math.max(peaks.get(role) || 0, n));
+      await new Promise(resolve => setImmediate(resolve));
+      active.set(role, active.get(role) - 1);
+    };
+    const q = new AiQuality(
+      request(),
+      fake({
+        developmentSlots: 3,
+        disjoint: true,
+        developmentCases: 16,
+        customChecker,
+        validate: () => observe("validator"),
+        execute: async (role, input, args) => {
+          if (role === "quality-small-make") {
+            log.push(+args[1]);
+            return Buffer.from(String(args[1]));
+          }
+          await observe(role);
+          return role === "quality-challenge-0" && Number(input) < 17 ? Buffer.from("wrong") : input;
+        }
+      })
+    );
+    await q.runDifferential();
+    assert.deepEqual(
+      log,
+      Array.from({ length: 18 }, (_, i) => i)
+    );
+    for (const role of ["validator", "quality-oracle"]) assert.equal(peaks.get(role), customChecker ? 1 : 3);
+    assert.equal(peaks.get("quality-challenge-0"), 1);
+  }
+});
+
+test("the reserve only draws for a subtask still lacking a pass and never runs a slow challenge", async () => {
+  const challenges = request().challenges;
+  challenges[0].subtasks = [1, 2];
+  challenges.push({ ...challenges[0], id: "slow", kind: "slow" });
+  const fuzzCases = Array.from({ length: 256 }, (_, index) => ({ subtask: 1 + (index % 2), seed: 1 + index }));
+  const extra = [];
+  const quality = new AiQuality(
+    request({ challenges, fuzzCases }),
+    fake({
+      developmentSlots: 4,
+      developmentCases: 16,
+      disjoint: true,
+      separateCandidates: true,
+      execute: async (role, input, args) => {
+        if (role === "quality-small-make") {
+          if (+args[1] > 64) extra.push(args.map(Number));
+          return Buffer.from(args[1]);
+        }
+        if (Number(input) > 64) assert(["quality-oracle", "quality-challenge-0"].includes(role));
+        if (role === "quality-challenge-0" && Number(input) % 2 === 0 && Number(input) < 68)
+          return Buffer.from("wrong");
+        return input;
+      }
+    })
+  );
+  await quality.runDifferential();
+  assert.deepEqual(extra, [
+    [2, 66],
+    [2, 68]
+  ]);
+  assert.equal(quality.rejected.size, 0);
+  assert.equal(quality.fuzzPassed, 42);
+});
+
+test("seeded search mixes families per open subtask and only searches full size for surviving slow targets", () => {
+  const wrong = { ...request().challenges[0], subtasks: [1, 2] };
+  const slow = { ...wrong, id: "slow", kind: "slow" };
+  const both = [...cases, ...cases.map(c => ({ ...c, subtask: 2 }))];
+  const old = new AiQuality(
+    request({ challenges: [wrong], extraAttempts: 4 }),
+    fake({ seeded: true, disjoint: true, smallFailures: [2] })
+  );
+  for (let i = 0; i < 4; i++) {
+    const draw = old.nextCandidate(both);
+    assert.deepEqual(draw, { subtask: (i % 2) + 1, seed: 1000000000 + i });
+  }
+  const q = new AiQuality(
+    request({ challenges: [wrong, slow], extraAttempts: 6, smallGeneratorSearch: 1 }),
+    fake({ seeded: true, disjoint: true })
+  );
+  assert.deepEqual(
+    Array.from({ length: 4 }, () => {
+      const c = q.nextCandidate(both);
+      return [c.subtask, c.generator];
+    }),
+    [
+      [1, "make"],
+      [2, "make"],
+      [1, "quality-small-make"],
+      [2, "quality-small-make"]
+    ]
+  );
+  q.recordCase(0, { killed: [{ index: 0, verdict: "WA" }], passed: [1] });
+  assert.equal(q.nextCandidate(both).generator, "make");
+  assert.equal(q.nextCandidate(both).generator, "make");
+  assert.equal(q.nextCandidate(both), null);
+  assert.throws(
+    () => q.result(),
+    e => e.aiFailureDetails.search.attempts === 6
+  );
+  const known = new AiQuality(
+    request({ challenges: [wrong], smallGeneratorSearch: 1 }),
+    fake({ seeded: true, disjoint: true, smallFailures: [2] })
+  );
+  const next = known.nextCandidate(both);
+  assert.equal(next.subtask, 2);
+  assert.equal(next.generator, "quality-small-make");
+  assert.equal(next.input, undefined);
+});
+
+test("parallel differential failures resolve by input, then by check, exactly as with one slot", async () => {
+  for (const later of [
+    "quality-small-make",
+    "validator",
+    "quality-oracle",
+    "oracle comparison",
+    "std",
+    "alternative"
+  ]) {
+    const run = async slots => {
+      const seen = [];
+      const q = new AiQuality(
+        request(),
+        fake({
+          disjoint: true,
+          developmentCases: 16,
+          developmentSlots: slots,
+          execute: async (role, input, args) => {
+            if (role === "quality-small-make") {
+              if (args[1] === "1" && later === role) throw Error("later draw");
+              return Buffer.from(args[1]);
+            }
+            if (role === later && input.toString() === "1") throw Error("later run");
+            if (role === "quality-alt-0" && later === "alternative") throw Error("later alternative");
+            return input;
+          },
+          validate: async input => {
+            seen.push(Number(input));
+            if (Number(input) === 1 && later === "validator") throw Error("later validation");
+          },
+          compare: async (input, _actual, _expected, _label, role) => {
+            if (Number(input) === 1 && later === "oracle comparison") throw Error("later comparison");
+            if (Number(input) === 0 && role === "std") throw Error("first comparison");
+          }
+        })
+      );
+      const error = await q.runDifferential().catch(e => e);
+      if (slots > 1 && later !== "quality-small-make") assert.deepEqual(seen, [0, 1]);
+      return [error.message, detailsOf(error).role, detailsOf(error).scenarioIndex];
+    };
+    const sequential = await run(1);
+    assert.deepEqual(sequential, ["first comparison", "std", 0]);
+    assert.deepEqual(await run(2), sequential);
+  }
+});
+
+test("a surviving target gets enough independent draws, stopping on the first successful wave", () => {
+  const { searchBudget, caseCoordinates } = require("@libreoj/judge-protocol");
+  const [wrong] = request().challenges;
+  const slow = { ...wrong, kind: "slow", id: "slow", code: "slow-source" };
+  const challenges = [wrong, slow];
+  const policy = request({
+    challenges,
+    smallGeneratorSearch: 1,
+    searchBatches: 1,
+    extraAttempts: searchBudget(challenges)
+  });
+  validateQuality(policy, cases, "std");
+  assert.throws(() => validateQuality({ ...policy, extraAttempts: 16 }, cases, "std"), /search/);
+  for (const known of [true, false]) {
+    const q = new AiQuality(policy, fake({ seeded: true, disjoint: true, smallFailures: [Number(known)] }));
+    const draws = [];
+    for (;;) {
+      const group = q.nextBatch(cases, 4);
+      if (!group.length) break;
+      assert(group.length <= 4);
+      draws.push(...group);
+    }
+    const small = draws.filter(d => d.generator === "quality-small-make");
+    assert.equal(small.length, 227);
+    assert(0.97 ** small.length < 0.001);
+    assert(small.every(d => d.target === 0));
+    assert.equal(draws.filter(d => d.target === 1).length, 227);
+    const invalid = {
+      killed: [
+        { index: 0, verdict: "WA" },
+        { index: 1, verdict: "TLE" }
+      ],
+      passed: []
+    };
+    assert.equal(q.placement(cases, small[0], invalid), -1);
+    assert.equal(draws[0].generator, known ? "quality-small-make" : "make");
+    const coords = [...caseCoordinates({ cases, quality: policy })].filter(d => d.purpose === "search");
+    assert.equal(coords.length, policy.extraAttempts);
+    assert.deepEqual(
+      draws.map(d => d.seed),
+      coords.map(d => d.seed)
+    );
+    assert.equal(new Set(coords.map(c => c.seed)).size, coords.length);
+    assert.throws(
+      () => q.result(),
+      e => e.aiFailureDetails.search.attempts === policy.extraAttempts
+    );
+  }
+  const q = new AiQuality(policy, fake({ seeded: true, disjoint: true }));
+  q.recordCase(0, {
+    killed: [
+      { index: 0, verdict: "WA" },
+      { index: 1, verdict: "TLE" }
+    ],
+    passed: []
+  });
+  assert.deepEqual(q.nextBatch(cases, 4), []);
+  assert.equal(q.result().extraAttemptsUsed, 0);
+});
+
+test("full and small search probes rotate independently through the applicable subtasks", async () => {
+  const { caseCoordinates, searchBudget } = require("@libreoj/judge-protocol");
+  const two = [...cases, ...cases.map(c => ({ ...c, subtask: 2 }))];
+  const challenges = [{ ...request().challenges[0], subtasks: [1, 2] }];
+  const policy = request({
+    challenges,
+    searchBatches: 1,
+    smallGeneratorSearch: 1,
+    extraAttempts: searchBudget(challenges)
+  });
+  for (const hint of [0, 1]) {
+    const smallFailures = [hint];
+    const q = new AiQuality(policy, fake({ seeded: true, disjoint: true, smallFailures }));
+    const assigned = [...caseCoordinates({ cases: two, quality: policy, verification: { smallFailures } })]
+      .filter(c => c.purpose === "search")
+      .map(c => [c.seed, c.subtask]);
+    const draws = [];
+    for (let c; (c = q.nextCandidate(two));) draws.push(c);
+    assert.deepEqual(
+      draws.map(d => [d.seed, d.subtask]).sort(([a], [b]) => a - b),
+      assigned
+    );
+    const full = draws.filter(d => d.generator === "make");
+    const small = draws.filter(d => d.generator === "quality-small-make");
+    assert.equal(full.length, 16);
+    assert.equal(small.length, 227);
+    for (const lane of [full, small]) assert(lane.every((draw, i) => !i || draw.subtask !== lane[i - 1].subtask));
+    const witness = draws.find(d => d.generator === "make" && d.subtask === 2);
+    const row = await q.findKills(Buffer.from("20"), Buffer.from("40"), 2, true, witness.target);
+    assert.equal(q.placement(two, witness, row), 7);
+  }
+});
+
+for (const later of ["quality-alt-0", "validator", "std", "standard comparison", "previous alternative"]) {
+  test("search compares the earlier answer before a later failure in " + later, async () => {
+    const first = later === "previous alternative" ? "quality-alt-1" : "quality-alt-0";
+    const q = new AiQuality(
+      request({ alternatives: [{ id: "one" }, { id: "two" }] }),
+      fake({
+        validate: async input => {
+          if (later === "validator" && Number(input) === 2) throw Error("later validation");
+        },
+        execute: async (role, input) => {
+          if (Number(input) === 2 && role === (later === "previous alternative" ? "quality-alt-0" : later))
+            throw Error("later crash");
+          return Number(input) === 1 && role === first ? Buffer.from("wrong") : input;
+        },
+        compare: async (input, actual, expected, _label, role) => {
+          if (Number(input) === 2 && role === "std" && later === "standard comparison") throw Error("later comparison");
+          if (!actual.equals(expected)) throw rejected("WA");
+        }
+      })
+    );
+    const draws = [1, 2].map(seed => ({
+      input: Buffer.from(String(seed)),
+      candidate: { subtask: 1, seed, target: 0 },
+      details: { subject: "search", scenarioIndex: seed }
+    }));
+    const error = await q.searchRows(draws, 2).catch(e => e);
+    assert.deepEqual([error.message, detailsOf(error)?.role, detailsOf(error)?.scenarioIndex], ["WA", first, 1]);
+  });
+}

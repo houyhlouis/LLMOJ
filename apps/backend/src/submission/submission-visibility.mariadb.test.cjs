@@ -178,8 +178,8 @@ test(
         statisticsOutboxService: outbox,
         submissionStatisticsService: { onSubmissionUpdated: async () => {} },
         submissionProgressService: { emitSubmissionEvent: async () => {} },
-        judgeGateway: { cancelTask() {} },
-        judgeQueueService: { enqueue: async () => {}, notifyJobsAvailable() {} },
+        judgeGateway: { notifyCancellation() {} },
+        judgeQueueService: { cancel: async (_id, tx) => assert.ok(tx.queryRunner.isTransactionActive), enqueue: async () => {}, notifyJobsAvailable() {} },
         configService: { config: { preference: { serverSideOnly: { dynamicTaskPriority: false } } } },
         problemDataVersionService: { current: async () => ({ id: 92 }) },
         problemTypeFactoryService: {

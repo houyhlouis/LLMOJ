@@ -15,6 +15,7 @@ export interface Session {
   /** The session came from the session cookie rather than the Authorization header. */
   viaCookie?: boolean;
   user?: UserEntity;
+  siteDenied?: boolean;
   userHasSkipRecaptchaPrivilege: () => Promise<boolean>;
 }
 
@@ -36,7 +37,10 @@ export class AuthMiddleware implements NestMiddleware {
     const viaCookie = !sessionKey && !!cookieSessionKey(req) && cookieSessionAllowed(req);
     if (viaCookie) sessionKey = cookieSessionKey(req);
     if (sessionKey) {
-      const { sessionId, user, ended } = await this.authSessionService.resolveSession(sessionKey);
+      // Only a query hint. The guard checks the registered route and falls back
+      // to a normal permission read if no site rule was loaded here.
+      const board = /^\/?(?:api\/)?contest\/(?:detail|ranklist|export)\/?(?:\?|$)/i.test(req.originalUrl ?? req.path);
+      const { sessionId, user, ended, siteDenied } = await this.authSessionService.resolveSession(sessionKey, board);
       // The request continues as a visitor's. The header lets the client sign out instead of acting signed in.
       if (ended) {
         res.setHeader("X-Session-Ended", "1");
@@ -49,6 +53,7 @@ export class AuthMiddleware implements NestMiddleware {
           sessionId,
           viaCookie,
           user,
+          siteDenied,
           userHasSkipRecaptchaPrivilege: () => {
             if (!userHasSkipRecaptchaPrivilegePromise) {
               userHasSkipRecaptchaPrivilegePromise = this.userPrivilegeService.userHasPrivilege(

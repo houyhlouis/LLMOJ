@@ -1,7 +1,8 @@
-import type { DataSource, EntityManager } from "typeorm";
+import type { DataSource } from "typeorm";
 
 import type { ContestEntity } from "./contest.entity";
 
+import { AccessTransaction } from "../access/access-transaction";
 import type { UserEntity } from "../user/user.entity";
 import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
 import { teamResourceAccess } from "../team/team-access";
@@ -19,7 +20,7 @@ export async function isContestManager(
   privileges: UserPrivilegeService,
   user: UserEntity,
   contest: Pick<ContestEntity, "id" | "ownerId" | "adminIds">,
-  transaction?: EntityManager
+  transaction?: AccessTransaction
 ): Promise<boolean> {
   const team = await teamResourceAccess(transaction ?? db, user, "contest", contest.id, "contests");
   if (team !== null)

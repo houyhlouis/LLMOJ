@@ -1,23 +1,28 @@
 import fs from "fs";
 import path from "path";
 
-import { parseAiReceiptCounts } from "@libreoj/judge-protocol";
+import { parseAiExecutionRecord, parseAiReceiptCounts } from "@libreoj/judge-protocol";
 
 import winston from "winston";
 import type { AiExecutionProgress, AiRunFailure } from "@libreoj/judge-protocol";
 
 import { Task } from "..";
 
+import { uploadResults } from "../../aiBundle";
+import { withTransfers, transfers as storage } from "../../aiStorage";
+import { traceInvocation, judgeTelemetry, timed } from "../../aiTelemetry";
 import config from "../../config";
 import rpc from "../../rpc";
 import { CanceledError } from "../../error";
 import { ensureFiles, getFile, hashFileAtPath } from "../../file";
 import { Request, runGeneration, validate } from "../../aiRunner";
+import { runnerDiagnostic } from "../../aiFailure";
 import { download, safelyJoinPath, uploadWithForm } from "../../utils";
 
 export interface AiExecutionExtraInfo {
   // As the local AI runner gets it
   request: Request;
+  resultBundle?: 1;
   // The stored files the request's sample files are, by name
   sampleFiles?: { name: string; uuid: string }[];
   // Each replay file's task-signed download URL, expected size and content hash
@@ -63,12 +68,12 @@ async function uploadEvidence(
         flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
       });
       // eslint-disable-next-line no-await-in-loop -- One at a time
-      await uploadWithForm(target, data, `evidence ${target.name}`);
+      await timed("upload", () => uploadWithForm(target, data, `evidence ${target.name}`), data.length);
     }
     return failure;
   } catch (error) {
     if (error instanceof CanceledError) throw error;
-    const reason = `The evidence couldn't be uploaded (${String(error?.message || error).slice(0, 100)})`;
+    const reason = "The evidence couldn't be uploaded";
     winston.warn(`AI execution task ${task.taskId}: ${reason}`);
     return {
       ...failure,
@@ -86,8 +91,13 @@ async function uploadEvidence(
  * the files they generated to where the server says. The server then checks and publishes them.
  */
 export default async function onAiExecution(task: Task<AiExecutionExtraInfo, AiExecutionProgress>) {
+  return await withTransfers(() => traceInvocation(() => executeTask(task)));
+}
+
+async function executeTask(task: Task<AiExecutionExtraInfo, AiExecutionProgress>) {
   let work: string;
   let evidence: string;
+  let complete: Record<string, unknown> = null;
   try {
     const { request, sampleFiles = [] } = task.extraInfo;
     validate(request);
@@ -122,6 +132,8 @@ export default async function onAiExecution(task: Task<AiExecutionExtraInfo, AiE
         names.map(name => stored.get(name)),
         request.sampleSnapshot ? hashes : task.fileHashes
       );
+      if (storage().download.requests)
+        task.reportProgressRaw({ finished: false, telemetry: judgeTelemetry(), storage: structuredClone(storage()) });
       return new Map(names.map(name => [name, getFile(stored.get(name))]));
     };
     if (!request.sampleSnapshot) {
@@ -152,7 +164,7 @@ export default async function onAiExecution(task: Task<AiExecutionExtraInfo, AiE
       rpc.ensureNotCanceled(task.taskId);
       const target = path.join(samples, transfer.name);
       // eslint-disable-next-line no-await-in-loop -- One at a time
-      await download(transfer.url, target, `kept file ${transfer.name}`);
+      await timed("download", () => download(transfer.url, target, `kept file ${transfer.name}`), transfer.size);
       // eslint-disable-next-line no-await-in-loop -- One at a time
       const stat = await fs.promises.lstat(target);
       // eslint-disable-next-line no-await-in-loop -- One at a time
@@ -160,7 +172,8 @@ export default async function onAiExecution(task: Task<AiExecutionExtraInfo, AiE
         throw new Error(`The kept file ${transfer.name} isn't what the server recorded`);
     }
 
-    let complete: Record<string, unknown> = null;
+    if (transfers.length && storage().download.requests)
+      task.reportProgressRaw({ finished: false, telemetry: judgeTelemetry(), storage: structuredClone(storage()) });
     await runGeneration(
       request,
       event => {
@@ -190,10 +203,55 @@ export default async function onAiExecution(task: Task<AiExecutionExtraInfo, AiE
     const result: Record<string, unknown> = { ...complete };
     const directory = String(result.directory);
     const generated = Array.isArray(result.files) ? (result.files as unknown[]) : [];
+    delete result.telemetry;
     delete result.type;
     delete result.directory;
     delete result.files;
 
+    if (generated.length && task.extraInfo.resultBundle === 1) {
+      if (!generated.every(isGeneratedFile)) throw new Error("Unexpected generated file");
+      const attemptId = parseAiExecutionRecord(result.execution)?.attemptId;
+      if (!attemptId || !request.operationKey) throw new Error("Invalid assignment");
+      const packed = await uploadResults(
+        { taskId: task.taskId, jobId: request.jobId, operationKey: request.operationKey, attemptId },
+        directory,
+        generated as string[],
+        async files => {
+          rpc.ensureNotCanceled(task.taskId);
+          const targets = await rpc.requestUploads({ taskId: task.taskId, files });
+          if (
+            !Array.isArray(targets) ||
+            targets.length !== files.length ||
+            targets.some((target, i) => target?.name !== files[i].name)
+          )
+            throw new Error("The server refused to take the generated files");
+          const byName = new Map(targets.map(target => [target.name, target]));
+          return async (data, name) => {
+            rpc.ensureNotCanceled(task.taskId);
+            await timed("upload", () => uploadWithForm(byName.get(name), data, "generated result"), data.length);
+            if (storage().upload.requests % 32 === 0 && storage().upload.requests)
+              task.reportProgressRaw({
+                finished: false,
+                telemetry: judgeTelemetry(),
+                storage: structuredClone(storage())
+              });
+          };
+        },
+        () => rpc.ensureNotCanceled(task.taskId)
+      );
+      rpc.ensureNotCanceled(task.taskId);
+      if (storage().upload.requests)
+        task.reportProgressRaw({ finished: false, telemetry: judgeTelemetry(), storage: structuredClone(storage()) });
+      task.reportProgressRaw({
+        finished: true,
+        status: "Complete",
+        telemetry: judgeTelemetry(),
+        storage: storage(),
+        result,
+        ...packed
+      });
+      return;
+    }
     const files: AiExecutionProgress["files"] = [];
     for (const name of generated) {
       if (!isGeneratedFile(name)) throw new Error("Unexpected generated file");
@@ -224,21 +282,47 @@ export default async function onAiExecution(task: Task<AiExecutionExtraInfo, AiE
             // eslint-disable-next-line no-await-in-loop -- Bounded by UPLOAD_CONCURRENCY
             const data = await fs.promises.readFile(path.join(directory, target.name));
             // eslint-disable-next-line no-await-in-loop -- Bounded by UPLOAD_CONCURRENCY
-            await uploadWithForm(target, data, `generated file ${target.name}`);
+            await timed("upload", () => uploadWithForm(target, data, `generated file ${target.name}`), data.length);
           }
         })
       );
     }
     rpc.ensureNotCanceled(task.taskId);
-    task.reportProgressRaw({ finished: true, status: "Complete", result, files });
+    task.reportProgressRaw({
+      finished: true,
+      telemetry: judgeTelemetry(),
+      storage: storage(),
+      status: "Complete",
+      result,
+      files
+    });
   } catch (error) {
     if (error instanceof CanceledError || rpc.isCanceled(task.taskId)) throw new CanceledError();
-    const message = String(error?.message || error).slice(0, 2000);
-    winston.error(`AI execution task ${task.taskId} failed: ${message}`);
+    // Only static transport refusal messages can leave the evidence channel.
+    const message = [
+      "Unsupported AI runner operation",
+      "A sample file of the request wasn't sent",
+      "Invalid job UUID",
+      "Sample digest mismatch",
+      "The replay's kept files weren't sent",
+      "Invalid kept file",
+      "The kept file replay.input isn't what the server recorded",
+      "Unexpected generated file",
+      "The server refused to take the generated files"
+    ].includes(error?.message)
+      ? error.message
+      : "AI execution failed";
+    const reason = message === "AI execution failed" ? runnerDiagnostic(error) : message;
+    winston.error(`AI execution task ${task.taskId} failed: ${reason}`);
     const failure: AiRunFailure = error?.failure ? await uploadEvidence(task, error.failure, evidence) : null;
+    // A transfer can also fail after the runner has finished its programs.
+    const partialExecution = parseAiExecutionRecord(error?.partialExecution || complete?.execution);
     task.reportProgressRaw({
       finished: true,
       status: "Failed",
+      storage: storage(),
+      ...(partialExecution?.builds && { partialExecution }),
+      telemetry: judgeTelemetry(),
       message,
       candidateFailure: task.extraInfo?.request?.operation === "validate-reference" && error?.candidateFailure === true,
       ...(failure ? { failure } : {})

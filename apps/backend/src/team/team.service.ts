@@ -11,7 +11,7 @@ import {
 } from "@nestjs/common";
 import { InjectDataSource } from "@nestjs/typeorm";
 
-import { DataSource, EntityManager, In } from "typeorm";
+import { Brackets, DataSource, EntityManager, In, SelectQueryBuilder } from "typeorm";
 import { v4 as uuid } from "uuid";
 
 import {
@@ -29,9 +29,11 @@ import {
   TEAM_FILE_QUOTA,
   TEAM_FILE_PART_SIZE
 } from "./team.entity";
-import { hasTeamPermission, rethrowTeamConflict } from "./team-access";
-import { TeamRequestDto } from "./team-request.dto";
+import { hasTeamPermission, rethrowTeamConflict, teamResourceVisibilitySql } from "./team-access";
+import { TEAM_RESOURCE_LISTS, TeamRequestDto } from "./team-request.dto";
 
+import { copyProtectedFiles } from "../ai/ai-sample-provenance";
+import { beginCreate, CreateRequest } from "../common/create-operation";
 import { UserEntity } from "../user/user.entity";
 import { UserService } from "../user/user.service";
 import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
@@ -41,18 +43,17 @@ import { PermissionForGroupEntity } from "../permission/permission-for-group.ent
 import { PermissionObjectType } from "../permission/permission-object-type.enum";
 import { ProblemService } from "../problem/problem.service";
 import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-access.service";
+import { lockProblemRow } from "../problem/problem-row-lock";
 import { ProblemEntity, ProblemType } from "../problem/problem.entity";
 import { ProblemContentSectionType } from "../problem/problem-content.interface";
+import { privateDataForCopy } from "../problem/problem-test-data-privacy";
 import { ProblemFileEntity } from "../problem/problem-file.entity";
 import { ProblemJudgeInfoEntity } from "../problem/problem-judge-info.entity";
-import { ProblemSampleEntity } from "../problem/problem-sample.entity";
-import { ProblemTagMapEntity } from "../problem/problem-tag-map.entity";
-import { LocalizedContentEntity, LocalizedContentType } from "../localized-content/localized-content.entity";
 import { Locale } from "../common/locale.type";
-import { DiscussionService, DiscussionPermissionType } from "../discussion/discussion.service";
+import { DiscussionService } from "../discussion/discussion.service";
 import { DiscussionEntity } from "../discussion/discussion.entity";
+import { discussionVisibilitySql } from "../discussion/discussion-visibility";
 import { ContestEntity } from "../contest/contest.entity";
-import { ContestAccessService } from "../contest/contest-access.service";
 import { csvCell, csvDocument } from "../common/csv";
 import { normalizeContestLanguages } from "../contest/contest-languages";
 
@@ -62,6 +63,21 @@ import { FileService, MinioSignFor } from "../file/file.service";
 import { FileEntity } from "../file/file.entity";
 import { uploadPartCount, uploadPartSize } from "../file/multipart-upload";
 import { AuditService, AuditLogObjectType } from "../audit/audit.service";
+
+const TEAM_PAGE_SIZE = 30;
+// INSTR treats every character of the bound search term literally.
+const matches = (column: string) => `INSTR(LOWER(${column}), LOWER(:search)) > 0`;
+const memberNameMatch = `(m.userId = :searchId OR EXISTS (SELECT 1 FROM user u WHERE u.id = m.userId
+  AND (${matches("u.username")} OR ${matches("u.nickname")})))`;
+
+// The ID alternative belongs inside each resource's visibility check, before counting or paging.
+function searchRows<T>(query: SelectQueryBuilder<T>, search: string, id: string, predicate: string) {
+  if (!search) return;
+  const value = Number(/^#?(\d+)$/.exec(search)?.[1]);
+  const searchId = Number.isSafeInteger(value) && value > 0 ? value : null;
+  query.andWhere(predicate, { search, searchId });
+  if (searchId) query.orderBy(`CASE WHEN ${id} = :searchId THEN 0 ELSE 1 END`, "ASC");
+}
 
 const FILE_UPLOAD_LIFETIME = 24 * 3600 * 1000;
 // A completing upload keeps its reservation and parts at least this long while it's sealed
@@ -95,8 +111,7 @@ export class TeamService {
     private readonly problemAccess: ProblemAccessService,
     private readonly discussions: DiscussionService,
     private readonly files: FileService,
-    private readonly audit: AuditService,
-    private readonly contestAccess: ContestAccessService
+    private readonly audit: AuditService
   ) {}
 
   private async isManager(user: UserEntity, db: DataSource | EntityManager = this.db): Promise<boolean> {
@@ -163,8 +178,8 @@ export class TeamService {
     return result;
   }
 
-  private async activeAccess(user: UserEntity, teamId: number, permission: TeamPermission, manager: EntityManager) {
-    const result = await this.access(user, teamId, permission, manager, true);
+  private async activeAccess(user: UserEntity, teamId: number, permission: TeamPermission, manager?: EntityManager) {
+    const result = await this.access(user, teamId, permission, manager, !!manager);
     if (result.team.archived) throw new ConflictException("Restore the team before changing its resources");
     return result;
   }
@@ -228,7 +243,7 @@ export class TeamService {
     };
   }
 
-  async create(user: UserEntity, data: TeamRequestDto) {
+  async create(user: UserEntity, data: TeamRequestDto & CreateRequest) {
     this.login(user);
     if (
       !(await this.privileges.userHasPrivilege(user, UserPrivilegeType.ViewSite)) ||
@@ -247,6 +262,12 @@ export class TeamService {
           !(await this.privileges.permissionDecision(user, UserPrivilegeType.CreateTeam, true, manager))
         )
           throw new ForbiddenException();
+        const operation = await beginCreate(manager, user, "team", data);
+        if (operation?.recordId) {
+          const state = await this.requireMember(operation.actor, Number(operation.recordId), manager);
+          team = state.team;
+          return;
+        }
         const group = await manager.save(
           GroupEntity,
           manager.create(GroupEntity, { name: `team:${uuid()}`, memberCount: 1 })
@@ -285,13 +306,26 @@ export class TeamService {
           GroupMembershipEntity,
           manager.create(GroupMembershipEntity, { userId: user.id, groupId: group.id, isGroupAdmin: false })
         );
+        await this.audit.logInTransaction(
+          manager,
+          user.id,
+          "team.create",
+          { teamId: team.id, name },
+          { type: AuditLogObjectType.Group, id: team.permissionGroupId }
+        );
+        await operation?.save(team.id);
       });
     } catch (error) {
+      if (
+        error instanceof ConflictException ||
+        error instanceof ForbiddenException ||
+        error instanceof NotFoundException
+      )
+        throw error;
       if (await this.db.getRepository(TeamEntity).countBy({ name }))
         throw new ConflictException("Team name already exists");
       throw error;
     }
-    await this.audit.log("team.create", AuditLogObjectType.Group, team.permissionGroupId, { teamId: team.id, name });
     return { teamId: team.id };
   }
 
@@ -318,7 +352,165 @@ export class TeamService {
     return {};
   }
 
-  async get(user: UserEntity, teamId: number) {
+  private async problemTitles(user: UserEntity, ids: number[]) {
+    const problems = (await this.problems.findProblemsByExistingIds(ids, { fields: "titles", visibleTo: user })).filter(
+      problem => problem && !problem.isArchived
+    );
+    if (!problems.length) return new Map<number, string>();
+    const titles = await this.problems.getProblemLocalizedTitles(
+      problems,
+      problems.map(problem => problem.locales[0])
+    );
+    return new Map(problems.map((problem, i) => [problem.id, titles[i]]));
+  }
+
+  private async groupPage(teamId: number, groupPage: number, groupPageSize = TEAM_PAGE_SIZE) {
+    const [groups, groupTotal] = await this.db.getRepository(TeamMemberGroupEntity).findAndCount({
+      where: { teamId },
+      order: { id: "ASC" },
+      skip: (integer(groupPage) - 1) * groupPageSize,
+      take: groupPageSize
+    });
+    return { groups, groupPage, groupPageSize, groupTotal };
+  }
+
+  // Apply the same read checks as title hydration before counting matches.
+  private async titleMatch(user: UserEntity, kind: "problem" | "contest" | "discussion") {
+    if (kind === "contest") {
+      if (!(await this.privileges.userHasPrivilege(user, UserPrivilegeType.ViewContest))) return "0 = 1";
+      return `EXISTS (SELECT 1 FROM contest c WHERE c.id = r.resourceId
+        AND ${teamResourceVisibilitySql("contest", "c.id", user)} AND (c.id = :searchId OR ${matches("c.title")}))`;
+    }
+    const viewProblems = await this.privileges.userHasPrivilege(user, UserPrivilegeType.ViewProblem);
+    if (kind === "problem") {
+      if (!viewProblems) return "0 = 1";
+      // Membership of this team resource supersedes ordinary problem grants.
+      return `EXISTS (SELECT 1 FROM problem p LEFT JOIN localized_content lc
+        ON lc.objectId = p.id AND lc.type = 'ProblemTitle' AND lc.locale = JSON_VALUE(p.locales, '$[0]')
+        WHERE p.id = r.resourceId AND ${teamResourceVisibilitySql("problem", "p.id", user)}
+          AND (p.id = :searchId OR ${matches("lc.data")}))`;
+    }
+    const visible = discussionVisibilitySql(user, {
+      viewProblems,
+      viewDiscussions: await this.privileges.userHasPrivilege(user, UserPrivilegeType.ViewDiscussion),
+      manageDiscussions: await this.privileges.userHasPrivilege(user, UserPrivilegeType.ManageDiscussion),
+      manageProblems: await this.privileges.userHasPrivilege(user, UserPrivilegeType.ManageProblem),
+      hiddenProblemWithGrant: await this.privileges.permissionDecision(user, UserPrivilegeType.ViewHiddenProblem, true),
+      hiddenProblemWithoutGrant: await this.privileges.permissionDecision(
+        user,
+        UserPrivilegeType.ViewHiddenProblem,
+        false
+      )
+    });
+    return `EXISTS (SELECT 1 FROM discussion WHERE discussion.id = r.resourceId
+      AND ${visible} AND (discussion.id = :searchId OR ${matches("discussion.title")}))`;
+  }
+
+  private async resourcePage(
+    user: UserEntity,
+    teamId: number,
+    member: TeamMemberEntity,
+    permissions: TeamPermission[],
+    offset: number,
+    resource: TeamRequestDto["resource"],
+    search: string,
+    archived: boolean
+  ) {
+    const manage = permissions.includes(resource);
+    const includeArchived = manage && archived;
+    if (resource === "files") {
+      const files = this.db
+        .getRepository(TeamFileEntity)
+        .createQueryBuilder("f")
+        .select(["f.id", "f.name", "f.teamId", "f.size", "f.uploaderId", "f.archived", "f.createdAt"])
+        .where("f.teamId = :teamId", { teamId });
+      if (!includeArchived) files.andWhere("f.archived = 0");
+      searchRows(files, search, "f.id", `(f.id = :searchId OR ${matches("f.name")})`);
+      const [rows, total] = await files.addOrderBy("f.id", "ASC").skip(offset).take(TEAM_PAGE_SIZE).getManyAndCount();
+      return { rows, total };
+    }
+    if (resource === "assignments") {
+      const assignments = this.db
+        .getRepository(TeamAssignmentEntity)
+        .createQueryBuilder("a")
+        .select(["a.id", "a.title", "a.deadline", "a.archived"])
+        .addSelect("JSON_LENGTH(a.items)", "itemCount")
+        .where("a.teamId = :teamId", { teamId });
+      if (!includeArchived) assignments.andWhere("a.archived = 0");
+      searchRows(assignments, search, "a.id", `(a.id = :searchId OR ${matches("a.title")})`);
+      if (!manage)
+        assignments.andWhere(
+          `((JSON_LENGTH(a.assignedUserIds) = 0 AND JSON_LENGTH(a.assignedGroupIds) = 0)
+            OR JSON_CONTAINS(a.assignedUserIds, :viewer)
+            OR JSON_CONTAINS(a.assignedGroupIds, :groupId))`,
+          { viewer: String(member.userId), groupId: String(member.groupId) }
+        );
+      const [total, page] = await Promise.all([
+        assignments.clone().getCount(),
+        assignments
+          .addOrderBy("a.id", "ASC")
+          .offset(offset)
+          .limit(TEAM_PAGE_SIZE)
+          .getRawAndEntities<{ itemCount: number }>()
+      ]);
+      return { total, rows: page.entities.map((a, i) => ({ ...a, itemCount: Number(page.raw[i].itemCount) })) };
+    }
+    const kind = ({ problems: "problem", contests: "contest", discussions: "discussion" } as const)[resource];
+    const query = this.db
+      .getRepository(TeamResourceEntity)
+      .createQueryBuilder("r")
+      .select(["r.id", "r.resourceId", "r.visibility", "r.archived"])
+      .where("r.teamId = :teamId AND r.kind = :kind", { teamId, kind });
+    if (!includeArchived) query.andWhere("r.archived = 0");
+    if (search) searchRows(query, search, "r.resourceId", await this.titleMatch(user, kind));
+    if (kind === "problem")
+      query.andWhere("NOT EXISTS (SELECT 1 FROM problem p WHERE p.id = r.resourceId AND p.isArchived = 1)");
+    const invites = kind === "contest" && manage;
+    if (invites) query.addSelect(["r.inviteCode", "r.invitedUserIds"]);
+    const [resources, total] = await query
+      .addOrderBy("r.id", "ASC")
+      .skip(offset)
+      .take(TEAM_PAGE_SIZE)
+      .getManyAndCount();
+    const ids = resources.map(row => row.resourceId);
+    let titles = new Map<number, string>();
+    if (ids.length && kind === "problem") titles = await this.problemTitles(user, ids);
+    if (ids.length && kind === "discussion") {
+      const rows = await this.discussions.findVisibleDiscussionsByIds(user, ids);
+      titles = new Map(rows.map(row => [row.id, row.title]));
+    }
+    if (
+      ids.length &&
+      kind === "contest" &&
+      (await this.privileges.userHasPrivilege(user, UserPrivilegeType.ViewContest))
+    ) {
+      // A team contest's audience supersedes its old public and manager flags.
+      const rows = await this.db
+        .getRepository(ContestEntity)
+        .createQueryBuilder("c")
+        .select(["c.id", "c.title"])
+        .innerJoin(TeamResourceEntity, "r", "r.kind = 'contest' AND r.teamId = :teamId AND r.resourceId = c.id", {
+          teamId
+        })
+        .where("c.id IN (:...ids)", { ids })
+        .andWhere(teamResourceVisibilitySql("contest", "c.id", user))
+        .getMany();
+      titles = new Map(rows.map(row => [row.id, row.title]));
+    }
+    return {
+      total,
+      rows: resources.map(r => ({
+        id: r.resourceId,
+        resourceId: r.resourceId,
+        ...(titles.has(r.resourceId) ? { title: titles.get(r.resourceId) } : { unavailable: true }),
+        archived: r.archived,
+        visibility: r.visibility,
+        ...(invites ? { inviteCode: r.inviteCode, invitedUserIds: r.invitedUserIds } : {})
+      }))
+    };
+  }
+
+  async get(user: UserEntity, teamId: number, page = 1, groupPage = 1, options: TeamRequestDto = {}) {
     const { team, member, isTeamManager } = await this.access(user, teamId);
     const permissions = TEAM_PERMISSIONS.filter(permission =>
       hasTeamPermission(team, member, user, permission, isTeamManager)
@@ -334,78 +526,29 @@ export class TeamService {
         resources: empty
       };
     }
-    const [groups, resources, assignments, files] = await Promise.all([
-      this.db.getRepository(TeamMemberGroupEntity).findBy({ teamId }),
-      this.db.getRepository(TeamResourceEntity).findBy({ teamId }),
-      this.db.getRepository(TeamAssignmentEntity).findBy({ teamId }),
-      this.db.getRepository(TeamFileEntity).findBy({ teamId })
+    const offset = (integer(page) - 1) * TEAM_PAGE_SIZE;
+    const { resource, groupPageSize } = options;
+    const lists = resource ? [resource] : TEAM_RESOURCE_LISTS;
+    const search = options.search?.trim();
+    // Older tabs receive every permitted archive flag and filter on the client.
+    const archived = options.archived ?? (!resource && !search);
+    const [groups, pages] = await Promise.all([
+      !resource || options.groupPage != null || groupPageSize != null
+        ? this.groupPage(teamId, groupPage, groupPageSize ?? TEAM_PAGE_SIZE)
+        : undefined,
+      Promise.all(
+        lists.map(name => this.resourcePage(user, teamId, member, permissions, offset, name, search, archived))
+      )
     ]);
-    const visible = resources.filter(
-      resource => !resource.archived || permissions.includes(this.resourcePermission(resource.kind))
-    );
-    const problemIds = visible.filter(r => r.kind === "problem").map(r => r.resourceId);
-    const contestIds = visible.filter(r => r.kind === "contest").map(r => r.resourceId);
-    const discussionIds = visible.filter(r => r.kind === "discussion").map(r => r.resourceId);
-    const [problemRows, contestRows, discussionRows] = await Promise.all([
-      problemIds.length ? this.db.getRepository(ProblemEntity).findBy({ id: In(problemIds) }) : [],
-      contestIds.length ? this.db.getRepository(ContestEntity).findBy({ id: In(contestIds) }) : [],
-      discussionIds.length ? this.db.getRepository(DiscussionEntity).findBy({ id: In(discussionIds) }) : []
-    ]);
-    // A resource's title only for those who may open it: being in the team doesn't lift a site-wide denial
-    const titles = new Map<string, string>(
-      (
-        await Promise.all([
-          ...problemRows.map(async p =>
-            (await this.problemAccess.userHasPermission(user, p, ProblemPermissionType.View))
-              ? [`problem:${p.id}`, await this.problems.getProblemLocalizedTitle(p, p.locales[0])]
-              : null
-          ),
-          ...contestRows.map(async c =>
-            (await this.contestAccess.canView(user, c)) ? [`contest:${c.id}`, c.title] : null
-          ),
-          ...discussionRows.map(async d =>
-            (await this.discussions.userHasPermission(user, d, DiscussionPermissionType.View))
-              ? [`discussion:${d.id}`, d.title]
-              : null
-          )
-        ])
-      ).filter(Boolean) as [string, string][]
-    );
-    const mapped = (kind: TeamResourceKind) =>
-      visible
-        .filter(r => r.kind === kind)
-        .map(r => ({
-          id: r.resourceId,
-          resourceId: r.resourceId,
-          ...(titles.has(`${kind}:${r.resourceId}`)
-            ? { title: titles.get(`${kind}:${r.resourceId}`) }
-            : { unavailable: true }),
-          archived: r.archived,
-          visibility: r.visibility,
-          ...(kind === "contest" && permissions.includes("contests")
-            ? { inviteCode: r.inviteCode, invitedUserIds: r.invitedUserIds }
-            : {})
-        }));
     return {
       team: this.meta(team),
       membership: member ? { ...member, note: permissions.includes("members") ? member.note : undefined } : null,
       permissions,
-      groups,
-      resources: {
-        problems: mapped("problem"),
-        contests: mapped("contest"),
-        discussions: mapped("discussion"),
-        assignments: assignments
-          .filter(a => permissions.includes("assignments") || (!a.archived && this.assigned(a, member)))
-          .map(a => ({
-            id: a.id,
-            title: a.title,
-            deadline: a.deadline,
-            archived: a.archived,
-            itemCount: a.items.length
-          })),
-        files: files.filter(f => !f.archived || permissions.includes("files")).map(f => ({ ...f, uuid: undefined }))
-      }
+      ...groups,
+      page,
+      pageSize: TEAM_PAGE_SIZE,
+      resourceTotals: Object.fromEntries(lists.map((name, i) => [name, pages[i].total])),
+      resources: Object.fromEntries(lists.map((name, i) => [name, pages[i].rows]))
     };
   }
 
@@ -479,14 +622,49 @@ export class TeamService {
     return {};
   }
 
-  async members(user: UserEntity, teamId: number) {
+  async members(user: UserEntity, teamId: number, page = 1, groupPage = 1, options: TeamRequestDto = {}) {
     const { team, member, isTeamManager } = await this.requireMember(user, teamId);
     const manage = hasTeamPermission(team, member, user, "members", isTeamManager);
-    const members = await this.db
+    const { status, group, userIds } = options;
+    if (userIds != null && (!userIds.length || userIds.length > 1000 || new Set(userIds).size !== userIds.length))
+      throw new BadRequestException("Select 1 to 1000 distinct members");
+    const search = options.search?.trim();
+    const pageSize = options.pageSize ?? TEAM_PAGE_SIZE;
+    const visible = this.db
       .getRepository(TeamMemberEntity)
-      .find({ where: { teamId, ...(manage ? {} : { status: "member" as const }) }, order: { joinedAt: "ASC" } });
+      .createQueryBuilder("m")
+      .where("m.teamId = :teamId", { teamId });
+    if (!manage) visible.andWhere("m.status = 'member'");
+    const query = visible.clone();
+    if (userIds) query.andWhere("m.userId IN (:...userIds)", { userIds: userIds.map(integer) });
+    const filterStatus = status && status !== "all" && (manage || status !== "active");
+    if (filterStatus)
+      query.andWhere("m.status = :status", {
+        status: { active: "member", pending: "applicant", blocked: "blocked" }[status]
+      });
+    if (group === "none") query.andWhere("m.groupId IS NULL");
+    else if (group != null) query.andWhere("m.groupId = :group", { group });
+    searchRows(query, search, "m.userId", manage ? `(${memberNameMatch} OR ${matches("m.note")})` : memberNameMatch);
+    query.addOrderBy("m.joinedAt", "ASC").addOrderBy("m.id", "ASC");
+    const [[members, total], memberTotal, ids, groups] = await Promise.all([
+      query
+        .clone()
+        .skip((integer(page) - 1) * pageSize)
+        .take(pageSize)
+        .getManyAndCount(),
+      filterStatus || group != null || search || userIds ? visible.getCount() : undefined,
+      manage && options.ids === true
+        ? query.select("m.userId", "userId").limit(1000).getRawMany<{ userId: number }>()
+        : undefined,
+      this.groupPage(teamId, groupPage, options.groupPageSize ?? TEAM_PAGE_SIZE)
+    ]);
     const userRows = await this.users.findUsersByExistingIds(members.map(m => m.userId));
     return {
+      page,
+      pageSize,
+      total,
+      memberTotal: memberTotal ?? total,
+      ...(ids && { ids: ids.map(row => row.userId) }),
       members: await Promise.all(
         members.map(async (m, i) => ({
           ...m,
@@ -495,7 +673,7 @@ export class TeamService {
           application: manage ? m.application : undefined
         }))
       ),
-      groups: await this.db.getRepository(TeamMemberGroupEntity).findBy({ teamId })
+      ...groups
     };
   }
 
@@ -664,6 +842,13 @@ export class TeamService {
       );
   }
 
+  private async problemCreator(manager: EntityManager, id: number) {
+    const actor = await manager.findOne(UserEntity, { where: { id }, lock: { mode: "pessimistic_read" } });
+    if (!actor || !(await this.privileges.permissionDecision(actor, UserPrivilegeType.CreateProblem, true, manager)))
+      throw new ForbiddenException();
+    return actor;
+  }
+
   async createProblem(user: UserEntity, data: TeamRequestDto) {
     const { team } = await this.access(user, data.teamId, "problems");
     if (team.archived) throw new ConflictException("Restore the team first");
@@ -685,21 +870,31 @@ export class TeamService {
           problemTagIds: []
         },
         [],
-        async (created, manager) => {
+        async (created, manager, statement) => {
           const current = await this.activeAccess(user, team.id, "problems", manager);
+          await this.audit.logInTransaction(
+            manager,
+            user.id,
+            "problem.create",
+            { teamId: team.id, type: created.type, statement },
+            { type: AuditLogObjectType.Problem, id: created.id }
+          );
           await this.registerResource(manager, current.team, "problem", created.id);
         },
         async manager => {
-          await this.activeAccess(user, team.id, "problems", manager);
-          if (!(await this.privileges.permissionDecision(user, UserPrivilegeType.CreateProblem, true, manager)))
-            throw new ForbiddenException();
+          const actor = await this.problemCreator(manager, user.id);
+          await this.activeAccess(actor, team.id, "problems", manager);
         }
       );
       return { problemId: problem.id };
     }
     const source = await this.problems.findProblemById(integer(data.sourceProblemId));
-    if (!source || !(await this.problemAccess.userHasPermission(user, source, ProblemPermissionType.Modify)))
-      throw new ForbiddenException("Copying judge data requires permission to modify the source problem");
+    if (
+      !source ||
+      !(await this.problemAccess.userHasPermission(user, source, ProblemPermissionType.Modify)) ||
+      !(await this.privileges.permissionDecision(user, UserPrivilegeType.ReadProblemData, true))
+    )
+      throw new ForbiddenException("Copying requires permission to modify the source problem and read its data");
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "llmoj-team-copy-"));
     const clonedFiles: { source: ProblemFileEntity; uuid: string; size: number; sha256: string }[] = [];
     let committed = false;
@@ -719,10 +914,7 @@ export class TeamService {
         await fs.unlink(local);
       }
       const problemId = await this.db.transaction("SERIALIZABLE", async manager => {
-        const lockedSource = await manager.findOne(ProblemEntity, {
-          where: { id: source.id },
-          lock: { mode: "pessimistic_read" }
-        });
+        const lockedSource = await lockProblemRow(manager, source.id);
         if (!lockedSource) throw new NotFoundException();
         const sourceResource = await manager.findOneBy(TeamResourceEntity, { kind: "problem", resourceId: source.id });
         const teamIds = [...new Set([team.id, ...(sourceResource ? [sourceResource.teamId] : [])])].sort(
@@ -733,13 +925,12 @@ export class TeamService {
           // eslint-disable-next-line no-await-in-loop -- Preserve deterministic team row order across opposite-direction copies.
           await manager.findOne(TeamEntity, { where: { id }, lock: { mode: "pessimistic_write" } });
         }
-        const current = await this.activeAccess(user, team.id, "problems", manager);
-        if (!(await this.privileges.permissionDecision(user, UserPrivilegeType.CreateProblem, true, manager)))
-          throw new ForbiddenException();
+        const actor = await this.problemCreator(manager, user.id);
+        const current = await this.activeAccess(actor, team.id, "problems", manager);
         if (
-          !lockedSource ||
+          !(await this.privileges.permissionDecision(actor, UserPrivilegeType.ReadProblemData, true, manager)) ||
           !(await this.problemAccess.userHasPermission(
-            user,
+            actor,
             lockedSource,
             ProblemPermissionType.Modify,
             undefined,
@@ -763,6 +954,7 @@ export class TeamService {
           manager.create(ProblemEntity, {
             displayId: null,
             type: lockedSource.type,
+            privateTestData: privateDataForCopy(lockedSource.privateTestData, currentFiles),
             isPublic: false,
             publicTime: null,
             ownerId: user.id,
@@ -774,16 +966,10 @@ export class TeamService {
             acceptedSubmissionCount: 0
           })
         );
-        const [judge, sample, localized, tags] = await Promise.all([
-          manager.findOneBy(ProblemJudgeInfoEntity, { problemId: source.id }),
-          manager.findOneBy(ProblemSampleEntity, { problemId: source.id }),
-          manager.findBy(LocalizedContentEntity, {
-            objectId: source.id,
-            type: In([LocalizedContentType.ProblemTitle, LocalizedContentType.ProblemContent])
-          }),
-          manager.findBy(ProblemTagMapEntity, { problemId: source.id })
-        ]);
-        if (!judge || !sample) throw new ConflictException("Source problem is incomplete");
+        // Include previously removed data as well as files receiving fresh object identities.
+        await copyProtectedFiles(manager, lockedSource.id, problem.id);
+        const judge = await manager.findOneBy(ProblemJudgeInfoEntity, { problemId: source.id });
+        if (!judge) throw new ConflictException("Source problem is incomplete");
         await manager.save(
           ProblemJudgeInfoEntity,
           manager.create(ProblemJudgeInfoEntity, {
@@ -792,26 +978,14 @@ export class TeamService {
             submittable: judge.submittable
           })
         );
-        await manager.save(
-          ProblemSampleEntity,
-          manager.create(ProblemSampleEntity, { problemId: problem.id, data: sample.data })
+        const statement = await this.problems.copyStatement(manager, lockedSource, problem);
+        await this.audit.logInTransaction(
+          manager,
+          user.id,
+          "problem.create",
+          { teamId: team.id, sourceProblemId: lockedSource.id, type: problem.type, statement },
+          { type: AuditLogObjectType.Problem, id: problem.id }
         );
-        await manager.save(
-          LocalizedContentEntity,
-          localized.map(l =>
-            manager.create(LocalizedContentEntity, {
-              objectId: problem.id,
-              type: l.type,
-              locale: l.locale,
-              data: l.data
-            })
-          )
-        );
-        if (tags.length)
-          await manager.save(
-            ProblemTagMapEntity,
-            tags.map(t => manager.create(ProblemTagMapEntity, { problemId: problem.id, problemTagId: t.problemTagId }))
-          );
         for (const clone of clonedFiles) {
           // eslint-disable-next-line no-await-in-loop
           await manager.save(
@@ -954,13 +1128,20 @@ export class TeamService {
   async archiveResource(user: UserEntity, data: TeamRequestDto) {
     if (!["problem", "contest", "discussion", "assignment"].includes(data.kind) || typeof data.archived !== "boolean")
       throw new BadRequestException();
-    await this.db.transaction(async manager => {
-      await this.activeAccess(user, data.teamId, this.resourcePermission(data.kind), manager);
-      const resource = await manager.findOneBy(TeamResourceEntity, {
-        teamId: data.teamId,
-        kind: data.kind,
-        resourceId: integer(data.resourceId)
-      });
+    const permission = this.resourcePermission(data.kind);
+    const key = { teamId: data.teamId, kind: data.kind, resourceId: integer(data.resourceId) };
+    if (data.kind === "problem") {
+      // Never acquire a problem lock on behalf of a caller without authority
+      // over this team, or for an ID belonging to someone else's team.
+      await this.activeAccess(user, data.teamId, permission);
+      if (!(await this.db.getRepository(TeamResourceEntity).existsBy(key))) throw new NotFoundException();
+    }
+    // The membership lookup must see changes committed while waiting for the team lock.
+    await this.db.transaction("READ COMMITTED", async manager => {
+      const missing = data.kind === "problem" && !(await lockProblemRow(manager, key.resourceId));
+      await this.activeAccess(user, data.teamId, permission, manager);
+      if (missing) throw new NotFoundException();
+      const resource = await manager.findOne(TeamResourceEntity, { where: key, lock: { mode: "pessimistic_write" } });
       if (!resource) throw new NotFoundException();
       resource.archived = data.archived;
       await manager.save(resource);
@@ -993,7 +1174,13 @@ export class TeamService {
     const deadline = data.deadline ? new Date(data.deadline) : null;
     if (deadline && !Number.isFinite(+deadline)) throw new BadRequestException("Invalid deadline");
     return await this.db.transaction(async manager => {
+      const problems = await manager.find(ProblemEntity, {
+        where: { id: In(data.items.map(item => integer(item.problemId))) },
+        order: { id: "ASC" },
+        lock: { mode: "pessimistic_read" }
+      });
       const { team } = await this.activeAccess(user, data.teamId, "assignments", manager);
+      if (problems.length !== data.items.length) throw new ForbiddenException("Problem unavailable");
       const assignedUserIds = [...new Set(data.assignedUserIds ?? [])];
       const assignedGroupIds = [...new Set(data.assignedGroupIds ?? [])];
       if (
@@ -1014,11 +1201,9 @@ export class TeamService {
         })) !== assignedGroupIds.length
       )
         throw new BadRequestException("Unknown assignment group");
-      for (const item of data.items) {
-        // eslint-disable-next-line no-await-in-loop
-        const problem = await manager.findOneBy(ProblemEntity, { id: integer(item.problemId) });
+      for (const problem of problems) {
         let available = false;
-        if (problem) {
+        if (!problem.isArchived) {
           // eslint-disable-next-line no-await-in-loop -- Authorization uses this transaction's locking reads.
           available = await this.problemAccess.userHasPermission(
             user,
@@ -1054,61 +1239,91 @@ export class TeamService {
     });
   }
 
-  async assignment(user: UserEntity, data: TeamRequestDto) {
+  private async assignmentView(user: UserEntity, data: TeamRequestDto, exporting = false) {
     const { team, member, isTeamManager } = await this.requireMember(user, data.teamId);
+    const canManage = hasTeamPermission(team, member, user, "assignments", isTeamManager);
+    if (exporting && !canManage) throw new ForbiddenException("Team permission required");
     const assignment = await this.db
       .getRepository(TeamAssignmentEntity)
       .findOneBy({ teamId: team.id, id: integer(data.id) });
     if (!assignment) throw new NotFoundException();
-    const canManage = hasTeamPermission(team, member, user, "assignments", isTeamManager);
     if (!canManage && (assignment.archived || !this.assigned(assignment, member)))
       throw new ForbiddenException("This assignment is not assigned to you");
-    const members = (
-      await this.db.getRepository(TeamMemberEntity).findBy({ teamId: team.id, status: "member" })
-    ).filter(m => this.assigned(assignment, m) && (canManage || m.userId === user.id));
-    const userRows = await this.users.findUsersByExistingIds(members.map(m => m.userId));
-    // Results are what the submission list would show the viewer: they need the right to view submissions, and to
-    // view each problem. An unavailable problem keeps its place in the assignment, without a title or results.
-    const details = [];
-    const visibleProblemIds: number[] = [];
-    for (const item of assignment.items) {
-      // eslint-disable-next-line no-await-in-loop
-      const problem = await this.problems.findProblemById(item.problemId);
-      const available =
-        problem &&
-        // eslint-disable-next-line no-await-in-loop
-        (await this.problemAccess.userHasPermission(user, problem, ProblemPermissionType.View));
-      // eslint-disable-next-line no-await-in-loop -- Only fetch a title after its view authorization succeeds.
-      const title = available ? await this.problems.getProblemLocalizedTitle(problem, problem.locales[0]) : undefined;
-      details.push(!available ? { ...item, unavailable: true } : { ...item, title });
-      if (available) visibleProblemIds.push(item.problemId);
-    }
+    const members = this.db
+      .getRepository(TeamMemberEntity)
+      .createQueryBuilder("m")
+      .select(["m.id", "m.userId", "m.groupId"])
+      .where("m.teamId = :teamId AND m.status = 'member'", { teamId: team.id })
+      .orderBy("m.id", "ASC");
+    if (canManage) members.addSelect("m.note");
+    else members.andWhere("m.userId = :viewer", { viewer: user.id });
+    const { assignedUserIds, assignedGroupIds } = assignment;
+    if (assignedUserIds.length || assignedGroupIds.length)
+      members.andWhere(
+        new Brackets(q => {
+          if (assignedUserIds.length) q.orWhere("m.userId IN (:...assignedUserIds)", { assignedUserIds });
+          if (assignedGroupIds.length) q.orWhere("m.groupId IN (:...assignedGroupIds)", { assignedGroupIds });
+        })
+      );
+    const titles = await this.problemTitles(
+      user,
+      assignment.items.map(item => item.problemId)
+    );
+    const details = assignment.items.map(item =>
+      titles.has(item.problemId) ? { ...item, title: titles.get(item.problemId) } : { ...item, unavailable: true }
+    );
     const resultsVisible = await this.privileges.userHasPrivilege(user, UserPrivilegeType.ViewSubmission);
-    const resultProblemIds = resultsVisible ? visibleProblemIds : [];
+    return {
+      members,
+      assignment,
+      details,
+      canManage,
+      resultsVisible,
+      resultProblemIds: resultsVisible ? [...titles.keys()] : []
+    };
+  }
+
+  private async assignmentRows(
+    { assignment, resultProblemIds, resultsVisible, canManage }: Awaited<ReturnType<TeamService["assignmentView"]>>,
+    members: TeamMemberEntity[]
+  ) {
+    const userRows = await this.users.findUsersByExistingIds(
+      members.map(m => m.userId),
+      true
+    );
     const scores = new Map(members.map(m => [m.userId, new Map<number, AssignmentScore>()]));
     if (members.length && resultProblemIds.length) {
-      const qb = this.db
+      // Rank only this page's practice attempts. The existing (problemId, submitterId)
+      // index covers the pair lookup. A higher ID wins a tie even at 0 or 100.
+      const earned = `CASE WHEN s.status = 'Accepted' THEN 100 WHEN s.status IN ('Fake','Hacked') THEN 0
+        WHEN s.score < 0 THEN 0 WHEN s.score > 100 THEN 100 ELSE s.score END`;
+      const attempts = this.db
         .getRepository(SubmissionEntity)
         .createQueryBuilder("s")
-        .select(["s.id", "s.submitterId", "s.problemId", "s.status", "s.score"])
-        .where("s.submitterId IN (:...ids) AND s.problemId IN (:...problems) AND s.contestId IS NULL", {
+        .select("s.id", "submissionId")
+        .addSelect("s.problemId", "problemId")
+        .addSelect("s.submitterId", "submitterId")
+        .addSelect("s.status", "status")
+        .addSelect(earned, "score")
+        .addSelect(
+          `ROW_NUMBER() OVER (PARTITION BY s.submitterId, s.problemId ORDER BY ${earned} DESC, s.id DESC)`,
+          "place"
+        )
+        .where("s.submitterId IN (:...ids) AND s.problemId IN (:...problems)", {
           ids: members.map(m => m.userId),
           problems: resultProblemIds
         })
-        .andWhere("s.score IS NOT NULL");
-      if (assignment.deadline) qb.andWhere("s.submitTime <= :deadline", { deadline: assignment.deadline });
-      for (const { submitterId, problemId, id, status, score } of await qb.getMany()) {
-        const earned =
-          status === "Accepted"
-            ? 100
-            : status === "Fake" || status === "Hacked"
-              ? 0
-              : Math.max(0, Math.min(100, Number(score) || 0));
-        const byProblem = scores.get(submitterId);
-        const best = byProblem.get(problemId);
-        if (!best || earned > best.score || (earned === best.score && id > best.submissionId))
-          byProblem.set(problemId, { score: earned, status, submissionId: id });
-      }
+        .andWhere("s.contestId IS NULL AND s.score IS NOT NULL");
+      if (assignment.deadline) attempts.andWhere("s.submitTime <= :deadline", { deadline: assignment.deadline });
+      const winners = await this.db
+        .createQueryBuilder()
+        .select(["ranked.submissionId", "ranked.problemId", "ranked.submitterId", "ranked.status", "ranked.score"])
+        .from(`(${attempts.getQuery()})`, "ranked")
+        .setParameters(attempts.getParameters())
+        .where("ranked.place = 1")
+        .getRawMany<AssignmentScore & { submitterId: number; problemId: number }>();
+      for (const { submitterId, problemId, submissionId, status, score } of winners)
+        scores.get(submitterId).set(problemId, { score: Number(score), status, submissionId });
     }
     const rows = members.map((m, i) => {
       const results = {};
@@ -1129,27 +1344,57 @@ export class TeamService {
         problems: results
       };
     });
-    return { assignment, details, rows, canManage, resultsVisible };
+    return rows;
+  }
+
+  async assignment(user: UserEntity, data: TeamRequestDto) {
+    const view = await this.assignmentView(user, data);
+    const page = integer(data.page ?? 1);
+    const pageSize = data.pageSize ?? TEAM_PAGE_SIZE;
+    const search = data.search?.trim();
+    if (search) {
+      searchRows(view.members, search, "m.userId", memberNameMatch);
+      view.members.addOrderBy("m.id", "ASC");
+    }
+    const [members, total] = await view.members
+      .skip((page - 1) * pageSize)
+      .take(pageSize)
+      .getManyAndCount();
+    const rows = await this.assignmentRows(view, members);
+    const { assignment, details, canManage, resultsVisible } = view;
+    return { assignment, details, rows, canManage, resultsVisible, page, pageSize, total };
   }
 
   async exportAssignment(user: UserEntity, data: TeamRequestDto) {
-    await this.access(user, data.teamId, "assignments");
-    const { assignment, rows } = await this.assignment(user, data);
-    // Results the viewer may not see are blank, as on the page
-    return {
-      filename: `team-${data.teamId}-assignment-${assignment.id}.csv`,
-      csv: csvDocument([
-        ["用户ID", "用户名", "分组ID", "备注", "总分", ...assignment.items.map(i => `题目${i.problemId}`)],
-        ...rows.map(row => [
+    const view = await this.assignmentView(user, data, true);
+    const { assignment } = view;
+    let csv = csvDocument([
+      ["用户ID", "用户名", "分组ID", "备注", "总分", ...assignment.items.map(i => `题目${i.problemId}`)]
+    ]);
+    // Retain only the CSV and one page of the score matrix. Ascending IDs
+    // keep the traversal stable if a membership disappears between pages.
+    let after = 0;
+    for (;;) {
+      // eslint-disable-next-line no-await-in-loop -- The next member ID depends on this page.
+      const members = await view.members.clone().andWhere("m.id > :after", { after }).take(TEAM_PAGE_SIZE).getMany();
+      if (!members.length) break;
+      // eslint-disable-next-line no-await-in-loop -- Discard each matrix before reading the next.
+      const rows = await this.assignmentRows(view, members);
+      for (const row of rows) {
+        const cells = [
           row.userId,
           row.username,
           row.groupId,
           row.note,
           row.total,
           ...assignment.items.map(i => row.problems[i.problemId]?.score)
-        ])
-      ])
-    };
+        ];
+        csv += `\r\n${cells.map(csvCell).join(",")}`;
+      }
+      if (members.length < TEAM_PAGE_SIZE) break;
+      after = members[members.length - 1].id;
+    }
+    return { filename: `team-${data.teamId}-assignment-${assignment.id}.csv`, csv };
   }
 
   async prepareFileUpload(user: UserEntity, data: TeamRequestDto) {

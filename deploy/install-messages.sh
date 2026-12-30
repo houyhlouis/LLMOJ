@@ -5,6 +5,9 @@ translate() {
     local message=$1
     if [[ "${LLMOJ_INSTALL_LANG:-en}" != zh-CN ]]; then printf '%s' "$message"; return; fi
     case "$message" in
+        'MariaDB named time zones are available.\n') message='MariaDB 支持命名时区。\n' ;;
+        'MariaDB named time zones are unavailable. Profile activity uses application time zones.\n') message='MariaDB 不支持命名时区。个人主页的提交统计使用应用内时区。\n' ;;
+        'Could not check MariaDB named time zones. Profile activity uses application time zones.\n') message='无法检查 MariaDB 的命名时区。个人主页的提交统计使用应用内时区。\n' ;;
         'official/default') message='官方/现有默认配置' ;;
         '\nLLMOJ installation options (press Enter to keep defaults)\n') message='\nLLMOJ 安装选项（回车使用默认值）\n' ;;
         'Installation: all = website + local judge; web = website only') message='安装模式：all = 网页与本机评测；web = 仅网页' ;;

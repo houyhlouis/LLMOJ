@@ -3,11 +3,11 @@ import React, { useEffect, useRef, useState } from "react";
 import { Button, Divider, Form, Header, List, Message, Progress } from "semantic-ui-react";
 import { defineRoute } from "@/AppRouter";
 import { appState } from "@/appState";
-import { useNavigationChecked, Link, useLocalizer } from "@/utils/hooks";
+import { useNavigationChecked, Link, useLocalizer, useSubmissionReceipt, SubmissionReply } from "@/utils/hooks";
 import MarkdownContent from "@/markdown/MarkdownContent";
 import SampleView from "@/components/SampleView";
 import SourceEditor from "@/components/SourceEditor";
-import { submissionReplyUnknown } from "@/utils/submissionReply";
+import SubmissionReceiptStatus from "@/components/SubmissionReceiptStatus";
 import copyToClipboard from "@/utils/copyToClipboard";
 import { callApiWithFileUpload } from "@/utils/callApiWithFileUpload";
 import {
@@ -69,6 +69,11 @@ function draftOptions(selectedLanguages: string[], language: CodeLanguage, saved
     })
   );
 }
+const archivedNotice = () =>
+  tr(
+    "此题已归档，无法提交新答案。已有记录仍可查看。",
+    "This problem is archived. New submissions are closed. You can still view existing records."
+  );
 type DraftStatus = { savedAt: number; restored?: boolean } | "not-kept" | "ended" | null;
 
 export function ContestProblemPage({ detail, initial }: { detail: any; initial: any }) {
@@ -112,8 +117,6 @@ export function ContestProblemPage({ detail, initial }: { detail: any; initial: 
     [options, setOptions] = useState<Record<string, unknown>>(start.options),
     [draftStatus, setDraftStatus] = useState<DraftStatus>(start.status);
   const [error, setError] = useState(""),
-    // The last submission got no reply: it may have been received
-    [replyUnknown, setReplyUnknown] = useState(false),
     [pending, setPending] = useState(false),
     [file, setFile] = useState<File>(null),
     [attachment, setAttachment] = useState<File>(null),
@@ -180,28 +183,18 @@ export function ContestProblemPage({ detail, initial }: { detail: any; initial: 
     allowedOptionValues(selectedLanguages, language, name, values);
   const refresh = async () =>
     setData(await callContest("problem", { id, problemId, data: { locale: appState.locale } }));
-  async function submit() {
+  // A submission whose reply got lost is looked up, instead of being sent a second time
+  const receipt = useSubmissionReceipt({ contestId: id, problemId });
+  async function sendSubmission(send: () => Promise<SubmissionReply>) {
+    if (pending) return;
     setPending(true);
     setError("");
-    setReplyUnknown(false);
     try {
-      const content = data.type === "SubmitAnswer" ? {} : { language, code, compileAndRunOptions: options };
-      const result =
-        data.type === "SubmitAnswer"
-          ? await callApiWithFileUpload<any, any>({
-              api: request => submitContest({ id, problemId, data: { content, uploadInfo: request.uploadInfo } }),
-              prepareUploadApi: (_, blob) =>
-                prepareContestUpload({ id, problemId, data: { content, fileSize: blob.size } }),
-              request: {},
-              file,
-              onProgress: p => setProgress(p.progress * 100)
-            })
-          : await submitContest({ id, problemId, data: { content } });
-      if (submissionReplyUnknown(result)) {
-        setReplyUnknown(true);
-        return;
-      }
-      if (result.requestError || result.response?.error || !result.response?.submissionId)
+      const result = await send();
+      // The receipt's status says what happened
+      if (!result || result.uploadCancelled) return;
+      if (result.response?.error === "PROBLEM_ARCHIVED") throw new Error(archivedNotice());
+      if (result.uploadError || result.requestError || result.response?.error || !result.response?.submissionId)
         throw new Error(
           tr(
             "提交失败，请检查代码语言或文件后重试。",
@@ -218,6 +211,29 @@ export function ContestProblemPage({ detail, initial }: { detail: any; initial: 
       setProgress(null);
     }
   }
+  const submit = (asNew = false) =>
+    sendSubmission(async () => {
+      const answer = data.type === "SubmitAnswer";
+      const content = answer ? {} : { language, code, compileAndRunOptions: options };
+      return await receipt.submit(
+        answer ? file : JSON.stringify(content),
+        (operation, final) =>
+          answer
+            ? callApiWithFileUpload<any, any>({
+                api: request =>
+                  final(() =>
+                    submitContest({ id, problemId, data: { content, uploadInfo: request.uploadInfo, ...operation } })
+                  ),
+                prepareUploadApi: (_, blob) =>
+                  prepareContestUpload({ id, problemId, data: { content, fileSize: blob.size } }),
+                request: {},
+                file,
+                onProgress: p => setProgress(p.progress * 100)
+              })
+            : final(() => submitContest({ id, problemId, data: { content, ...operation } })),
+        asNew
+      );
+    });
   async function upload() {
     if (!attachment) return;
     setPending(true);
@@ -246,6 +262,15 @@ export function ContestProblemPage({ detail, initial }: { detail: any; initial: 
       setProgress(null);
     }
   }
+  const receiptStatus = (sendAsNew?: () => void) => (
+    <SubmissionReceiptStatus
+      receipt={receipt}
+      submissionHref={submissionId => `/contest/${id}/submission/${submissionId}`}
+      historyHref={`/contest/${id}/submissions`}
+      onRepeat={() => sendSubmission(receipt.repeat)}
+      onSendAsNew={sendAsNew}
+    />
+  );
   const [statementPending, setStatementPending] = useState(false);
   async function downloadStatement() {
     setStatementPending(true);
@@ -367,15 +392,6 @@ export function ContestProblemPage({ detail, initial }: { detail: any; initial: 
       )}
       {progress != null && pending && <Progress percent={Math.round(progress)} progress />}
       {error && <Message negative>{error}</Message>}
-      {replyUnknown && (
-        <Message warning role="alert">
-          {tr(
-            "没有收到服务器的回应。你的提交可能已经收到：请先到提交记录中确认，再决定是否重新提交。",
-            "The server's reply didn't arrive. Your submission may have been received: check the submissions before submitting again."
-          )}{" "}
-          <Link href={`/contest/${id}/submissions`}>{tr("查看提交记录", "Go to submissions")}</Link>
-        </Message>
-      )}
       <Divider />
       <Header as="h2">{tr("提交", "Submit")}</Header>
       {data.type === "Traditional" &&
@@ -402,7 +418,10 @@ export function ContestProblemPage({ detail, initial }: { detail: any; initial: 
         </Message>
       ) : !data.submittable || !allowedLanguages.length ? (
         <>
-          <Message>{tr("当前不能提交此题", "Submissions are currently unavailable")}</Message>
+          <Message>
+            {data.isArchived ? archivedNotice() : tr("当前不能提交此题", "Submissions are currently unavailable")}
+          </Message>
+          {receiptStatus()}
           {draftOwner && code && (
             // A draft written before submissions closed can still be read and copied
             <Form>
@@ -425,7 +444,7 @@ export function ContestProblemPage({ detail, initial }: { detail: any; initial: 
           )}
         </>
       ) : (
-        <Form onSubmit={submit} loading={pending}>
+        <Form onSubmit={() => submit()} loading={pending}>
           {data.type === "SubmitAnswer" ? (
             <Form.Field required>
               <label>{tr("答案 ZIP 文件", "Answer ZIP file")}</label>
@@ -471,6 +490,7 @@ export function ContestProblemPage({ detail, initial }: { detail: any; initial: 
           <Button primary type="submit" disabled={data.type === "SubmitAnswer" ? !file : !code}>
             {tr("提交", "Submit")}
           </Button>
+          {receiptStatus(() => submit(true))}
         </Form>
       )}
     </ContestFrame>

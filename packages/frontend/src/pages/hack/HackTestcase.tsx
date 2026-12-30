@@ -5,6 +5,7 @@ import { CodeBox } from "@/components/CodeBox";
 import StatusText from "@/components/StatusText";
 import formatFileSize from "@/utils/formatFileSize";
 import { useLocalizer } from "@/utils/hooks";
+import { roundPoints } from "@judge-protocol/point-allocation";
 import { HackRecord, statusText, tr } from "./api";
 import style from "./HackTestcase.module.less";
 
@@ -44,7 +45,7 @@ export default function HackTestcase({ record }: { record: HackRecord }) {
         <div>{targetVerdict}</div>
         <span title={_(".testcase.score")}>
           <Icon name="clipboard check" />
-          {result?.score == null ? "—" : `${Number(result.score.toFixed(2))} pts`}
+          {result?.score == null ? "—" : `${roundPoints(result.score, 2)} pts`}
         </span>
         <span
           title={

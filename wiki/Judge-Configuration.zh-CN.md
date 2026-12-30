@@ -24,7 +24,7 @@
 
 | 设置 | 示例 | 含义 |
 | --- | --- | --- |
-| `dataStore` | `/root/judge/data` | 已下载测试数据的缓存。安装器写入 `<root>/data/judge/testdata`。每次下载边流式写入临时文件边校验 SHA-256 后再原子重命名，内存中的哈希缓存与 `(device, inode, size, mtime, ctime)` 绑定（刚写入的文件等待跨过 1 秒时间戳刻度后再缓存哈希，未改动的命中仅检查元数据，本地文件有变动时自动重新下载修复）。它的大小没有限制，请关注磁盘空间 |
+| `dataStore` | `/root/judge/data` | 已下载测试数据的缓存。安装器写入 `<root>/data/judge/testdata`。每次下载边流式写入临时文件边校验 SHA-256 后再原子重命名。元数据检查（`stat`）限制为每进程 16 个并发，流式 SHA-256 计算限制为 4 个并发（独立于 `maxConcurrentDownloads`），按最多 512 个一批处理。内存中的哈希缓存与纳秒精度的 `(device, inode, size, mtime, ctime)` 绑定（刚写入的文件等待跨过 1 秒时间戳刻度后再缓存哈希，未改动的命中仅检查元数据，同一 UUID 的并发检查/修复合并进行但各自核对期望哈希，全部批次完成后及每次复用摘要前都会重新检查文件身份，连续变化超过三轮则失败关闭）。它的大小没有限制，请关注磁盘空间 |
 | `binaryCacheStore` | `/root/judge/cache` | 编译结果的缓存，评测机启动时清空。安装器写入 `<root>/data/judge/cache`。不要指向保存其他内容的目录 |
 | `binaryCacheMaxSize` | `536870912`（512 MiB） | 编译缓存的大小（字节）。必须至少等于站点的 `limit.outputSize`，否则评测机连接后会停止 |
 
@@ -35,8 +35,9 @@
 | `taskWorkingDirectories` | 三个路径 | 每个评测槽一个目录，互不相同。安装器写入 `<root>/data/judge/work/1` 到 `N`，每个都是单独的 tmpfs，评测机启动时清空。不要与缓存共用 |
 | `maxConcurrentTasks` | `3` | 评测槽数量，由编译、运行测试点和本机 AI 检查共用。安装器使它等于工作目录数；实际取两者中较小的值 |
 | `taskConsumingThreads` | `2` | 评测机同时从站点领取的提交数（超过 3 会警告），每份提交可以有很多测试点。安装器写入评测槽数的一半，范围 1～3。它不是 CPU 数 |
-| `memoryBudget` | 未设置 | 所有正在运行的工作的沙箱合计可预留的内存（MiB）。默认为服务器内存的 85% 减 512 MiB，至少 256。工作在其声明的内存限制装得下时才开始，因此多道内存限制很大的题目不会耗尽服务器内存。与其他服务共用服务器时可调低 |
-| `aiExecutionSlots` | 未设置 | AI 检查（来自本机 AI 任务或评测队列）同时可用的评测槽数。默认为除一个之外的全部槽（只有一个槽时为 1），保证评测始终有槽可用。它也限制评测机同时从队列领取的 AI 程序运行数 |
+| `memoryBudget` | 未设置 | 所有正在运行的工作的沙箱合计可预留的内存（MiB）。默认为 `max(256, floor(0.85 × 宿主机 MiB) − 512)`。工作在其声明的内存限制装得下时才开始，因此多道内存限制很大的题目不会耗尽服务器内存。与其他服务共用服务器时可调低 |
+| `officialMemoryReserve` | 未设置 | 可选的正整数（MiB），在多槽位评测机上为正式评测预留内存（不超过 `memoryBudget`）。多槽位评测机默认为 `min(512, ceil(memoryBudget / 2))`；单槽位评测机自动预留 `0`（单槽位请省略该项，若显式填写，YAML 校验仍要求为正整数）。正式工作可用满 `memoryBudget`；并发的 AI 与后台预留合计不能超过 `memoryBudget − officialMemoryReserve` |
+| `aiExecutionSlots` | 未设置 | AI 和后台工作（来自本机 AI 任务或评测队列，含优先级 4 的影子提交）同时可用的评测槽数。默认并限制上限为 `max(1, 槽数 − 1)`：多槽位评测机上显式配置若超过 `槽数 − 1` 会被钳制，保证正式评测始终保留一个槽；单槽位评测机为 `1`（后端仍要求至少 2 个 `taskConsumingThreads` 才会下发远程 `AiExecution` 任务） |
 
 ### 本机 AI 任务
 
@@ -70,6 +71,20 @@
 
 评测机连接时，站点会发送一些限制：`limit.compilerMessage`、`limit.outputSize`、`limit.dataDisplay`、`limit.dataDisplayForSubmitAnswer` 和 `limit.stderrDisplay`。它们不是 `judge.yaml` 中的设置；每道题的时间和内存限制同样来自站点。
 
+### 子任务与测试点权重
+
+子任务和测试点权重可以是 0～100 的小数，并按精确分数计算。留空的权重以精确分数平分剩余分值。`Sum` 子任务按测试点原始顺序累加；`GroupMin` 和 `GroupMul` 忽略测试点权重。只要前置子任务未四舍五入的得分百分比大于 0，就会解锁后续依赖（即使其子任务权重为 0，或 `GroupMul` 乘积小于二进制浮点精度）。只有最终非负总分在最后四舍五入（逢 .5 进位）一次，上限为 100，因此显示为 100 的成绩仍可能是部分通过。同一次提交中哈希相同的测试点在新版评测机上只运行一次并共用结果；如果旧版评测机执行了两次，则以记录并显示的判定结果为准，适用于所有相同引用。单个测试点缺少答案文件（`FileError`）或校验器失败（`JudgementFailed`）时，该点得 0 分，其余测试点保留各自的得分。
+
+后端根据评测机返回的逐点结果以及实际分配的设置（含不可变的比赛覆盖项）计算每份新提交的标准分数。未声明 `exactSubmissionScoring` 的旧版远程评测机仍可正常工作：站点仅在下发副本中转换执行组以决定运行哪些测试点（`GroupMul` 按 `GroupMin` 判断是否为 0，`Sum` 前置组的正权重留空、零权重保持 0），后端仍按原始权重和乘积计算最终分数。
+
+此前已记录的成绩保持不变。如需在不修改数据的前提下检查历史差异，请使用只读盘点脚本（默认读取 `<root>/config/backend.yaml`）：
+
+```bash
+node deploy/score-inventory.mjs --config /path/to/backend.yaml > score-inventory.ndjson
+```
+
+也支持 `--root <dir>`。脚本在单个只读 `REPEATABLE READ` 事务中按每页 16 条扫描当前成绩和历史替换成绩，并在结束时始终回滚。输出为 NDJSON：每条发现占一行（含 `submissionId`、`problemId`、`contestId`、`historyId`、`problemDataVersionId`、差异、`half`、`subtasks` 或 `unknown`），最后一行输出 `{counts: {scanned, flagged, unknown}}`。退出码 `0` 表示无差异，`1` 表示存在差异、恰好半整数或无法判定的记录，`2` 表示命令失败（`SCORE_INVENTORY_UNAVAILABLE`）。未经人工明确批准，请勿重测或修改排名。
+
 ## 评测机的环境变量
 
 - `LIBREOJ_JUDGE_CONFIG_FILE`：配置文件，`<root>/config/judge.yaml`。
@@ -81,11 +96,16 @@
 
 ## 工作如何调度
 
-- 评测机同时最多从站点领取 `taskConsumingThreads` 份提交。
-- 编译、运行测试点和本机 AI 检查共用评测槽。一个测试点预留同时运行的各程序的内存：传统题取程序与自定义校验器内存限制中较大者；交互题为程序加交互器（如果校验器的更大则用校验器的）；通信题为程序加管理器（它的两次运行先后进行，不会相加）。未设置的限制依次取测试点、子任务、题目的设置，与程序实际运行时相同。一次编译预留 512 MiB，其他工作预留 256 MiB；工作按到达顺序，在评测槽和所需内存都空闲时开始。需要的内存超过全部预算的工作单独运行。因此，管理器很大的通信题（例如程序 64 MiB、管理器 1,024 MiB，共 1,088 MiB）同时运行的测试点会比计入管理器之前少；预算和评测槽数无需调整。
-- AI 检查（本机的或来自评测队列的）最多使用 `aiExecutionSlots` 个槽，不会阻塞排在它后面的评测。
-- 下载有单独的队列，大小为 `maxConcurrentDownloads`。
+- 评测机同时最多从站点领取 `taskConsumingThreads` 份提交或任务。多消费线程评测机至少保留一个线程给正式工作，同时将 `AiExecution` 任务和优先级 4 的影子提交合并计数。
+- 编译、运行测试点和本机 AI 检查共用评测槽。一个测试点预留同时运行的各程序的内存：传统题取程序与自定义校验器内存限制中较大者；交互题为程序加交互器（如果校验器的更大则用校验器的）；通信题为程序加管理器（它的两次运行先后进行，不会相加）。未设置的限制依次取测试点、子任务、题目的设置，与程序实际运行时相同。一次编译预留估算值 512 MiB（这只是调度估算值，不是强制上限；编译器亲和性沙箱的峰值、上限、超估算次数和内存失败次数会记录并导出到监控指标），其他工作预留 256 MiB。
+- 工作按服务端指定的权威类别分为四类：**进行中比赛**（`live_contest`，优先级 0 的提交）、**普通**（`ordinary`，优先级 1 的练习提交）、**验证**（`verification`，重测/低优先级提交、Hack 和自测；AI 验证预留使用独立的 FIFO 队列，不会阻塞正式验证队列），以及**后台**（`background`，`AiExecution` 任务和优先级 4 的影子提交）。未触发防饿死时，各队列按 `live_contest`、`ordinary`、正式 `verification`、AI `verification`、`background` 的顺序启动，同类内先进先出。
+- 调度器只检查这 5 条队列的队头。仅针对 AI 自身上限的等待（等待 `aiExecutionSlots` 或 `memoryBudget − officialMemoryReserve`）不计入正式准入和被插队统计：普通提交不会排在仅等待自身配额的 AI 工作后面。共享内存释放时，进行中比赛、普通与正式验证工作保持优先；较早等待的 AI 请求只在 AI 请求之间优先使用归还的 AI 配额。为避免饿死，一旦有 8 个更新的预留已启动（`MAX_BYPASSES = 8`）或最老队头已等待至少 5,000 毫秒（`AGING_MS = 5000`），就会停止后续插队，直到该队头得以运行或被取消（老化的 AI 队头只排空更新的 AI 工作，不会空置正式评测槽）。这限制的是插队次数与等待，而不是正在运行程序的实际耗时。不支持抢占或跨评测机迁移。
+- 并发的 AI 与后台预留同时受 `aiExecutionSlots` 和 `memoryBudget − officialMemoryReserve` 限制；正式工作可用满 `memoryBudget`。单槽位评测机上，`officialMemoryReserve` 为 `0`，`aiExecutionSlots` 为 `1`。
+- 需要超过全部 `memoryBudget` 的工作——或需要超过 `memoryBudget − officialMemoryReserve` 的 AI/后台工作——需要所有评测槽空闲（独占静默窗口），单独占用整个 `memoryBudget`，并阻塞哪怕声明 0 内存的预留。持续有新工作到达时，受保护的队头会排空评测机以形成该窗口。
+- 取消会移除等待中的工作；清理失败时工作目录与内存预留都会归还。
+- 下载有单独的队列，大小为 `maxConcurrentDownloads`，与每进程 16 个并发 `stat`、4 个并发流式哈希独立限制。
 - AI 任务另外最多同时运行三个 AI 流程，最多接受八个请求；这些不是额外的评测槽，也不能配置。
+- **旧版评测机：** 判题协议 9 保持兼容。早于 `executionScheduling: 1` 的评测机不会发送 `executionStatus` 报告（其工作进程指标缺失/未知），也无法执行新的本地预留、内存保留、防插队保护或受限文件校验。请排空、更新并重启每台远程评测机以获得这些保证。
 
 提高 `taskConsumingThreads` 或 AI 并发不会增加评测能力：只有评测槽（以及它们背后的 CPU 和内存）才会。
 

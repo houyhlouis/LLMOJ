@@ -40,6 +40,12 @@
 .toolbarMenuIconItem {
   width: 43px;
   padding: 0 !important;
+
+  // These are at the right end, and a phone ends there. (Semantic's direction="left" would show the closed menu.)
+  > :global(.menu) {
+    left: auto !important;
+    right: 0 !important;
+  }
 }
 
 .sectionBorder {
@@ -49,7 +55,7 @@
 .sectionSegment {
   border-radius: 0 !important;
 
-  &[data-type=Text] {
+  &[data-type="Text"] {
     padding: 0 !important;
 
     textarea {
@@ -98,20 +104,42 @@
   white-space: nowrap;
 }
 
-.noSampleDimmer {
-  margin-left: -1px;
-  width: calc(100% + 2px);
-  padding-left: 1px;
-  padding-right: 1px;
+.noSample {
+  min-height: 120px !important;
+}
 
-  :global(.dimmer) {
-    background-color: rgba(255, 255, 255, 0.6) !important;
-    z-index: initial;
-  }
+.localeNote {
+  margin-left: 0.4em;
+  color: var(--theme-secondary-title);
+  font-weight: normal;
+}
 
-  > .sectionSegment {
-    margin-bottom: 0 !important;
+.hint {
+  margin: 0 0 0.75em;
+  color: var(--theme-secondary-title);
+}
+
+.draftNotice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  min-height: 28px; // with or without the button
+  margin-top: 6px;
+  color: var(--theme-secondary-title);
+  font-size: 0.92em;
+
+  :global(.ui.button) {
+    margin: 0;
   }
+}
+
+.removedLanguage {
+  margin-top: 0 !important;
+}
+
+.missingSections :global(.ui.list) {
+  margin: 0.5em 0 0.75em 1.25em; // with room for the bullets
 }
 
 .mobileSampleHeader {
@@ -138,9 +166,10 @@
     }
   }
 
+  // The buttons have a line of their own
   .headerTitle {
-    flex: 1;
-    min-width: 180px;
+    flex: 1 0 calc(100% - 60px);
+    min-width: 0;
   }
 
   .typeDropdown {
@@ -166,10 +195,16 @@
       min-width: 0;
       min-height: 43px;
 
-      :global(.input), input {
+      :global(.input),
+      input {
         min-width: 0;
         width: 100%;
       }
+    }
+
+    // A number leaves room for the buttons
+    &.sampleToolbar > .toolbarMenuInputItem {
+      flex: 1 !important;
     }
 
     > :global(.right.menu) {
@@ -181,8 +216,13 @@
     :global(.item) {
       min-height: 43px;
       white-space: nowrap;
-      padding-left: 12px !important;
-      padding-right: 12px !important;
+      padding-left: 10px !important;
+      padding-right: 10px !important;
+    }
+
+    // A sample's controls fit in one line without the icons, which say the same as their text
+    .sectionType > :global(.text) > :global(.icon) {
+      display: none;
     }
 
     .toolbarMenuIconItem {

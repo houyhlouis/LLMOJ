@@ -41,7 +41,12 @@ test("native package review, transfer, semantic readback and transactional rollb
   const {bareProblemServices} = require("./problem-test-services.cjs");
   const {readPackageZip, packageDigest} = require("./problem-package.ts");
 
-  const entities = [User, Auth, Grant, Rule, File, Problem, Sample, Settings, Tag, TagMap, Localized, Mapping, Upload, Plan, Audit];
+  const {ProblemStatementRevisionEntity: Revision}=require("./problem-statement-revision.entity.ts");
+  const {AiGeneratedFileEntity: Protected} = require("../ai/ai-generated-file.entity.ts");
+  const {AiManifestFileEntity: Owned} = require("../ai/ai-testdata-manifest.entity.ts");
+  const {ProblemActiveDataEntity: Active} = require("./problem-active-data.entity.ts");
+  const {ProblemDataVersionEntity: Version} = require("./problem-data-version.entity.ts");
+  const entities = [User, Auth, Grant, Rule, File, Problem, Revision, Sample, Settings, Tag, TagMap, Localized, Mapping, Upload, Plan, Audit, Protected, Owned, Active, Version];
   const options = require("js-yaml").load(await fs.readFile(configPath, "utf8")).services.database;
   assert.equal(options.database, "llmoj_test_problem_package");
   const prefix = "pkg_" + randomBytes(6).toString("hex") + "_";
@@ -102,8 +107,12 @@ test("native package review, transfer, semantic readback and transactional rollb
   });
   const {types, config} = judgeTypes();
   Object.assign(config.config.resourceLimit, {problemAdditionalFileFiles:100, problemAdditionalFileSize:10**6});
+  const versions=await require("./problem-test-services.cjs").trackJudgingData(db);
   const problems = bareProblemServices();
   problems.connection=db;
+  problems.problemRepository=repo(Problem);
+  problems.problemFileRepository=repo(Mapping);
+  problems.submissionService={setSubmissionsPublic:async()=>{}};
   problems.problemTypeFactoryService=types;
   problems.localizedContentService = new LocalizedContentService(repo(Localized), {cacheDelete:async()=>{}});
   const uploads = new ProblemArchiveUploadService(db,access,privileges,store,locks);
@@ -123,7 +132,7 @@ test("native package review, transfer, semantic readback and transactional rollb
   async function state() {
     return {
       objects:[...objects].map(([k,b])=>[k,hash(b)]).sort(),
-      counts:await Promise.all([File, Problem, Settings, Sample, Mapping, Localized, Audit].map(e=>repo(e).count())),
+      counts:await Promise.all([File, Problem, Settings, Sample, Mapping, Localized, Audit, Protected].map(e=>repo(e).count())),
     };
   }
   async function inspect(owner, id) {
@@ -160,8 +169,13 @@ test("native package review, transfer, semantic readback and transactional rollb
       assert.deepEqual(created,replay);
       assert.equal((await repo(Plan).findOneByOrFail({id:plan.id})).receipt.problemId,created.problemId);
       const first = await repo(Problem).findOneByOrFail({id:created.problemId});
+      const pointer=await repo(Active).findOneByOrFail({problemId:first.id});
+      assert.equal(Number(pointer.generation),1);
+      assert.equal(pointer.digest,(await versions.current(first)).digest);
       assert.equal(first.isPublic,false);
+      assert.equal(first.privateTestData,true, "old archives lack a classification");
       assert.equal(first.ownerId,setter.id);
+      assert.equal(String((await repo(Revision).findOneByOrFail({problemId:first.id})).revision),"1");
       assert.equal(first.displayId,null);
       assert.deepEqual((await repo(Sample).findOneByOrFail({problemId:first.id})).data,[{inputData:"5\n",outputData:"5\n"}]);
       const exported = await api().export(setter,{problemId:first.id});
@@ -174,9 +188,108 @@ test("native package review, transfer, semantic readback and transactional rollb
       assert.notEqual(second.problemId,first.id);
       assert.equal((await repo(Problem).findOneByOrFail({id:second.problemId})).ownerId,importer.id);
       assert.equal((await api().export(importer,second)).digest, exported.digest);
-      if (name === "traditional") traditional={problemId:first.id,session,fixture};
+      if (name === "traditional") traditional={problemId:first.id,session,fixture,copy:second.problemId};
     });
   }
+
+  await t.test("the imported history governs validation failures and survives private re-export",async()=>{
+    const {seedValidation,checkTransferredValidation}=require("../ai/ai-transfer-validation.fixture.cjs");
+    const source=await apply(setter,await inspect(setter,await sealed(setter,traditional.fixture)));
+    const old=await repo(Mapping).findBy({...source,type:"TestData"});
+    const oldHashes=new Set(old.map(row=>hash(objects.get(row.uuid))));
+    assert.deepEqual(new Set((await repo(Protected).findBy(source)).map(row=>row.sha256)),oldHashes);
+    const [removed,held]=await seedValidation(db,source.problemId,objects);
+    const outgoing=await api().export(setter,source);
+    assert.equal(outgoing.package.version,2);
+    const plan=await inspect(importer,await sealed(importer,objects.get(outgoing.download.url.slice(8))));
+    assert.equal(plan.report.digest,outgoing.digest);
+    const copy=await apply(importer,plan);
+    const hashes=new Set((await repo(Protected).findBy(copy)).map(row=>row.sha256));
+    assert(!hashes.has(removed));
+    assert.deepEqual(hashes,new Set([...oldHashes,held]));
+    await checkTransferredValidation(db,copy.problemId,objects);
+  });
+
+  await t.test("publishing a transferred problem preserves the data boundary even without an originating job", async () => {
+    const {ProblemController} = require("./problem.controller.ts");
+    const viewer = await user("viewer");
+    const downloads = Object.assign(Object.create(ProblemController.prototype), {
+      problemService:problems, problemFiles:problems,
+      problemAccess:Object.assign(Object.create(access), {
+        userHasPermission:async (_, problem, right) => right === "View" && problem.isPublic
+      }),
+      fileService:{signDownloadLink:async ({uuid})=>objects.get(uuid).toString("hex")}
+    });
+    const transfer = async (privateTestData, filename) => {
+      const source = await apply(setter, await inspect(setter,await sealed(setter,traditional.fixture)));
+      await repo(Problem).update(source.problemId,{privateTestData});
+      const bytes = Buffer.from("private archive");
+      const uuid = randomUUID();
+      objects.set(uuid,bytes);
+      await repo(File).insert({uuid,uploadTime:new Date(),size:bytes.length,sha256:hash(bytes)});
+      await repo(Mapping).insert({...source,filename,type:"TestData",uuid});
+      const exported = await api().export(setter,source);
+      const zip = objects.get(exported.download.url.slice(8));
+      const plan = await inspect(importer,await sealed(importer,zip));
+      assert.equal(plan.report.digest,exported.digest);
+      const {problemId} = await apply(importer,plan);
+      const copy = await problems.findProblemById(problemId);
+      await problems.setProblemPublic(copy,true);
+      const stored = await repo(Mapping).findOneByOrFail({problemId,filename});
+      assert.deepEqual(objects.get(stored.uuid),bytes);
+      return downloads.downloadProblemFiles(viewer,{problemId,type:"TestData",filenameList:[filename]});
+    };
+    assert.deepEqual(await transfer(true,"renamed.zip"),{error:"PERMISSION_DENIED"});
+    assert.deepEqual(await transfer(false,"sample-managed-"+randomUUID()+"-original.zip"),{error:"PERMISSION_DENIED"});
+    assert.deepEqual(await transfer(false,"ordinary.zip"),{downloadInfo:[
+      {filename:"ordinary.zip",downloadUrl:Buffer.from("private archive").toString("hex")}
+    ]});
+  });
+
+  await t.test("decimal weights survive export, review and storage by the next owner", async () => {
+    const problemId = traditional.copy;
+    const {judgeInfo} = await repo(Settings).findOneByOrFail({problemId});
+    const [first, second] = judgeInfo.subtasks;
+    first.points = 14.5;
+    second.points = 85.5;
+    first.scoringType = "Sum";
+    first.testcases = [4.25,95.75].map(points => ({...first.testcases[0], points}));
+    await repo(Settings).update({problemId}, {judgeInfo});
+    const exported = await api().export(importer,{problemId});
+    const bytes = objects.get(exported.download.url.slice(8));
+    const plan = await inspect(setter,await sealed(setter,bytes));
+    assert.deepEqual(plan.report.subtasks.map(group => group.points), [14.5,85.5]);
+    assert.deepEqual(plan.report.subtasks[0].testcases.map(c => c.points), [4.25,95.75]);
+    const received = await apply(setter,plan);
+    const stored = await repo(Settings).findOneByOrFail({problemId:received.problemId});
+    assert.deepEqual(stored.judgeInfo.subtasks, judgeInfo.subtasks);
+    assert.equal((await api().export(setter,received)).digest, exported.digest);
+  });
+
+  await t.test("a rolled-back history write retries the same sealed files once with a fresh draft and receipt",async()=>{
+    const plan=await inspect(setter,traditional.session);
+    const before=await repo(Problem).count(), audits=await repo(Audit).count();
+    const create=problems.createProblem;
+    const attempts=[];
+    problems.createProblem=(owner,type,statement,tags,save,authorize)=>
+      create(owner,type,statement,tags,async(draft,manager,saved)=>{
+        await save(draft,manager,saved);
+        attempts.push({problemId:draft.id,files:(await manager.findBy(Mapping,{problemId:draft.id})).map(f=>f.uuid).sort()});
+        assert(await manager.countBy(Protected,{problemId:draft.id}));
+        if(attempts.length===1) throw Object.assign(new Error("snapshot changed"),{driverError:{errno:1020}});
+      },authorize);
+    let result;
+    try {result=await apply(setter,plan);}
+    finally {problems.createProblem=create;}
+    assert.equal(attempts.length,2);
+    assert.notEqual(attempts[0].problemId,attempts[1].problemId);
+    assert.deepEqual(attempts[0].files,attempts[1].files);
+    assert.equal(await repo(Protected).countBy({problemId:attempts[0].problemId}),0);
+    assert.equal(result.problemId,attempts[1].problemId);
+    assert.deepEqual(await apply(setter,plan),result);
+    assert.equal(await repo(Problem).count(),before+1);
+    assert.equal(await repo(Audit).count(),audits+1);
+  });
 
   await t.test("after a lost commit acknowledgement every registered object survives and the receipt works without the upload",async () => {
     const session=await sealed(setter,traditional.fixture), plan=await inspect(setter,session);
@@ -200,6 +313,11 @@ test("native package review, transfer, semantic readback and transactional rollb
 
   await t.test("attachment and data grants are independent; auth changes while building a ZIP release no URL",async () => {
     const req={problemId:traditional.problemId};
+    const bytes=require("../archive/zip.fixture.cjs").zip([{name:"PRIVATE_HELPER.cpp",data:"PRIVATE_ARCHIVE_CONTROL"}]);
+    const uuid=randomUUID(), filename="sample-managed-"+randomUUID()+"-original.zip";
+    objects.set(uuid,bytes);
+    await repo(File).insert({uuid,uploadTime:new Date(),size:bytes.length,sha256:hash(bytes)});
+    await repo(Mapping).insert({...req,type:"TestData",filename,uuid});
     await deny("DownloadProblemAttachments");
     // A killed exporter left its work tree on disk. The next owner reclaims only abandoned native-package trees.
     const abandoned=path.join(process.env.HYHOJ_ARCHIVE_WORK_DIRECTORY,"llmoj-package-v1-Aabc11");
@@ -213,6 +331,10 @@ test("native package review, transfer, semantic readback and transactional rollb
     await fs.writeFile(file,objects.get(omitted.download.url.slice(8)));
     const parsed=await readPackageZip(file,path.join(root,"view"),types,true);
     assert(parsed.data.files.every(f=>f.type==="TestData"));
+    const original=parsed.data.files.findIndex(f=>f.filename===filename);
+    assert(original>=0);
+    assert.deepEqual(await fs.readFile(parsed.paths[original]),bytes);
+    assert(!JSON.stringify(parsed.data.statement).includes("PRIVATE_ARCHIVE_CONTROL"));
     assert(!JSON.stringify(parsed).includes("题意.txt"));
     assert.equal(packageDigest(parsed.data),omitted.digest);
     await clearDeny();
@@ -239,9 +361,9 @@ test("native package review, transfer, semantic readback and transactional rollb
       if (fault==="grant") afterUpload=()=>repo(Grant).delete(delegation);
       if (fault==="bytes") corrupt=true;
       if (fault==="semantic") problems.createProblem=(owner,type,statement,tags,onCreated,authorize) =>
-        originalRead(owner,type,statement,tags,async (p,manager)=>{
+        originalRead(owner,type,statement,tags,async (p,manager,saved)=>{
           await manager.update(Sample,{problemId:p.id},{data:[]});
-          await onCreated(p,manager);
+          await onCreated(p,manager,saved);
         },authorize);
       try {
         const codes={quota:"TOO_MANY_FILES",grant:"PERMISSION_DENIED",bytes:"ZIP_INTEGRITY_ERROR",semantic:"PLAN_MISMATCH"};

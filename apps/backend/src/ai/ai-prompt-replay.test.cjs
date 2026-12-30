@@ -182,7 +182,8 @@ test("non-exact rating and eight-query no-match reviews stay within recorded req
   };
   svc.checkpoint = async () => {};
   svc.assertJob = svc.assertSnapshot = async () => ({ id: 1 });
-  svc.commitProblem = async (_job, _snapshot, write) => write({ update: async () => {} });
+  svc.problems.applyStatement=async()=>({revision:"updated"});
+  svc.commitProblem = async (_job, _snapshot, write) => write({},{});
   const config = { llm: { type: "chat" }, search: { type: "tavily", apiKey: ["fixture", "only"].join("-") } };
   const old = provider.generateText;
   provider.generateText = async (_config, system, prompt) => {
@@ -340,7 +341,7 @@ test("metadata requests omit persistence fields and do not grow with generated f
     tag = { id: tagId };
   svc.problemTags = {
     getAllProblemTags: async () => [tag],
-    getProblemTagAllLocalizedNames: async () => ({ en_US: "Addition", zh_CN: "相加" })
+    tagCatalog: async () => [{id:tag.id,names:{en_US:"Addition",zh_CN:"相加"}}]
   };
   svc.discussions = { userHasCreateDiscussionPermission: async () => true };
   svc.checkpoint = async () => {};

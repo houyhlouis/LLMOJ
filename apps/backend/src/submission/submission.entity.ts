@@ -44,6 +44,14 @@ export class SubmissionEntity {
   @Index()
   taskId: string;
 
+  // Keep the original queue ordering even after contest end. A legacy
+  // writer can replace taskId without knowing about these columns.
+  @Column({ type: "double", nullable: true })
+  judgePriority?: number;
+
+  @Column({ type: "varchar", length: 36, nullable: true })
+  judgePriorityTaskId?: string;
+
   // By default it equals to the problem's isPublic
   @Column({ type: "boolean" })
   @Index()

@@ -31,6 +31,7 @@ function sourceIdentity(job: AiJobEntity, role: string, source: string) {
     snapshot: state.testdataSnapshotHash,
     contract: state.workflow?.contract?.value,
     plan: state.plan,
+    judging: state.judging,
     qualityPlan: state.qualityPlan,
     headers: state.protocolExtraSourceFiles
   });

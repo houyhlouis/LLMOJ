@@ -49,6 +49,11 @@ const [maxUserTokens, maxUserRequests, maxJobRequests, maxConcurrent] = [
 ];
 
 export class AiPolicyDto {
+  @ValidateIf((_, v) => v !== undefined)
+  @IsString()
+  @MaxLength(64)
+  revision?: string;
+
   @ApiProperty({ description: "No AI provider request starts while paused." })
   @IsBoolean()
   paused: boolean;

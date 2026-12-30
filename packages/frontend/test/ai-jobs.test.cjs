@@ -74,14 +74,15 @@ function jobList(jobs, options = {}) {
     user: true,
     component: "AiJobList",
     ...options,
-    props: { onCompleted: () => completed.push(true), ...options.props },
+    props: { onCompleted: ({ id }) => completed.push(id), ...options.props },
     deps: {
       "./api": {
         aiCall: (method, body) => api.answer(method, body),
         aiText: (zh, en) => en,
         actionName: value => value,
         attentionText: attention => attention.code,
-        stageKindName: value => value
+        stageKindName: value => value,
+        stepText: value => value
       },
       "@/utils/hooks/usePoll": {
         usePoll(callback) {
@@ -272,6 +273,41 @@ test("the filter for jobs that need attention ends with the last of them", async
   await h.poll();
   assert.deepEqual(h.ids(), [uuid(1), uuid(2)]);
   assert.ok(h.has("Show only these"));
+});
+
+test("a row says whether the data a job made judges submissions, and the page learns which job completed", async () => {
+  const publication = (state, activated = 0) => ({ publication: { state, activated } });
+  const jobs = [
+    job(1, publication("active", 20)),
+    job(2, publication("pending")),
+    job(3, publication("superseded")),
+    job(4, publication("unknown", null)),
+    job(5, publication("none")),
+    job(6),
+    job(7, { state: "running", ...publication("none") })
+  ];
+  const h = jobList(jobs);
+  await h.poll();
+  const rows = Object.fromEntries(
+    h
+      .all(node => node.type === "li")
+      .map(row => [row.props["data-job"], /Generated test data: ",?"?([^"]*)/.exec(JSON.stringify(row))?.[1]])
+  );
+  assert.deepEqual(
+    [1, 2, 3, 4, 5, 6, 7].map(n => rows[uuid(n)]),
+    [
+      "used for judging now",
+      "awaiting approval, not used for judging yet",
+      "replaced by other data since",
+      "it's unknown whether it is used for judging",
+      undefined,
+      undefined,
+      undefined
+    ]
+  );
+  h.api.touch(jobs[6], { state: "completed" });
+  await h.poll();
+  assert.deepEqual(h.completed, [uuid(7)]);
 });
 
 test("the focus goes to the first of the older jobs", async () => {

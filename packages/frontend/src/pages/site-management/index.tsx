@@ -14,6 +14,7 @@ import {
   SiteSettings
 } from "./api";
 import AiPolicySection from "./AiPolicySection";
+import AiRolloutSection from "./AiRolloutSection";
 import JudgePolicySection from "./JudgePolicySection";
 import AiEndpointsSection from "./AiEndpointsSection";
 import TestDataRetentionSection from "./TestDataRetentionSection";
@@ -28,6 +29,9 @@ export const SiteManagementPage = observer(() => {
   const [loading, setLoading] = useState(false);
   const [pending, setPending] = useState(false);
   const [reload, setReload] = useState(0);
+  // The pause belongs to the AI limits, and the rollout is saved together with it
+  const [aiSaved, setAiSaved] = useState(0);
+  const [rolloutSaved, setRolloutSaved] = useState(0);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const mounted = useRef(true);
@@ -207,7 +211,8 @@ export const SiteManagementPage = observer(() => {
             }}
           />
           <JudgePolicySection />
-          <AiPolicySection />
+          <AiPolicySection refreshKey={rolloutSaved} onSaved={() => setAiSaved(value => value + 1)} />
+          <AiRolloutSection refreshKey={aiSaved} onSaved={() => setRolloutSaved(value => value + 1)} />
           <AiEndpointsSection />
           <TestDataRetentionSection />
           <DiagnosticsSection />

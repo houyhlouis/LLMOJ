@@ -57,6 +57,12 @@ export class QueryDiscussionsResponseDto {
   @ApiProperty()
   count?: number;
 
+  @ApiProperty({ required: false, nullable: true, type: String })
+  nextCursor?: string | null;
+
+  @ApiProperty({ required: false, nullable: true, type: String })
+  previousCursor?: string | null;
+
   // To display the search filters
   @ApiProperty()
   filterPublisher?: UserMetaDto;

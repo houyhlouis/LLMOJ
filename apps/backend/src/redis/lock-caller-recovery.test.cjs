@@ -108,12 +108,16 @@ test("rolling back submission cancellation keeps its active job and outbox uncha
     lockSubmission: (_submission, _withProblem, callback) =>
       locks.lock("submission", () => callback({ ...state.submission })),
     getSubmissionDetail: async () => ({ submissionId: 17, result: {} }),
+    judgeQueueService: {
+      cancel: async (taskId, manager) => assert.equal(manager.jobs.delete(taskId), true)
+    },
     judgeGateway: {
-      cancelTask: async taskId => assert.equal(state.jobs.delete(taskId), true)
+      notifyCancellation: async taskId => assert.equal(state.jobs.has(taskId), false)
     },
     connection: {
       transaction: async (_isolation, work) => {
         const manager = {
+          jobs: new Set(state.jobs),
           pendingOutbox: [],
           save: async row => {
             if (row.id) manager.submission = { ...row };
@@ -123,6 +127,7 @@ test("rolling back submission cancellation keeps its active job and outbox uncha
         if (injectLoss) loseLease();
         // The MariaDB suite exercises this commit check through TypeORM's real subscriber.
         assertLockLeasesHeld();
+        state.jobs = manager.jobs;
         state.submission = manager.submission;
         state.outbox.push(...manager.pendingOutbox);
       }
@@ -179,12 +184,14 @@ test("judge failure delivery and recovery report lost ownership and tolerate a s
   assert.equal(errors.mock.callCount(), 2);
 });
 
-test("a fixed self-evaluation set committed before lease loss is recovered exactly once by the judge queue", async () => {
+test("fixed set admission rolls back on lease loss and the queue recovers legacy missing jobs exactly once", async () => {
   const sets = [];
   const jobs = new Map();
   let inserts = 0;
+  let injectLoss = true;
   const manager = {
     createQueryBuilder() {
+      const target = this;
       return {
         insert() {
           return this;
@@ -204,22 +211,38 @@ test("a fixed self-evaluation set committed before lease loss is recovered exact
           return this;
         },
         async execute() {
-          inserts++;
-          jobs.set(this.row.taskId, this.row);
+          target.store(this.row);
         }
       };
+    },
+    store(row) {
+      if (!jobs.has(row.taskId)) {
+        jobs.set(row.taskId, row);
+        inserts++;
+      }
     }
   };
   const db = {
     manager,
     query: async () => [...jobs.values()],
+    transaction: async (_isolation, work) => {
+      const pending = [];
+      const tx = {
+        ...manager,
+        findOne: async (_entity, { where }) => where,
+        save: async (entity, row) => {
+          assert.equal(entity, SelfEvalSetEntity);
+          pending.push(() => sets.push(row));
+          if (injectLoss) loseLease();
+        },
+        store: row => pending.push(() => manager.store(row))
+      };
+      await work(tx);
+      assertLockLeasesHeld();
+      pending.forEach(commit => commit());
+    },
     getRepository: entity => ({
       findOneBy: async () => sets[0],
-      create: row => row,
-      save: async row => {
-        sets.push(row);
-        loseLease();
-      },
       createQueryBuilder: () => ({
         select() {
           return this;
@@ -231,10 +254,14 @@ test("a fixed self-evaluation set committed before lease loss is recovered exact
       })
     })
   };
-  const selfEval = Object.assign(Object.create(SelfEvalService.prototype), { db, locks: lockFixture() });
+  const selfEval = Object.assign(Object.create(SelfEvalService.prototype), {
+    db,
+    locks: lockFixture(),
+    problemLocks: { lockProblemById: (id, _mode, work) => work({ id }) }
+  });
   const queue = Object.assign(Object.create(JudgeQueueService.prototype), {
     connection: db,
-    taskServices: new Map([[JudgeTaskType.SelfEvalPrepare, selfEval]]),
+    taskServices: new Map([[JudgeTaskType.SelfEval, selfEval], [JudgeTaskType.SelfEvalPrepare, selfEval]]),
     tasksMissingJobs: new Set(),
     notifyJobsAvailable() {}
   });
@@ -248,17 +275,30 @@ test("a fixed self-evaluation set committed before lease loss is recovered exact
     judgeInfo: { selfEval: { subtaskIds: [1] } }
   };
   await assert.rejects(selfEval.prepareContext(ctx, { id: 2 }, true), LockLeaseLostError);
+  assert.equal(sets.length, 0);
+  assert.equal(jobs.size, 0);
+  injectLoss = false;
+  assert.deepEqual(await selfEval.prepareContext(ctx, { id: 2 }, true), { ok: true });
   assert.equal(sets.length, 1);
   assert.equal(sets[0].status, "Pending");
-  assert.equal(jobs.size, 0);
-  assert.deepEqual(await selfEval.prepareContext(ctx, { id: 2 }, true), { ok: true });
-  await queue.recoverActiveTasks();
-  assert.equal(jobs.size, 0);
-  await queue.recoverActiveTasks();
-  await queue.recoverActiveTasks();
   assert.equal(inserts, 1);
   assert.deepEqual([...jobs.keys()], [sets[0].taskId]);
+
+  // Older releases could save the set without a job. A repeated prepare repairs this immediately.
+  jobs.clear();
+  assert.deepEqual(await selfEval.prepareContext(ctx, { id: 2 }, true), { ok: true });
+  assert.equal(sets.length, 1);
+  assert.equal(inserts, 2);
+  assert.deepEqual([...jobs.keys()], [sets[0].taskId]);
+  jobs.clear();
+  await queue.recoverActiveTasks();
+  assert.equal(jobs.size, 0);
+  await queue.recoverActiveTasks();
+  await queue.recoverActiveTasks();
+  assert.equal(inserts, 3);
+  assert.deepEqual([...jobs.keys()], [sets[0].taskId]);
   assert.equal(jobs.get(sets[0].taskId).state, "Queued");
+  assert.equal(jobs.get(sets[0].taskId).type, JudgeTaskType.SelfEvalPrepare);
 });
 
 test("file maintenance loses its lease after reading a batch; only a current run removes the orphan", async () => {
@@ -268,7 +308,7 @@ test("file maintenance loses its lease after reading a batch; only a current run
   const files = Object.assign(Object.create(FileService.prototype), {
     minioClient: {
       listObjectsV2: () => Array.from(stored, name => ({ name, lastModified: new Date(0) })),
-      removeObjects: async (_bucket, names) => names.forEach(name => stored.delete(name))
+      removeObjects: async (_bucket, names) => { names.forEach(name => stored.delete(name)); return []; }
     },
     fileRepository: {
       manager: { findBy: async () => [] },
@@ -278,12 +318,13 @@ test("file maintenance loses its lease after reading a batch; only a current run
       }
     }
   });
+  require("../file/deletion-fixture.cjs").deletionFixture(files, new Set(["registered"]));
   const maintain = () => locks.lock("maintenance", () => files.runMaintainceTasks());
   await assert.rejects(maintain(), LockLeaseLostError);
   assert.deepEqual([...stored], ["registered", "orphan"]);
   injectLoss = false;
-  assert.deepEqual(await maintain(), { checked: 2, deleted: 1 });
-  assert.deepEqual(await maintain(), { checked: 1, deleted: 0 });
+  assert.deepEqual(await maintain(), { checked: 2, requested: 1, deleted: 1 });
+  assert.deepEqual(await maintain(), { checked: 1, requested: 0, deleted: 0 });
   assert.deepEqual([...stored], ["registered"]);
 });
 
@@ -449,11 +490,18 @@ test(
     await locks.lock("judge-connect", () =>
       locks.lockReadWrite("judge-config", "Read", async () => {
         await judges.setJudgeClientOnlineSessionId(judge, "current");
-        await judges.updateJudgeClientCapabilities(judge, { protocolVersion: 7 });
+        await judges.updateJudgeClientCapabilities(judge, { protocolVersion: 7 }, "current");
       })
     );
     assert.equal(await redis.get(key), "current");
     assert.equal(await redis.get("judge-client-capabilities:19"), '{"protocolVersion":7}');
+    const [active, never] = await judges.diagnosticStates([19, 20]);
+    assert.deepEqual([active.online, active.capabilities.protocolVersion, never.online, never.revoked], [true, 7, false, null]);
+    await judges.updateJudgeClientCapabilities(judge, { protocolVersion: 8 }, "obsolete");
+    await judges.noteConnected([{ id: 19, sessionId: "obsolete" }]);
+    assert.deepEqual((await judges.diagnosticStates([19]))[0], active);
+    await judges.noteConnected([{ id: 19, sessionId: "current" }]);
+    assert.ok((await judges.diagnosticStates([19]))[0].seenAt >= active.seenAt);
     let dispatched;
     await assert.rejects(
       locks.lockReadWrite("judge-config", "Read", async () => {

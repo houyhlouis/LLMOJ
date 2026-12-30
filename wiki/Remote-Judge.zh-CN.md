@@ -161,7 +161,7 @@ sudo journalctl -u libreoj-judge.service -n 50 --no-pager
 
 ## 更新远程评测机
 
-升级或回滚站点不会自动更新远程评测机：每次站点升级或回滚后，都请单独更新并重启每台远程评测机：
+升级或回滚站点不会自动更新远程评测机：每次站点升级或回滚后，都请单独更新并重启每台远程评测机（启用本地保留内存、分类队列防饿死、受限文件校验及 `executionScheduling: 1` 工作进程指标均需要更新；更早的协议 9 评测机仍兼容，但不提供这些保证）：
 1. 在站点的 **评测机状态** 页面将其[排空](Distributed-Judging.zh-CN.md#排空密钥与能力)，等到显示 **已排空**。然后停止它：`sudo systemctl stop libreoj-judge.target`。
 2. 在网站服务器上运行 `sudo /opt/LLMOJ/runtime/node/bin/node /opt/LLMOJ/deploy/active-revision.mjs --prefix /opt/LLMOJ --json`，确认 `"status": "verified"`，再在远程评测机的 `/opt/LLMOJ` 中拉取并检出该 40 位 `"commit"`（`sudo git -C /opt/LLMOJ fetch origin && sudo git -C /opt/LLMOJ checkout WEB_SERVER_VERIFIED_COMMIT`），并按[第 1 步](#1-下载与站点相同的版本)核对 `git -C /opt/LLMOJ rev-parse HEAD` 与它一致。删除原生模块的构建目录，以便用新的构建工具重新配置：`sudo rm -rf apps/judge/build packages/simple-sandbox/build`。然后按[第 2 步](#2-安装-nodejs-和-pnpm-并构建评测机)安装并构建；`pnpm install` 会安装新版本锁定的依赖。
 3. 用与[第 4 步](#4-保存密钥并生成配置)相同的变量再次运行 `configure-judge.py`。它保留已有配置，并在评测机账户不存在时创建它。沙箱启动器之前的版本整个评测机以 root 运行，没有该账户。

@@ -23,8 +23,8 @@ const toDraft = (policy: AiPolicy): Draft => ({
 });
 
 /** The policy a draft describes, or null when a number is missing or outside its range. */
-function fromDraft(draft: Draft): AiPolicy {
-  const policy = { paused: draft.paused } as AiPolicy;
+function fromDraft(draft: Draft, revision?: string): AiPolicy {
+  const policy = { ...(revision === undefined ? {} : { revision }), paused: draft.paused } as AiPolicy;
   for (const field of FIELDS) {
     const text = draft[field].trim();
     const value = Number(text);
@@ -35,13 +35,22 @@ function fromDraft(draft: Draft): AiPolicy {
   return policy;
 }
 
-export default observer(function AiPolicySection() {
+export default observer(function AiPolicySection({
+  refreshKey,
+  onSaved
+}: {
+  /** Changes when settings that belong together were saved elsewhere on the page */
+  refreshKey?: unknown;
+  onSaved?: () => void;
+}) {
   const _ = useLocalizer("site_management");
   const [policy, setPolicy] = useState<AiPolicy>(null);
   const [draft, setDraft] = useState<Draft>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  // Somebody else has changed the settings since they were read
+  const [outdated, setOutdated] = useState(false);
   const mounted = useRef(true);
   const busy = useRef(false);
 
@@ -58,8 +67,10 @@ export default observer(function AiPolicySection() {
     return _(".request_failed");
   }
 
-  useEffect(() => {
-    void getAiPolicy()
+  const read = () => {
+    setOutdated(false);
+    setError("");
+    return getAiPolicy()
       .then(value => {
         if (!mounted.current) return;
         setPolicy(value);
@@ -68,13 +79,20 @@ export default observer(function AiPolicySection() {
       .catch(value => {
         if (mounted.current) setError(errorMessage(value));
       });
-  }, []);
+  };
+  // What is being typed stays. If it has become outdated, saving says so.
+  const typing = useRef(false);
+  useEffect(() => {
+    if (!typing.current) void read();
+  }, [refreshKey]);
 
-  const next = draft && fromDraft(draft);
+  const next = draft && fromDraft(draft, policy?.revision);
   const dirty =
     !!policy &&
     !!draft &&
     (!next || FIELDS.some(field => next[field] !== policy[field]) || next.paused !== policy.paused);
+
+  typing.current = dirty;
 
   async function save() {
     if (!appState.currentUser?.isAdmin || busy.current || !dirty) return;
@@ -92,8 +110,12 @@ export default observer(function AiPolicySection() {
       setPolicy(saved);
       setDraft(toDraft(saved));
       setMessage(_(".ai.saved"));
+      onSaved?.();
     } catch (value) {
-      if (mounted.current) setError(_(".save_unconfirmed", { error: errorMessage(value) }));
+      if (!mounted.current) return;
+      if (value instanceof AiPolicyRequestError && value.result.requestErrorCode === "AI_POLICY_CHANGED")
+        setOutdated(true);
+      else setError(_(".save_unconfirmed", { error: errorMessage(value) }));
     } finally {
       busy.current = false;
       if (mounted.current) setPending(false);
@@ -113,6 +135,14 @@ export default observer(function AiPolicySection() {
       <p>{_(".ai.introduction")}</p>
       {error && <Message negative role="alert" content={error} />}
       {message && <Message positive role="status" content={message} />}
+      {outdated && (
+        <Message warning role="alert">
+          <p>{_(".rollout.changed")}</p>
+          <Button type="button" size="small" onClick={() => void read()}>
+            {_(".rollout.reload")}
+          </Button>
+        </Message>
+      )}
       {draft && (
         <Form>
           <Form.Checkbox
@@ -141,7 +171,7 @@ export default observer(function AiPolicySection() {
             </div>
           ))}
           <div className={style.actions}>
-            <Button type="button" primary loading={pending} disabled={pending || !dirty} onClick={save}>
+            <Button type="button" primary loading={pending} disabled={pending || !dirty || outdated} onClick={save}>
               {_(".save")}
             </Button>
           </div>

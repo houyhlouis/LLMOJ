@@ -30,6 +30,7 @@ function loadRpc(taskHandler) {
         const handlers = new Map();
         const socket = {
           sent: [],
+          get volatile() { return this; },
           on: (event, handler) => handlers.set(event, [...(handlers.get(event) || []), handler]),
           off: (event, handler) =>
             handlers.set(
@@ -54,7 +55,7 @@ function loadRpc(taskHandler) {
       updateServerSideConfig: noop
     },
     "./task": { __esModule: true, default: taskHandler, supportedTaskTypes: ["Submission", "Hack"] },
-    "./taskQueue": { executionScheduler: { slots: 7, memoryBudget: 2374, aiSlots: 6 } },
+    "./taskQueue": { executionScheduler: { slots: 7, memoryBudget: 2374, aiSlots: 6, snapshot: () => ({ runningAi: 2 }) } },
     "@libreoj/judge-protocol": require("@libreoj/judge-protocol"),
     "./systemInfo": { __esModule: true, default: async () => ({}) },
     "./runtimeIdentity": { __esModule: true, default: async () => runtime },
@@ -220,6 +221,9 @@ test("after connecting, the judge client announces what it can judge, its capaci
       "capabilities",
       {
         protocolVersion: 9,
+        exactSubmissionScoring: true,
+        executionScheduling: 1,
+        aiCleanupAck: 1,
         aiQualityPolicyVersions: [2],
         aiReceiptVersions: [1],
         aiCapabilities: require("@libreoj/judge-protocol").AI_RUNNER_CAPABILITIES,
@@ -235,4 +239,51 @@ test("after connecting, the judge client announces what it can judge, its capaci
   ]);
   const events = socket.sent.map(([event]) => event);
   assert(events.indexOf("capabilities") < events.indexOf("consumeTask"), "announced before consuming tasks");
+});
+
+test("execution reports require a supporting server and follow the capabilities announcement", async () => {
+  for (const version of [undefined, 1, 2]) {
+    const { rpc, sockets } = loadRpc(noop);
+    const connected = rpc.connect();
+    const [socket] = sockets;
+    socket.receive("ready", "judge", {}, { executionScheduling: version });
+    await connected;
+    const messages = socket.sent.filter(([event]) => event === "executionStatus");
+    assert.deepEqual(messages, version === 1 ? [["executionStatus", { runningAi: 2 }]] : []);
+    if (version === 1) assert.equal(socket.sent.at(-2)[0], "capabilities");
+  }
+});
+
+test("a stored AI result can precede both worker cleanup and its next consumer request", async () => {
+  const cleanup = Promise.withResolvers();
+  const reported = Promise.withResolvers();
+  const acknowledged = Promise.withResolvers();
+  const { rpc, sockets } = loadRpc(async task => {
+    task.reportProgressRaw({ finished: true, status: "Complete", result: {}, files: [] });
+    reported.resolve();
+    await cleanup.promise;
+  });
+  const connected = rpc.connect();
+  const [socket] = sockets;
+  socket.receive("ready", "judge", {}, { progressAck: true });
+  await connected;
+  const events = [];
+  const emit = socket.emit;
+  socket.emit = (event, ...args) => {
+    events.push(event);
+    return emit(event, ...args);
+  };
+  rpc.startTaskConsumerThread(0);
+  socket.receive("task", 0, { taskId: "first", type: "AiExecution" }, () => {
+    events.push("ack");
+    acknowledged.resolve();
+  });
+  await reported.promise;
+  const stored = socket.sent.find(([event]) => event === "progress")[2];
+  stored(true);
+  await new Promise(setImmediate);
+  assert.deepEqual(events, ["consumeTask", "progress"]);
+  cleanup.resolve();
+  await acknowledged.promise;
+  assert.deepEqual(events, ["consumeTask", "progress", "ack", "consumeTask"]);
 });

@@ -6,8 +6,9 @@ import { compareTestcaseFilenames } from "@libreoj/judge-protocol";
 
 import type { AiProblemSnapshot } from "./ai-artifact-publisher.service";
 import type { Promotion } from "./ai-promotion";
+import { existingScoring } from "./ai-judging-contract";
 import { automaticAllocationSnapshot } from "./ai-allocation-review";
-import { declaredAiPublicHeaderNames } from "./ai-protocol";
+import { privateHeaderAlias } from "./ai-attachment-review";
 import { AiError } from "./ai.types";
 import { AiTestdataManifestEntity, AiManifestFileEntity, ManifestFile } from "./ai-testdata-manifest.entity";
 
@@ -35,12 +36,10 @@ export function publicHeaderSources(
   snapshot: AiProblemSnapshot,
   existing: Pick<ProblemFileEntity, "filename">[]
 ) {
-  const declared = new Set([
-    ...publicNames,
-    ...declaredAiPublicHeaderNames(snapshot.statements),
-    ...existing.map(f => f.filename)
-  ]);
-  const selected = Object.entries(sources).filter(([name]) => declared.has(name) && /\.(?:h|hpp)$/.test(name));
+  const declared = new Set(publicNames);
+  const selected = Object.entries(sources).filter(
+    ([name]) => declared.has(name) && !privateHeaderAlias(snapshot, name) && /\.(?:h|hpp)$/.test(name)
+  );
   if (
     selected.length > 16 ||
     selected.some(
@@ -52,13 +51,20 @@ export function publicHeaderSources(
     )
   )
     throw new AiError("INVALID_AI_PROTOCOL");
+  if (
+    selected.some(([name]) =>
+      existing.some(f => f.filename !== name && f.filename.toLowerCase() === name.toLowerCase())
+    )
+  )
+    throw new AiError("FILE_ALREADY_EXISTS");
   return selected.map(([name, source]) => sourceFile(name, Buffer.from(source), ProblemFileType.AdditionalFile));
 }
 
 const hash = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
 
-export function publicationBase(snapshot: AiProblemSnapshot, rows: ProblemFileEntity[], problem: ProblemEntity) {
+function baseDigest(snapshot: AiProblemSnapshot, rows: ProblemFileEntity[], problem: ProblemEntity, version?: number) {
   return hash({
+    version,
     snapshot,
     displayId: problem?.displayId,
     locales: problem?.locales,
@@ -67,6 +73,96 @@ export function publicationBase(snapshot: AiProblemSnapshot, rows: ProblemFileEn
       .map(f => [f.type, f.filename, f.uuid])
       .sort(([a, b], [c, d]) => a.localeCompare(c) || compareTestcaseFilenames(b, d))
   });
+}
+
+export function publicationMetadata(snapshot: AiProblemSnapshot) {
+  const { difficulty, originalProblem, originalProblemTitle, tagIds, statementRevision } = snapshot;
+  return { difficulty, originalProblem, originalProblemTitle, tagIds, statementRevision };
+}
+
+/** The full snapshot fences editorial writes. Review tracks the authored text independently of the revision counter. */
+export function publicationBase(snapshot: AiProblemSnapshot, rows: ProblemFileEntity[], problem: ProblemEntity) {
+  const inputs = { ...snapshot };
+  for (const key of Object.keys(publicationMetadata(snapshot))) delete inputs[key];
+  return baseDigest(inputs, rows, problem, 2);
+}
+
+export function matchesPublicationBase(
+  row: AiTestdataManifestEntity,
+  snapshot: AiProblemSnapshot,
+  rows: ProblemFileEntity[],
+  problem: ProblemEntity
+) {
+  if (row.problemId !== problem.id || snapshot.id !== problem.id) return false;
+  if (row.evidence.baseVersion === undefined) {
+    // Existing sealed/review rows used the full image, some before statement revisions existed.
+    if (row.base === baseDigest(snapshot, rows, problem)) return true;
+    const legacy = { ...snapshot };
+    delete legacy.statementRevision;
+    return row.base === baseDigest(legacy, rows, problem);
+  }
+  if (row.evidence.baseVersion !== 2) return false;
+  const base = publicationBase(snapshot, rows, problem);
+  const proof = row.evidence.translation;
+  return proof
+    ? proof.jobId === row.jobId &&
+        proof.manifestId === row.id &&
+        proof.problemId === row.problemId &&
+        proof.before === row.base &&
+        proof.after === base
+    : base === row.base;
+}
+
+/** A legacy base authenticates the old problem, but says nothing about the proposed checker.
+ * Only case layout and the generated self-evaluation recipe may be replaced without a new plan. */
+export function compatibleLegacyJudging(
+  row: AiTestdataManifestEntity,
+  snapshot: AiProblemSnapshot,
+  staged: ManifestFile[] = []
+) {
+  if (row.evidence.baseVersion !== undefined) return true;
+  const previous = snapshot.judgeInfo;
+  const proposed = row.judgeInfo;
+  if (!previous || !proposed) return false;
+  const contract = (settings: typeof proposed) => {
+    const { fileIo, hiddenSamples, extraSourceFiles, runSamples, ...rest } = settings;
+    delete rest.subtasks;
+    delete rest.selfEval;
+    return {
+      ...rest,
+      fileIo: fileIo ?? null,
+      hiddenSamples: hiddenSamples ?? [],
+      extraSourceFiles: extraSourceFiles ?? {},
+      runSamples: runSamples === true
+    };
+  };
+  if (hash(contract(previous)) !== hash(contract(proposed))) return false;
+  if (previous.subtasks?.length) {
+    try {
+      const current = existingScoring(previous);
+      const next = existingScoring(proposed);
+      if (current.unsupported.length || next?.unsupported.length || next?.digest !== current.digest) return false;
+    } catch (error) {
+      if (error instanceof AiError) return false;
+      throw error;
+    }
+  }
+  // A per-case override cannot be mapped reliably onto newly generated cases.
+  for (const info of [previous, proposed]) {
+    for (const group of info.subtasks ?? []) {
+      const overrides = (item: { timeLimit?: number; memoryLimit?: number }) =>
+        (item.timeLimit != null && item.timeLimit !== info.timeLimit) ||
+        (item.memoryLimit != null && item.memoryLimit !== info.memoryLimit);
+      if (overrides(group) || group.testcases?.some(overrides)) return false;
+    }
+  }
+  // Even identical settings cannot authorize overwriting an existing helper under its old name.
+  const names = new Set(staged.filter(file => file.type === ProblemFileType.TestData).map(file => file.filename));
+  const replaces = (value: unknown): boolean =>
+    typeof value === "string"
+      ? names.has(value)
+      : !!value && typeof value === "object" && Object.values(value).some(replaces);
+  return !replaces(contract(previous));
 }
 
 export function publicationDigest(base: string, type: ProblemType, judgeInfo: unknown, files: ManifestFile[]) {
@@ -147,7 +243,8 @@ export async function manifestLayout(
   problem: ProblemEntity,
   existing: ProblemFileEntity[],
   staged: ManifestFile[],
-  info: AiTestdataManifestEntity["judgeInfo"]
+  info: AiTestdataManifestEntity["judgeInfo"],
+  preserveAuthorFiles = false
 ) {
   const installed = await manager.findBy(AiTestdataManifestEntity, { problemId: problem.id, installed: true });
   const owned = new Map<string, string>(
@@ -171,11 +268,12 @@ export async function manifestLayout(
     const replacement = byName.get(`${file.type}/${file.filename.toLowerCase()}`);
     if (replacement) {
       if (
+        preserveAuthorFiles ||
         file.filename !== replacement.filename ||
         replacement.type === ProblemFileType.AdditionalFile ||
         replacement.filename.startsWith("ai-managed-")
       )
-        throw new AiError("FILE_ALREADY_EXISTS");
+        throw new AiError("FILE_ALREADY_EXISTS", file.filename);
       return true;
     }
     return (

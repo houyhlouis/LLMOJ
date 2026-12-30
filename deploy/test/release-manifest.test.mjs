@@ -68,8 +68,12 @@ test('an installed tree without a source handoff records artifacts and unknown p
   build(root, 'standalone');
   const source = installSource(root, root);
   assert.deepEqual(source, { kind: 'unknown', repository: null, commit: null, treeSha256: null, archiveSha256: null });
+  const inventory = path.join(root, 'deploy/backup-inventory.json');
+  fs.mkdirSync(path.dirname(inventory), {recursive:true});
+  fs.writeFileSync(inventory, JSON.stringify({version:1}));
   const manifest = writeManifest(root, 'web', { ...source, password: 'PRIVATE_FIXTURE', path: root });
   assert.equal(manifest.artifacts.judgeProgram, null);
+  assert.equal(manifest.backupInventorySha256, sha(fs.readFileSync(inventory)));
   const file = path.join(root, manifestPath);
   assert.equal(fs.statSync(file).mode & 0o777, 0o644);
   const content = fs.readFileSync(file, 'utf8');

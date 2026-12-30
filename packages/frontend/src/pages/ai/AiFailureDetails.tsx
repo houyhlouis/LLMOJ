@@ -46,12 +46,15 @@ export const programName = (role?: string, candidate?: string) => {
     manager: aiText("通信管理程序", "communication manager"),
     grader: "grader",
     "quality-small-make": aiText("小规模数据生成器", "small-case generator"),
-    "quality-oracle": aiText("独立暴力解", "brute-force oracle")
+    "quality-oracle": aiText("独立暴力解", "brute-force oracle"),
+    challenge: aiText("错误或慢速解法", "wrong or slow solution")
   };
   if (names[role]) return names[role];
-  if (role.startsWith("quality-alt-")) return aiText(`另一种正解 ${candidate || ""}`, `alternative ${candidate || ""}`);
-  if (role.startsWith("quality-challenge-"))
-    return aiText(`对抗程序 ${candidate || ""}`, `challenge ${candidate || ""}`);
+  // Those without a name have a number, from 1 as everywhere on the page
+  const [, kind, index] = /^quality-(alt|challenge)-(\d+)$/.exec(role) ?? [];
+  const which = candidate || Number(index) + 1;
+  if (kind === "alt") return aiText(`另一种正解 ${which}`, `alternative ${which}`);
+  if (kind === "challenge") return aiText(`错误或慢速解法 ${which}`, `wrong or slow solution ${which}`);
   return role;
 };
 
@@ -339,6 +342,22 @@ export function ObservationView({
 }) {
   const { execution, difference, search } = observation;
   const program = programName(observation.role, observation.candidate);
+  if (observation.protected)
+    return (
+      <div className={style.observation}>
+        <p className={style.observationHeading}>
+          <strong>{failureKindName(observation.kind)}</strong>
+          {` · ${actionName(observation.phase)}`}
+          {observation.current && ` · ${aiText("使本次运行失败的原因", "ended the latest run")}`}
+        </p>
+        <p className={style.notes}>
+          {aiText(
+            "此验证用例受保护，因此不显示详情。它的内容也不会发给模型。",
+            "This validation case is protected, so its details aren't shown. They aren't sent to a model either."
+          )}
+        </p>
+      </div>
+    );
   return (
     <div className={style.observation}>
       <p className={style.observationHeading}>

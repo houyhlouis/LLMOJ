@@ -5,6 +5,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { componentHarness } = require("./helpers/component-harness.cjs");
+const { aiModules } = require("./helpers/transport.cjs");
 
 const text = node =>
   node == null || typeof node === "boolean"
@@ -16,11 +17,7 @@ const text = node =>
         : text(node.props?.children);
 
 // The modules the AI API module imports; no request is made here
-const deps = {
-  axios: { post: async () => assert.fail("no request"), isCancel: () => false },
-  "@/utils/callApiWithFileUpload": { callApiWithFileUpload: async () => ({}) },
-  "@/utils/session": { noteSessionEnded() {}, responseRequestId() {}, sessionHeaders: () => ({}) }
-};
+const deps = aiModules(() => assert.fail("no request"));
 const page = "pages/ai/AiCoverage.tsx";
 
 // A receipt as a judge before this part sends it
@@ -158,7 +155,7 @@ test("the new warnings have messages and are listed with the job", () => {
   const source = name => fs.readFileSync(path.join(__dirname, "../src/pages/ai", name), "utf8");
   const api = source("api.ts");
   // Listed on the job's details page (review Part V, R7)
-  const jobs = source("AiJobPage.tsx");
+  const jobs = source("AiJobResults.tsx");
   const start = jobs.indexOf("GENERATED_DATA_REVIEW_RECOMMENDED");
   const shown = jobs.slice(start, jobs.indexOf("];", start));
   for (const warning of ["CASE_CAPACITY_ADJUSTED", "DIFFERENTIAL_INPUTS_REPEATED", "FINAL_CASES_REPEATED"]) {

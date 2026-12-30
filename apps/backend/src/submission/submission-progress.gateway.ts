@@ -10,16 +10,19 @@ import SocketIOParser from "socket.io-msgpack-parser";
 import { SubmissionStatus } from "@libreoj/judge-protocol";
 
 import { SubmissionProgress, SubmissionProgressType } from "./submission-progress.interface";
-import { withoutTestData } from "./submission-redaction";
+import { canViewSubmissionEvidence, withoutTestData } from "./submission-redaction";
 import { submissionDisplayProgress } from "./submission-display-progress";
 import { SubmissionService } from "./submission.service";
 import { SubmissionAccessService, SubmissionPermissionType } from "./submission-access.service";
+import type { ProgressSubmission } from "./submission-progress-reader";
+import type { ProgressAttempt } from "./submission-progress-snapshot";
 import { SubmissionEventType } from "./submission-progress.service";
 
 import { SubmissionEntity } from "./submission.entity";
 
 import { SubmissionBasicMetaDto } from "./dto";
 
+import { requestContext } from "../common/request-context";
 import { AuthSessionService } from "../auth/auth-session.service";
 import { SOCKET_IO_MAX_MESSAGE_SIZE } from "../socket-io.constants";
 import { UserPrivilegeService, UserPrivilegeType } from "../user/user-privilege.service";
@@ -56,8 +59,17 @@ interface SubmissionProgressMessage {
   progressDetail?: SubmissionProgress;
 }
 
-// TODO: This should be refactored if we add hack, custom judge, etc
-//       Maybe refactor to a general "task progress"
+interface PendingDelivery {
+  progress?: SubmissionProgress;
+  attempt?: ProgressAttempt;
+}
+
+const kinds = [
+  SubmissionProgressSubscriptionType.Meta,
+  SubmissionProgressSubscriptionType.Detail,
+  SubmissionProgressSubscriptionType.DetailWithoutTestData
+];
+
 @WebSocketGateway({
   maxHttpBufferSize: SOCKET_IO_MAX_MESSAGE_SIZE,
   namespace: "submission-progress",
@@ -75,6 +87,11 @@ export class SubmissionProgressGateway implements OnGatewayConnection, OnGateway
 
   // Authorization is asynchronous. Keep a submission's events in their arrival order.
   private eventQueues = new Map<number, Promise<void>>();
+
+  private pendingEvents = new Map<number, PendingDelivery>();
+  private lastAttempts = new Map<string, Map<number, ProgressAttempt>>();
+  private reconciliation: ReturnType<typeof setTimeout>;
+  private nextRoom = 0;
 
   // We don't use Socket.IO rooms since we push message additionally
   // rooms: each set is created on first joins and deleted on last leaves
@@ -180,44 +197,45 @@ export class SubmissionProgressGateway implements OnGatewayConnection, OnGateway
       !(await this.userPrivilegeService.userHasPrivilege(user, UserPrivilegeType.ViewSubmission))
     )
       return denied;
-    // Disconnect a formerly detailed stream instead of diffing to a redacted object:
-    // jsondiffpatch deletion deltas themselves contain the previous private values.
-    if (
-      subscription.type === SubmissionProgressSubscriptionType.Detail &&
-      !(await this.userPrivilegeService.permissionDecision(user, UserPrivilegeType.ReadProblemData, true))
-    )
-      return denied;
-
     let managesProblems: Promise<boolean>;
+    const teams = new Map<string, Promise<boolean>>();
+    const evidence = new Map<number, Promise<boolean>>();
+    const views = new Map<number, Promise<boolean>>();
     return async submission => {
       if (!submission) return false;
-      if (!(await this.submissionAccessService.userHasTeamResourceAccess(user, submission))) return false;
-
+      const resource = submission.contestId ? `c${submission.contestId}` : `p${submission.problemId}`;
+      if (!teams.has(resource))
+        teams.set(resource, this.submissionAccessService.userHasTeamResourceAccess(user, submission));
+      if (!(await teams.get(resource))) return false;
+      // Disconnect a formerly detailed stream. A deletion delta would repeat the previous private data.
+      const problem =
+        subscription.type === SubmissionProgressSubscriptionType.Detail ? await submission.problem : undefined;
+      if (problem) {
+        if (!evidence.has(problem.id))
+          evidence.set(problem.id, canViewSubmissionEvidence(this.problemAccess, user, problem));
+        if (!(await evidence.get(problem.id))) return false;
+      } else if (subscription.type === SubmissionProgressSubscriptionType.Detail) return false;
       if (subscription.type === SubmissionProgressSubscriptionType.Meta && !submission.contestId) {
-        // List progress exposes metadata; keep its visibility rules independent of code access.
+        if (submission.isPublic || user?.id === submission.submitterId) return true;
         managesProblems ??= this.userPrivilegeService.userHasPrivilege(user, UserPrivilegeType.ManageProblem);
-        return (
-          submission.isPublic ||
-          user?.id === submission.submitterId ||
-          (await managesProblems) ||
-          (await this.problemAccess.userHasPermission(
-            user,
-            await this.problemService.findProblemById(submission.problemId),
-            ProblemPermissionType.View
-          ))
-        );
+        if (await managesProblems) return true;
+        const id = submission.problemId;
+        if (!views.has(id))
+          views.set(
+            id,
+            this.problemService
+              .findProblemById(id)
+              .then(p => this.problemAccess.userHasPermission(user, p, ProblemPermissionType.View))
+          );
+        return await views.get(id);
       }
-      return await this.submissionAccessService.userHasPermission(user, submission, SubmissionPermissionType.View);
+      return await this.submissionAccessService.userHasPermission(
+        user,
+        submission,
+        SubmissionPermissionType.View,
+        problem
+      );
     };
-  }
-
-  private async isAuthorized(
-    subscription: SubmissionProgressSubscription,
-    submission: SubmissionEntity
-  ): Promise<boolean> {
-    return await (
-      await this.authorize(subscription)
-    )(submission);
   }
 
   private getRoom(subscriptionType: SubmissionProgressSubscriptionType, submissionId: number) {
@@ -265,37 +283,70 @@ export class SubmissionProgressGateway implements OnGatewayConnection, OnGateway
     this.rooms.delete(room);
   }
 
-  private async sendMessage(to: Socket | string, submissionId: number, message: SubmissionProgressMessage) {
-    const clientIds = typeof to === "string" ? [...(this.rooms.get(to) || [])] : [to.id];
-    if (!clientIds.length) return;
-    const submission = await this.submissionService.findSubmissionById(submissionId);
-    await Promise.all(
-      clientIds.map(async clientId => {
-        const subscription = this.clientSubscriptions.get(clientId);
-        const client = this.server.sockets.get(clientId);
-        if (!subscription || !client) return;
-        try {
-          if (!(await this.isAuthorized(subscription, submission))) {
-            client.disconnect(true);
-            return;
-          }
-          // The socket may have disconnected while permission checks were in flight.
-          const messages = this.clientLastMessages.get(clientId);
-          if (!messages || !this.clientJoinedRooms.get(clientId)?.has(this.getRoom(subscription.type, submissionId)))
-            return;
-          const delta = diff(messages.get(submissionId), message);
-          messages.set(submissionId, message);
-          if (delta) {
-            this.metricTotalMessageDelivered.inc();
-            this.server.to(clientId).emit("message", submissionId, delta);
-          }
-        } catch (error) {
-          // Authorization/storage failures must never leave an unchecked stream active.
-          logger.error("Failed to authorize submission progress", error.stack);
-          client.disconnect(true);
-        }
-      })
-    );
+  private async sendMessage(
+    client: Socket,
+    submission: ProgressSubmission,
+    message: SubmissionProgressMessage,
+    authorized: Promise<boolean>,
+    attempt?: ProgressAttempt,
+    initial = false
+  ) {
+    const subscription = this.clientSubscriptions.get(client.id);
+    const submissionId = submission.id;
+    if (!subscription) return;
+    try {
+      if (!(await authorized) || subscription.exp * 1000 <= Date.now()) {
+        client.disconnect(true);
+        return;
+      }
+      const messages = this.clientLastMessages.get(client.id);
+      const room = this.getRoom(subscription.type, submissionId);
+      if (initial && messages?.has(submissionId)) return;
+      if (!messages || !this.clientJoinedRooms.get(client.id)?.has(room)) return;
+      if (attempt) {
+        const seen = this.lastAttempts.get(client.id);
+        const prior = seen.get(submissionId);
+        if (
+          prior?.taskId === attempt.taskId &&
+          (prior.fence > attempt.fence || (prior.fence === attempt.fence && prior.sequence >= attempt.sequence))
+        )
+          return;
+        seen.set(submissionId, attempt);
+      }
+      const delta = diff(messages.get(submissionId), message);
+      messages.set(submissionId, message);
+      if (delta) {
+        this.metricTotalMessageDelivered.inc();
+        this.server.to(client.id).emit("message", submissionId, delta);
+      }
+      if (!attempt) this.leaveRoom(client, room);
+    } catch {
+      logger.error("Failed to authorize submission progress");
+      client.disconnect(true);
+    }
+  }
+
+  private async message(
+    submission: ProgressSubmission,
+    kind: SubmissionProgressSubscriptionType,
+    progress?: SubmissionProgress
+  ): Promise<SubmissionProgressMessage> {
+    const pending = submission.status === SubmissionStatus.Pending;
+    const meta = pending
+      ? { progressType: progress.progressType }
+      : {
+          progressType: SubmissionProgressType.Finished,
+          resultMeta: await this.submissionService.getSubmissionBasicMeta(submission)
+        };
+    if (kind === SubmissionProgressSubscriptionType.Meta) return { progressMeta: meta };
+    const displayed = pending
+      ? progress
+      : submissionDisplayProgress(submission, (await submission.detail)?.result ?? null);
+    return {
+      progressMeta: meta,
+      progressDetail:
+        kind === SubmissionProgressSubscriptionType.DetailWithoutTestData ? withoutTestData(displayed) : displayed
+    };
   }
 
   handleDisconnect(client: Socket): void {
@@ -311,164 +362,179 @@ export class SubmissionProgressGateway implements OnGatewayConnection, OnGateway
     }
     this.clientSubscriptions.delete(client.id);
     this.clientLastMessages.delete(client.id);
+    this.lastAttempts.delete(client.id);
   }
 
-  async handleConnection(client: Socket): Promise<void> {
+  async handleConnection(client: Socket) {
     const subscription = this.decodeSubscription(client.handshake.query.subscriptionKey as string);
     if (!subscription) {
       client.disconnect(true);
       return;
     }
-
+    const ids = [...new Set(subscription.submissionIds)];
+    const problem = subscription.type === SubmissionProgressSubscriptionType.Detail;
+    const result = subscription.type !== SubmissionProgressSubscriptionType.Meta;
     try {
-      const submissions = await Promise.all(
-        subscription.submissionIds.map(id => this.submissionService.findSubmissionById(id))
-      );
-      const authorized = await this.authorize(subscription);
-      const permissions = await Promise.all(submissions.map(authorized));
-      if (!client.connected || permissions.some(allowed => !allowed)) {
+      const allowed = await requestContext.run({}, async () => {
+        const first = await this.submissionService.findSubmissionsByExistingIds(ids, { problem, result: false });
+        const check = await this.authorize(subscription);
+        return (await Promise.all(first.map(check))).every(Boolean);
+      });
+      if (!allowed || !client.connected) {
         client.disconnect(true);
         return;
       }
-    } catch (error) {
-      logger.error("Failed to authorize submission progress connection", error.stack);
+      this.clientSubscriptions.set(client.id, subscription);
+      this.metricCurrentClientCount.inc();
+      this.metricTotalClientConnected.inc();
+      this.clientJoinedRooms.set(client.id, new Set());
+      this.clientLastMessages.set(client.id, new Map());
+      this.lastAttempts.set(client.id, new Map());
+      for (const id of ids) this.joinRoom(client, this.getRoom(subscription.type, id));
+      this.scheduleReconciliation();
+
+      // Join before observing the durable verdict again. A socket racing a live
+      // completion can only consume one terminal message since it leaves its room.
+      await requestContext.run({}, async () => {
+        const current = await this.submissionService.findSubmissionsByExistingIds(ids, { problem, result });
+        const check = await this.authorize(subscription);
+        await Promise.all(
+          current.map(async (row, i) => {
+            if (!row) {
+              this.leaveRoom(client, this.getRoom(subscription.type, ids[i]));
+              return;
+            }
+            if (row.status === SubmissionStatus.Pending) return;
+            const message = await this.message(row, subscription.type);
+            await this.sendMessage(client, row, message, check(row), undefined, true);
+          })
+        );
+      });
+    } catch {
+      logger.error("Failed to initialize submission progress");
       client.disconnect(true);
-      return;
     }
+  }
 
-    this.clientSubscriptions.set(client.id, subscription);
-    this.metricCurrentClientCount.inc();
-    this.metricTotalClientConnected.inc();
+  private scheduleReconciliation() {
+    if (this.reconciliation || !this.rooms.size) return;
+    this.reconciliation = setTimeout(async () => {
+      try {
+        await this.reconcile();
+      } catch {
+        logger.warn("Submission progress reconciliation deferred");
+      } finally {
+        this.reconciliation = undefined;
+        this.scheduleReconciliation();
+      }
+    }, 5000);
+    this.reconciliation.unref();
+  }
 
-    this.clientJoinedRooms.set(client.id, new Set());
-    this.clientLastMessages.set(client.id, new Map());
-
-    // Join the rooms first to prevent missing the finished message
-    for (const submissionId of subscription.submissionIds) {
-      this.joinRoom(client, this.getRoom(subscription.type, submissionId));
-    }
-
-    // Send messages for the already finished submissions
+  // Pub/sub can miss an entire commit. Rotate through active rooms even after
+  // cleanup or publication fails. A reconnect always performs its own read.
+  private async reconcile() {
+    const ids = [...new Set([...this.rooms.keys()].map(room => Number(room.split("_")[1])))];
+    if (!ids.length) return;
+    const start = this.nextRoom % ids.length;
+    const page = ids.slice(start, start + 100);
+    this.nextRoom = (start + page.length) % ids.length;
+    const rows = await this.submissionService.findSubmissionsByExistingIds(page, { problem: false, result: false });
     await Promise.all(
-      subscription.submissionIds.map(async submissionId => {
-        const submission = await this.submissionService.findSubmissionById(submissionId);
-
-        // Submission deleted?
-        if (!submission) {
-          this.leaveRoom(client, this.getRoom(subscription.type, submissionId));
-          return;
-        }
-
-        if (submission.status === SubmissionStatus.Pending) return;
-
-        // This submission has already finished
-
-        const basicMeta = await this.submissionService.getSubmissionBasicMeta(submission);
-
-        switch (subscription.type) {
-          case SubmissionProgressSubscriptionType.Meta:
-            await this.sendMessage(client, submissionId, {
-              progressMeta: {
-                progressType: SubmissionProgressType.Finished,
-                resultMeta: basicMeta
-              }
-            });
-            break;
-          case SubmissionProgressSubscriptionType.Detail:
-          case SubmissionProgressSubscriptionType.DetailWithoutTestData: {
-            const submissionDetail = await this.submissionService.getSubmissionDetail(submission);
-            const displayedProgress = submissionDisplayProgress(submission, submissionDetail.result);
-            await this.sendMessage(client, submissionId, {
-              progressMeta: {
-                progressType: SubmissionProgressType.Finished,
-                resultMeta: basicMeta
-              },
-              progressDetail:
-                subscription.type === SubmissionProgressSubscriptionType.DetailWithoutTestData
-                  ? withoutTestData(displayedProgress)
-                  : displayedProgress
-            });
-            break;
-          }
-          default:
-        }
-
-        this.leaveRoom(client, this.getRoom(subscription.type, submissionId));
-      })
-    ).catch(error => {
-      logger.error("Failed to initialize submission progress connection", error.stack);
-      client.disconnect(true);
-    });
+      rows.map((row, i) =>
+        row?.status === SubmissionStatus.Pending
+          ? undefined
+          : this.onSubmissionEvent(page[i], SubmissionEventType.Progress)
+      )
+    );
   }
 
   async onSubmissionEvent(
     submissionId: number,
-    type: SubmissionEventType,
-    progress?: SubmissionProgress
+    _type: SubmissionEventType,
+    progress?: SubmissionProgress,
+    attempt?: ProgressAttempt
   ): Promise<void> {
-    const previous = this.eventQueues.get(submissionId) || Promise.resolve();
-    const next = previous
-      .then(() => this.deliverSubmissionEvent(submissionId, type, progress))
-      .catch(error => {
-        logger.error("Failed to deliver submission progress", error.stack);
-        for (const subscriptionType of [
-          SubmissionProgressSubscriptionType.Meta,
-          SubmissionProgressSubscriptionType.Detail,
-          SubmissionProgressSubscriptionType.DetailWithoutTestData
-        ]) {
-          this.clearRoom(this.getRoom(subscriptionType, submissionId));
+    if (!kinds.some(kind => this.rooms.has(this.getRoom(kind, submissionId)))) return;
+    const event = { progress, attempt };
+    const active = this.eventQueues.get(submissionId);
+    if (active) {
+      const pending = this.pendingEvents.get(submissionId);
+      if (
+        !pending ||
+        !attempt ||
+        (pending.attempt &&
+          (attempt.taskId !== pending.attempt.taskId ||
+            attempt.fence > pending.attempt.fence ||
+            (attempt.fence === pending.attempt.fence && attempt.sequence > pending.attempt.sequence)))
+      )
+        this.pendingEvents.set(submissionId, event);
+      await active;
+      return;
+    }
+    const drain = async () => {
+      try {
+        let next: PendingDelivery = event;
+        while (next) {
+          const delivery = next;
+          // eslint-disable-next-line no-await-in-loop -- Serialize each submission, coalescing only replaceable updates.
+          await requestContext.run({}, () => this.deliverSubmissionEvent(submissionId, delivery));
+          next = this.pendingEvents.get(submissionId);
+          this.pendingEvents.delete(submissionId);
         }
-      });
-    this.eventQueues.set(submissionId, next);
-    await next;
-    if (this.eventQueues.get(submissionId) === next) this.eventQueues.delete(submissionId);
+      } catch {
+        logger.error("Failed to deliver submission progress");
+        for (const kind of kinds) this.clearRoom(this.getRoom(kind, submissionId));
+      } finally {
+        this.eventQueues.delete(submissionId);
+        this.pendingEvents.delete(submissionId);
+      }
+    };
+    const work = Promise.resolve().then(drain);
+    this.eventQueues.set(submissionId, work);
+    await work;
   }
 
-  private async deliverSubmissionEvent(
-    submissionId: number,
-    type: SubmissionEventType,
-    // progress == null only when type === SubmissionEventType.(Deleted or Canceled)
-    progress?: SubmissionProgress
-  ): Promise<void> {
-    const isDeleted = type === SubmissionEventType.Deleted;
-    const isCanceled = !isDeleted && !progress;
-
-    const progressType = isDeleted || isCanceled ? SubmissionProgressType.Finished : progress.progressType;
-
-    const isFinished = progressType === SubmissionProgressType.Finished;
-
-    if (!isDeleted) {
-      // If the progressType is "Finished", it's called after database updated
-      const submission = isFinished && (await this.submissionService.findSubmissionById(submissionId));
-      const basicMeta = isFinished && (await this.submissionService.getSubmissionBasicMeta(submission));
-
-      await this.sendMessage(this.getRoom(SubmissionProgressSubscriptionType.Meta, submissionId), submissionId, {
-        progressMeta: {
-          progressType,
-          resultMeta: basicMeta
-        }
-      });
-      await this.sendMessage(
-        this.getRoom(SubmissionProgressSubscriptionType.DetailWithoutTestData, submissionId),
-        submissionId,
-        {
-          progressMeta: { progressType, resultMeta: basicMeta },
-          progressDetail: withoutTestData(progress)
-        }
-      );
-      await this.sendMessage(this.getRoom(SubmissionProgressSubscriptionType.Detail, submissionId), submissionId, {
-        progressMeta: {
-          progressType,
-          resultMeta: basicMeta
-        },
-        progressDetail: progress
-      });
+  private async deliverSubmissionEvent(id: number, { progress, attempt }: PendingDelivery) {
+    const clients = kinds.flatMap(kind => [...(this.rooms.get(this.getRoom(kind, id)) ?? [])]);
+    if (!clients.length) return;
+    const [submission]: ProgressSubmission[] = await this.submissionService.findSubmissionsByExistingIds([id], {
+      problem: this.rooms.has(this.getRoom(SubmissionProgressSubscriptionType.Detail, id)),
+      result: clients.some(
+        client => this.clientSubscriptions.get(client)?.type !== SubmissionProgressSubscriptionType.Meta
+      )
+    });
+    if (!submission) {
+      for (const kind of kinds) this.clearRoom(this.getRoom(kind, id));
+      return;
     }
-
-    if (isFinished) {
-      this.clearRoom(this.getRoom(SubmissionProgressSubscriptionType.Meta, submissionId));
-      this.clearRoom(this.getRoom(SubmissionProgressSubscriptionType.Detail, submissionId));
-      this.clearRoom(this.getRoom(SubmissionProgressSubscriptionType.DetailWithoutTestData, submissionId));
-    }
+    const pending = submission.status === SubmissionStatus.Pending;
+    if (
+      pending &&
+      (!attempt ||
+        !progress ||
+        progress.progressType === SubmissionProgressType.Finished ||
+        submission.taskId !== attempt.taskId ||
+        submission.progressJob?.fence !== attempt.fence)
+    )
+      return;
+    const permissions = new Map<string, Promise<boolean>>();
+    const messages = new Map<SubmissionProgressSubscriptionType, Promise<SubmissionProgressMessage>>();
+    await Promise.all(
+      clients.map(async clientId => {
+        const sub = this.clientSubscriptions.get(clientId);
+        const client = this.server.sockets.get(clientId);
+        if (!client || !sub) return;
+        if (!messages.has(sub.type)) messages.set(sub.type, this.message(submission, sub.type, progress));
+        const message = await messages.get(sub.type);
+        const key = [sub.userId, sub.sessionId, sub.type, sub.exp].join(":");
+        if (!permissions.has(key))
+          permissions.set(
+            key,
+            this.authorize(sub).then(check => check(submission))
+          );
+        await this.sendMessage(client, submission, message, permissions.get(key), pending ? attempt : undefined);
+      })
+    );
   }
 }
