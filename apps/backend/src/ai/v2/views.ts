@@ -22,12 +22,20 @@ import {
   type Parsed
 } from "./schema";
 
+import {
+  validationActions,
+  validationFields,
+  validationReasons,
+  validationRoles,
+  validationStages,
+  publicVerdicts
+} from "../ai-authoring-validation";
 import { AI_JOB_ACTIONS, AI_JOB_STATUSES } from "../ai.entity";
 import { progressView, resourceView, resultView } from "../agent/views";
 
 export const retryMode = choice("continue", "validate-samples", "std", "replace-scoring", "repair", "regenerate");
 const role = string(48, AI_PROGRAM_ROLE);
-const retryFields = { mode: retryMode, role: optional(role) };
+const retryFields = { mode: retryMode, role: optional(role), review: optional(choice("required")) };
 export const retryChoice = refine(object(retryFields), c => (c.mode === "repair") === !!c.role);
 export const retryRequest = refine(
   object({ ...retryFields, expectedRevision: positive, previewDigest: digest }),
@@ -51,7 +59,39 @@ const stop = object({
   cleanup: flag,
   settled: flag
 });
+export const authoringValidationView = object({
+  version,
+  initialRejected: integer(),
+  programsRejected: integer(),
+  baselines: integer(),
+  history: list(
+    object({
+      stage: choice(...validationStages),
+      role: choice(...validationRoles),
+      attempt: integer(),
+      reason: choice(...validationReasons),
+      field: choice(...validationFields),
+      next: choice(...validationActions),
+      remaining: integer(0, 1),
+      index: optional(integer()),
+      ordinal: optional(integer(1, 4)),
+      bytes: optional(integer()),
+      limit: optional(integer()),
+      sample: optional(positive),
+      verdict: optional(choice(...publicVerdicts))
+    }),
+    16
+  )
+});
 export const statusView = object({
+  authoringValidation: optional(authoringValidationView),
+  dataWork: optional(
+    object({
+      metadata: list(choice("source", "translate", "tags", "difficulty"), 4),
+      tutorialWaiting: flag,
+      approval: choice("review", "automatic")
+    })
+  ),
   ...identity,
   solution: optional(progressView),
   unchanged: literal(false),
@@ -136,6 +176,9 @@ export const retryPreview = object({
   attemptSeconds: nullable(integer()),
   choice: retryChoice,
   previewDigest: digest,
+  requestMatch: optional(choice("identical", "changed", "unknown", "correction")),
+  approval: optional(choice("review", "automatic")),
+  canAddReview: optional(flag),
   proposedDigest: optional(digest),
   keep: list(obligation, 32),
   repeat: list(obligation, 32),
@@ -156,6 +199,7 @@ export const cancelResult = object({
   publication
 });
 export const conflictCode = choice(
+  "PROBLEM_CHANGED_DURING_AI",
   "AI_SCOPE_CHANGED",
   "AI_OPERATION_CONFLICT",
   "SOLUTION_UNAVAILABLE",

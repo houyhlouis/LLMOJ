@@ -1433,3 +1433,45 @@ test("expired private continuations retire under a live session and a pinned job
   assert.equal(session.continuationArtifactId, fresh.id);
   assert.equal(queued.length, 1);
 });
+
+test("an optional review gate is bound to the preview and cannot downgrade a sealed or reviewed candidate", () => {
+  const { mayAddReview, reviewBeforeInstall }=require("../../dist/ai/ai-candidate-comparisons");
+  const job = { ...head,status:"failed",state:{},input:{authoring:1,engine:"legacy",candidatePreview:false} };
+  const plan = { basis:"same", preview:{reuses:[],repeats:[],requestMatch:"identical",
+    newGenerations:{ordinary:{min:1,max:1},maximum:3}} };
+  const preview = choice => previewFor(job, { mode:"continue",...choice }, plan, [], [], 0);
+  const base = preview();
+  const reviewed = preview({review:"required"});
+  assert.equal(base.canAddReview,true);
+  assert.equal(base.approval,"automatic");
+  assert.equal(base.requestMatch,"identical");
+  assert.equal(reviewed.approval,"review");
+  assert.notEqual(base.previewDigest,reviewed.previewDigest);
+  assert.throws(()=>preview({review:"off"}));
+  for(const state of [{testdataManifestId:1},{generated:{count:1}},{completed:["testdata"]},{reviewBeforeInstall:true}]) {
+    job.state=state;
+    assert(!mayAddReview(job));
+    assert.equal(preview().canAddReview,undefined);
+  }
+  assert(reviewBeforeInstall(job));
+  assert.equal(preview().approval,"review");
+  assert(!mayAddReview({...job,state:{},input:{...job.input,candidatePreview:true}}));
+  assert(!mayAddReview({...job,state:{},input:{...job.input,engine:"graph"}}));
+});
+
+test("authoring metrics share one projection read and never export arbitrary labels or empty ratios",async()=>{
+  const { registerAuthoringMetrics }=require("../../dist/ai/observability/authoring");
+  const metrics={},labels=[],queries=[];
+  registerAuthoringMetrics({gauge:(key,_dimensions,read)=>metrics[key]=read},async sql=>{
+    queries.push(sql);
+    return sql.startsWith("WITH")
+      ? [{engine:"legacy",workflow:"default",evaluated:"4",baseline:"2",installed:0},
+         {engine:"NOT_A_LABEL",workflow:"default",evaluated:0}]
+      : [{operation:"poll",category:"5xx",total:1},{operation:"search",category:"NOT_A_LABEL",total:4}];
+  });
+  for(const read of Object.values(metrics)) await read({set:(key,value)=>labels.push([key,value])});
+  assert.equal(queries.length,2);
+  assert(!JSON.stringify(labels).includes("NOT_A_LABEL"));
+  assert.deepEqual(labels.filter(([k])=>k.measure),[[{engine:"legacy",workflow:"default",measure:"baseline"},0.5]]);
+  assert.deepEqual(labels.filter(([k])=>k.operation),[[{operation:"poll",category:"5xx"},1]]);
+});

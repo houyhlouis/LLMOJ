@@ -24,7 +24,10 @@ export const failureKindName = (kind: string) =>
     checker_failure: aiText("SPJ（评测器）失败", "The checker failed"),
     invalid_challenge: aiText("对抗程序无效", "An invalid challenge program"),
     challenge_survived: aiText("错误或低效算法未被拦截", "A wrong or slow algorithm wasn't rejected"),
-    insufficient_case_capacity: aiText("没有可替换的测试点", "No test case could be replaced"),
+    insufficient_case_capacity: aiText(
+      "未能生成足够多的不同合法输入，请检查生成器与子任务约束。",
+      "Could not generate enough distinct legal inputs. Check the generator and subtask limits."
+    ),
     oracle_domain_exceeded: aiText(
       "对拍输入超出暴力解法的适用范围（小数据生成器的问题，不是解法错误）",
       "A differential input too large for the oracle (the small-case generator's fault, not a wrong solution)"

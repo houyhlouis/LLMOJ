@@ -9,6 +9,7 @@ import { SettingsModule } from "../settings/settings.module";
 import { AuthModule } from "../auth/auth.module";
 import { HealthModule } from "../health/health.module";
 import { JudgeModule } from "../judge/judge.module";
+import { MetricsModule } from "../metrics/metrics.module";
 import { AuditModule } from "../audit/audit.module";
 import { ProblemModule } from "../problem/problem.module";
 
@@ -17,6 +18,7 @@ import { ProblemModule } from "../problem/problem.module";
     SettingsModule,
     HealthModule,
     AuditModule,
+    MetricsModule,
     forwardRef(() => JudgeModule),
     forwardRef(() => AuthModule),
     forwardRef(() => ProblemModule)

@@ -169,7 +169,11 @@ export class AiJobLifecycle {
         ? { kind: "phase", phase: "review", obligation: "review", blocker: "review" }
         : phaseOf(
             current.status,
-            sealing ? (job.input?.candidatePreview ? "testdata.sealed" : "testdata.publish") : current.step,
+            sealing
+              ? job.input?.candidatePreview || job.state?.reviewBeforeInstall
+                ? "testdata.sealed"
+                : "testdata.publish"
+              : current.step,
             typeof data.error === "string" ? data.error : null
           );
       // A site pause returns existing work to the queue without a new owner decision.

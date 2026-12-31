@@ -2,6 +2,7 @@ import { createHash } from "crypto";
 
 import { SubmissionStatus } from "@libreoj/judge-protocol";
 
+import type { AiJobEntity } from "./ai.entity";
 import type { AiComparisonWaiverDto } from "./ai.dto";
 import type {
   AiCandidateScoreEntity,
@@ -18,6 +19,26 @@ type Selection = { candidatePreview?: boolean; candidateSubmissionIds?: number[]
 
 export function needsReview(input: Selection, siteDefault = false) {
   return !!input.candidateSubmissionIds?.length || (input.candidatePreview ?? siteDefault);
+}
+
+/** An explicit retry may add a review gate, never remove one or change an already sealed candidate. */
+export function reviewBeforeInstall(job: Pick<AiJobEntity, "input" | "state">) {
+  return job.state?.reviewBeforeInstall === true || needsReview(job.input || {});
+}
+export function mayAddReview(job: AiJobEntity) {
+  return (
+    job.input?.authoring === 1 &&
+    job.input.engine === "legacy" &&
+    !job.input.protocol &&
+    !job.input.verification &&
+    ["import", "testdata", "all"].includes(job.action) &&
+    !!job.problemId &&
+    !["metadata_only", "draft_only"].includes(job.input.workflow) &&
+    !job.state?.completed?.includes("testdata") &&
+    !job.state?.generated &&
+    !job.state?.testdataManifestId &&
+    !reviewBeforeInstall(job)
+  );
 }
 
 export function sameSelection(saved: Selection, input: Selection, review: boolean) {

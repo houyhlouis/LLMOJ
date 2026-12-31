@@ -5,6 +5,8 @@ return {
     no_display_id: "No ID",
     archived: "Archived"
   },
+  draft_readiness:
+    "This private problem cannot accept submissions yet. Check the test data and judging settings before using it in a contest.",
   archived_notice: "This problem is archived. New submissions are closed. You can still view existing records.",
   lifecycle: {
     title: "Archive or delete",

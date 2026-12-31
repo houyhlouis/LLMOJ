@@ -176,6 +176,7 @@ export class AiJobsController {
   @privateResponse()
   @ApiQuery({ name: "mode", required: true, enum: retryMode.spec.enum })
   @ApiQuery({ name: "role", required: false, type: String })
+  @ApiQuery({ name: "review", required: false, enum: ["required"] })
   @ApiOkResponse({ type: AiRetryPreviewV2Dto })
   preview(@CurrentUser() user: UserEntity, @Param("id") id: string, @Query() choice: unknown) {
     return respond(id, () => this.actions.preview(user, id, retryChoice.parse(choice)));

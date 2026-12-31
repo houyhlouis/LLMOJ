@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { skip, launchChrome } = require("./helpers/chrome.cjs");
 const { JOB_ID, LOST, jobDetail, jobRoute, jobStatus, startPhoneSite } = require("./helpers/phone-site.cjs");
-const { fits, openTab } = require("./helpers/site-tab.cjs");
+const { fits, openTab, received } = require("./helpers/site-tab.cjs");
 const options = { skip, timeout: 120000 };
 
 const PAGE = `/ai/jobs/${JOB_ID}`;
@@ -166,7 +166,7 @@ test("a refused program is repaired by a new job that names only where it failed
     { state: "fail", changes: null, helper: { role: "validator", source: "<img src=x>" } },
     { goal: "validator", repairs: ["validator"] }
   );
-  const { tab, sent } = await open(t, { status: job({ goal: "validator" }), report });
+  const { tab, site, sent } = await open(t, { status: job({ goal: "validator" }), report });
   await tab.sees("Verification failed");
   await tab.sees("Draft: Input validator");
   await tab.click("View source");
@@ -176,7 +176,8 @@ test("a refused program is repaired by a new job that names only where it failed
   await tab.sees("Repair this file: Input validator");
   await tab.sees("Written from the statement and checked.");
   await tab.click("Start the repair");
-  await tab.until(`${JSON.stringify("x")}.length && location.pathname`, PAGE);
+  // The fixture returns the same job URL, so its pathname cannot signal a completed request.
+  await received(site, ({ name }) => name === "ai/v2/jobs");
   const [{ expectedRevision, clientOperationId, ...body }] = sent("ai/v2/jobs");
   assert.deepEqual(body, {
     ...{ goal: "repair", problemId: 1, expectedOwnerId: 7, optIn: true, scopeDigest: "e".repeat(64) },

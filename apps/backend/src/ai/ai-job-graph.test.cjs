@@ -1268,3 +1268,68 @@ test("a recovered generator repair binds qualification and final search to the r
   assert.equal(quality.extraAttempts, protocol.searchBudget(quality.challenges));
   assert.equal(job.state.repair.revisions[0].result, "passed");
 });
+
+for (const engine of ["graph", "legacy"]) {
+  test(engine + " recovers a malformed initial plan and missing main, then qualifies and installs once", async t => {
+    let proposals=0, programs=0;
+    const f = await dataFixture(t, { engine, authoring:true, local:engine==="legacy",
+      initialPlan: plan => ++proposals === 1 ? JSON.stringify({...plan,unrecognized:"PRIVATE_VALUE"}) : undefined,
+      program: (_name,prompt) => {
+        if (prompt.startsWith("Generate ONLY challenge.cpp") && ++programs===1) return "// main( is not a program";
+        if (prompt.startsWith("Your previous response")) return "int main(){return 0;}";
+      }
+    });
+    await f.run();
+    assert.deepEqual(f.counts(),[1,1]);
+    assert.equal(proposals,2);
+    const {authoringValidation:validation,authoringRepairs:repairs}=f.job.state;
+    assert.equal(validation.initialRejected,1);
+    assert.equal(validation.programsRejected,1);
+    assert.equal(repairs["plan-repair"].status,"accepted");
+    assert.equal(repairs["challenge-repair"].status,"accepted");
+    assert(!JSON.stringify(f.calls).includes("PRIVATE_VALUE"));
+    assert(f.checks.some(row=>row.operation!=="qualify" && row.quality.fuzzCases.length>=64));
+  });
+
+  for (const unsuitable of ["mixed","all","infeasible","exhausted"]) {
+    test(engine + " checks one replacement round for " + unsuitable + " challenges",async t=>{
+      let replacements=0, failed=false;
+      const f = await dataFixture(t,{engine,authoring:true,shared:true,
+        program:(_name,prompt)=>{
+          if (unsuitable==="infeasible" && !failed && prompt.startsWith("Generate ONLY challenge.cpp")) {
+            failed=true;
+            return "TARGET_INFEASIBLE";
+          }
+          if (!prompt.startsWith("Select new challenge targets")) return;
+          replacements++;
+          const slots = JSON.parse(prompt.split("Slots to replace: ")[1].split("\n")[0]);
+          return JSON.stringify({targets:slots.map((s,i)=>({...s,algorithm:"A new defect "+i,construction:"Boundary family "+i}))});
+        },
+        qualification:req=>{
+          if (unsuitable==="infeasible" || (replacements && unsuitable!=="exhausted")) return {};
+          const group=req.quality.challenges;
+          const reject=unsuitable==="mixed" ? group.slice(0,1) : group;
+          return {baselines:reject.map(t=>({id:t.id,sample:1,verdict:"WA",corpus:"public_example"})),
+            fuzzPassed:reject.length===group.length ? 0 : req.quality.fuzzCases.length};
+        }
+      });
+      if (unsuitable==="exhausted") {
+        await assert.rejects(f.run(),/AI_NOVEL_TARGET_REQUIRED/);
+        assert.deepEqual(f.counts(),[0,0]);
+      } else {
+        await f.run();
+        assert.deepEqual(f.counts(),[1,1]);
+      }
+      assert.equal(replacements,1);
+      assert.equal(f.calls.filter(c=>c.prompt.startsWith("Generate ONLY make.cpp")).length,2);
+      const baseline=f.job.state.authoringValidation.history.filter(row=>row.reason==="public_baseline");
+      assert.equal(baseline.length,{all:2,mixed:1,infeasible:0,exhausted:4}[unsuitable]);
+      assert(baseline.every(row=>row.sample===1 && row.verdict==="WA"));
+      if (unsuitable==="mixed") {
+        const cohorts=f.checks.filter(row=>row.operation==="qualify").map(r=>r.quality.challenges);
+        assert.equal(cohorts[0][1].id,cohorts[1][1].id);
+        assert.notEqual(cohorts[0][0].id,cohorts[1][0].id);
+      }
+    });
+  }
+}

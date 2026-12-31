@@ -14,6 +14,12 @@ import {
 } from "./api";
 import style from "./SiteManagementPage.module.less";
 
+// Browser-local, bounded marks. Never send selected IDs or an extra export request for telemetry.
+function recordDownload(outcome: "requested" | "response-rejected" | "handoff-failed" | "started") {
+  const name = "llmoj.diagnostics." + outcome;
+  globalThis.performance?.clearMarks?.(name);
+  globalThis.performance?.mark?.(name);
+}
 const INCLUDED = ["deployment", "health", "judging", "errors", "ai", "selected"] as const;
 
 /** "llmoj-diagnostics-2026-11-20T15-04-05Z.json": when the server made it, in a name every system accepts */
@@ -34,6 +40,7 @@ export default observer(function DiagnosticsSection() {
     [error, setError] = useState(""),
     [message, setMessage] = useState("");
   const mounted = useRef(true);
+  const downloading = useRef(false);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -48,7 +55,7 @@ export default observer(function DiagnosticsSection() {
   }
 
   async function download() {
-    if (pending) return;
+    if (downloading.current) return;
     const submissionIds = parseSubmissionIds(submissions),
       aiJobIds = parseAiJobIds(jobs);
     if (!submissionIds || !aiJobIds) {
@@ -59,13 +66,18 @@ export default observer(function DiagnosticsSection() {
       setError(_(".diagnostics.too_many", { limit: String(DIAGNOSTIC_SELECTION_LIMIT) }));
       return;
     }
+    downloading.current = true;
     setPending(true);
     setError("");
     setMessage("");
+    let accepted = false;
+    recordDownload("requested");
     try {
       const bundle = await getDiagnosticBundle({ submissionIds, aiJobIds });
+      accepted = true;
       const blob = new Blob([JSON.stringify(bundle, null, 2) + "\n"], { type: "application/json" });
       saveBlob(blob, bundleFilename(bundle));
+      recordDownload("started");
       if (!mounted.current) return;
       const missing = [...(bundle.selected?.missingSubmissionIds ?? []), ...(bundle.selected?.missingAiJobIds ?? [])];
       setMessage(
@@ -73,8 +85,10 @@ export default observer(function DiagnosticsSection() {
           (missing.length ? " " + _(".diagnostics.missing", { ids: missing.join(", ") }) : "")
       );
     } catch (value) {
-      if (mounted.current) setError(errorMessage(value));
+      recordDownload(accepted ? "handoff-failed" : "response-rejected");
+      if (mounted.current) setError(accepted ? _(".diagnostics.handoff_failed") : errorMessage(value));
     } finally {
+      downloading.current = false;
       if (mounted.current) setPending(false);
     }
   }

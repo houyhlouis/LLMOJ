@@ -95,6 +95,22 @@ export class AiJobEntity {
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Persisted AI checkpoints contain versioned model and runner payloads; keep backward compatibility.
   @JsonColumn() state: Record<string, any> & {
+    authoringValidation?: import("./ai-authoring-validation").AuthoringValidation;
+    authoringRepairs?: Partial<
+      Record<import("./ai-authoring-validation").RecoveryRole, import("./ai-authoring-validation").AuthoringRecovery>
+    >;
+    authoringRecoveryVersion?: 1;
+    generatorDiversityVersion?: 1 | 2 | 3;
+    differentialDiversityVersion?: 1;
+    generatorRedesigned?: true;
+    differentialPlan?: {
+      version: 1;
+      status: "pending" | "accepted" | "review" | "closed";
+      basis: string;
+      generationId?: string;
+    };
+    reviewBeforeInstall?: true;
+    rejectedRequests?: Record<string, string>;
     translationReview?: import("./ai-translation").TranslationReview;
     importOrigin?: import("./ai-url-material").ImportOrigin;
   };

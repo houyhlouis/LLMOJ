@@ -45,7 +45,8 @@ return {
     ai_job_ids: "AI 任务编号（可选）",
     ai_job_ids_note: "用空格或逗号分隔，最多 {limit} 个。包括它们的状态、阶段和失败代码，不含提示词和结果。",
     download: "下载诊断包",
-    downloaded: "诊断包已保存（{size}）。",
+    handoff_failed: "浏览器无法开始下载，请检查下载权限并重试。",
+    downloaded: "已开始下载诊断包（{size}）。",
     missing: "未找到：{ids}。",
     invalid_ids: "提交编号是数字，AI 任务编号形如 1b4e28ba-2fa1-4d2b-883f-0016d3cca427。",
     too_many: "最多指定 {limit} 个提交和 {limit} 个 AI 任务。"

@@ -258,6 +258,13 @@ test('candidate preflight labels an uploaded-sample failure as baseline and neve
   await assert.rejects(service.qualifyCandidate(job, { type: 'Traditional' }, snapshot, 0), /AI_NOVEL_TARGET_REQUIRED/);
   assert.equal(job.state.workflow.candidates[0].role, 'baseline');
   assert.equal(job.state.workflow.blocking.kind, 'candidate_baseline');
+  assert.equal(job.state.protectedBaseline, true);
+  const issue = job.state.authoringValidation.history[0];
+  assert.equal(issue.reason, "private_baseline");
+  assert.equal(issue.next, "review");
+  assert.equal(issue.sample, undefined);
+  assert.equal(issue.verdict, undefined);
+  assert(!require("./ai-target-recovery.ts").canReplace(job));
   assert.equal(require("./ai-evidence-view.ts").visibleWorkflow(job.state).blocking.corpus,"author_validation");
   await assert.rejects(service.qualifyCandidate(job, { type: 'Traditional' }, snapshot, 0), /AI_NOVEL_TARGET_REQUIRED/);
   assert.equal(calls, 2, 'retry only requalifies locally, never dispatching final data or a model repair');

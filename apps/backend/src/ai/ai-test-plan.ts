@@ -1,6 +1,9 @@
 import { aiContractDigest, type AiOutputComparison } from "@libreoj/judge-protocol";
 
 import type { AiProblemSnapshot } from "./ai-artifact-publisher.service";
+import { AuthoringError, recoveryEnabled, type ValidationField } from "./ai-authoring-validation";
+import { initialContract, initialLimits, initialRecord, initialSubtask, initialIo } from "./ai-initial-plan";
+import { COVERAGE_SCORE_TOLERANCE } from "./ai-case-allocation";
 import { parseAiImportHints } from "./ai-import-hints";
 import { checkProposalShape } from "./ai-plan-schema";
 import { outputCaseRule } from "./ai-output-rules";
@@ -12,7 +15,6 @@ import { AiError } from "./ai.types";
 
 import type { Checker } from "../problem-type/common/checker";
 
-type Row = Record<string, unknown>;
 type FileIo = { inputFilename: string; outputFilename: string } | null;
 type Subtask = { id: number; points: number; constraints?: string; coverage?: string[] };
 export type TestPlan = {
@@ -32,11 +34,7 @@ export type TestPlan = {
 const invalid = (): never => {
   throw new AiError("INVALID_TEST_PLAN");
 };
-const record = (value: unknown, keys: string[]): Row => {
-  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some(k => !keys.includes(k)))
-    invalid();
-  return value as Row;
-};
+const record = (value: unknown, keys: string[]) => initialRecord(value, keys, "publicInterface");
 const integer = (value: unknown, max: number): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= max;
 const fields = [
@@ -54,33 +52,55 @@ const fields = [
   "communicationMode"
 ];
 
-function decodeSubtasks(value: unknown, resumed: boolean): Subtask[] {
-  if (!Array.isArray(value) || !value.length || value.length > 1000) return invalid();
+function decodeSubtasks(value: unknown, resumed: boolean, coverageMode = false): Subtask[] {
+  if (!Array.isArray(value))
+    throw new AuthoringError(value === undefined ? "missing_field" : "type_mismatch", "subtasks");
+  if (!value.length || value.length > initialLimits.subtasks)
+    throw new AuthoringError("out_of_range", "subtasks", undefined, initialLimits.subtasks);
   const ids = new Set<number>();
   let score = 0;
-  const subtasks = value.map(item => {
-    const { id, points, constraints, coverage } = record(item, ["id", "points", "constraints", "coverage"]);
-    if (!integer(id, 1000) || ids.has(id) || typeof points !== "number" || !Number.isFinite(points) || points <= 0)
-      return invalid();
+  const subtasks = value.map((item, index) => {
+    const { id, points, constraints, coverage } = initialRecord(
+      item,
+      initialSubtask.required,
+      "subtask",
+      index,
+      !resumed
+    );
+    if (!integer(id, initialLimits.id))
+      throw new AuthoringError(
+        typeof id === "number" ? "out_of_range" : "type_mismatch",
+        "id",
+        index,
+        initialLimits.id
+      );
+    if (ids.has(id)) throw new AuthoringError("id_duplicate", "id", index);
+    if (typeof points !== "number") throw new AuthoringError("type_mismatch", "points", index);
+    if (!Number.isFinite(points) || points <= 0) throw new AuthoringError("out_of_range", "points", index);
     ids.add(id);
     score += points;
     const row: Subtask = { id, points };
     if (!resumed || constraints !== undefined) {
-      if (typeof constraints !== "string" || !constraints.trim()) return invalid();
+      if (typeof constraints !== "string") throw new AuthoringError("type_mismatch", "constraints", index);
+      if (!constraints.trim()) throw new AuthoringError("empty_text", "constraints", index);
       row.constraints = constraints;
     }
     if (!resumed || coverage !== undefined) {
-      if (
-        !Array.isArray(coverage) ||
-        coverage.length > 12 ||
-        coverage.some(c => typeof c !== "string" || !c.trim() || c.length > 4000)
-      )
-        return invalid();
+      if (!Array.isArray(coverage)) throw new AuthoringError("type_mismatch", "coverage", index);
+      if (coverage.length > initialLimits.coverage)
+        throw new AuthoringError("coverage_too_many", "coverage", index, initialLimits.coverage);
+      for (const c of coverage) {
+        if (typeof c !== "string") throw new AuthoringError("type_mismatch", "coverage", index);
+        if (!c.trim()) throw new AuthoringError("empty_text", "coverage", index);
+        if (c.length > initialLimits.item)
+          throw new AuthoringError("text_too_long", "coverage", index, initialLimits.item);
+      }
       row.coverage = [...coverage];
     }
     return row;
   });
-  if (Math.abs(score - 100) > 0.00001) throw new AiError("INVALID_SUBTASK_SCORES");
+  if (Math.abs(score - 100) > (coverageMode ? COVERAGE_SCORE_TOLERANCE : 0.00001))
+    throw new AuthoringError("score_total", "points", undefined, 100, "INVALID_SUBTASK_SCORES");
   return subtasks;
 }
 
@@ -96,28 +116,44 @@ function decodeInterface(value: unknown) {
   return result;
 }
 
-function validateFields(value: unknown) {
-  const proposal = record(value, fields);
+function validateFields(value: unknown, required?: ValidationField[]) {
+  const proposal = initialRecord(value, required || fields, "plan", undefined, !!required);
+  const bad = (key: ValidationField): never => {
+    throw new AuthoringError(proposal[key] === undefined ? "missing_field" : "type_mismatch", key);
+  };
+  if (typeof proposal.needsSpj !== "boolean") bad("needsSpj");
+  if ((required || proposal.caseSensitive != null) && typeof proposal.caseSensitive !== "boolean") bad("caseSensitive");
   if (
-    typeof proposal.needsSpj !== "boolean" ||
-    (proposal.caseSensitive != null && typeof proposal.caseSensitive !== "boolean") ||
-    (proposal.outputComparison != null &&
-      proposal.outputComparison !== "tokens" &&
-      proposal.outputComparison !== "lines") ||
-    (proposal.communicationMode != null &&
-      proposal.communicationMode !== "run-twice" &&
-      proposal.communicationMode !== "grader")
+    (required || proposal.outputComparison != null) &&
+    proposal.outputComparison !== "tokens" &&
+    proposal.outputComparison !== "lines"
   )
-    invalid();
-  for (const key of ["spjReason", "protocolInputFormat", "protocolDescription"])
-    if (proposal[key] != null && typeof proposal[key] !== "string") invalid();
-  for (const key of ["timeLimitMs", "memoryLimitMiB"])
-    if (proposal[key] != null && typeof proposal[key] !== "number") invalid();
-  if (proposal.fileIo != null) {
-    const io = record(proposal.fileIo, ["inputFilename", "outputFilename"]);
-    if (typeof io.inputFilename !== "string" || typeof io.outputFilename !== "string") invalid();
+    bad("outputComparison");
+  if (
+    proposal.communicationMode != null &&
+    proposal.communicationMode !== "run-twice" &&
+    proposal.communicationMode !== "grader"
+  )
+    bad("communicationMode");
+  for (const key of ["spjReason", "protocolInputFormat", "protocolDescription"] as const)
+    if (proposal[key] != null && typeof proposal[key] !== "string") bad(key);
+  for (const key of ["timeLimitMs", "memoryLimitMiB"] as const) {
+    if ((required || proposal[key] != null) && typeof proposal[key] !== "number") bad(key);
+    const limit = key === "timeLimitMs" ? initialLimits.time : initialLimits.memory;
+    if (required && !integer(proposal[key], limit))
+      throw new AuthoringError("out_of_range", key, undefined, limit, "INVALID_AI_RESOURCE_LIMITS");
   }
-  if (proposal.publicInterface != null) decodeInterface(proposal.publicInterface);
+  if (proposal.fileIo != null) {
+    const io = initialRecord(proposal.fileIo, initialIo.required, "fileIo", undefined, true);
+    for (const key of ["inputFilename", "outputFilename"] as const) {
+      if (typeof io[key] !== "string") throw new AuthoringError("type_mismatch", key);
+      if (required && !io[key].trim()) throw new AuthoringError("empty_text", key);
+    }
+  }
+  if (proposal.publicInterface != null) {
+    if (required && typeof proposal.publicInterface !== "string") bad("publicInterface");
+    decodeInterface(proposal.publicInterface);
+  }
   return proposal;
 }
 
@@ -199,7 +235,13 @@ export function resolveTestPlan(
   value: unknown,
   options: { resumed: boolean; fileIo: FileIo; problemType: string; communicationMode: "grader" | "run-twice" }
 ): TestPlan {
-  const proposed = validateFields(value);
+  const strict = !options.resumed && recoveryEnabled(job.input, job.state);
+  const proposed = validateFields(
+    value,
+    strict ? initialContract(options.problemType, options.communicationMode).fields : undefined
+  );
+  if (strict && options.problemType === "Communication" && proposed.communicationMode !== options.communicationMode)
+    throw new AuthoringError("protocol_conflict", "communicationMode", undefined, undefined, "INVALID_AI_PROTOCOL");
   const hints = parseAiImportHints(job.input.markdown || "");
   const time =
     snapshot.judgeInfo.timeLimit ?? hints.timeLimit ?? proposed.timeLimitMs ?? (options.resumed ? 1000 : undefined);
@@ -208,9 +250,10 @@ export function resolveTestPlan(
     hints.memoryLimit ??
     proposed.memoryLimitMiB ??
     (options.resumed ? 256 : undefined);
-  if (!integer(time, 60000) || !integer(memory, 4096)) throw new AiError("INVALID_AI_RESOURCE_LIMITS");
+  if (!integer(time, initialLimits.time) || !integer(memory, initialLimits.memory))
+    throw new AiError("INVALID_AI_RESOURCE_LIMITS");
   const plan: TestPlan = {
-    subtasks: decodeSubtasks(proposed.subtasks, options.resumed),
+    subtasks: decodeSubtasks(proposed.subtasks, options.resumed, job.input.allocationMode === "coverage"),
     needsSpj: proposed.needsSpj === true,
     timeLimitMs: time,
     memoryLimitMiB: memory,

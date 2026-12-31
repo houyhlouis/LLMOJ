@@ -3,6 +3,7 @@ import { ApiExtraModels, ApiProperty, ApiSchema, getSchemaPath } from "@nestjs/s
 import type { Entry, Review } from "./ai-attachment-review";
 import type { TranslationReview } from "./ai-translation";
 import { urlOriginView } from "./ai-url-material";
+import { authoringValidationView } from "./v2/views";
 import { dto } from "./v2/schema";
 
 import { AiMeasurementsDto } from "./observability/measurement.dto";
@@ -197,6 +198,7 @@ export class AiJobCountersDto {
 
   failedProviderRequests: number;
 
+  initialPlanRejections?: number;
   rejectedPlans: number;
 
   invalidCandidates: number;
@@ -344,6 +346,7 @@ class AiTranslationReviewDto implements TranslationReview {
   @ApiProperty({ type: [AiTranslationChangeDto] }) changes: AiTranslationChangeDto[];
 }
 
+const AiAuthoringValidationDto = dto("AiAuthoringValidationDto", authoringValidationView);
 const AiImportOriginDto = dto("AiImportOriginDto", urlOriginView);
 
 // Retain the common envelope's fields for clients generated from the object schema.
@@ -372,6 +375,9 @@ const detailVariants = {
 @ApiExtraModels(AiJobAdministratorDetailDto)
 @ApiSchema(detailVariants)
 export class AiJobDetailResponseDto extends AiViewResponseDto {
+  @ApiProperty({ type: AiAuthoringValidationDto, required: false }) authoringValidation?: InstanceType<
+    typeof AiAuthoringValidationDto
+  >;
   @ApiProperty({ required: false }) testDataWithheld?: boolean;
   @ApiProperty({ type: AiPublicationDto, required: false }) publication?: AiPublicationDto;
   @ApiProperty({ type: AiTranslationReviewDto, required: false }) translationReview?: AiTranslationReviewDto;
@@ -598,6 +604,8 @@ class AiRepeatedStepDto extends AiRetryStepDto {
 }
 
 export class AiRetryPreviewResponseDto extends AiViewResponseDto {
+  @ApiProperty({ required: false, enum: ["identical", "changed", "correction", "unknown"] })
+  requestMatch?: string;
   @ApiProperty({ type: Number, nullable: true }) attemptSeconds?: number | null;
   repeats?: AiRepeatedStepDto[];
   reuses?: AiRetryStepDto[];

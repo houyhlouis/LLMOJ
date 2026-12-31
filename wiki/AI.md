@@ -236,6 +236,31 @@ Pausing AI doesn't empty the queue: the [upgrader](Upgrade.md) still waits for q
 
 ## Test data validation and coverage
 
+### When an import stops after creating a draft
+
+Open the existing private draft from the job. Check its source, statement, examples, constraints and limits before retrying. A completed translation or tutorial does not make a dataset active. A tutorial that needs a verified solution can wait for the data. After activation, check both languages and request any missing tutorial on the same problem.
+
+| Job detail | Next step |
+| --- | --- |
+| `PROBLEM_CHANGED_DURING_AI` | Review the current revision and start a fresh task on that problem. Keep the author's edits. A preview becomes invalid after a relevant edit. |
+| `INVALID_TEST_PLAN`, `INVALID_MODEL_JSON` | Check the field and subtask index if recorded. A missing key, extra key, wrong type, duplicate ID or more than 12 coverage entries can trigger one initial-plan correction. The separate quality-plan repair allowance stays intact. |
+| `score_total`, `resource_limits`, `protocol_conflict` | Review the statement and judging settings. Keep authoritative limits, comparison, file I/O and scoring. Resolve any scoring or allocation question explicitly. |
+| `INVALID_GENERATED_CODE` | Check role and target number. An empty reply, broken fence, oversized source or missing entry point can use one challenge correction per job. Compilation and runtime checks still apply. |
+| `AI_TARGET_INFEASIBLE` or `AI_NOVEL_TARGET_REQUIRED` | A challenge that fails an example proves no added coverage. Public failures or an infeasible method can trigger one target replacement round with a new generator and fresh qualification. A protected failure stops for review. |
+| `replacement_invalid` or no remaining correction | Review the method and source. Repeating the same paid request may fail again. Old jobs can have an unknown field or reason. |
+
+The initial plan uses unique integer IDs from 1 to 1000 and positive numeric points summing to 100 within `0.000001`. Each coverage string is at most 4000 UTF-16 units. The backend checks the same contract with and without structured output. The validation history contains up to 16 recent entries. Subtask indexes start at zero. Challenge and public example numbers start at one. Protected checks expose no example number, verdict or content to the model.
+
+**Distinct input capacity.** If the final generator cannot produce enough distinct legal cases, inspect the domain first. On a seeded legacy authoring job, the first owner-confirmed **Redesign test data** for this failure can replace just the generator. It keeps the task, limits, solver sources and target slots, clears old qualification results and runs the checks again. The generator receives general variation rules without any rejected example. A second failure requires another review. Check the preview before choosing a full redesign.
+
+If the small-case generator runs out of distinct inputs in preflight or differential testing, check the oracle's domain as well. On eligible seeded legacy jobs the first confirmed **Redesign test data** revises just the small-input strategy and the oracle method, then rewrites those two programs. The ordinary estimate includes these three calls. The saved full-size sources and challenge targets must still pass fresh qualification and final verification. A disagreement between solvers needs independent review before you choose any redesign. Neither the disputed input nor its answer goes into the new design request.
+
+**Samples and coverage.** Published samples are checked separately. Each additional coverage entry has one slot. Use a family of similar cases with varied parameters instead of requiring another copy of a sample. Independent small-case checks may already use every tiny input. During verification the judge allows eight attempts per slot, numbered 0 to 7. Updated generators are instructed to broaden their choices from draw 2, including for the minimum and maximum slots. Existing plans keep their subtask constraints and challenge obligations. If a previous generator redesign used the older prompt, the next confirmed capacity retry can adopt the updated rule once.
+
+**Remaining allowance.** The retry dialog warns when the possible number of new calls exceeds the remaining generation allowance. A retry never resets that allowance. If the budget runs out after data checks, review the staged files and approve only after checking them. Once the data is active, start the tutorial separately on the same draft if it is still missing. The budget stop stays in the original job's history.
+
+**Review retry** lists work to keep and repeat, expected and maximum new generations, and any uncertain requests. A pending correction resumes its original generation. Compare the request warning before confirming. The comparison covers reproducible projected prompts on Traditional tasks. An unavailable comparison or changed prompt gives no guarantee of success. On eligible legacy retries, select **Stage the data for my approval before activation** and check the refreshed terms. An existing approval requirement stays in force. Check the staged candidate, case changes, judge settings, independent agreement, witnesses and any comparison results before approving once. A failed check, discarded candidate or unapproved preview leaves the active data unchanged.
+
 For traditional problems, generated test data passes these checks before it's published:
 
 1. **Plan.** The model analyses the limits, degenerate cases and complexity, and plans the coverage: correct algorithms, an exact checker for small inputs (the "oracle"), and one to four plausible wrong or too-slow programs to defeat, at least one of them wrong.
@@ -270,7 +295,7 @@ A counterexample that fits neither isn't placed, and the search goes on. The num
 
 If a target still survives, generation fails and the data isn't published. The job says whether the search ran out of attempts or found no case it could replace. When the generator is corrected after an exhausted search, new random case values are used on the next run.
 
-**What the counts mean.** The job shows the differential counts and how many **distinct** inputs they were, the second solution's checks, each target's verdict, the test case that defeated it, and on how many of the final cases it was run. A target already defeated isn't run on later cases, so those outcomes stay unknown rather than counted. Repeated inputs are reported, not refused: a problem with few legal small inputs repeats them. The job warns when differential inputs or final cases repeat (`DIFFERENTIAL_INPUTS_REPEATED`, `FINAL_CASES_REPEATED`), since a repeat adds no coverage. Replaced cases say whether their counterexample came from the search or from differential testing, and which targets' counterexample moved to them.
+**What the counts mean.** The job shows the differential counts and how many **distinct** inputs they were, the second solution's checks, each target's verdict, the test case that defeated it, and on how many of the final cases it was run. A target already defeated isn't run on later cases, so those outcomes stay unknown rather than counted. Older jobs may report repeated draws. With independent verification, the runner redraws duplicates and can stop for review when it cannot establish enough distinct inputs or verify a finite domain. The job warns when differential inputs or final cases repeat (`DIFFERENTIAL_INPUTS_REPEATED`, `FINAL_CASES_REPEATED`), since a repeat adds no coverage. Replaced cases say whether their counterexample came from the search or from differential testing, and which targets' counterexample moved to them.
 
 `data.yaml` records:
 

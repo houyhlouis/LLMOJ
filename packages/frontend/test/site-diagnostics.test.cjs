@@ -10,8 +10,10 @@ const { componentHarness } = require("./helpers/component-harness.cjs");
 const plain = value => JSON.parse(JSON.stringify(value));
 
 const bundle = extra => ({
-  bundle: { bundleVersion: 1, generatedAt: "2026-11-20T15:04:05.123Z", requestId: "r", administratorId: 1 },
+  bundle: { bundleVersion: 2, generatedAt: "2026-11-20T15:04:05.123Z", requestId: "r", administratorId: 1 },
   deployment: {},
+  sections: [],
+  ai: { recentFailed: [] },
   excluded: ["source code"],
   ...extra
 });
@@ -53,7 +55,7 @@ test("the bundle is downloaded with the IDs typed in, each once, and saved as a 
   assert.equal(page.saved[0].filename, "llmoj-diagnostics-2026-11-20T15-04-05Z.json");
   assert.equal(page.saved[0].blob.type, "application/json");
   const saved = JSON.parse(await page.saved[0].blob.text());
-  assert.equal(saved.bundle.bundleVersion, 1, "the bundle exactly as the server made it");
+  assert.equal(saved.bundle.bundleVersion, 2, "the bundle exactly as the server made it");
   assert.equal(page.message("positive"), ".diagnostics.downloaded .diagnostics.missing", "it says what wasn't found");
 });
 
@@ -91,9 +93,36 @@ test("a refusal or an answer that isn't a bundle is shown, and nothing is saved"
   assert.equal(refused.message("negative"), "Only site administrators");
   assert.equal(refused.saved.length, 0);
 
-  const odd = section(() => ({ response: { bundle: { bundleVersion: 2 } } }));
-  await odd.h.settle();
-  await odd.download();
-  assert.equal(odd.message("negative"), ".invalid_response");
-  assert.equal(odd.saved.length, 0);
+  for (const response of [
+    null,
+    {},
+    { bundle: { bundleVersion: 2 } },
+    bundle({ sections: null }),
+    bundle({ bundle: { ...bundle().bundle, generatedAt: "bad-date" } }),
+    ...[1, 3, "2"].map(bundleVersion => bundle({ bundle: { ...bundle().bundle, bundleVersion } }))
+  ]) {
+    const odd = section(() => ({ response }));
+    await odd.h.settle();
+    await odd.download();
+    assert.equal(odd.message("negative"), ".invalid_response");
+    assert.equal(odd.saved.length, 0);
+  }
+});
+
+test("one slow response makes one download and the displayed text confirms only the handoff", async () => {
+  let finish;
+  const delayed = new Promise(done => {
+    finish = done;
+  });
+  const page = section(() => delayed);
+  await page.h.settle();
+  const click = page.h.find("Button").props.onClick;
+  const a = click(),
+    b = click();
+  finish({ response: bundle() });
+  await Promise.all([a, b]);
+  await page.h.settle();
+  assert.equal(page.requests().length, 1);
+  assert.equal(page.saved.length, 1);
+  assert.equal(page.message("positive"), ".diagnostics.downloaded");
 });

@@ -99,6 +99,12 @@ Doctor only reads. Each section below names doctor's message, what it means, and
 
 ## AI
 
+**Recover a blocked import.** Keep the existing draft private. Follow the [job recovery guide](AI.md#when-an-import-stops-after-creating-a-draft). Check source review and any uncertain provider operations first. Run a single reviewed pilot with a separate account or task ceiling under [AI limits](AI-Environment.md). The default `complete` ceiling is 32 turns and 600000 tokens, `data` is 24 turns and 400000 tokens. Lower site and user limits still apply. Check the preview, current file set, scoring and available budget. Confirm that the candidate stays staged until approval. Verify the installed files, samples, independent solution, differential checks, challenge witnesses and both tutorials. Pause expansion on repeated identical failures or unexpected publication.
+
+**Monitor recovery.** `libreoj_ai_authoring_last_day` groups recent projected jobs by engine, workflow and stage. Admitted jobs and summed attempts are separate. Older rows may lack the projection. Baseline and novelty count candidate checks, including repeated qualification. `libreoj_ai_authoring_ratio_last_day` reports baseline share and missing usage share when denominators exist. `libreoj_ai_installed_mean_seconds_last_day` measures admission to staging for installed datasets, excluding approval wait. `libreoj_ai_installed_mean_tokens_last_day` averages reported generation tokens only for installed jobs with complete usage. Inspect `complete_usage_datasets` alongside it. `libreoj_ai_transport_errors_last_day` groups failed polls and searches by status class. A recovered poll error can occur in a successful job.
+
+**Roll back recovery.** Set `LLMOJ_AI_AUTHORING_RECOVERY=0` for new admissions and restart the backend using the normal deployment procedure. Drain affected jobs with a compatible worker. Reconcile pending generations before retrying. Discard unapproved candidates through the job page. For incorrect active data, suspend use and restore the verified previous problem version. Preserve job and approval history.
+
 **"N AI jobs wait"**
 - **AI is paused** in **Site management**: resume it when you're ready.
 - **The limits are full**: `libreoj_ai_provider_requests{state="waiting"}` grows. Raise **AI requests at the same time** in **Site management**, or wait.
@@ -174,6 +180,8 @@ Doctor only reads. Each section below names doctor's message, what it means, and
 **"The upgrade … stopped halfway"**: see [If the upgrade fails](Upgrade.md#if-the-upgrade-fails): fix the cause and run the upgrader again with the same options, or [roll back](Upgrade.md#rolling-back).
 
 ## Collecting a diagnostic bundle
+
+Refresh a previously open tab after upgrading. The browser accepts version 2 only. If a download fails, check the status of the single export request and reload matching backend and frontend versions. `libreoj_diagnostic_exports_total` counts audited exports. In the browser, `performance.getEntriesByType("mark")` includes `llmoj.diagnostics.` marks for `requested`, `response-rejected`, `handoff-failed` or `started`. A start records the browser handoff. Confirm the saved JSON file in Downloads before sharing it privately.
 
 To send whoever supports your site what it needs to look into a problem, download a **diagnostic bundle**: **Site management** → **Diagnostic bundle** (site administrators only). It's one JSON file (format version 2, `bundleVersion: 2`) with:
 

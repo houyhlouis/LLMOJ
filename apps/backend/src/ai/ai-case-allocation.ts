@@ -1,5 +1,7 @@
 import { AiError } from "./ai.types";
 
+export const COVERAGE_SCORE_TOLERANCE = 1e-6;
+
 /** A subtask given more cases than its points' share, so that the targets it lists get a case built for them. */
 export interface AiCaseCapacity {
   subtask: number;
@@ -16,7 +18,7 @@ function allocateCoverage(
 ) {
   if (
     subtasks.some(s => !Number.isFinite(s.points) || s.points <= 0) ||
-    Math.abs(subtasks.reduce((sum, s) => sum + s.points, 0) - 100) > 1e-6
+    Math.abs(subtasks.reduce((sum, s) => sum + s.points, 0) - 100) > COVERAGE_SCORE_TOLERANCE
   )
     throw new AiError("INVALID_SUBTASK_SCORES");
   const counts = new Map(subtasks.map(s => [s.id, 2]));

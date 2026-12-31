@@ -206,3 +206,423 @@ test("replay cannot silently change a checker or use a different registered file
     await assert.rejects(svc.replayRequest(job, problem, plan), /PROBLEM_CHANGED_DURING_AI/);
   }
 });
+
+const { initialContract } = require("./ai-initial-plan.ts");
+const { decodeProgram, visibleValidation, rejectAuthoring } = require("./ai-authoring-validation.ts");
+const { structuredOutputBody } = require("./ai-model-dispatch.ts");
+const { authorChallenge, reserveReplacement, replacementPlan, installReplacement, replacementRequest, flagTarget } =
+  require("./ai-target-recovery.ts");
+function current() {
+  const f = example();
+  Object.assign(f.job.input, { authoring: 1, engine: "legacy", allocationMode: "coverage" });
+  f.job.attempt = 2;
+  return f;
+}
+
+test("initial plan contracts agree for strict and fallback, one or sixteen scored subtasks", () => {
+  const {job,source,plan} = current();
+  for (const n of [1,16]) {
+    const p = {...plan, subtasks:Array.from({length:n},(_,i)=>({
+      ...plan.subtasks[0],id:i+1,points:100/n,coverage:Array(12).fill("a".repeat(4000))
+    }))};
+    const resolve = value => resolveTestPlan(job,source,value,options);
+    assert.equal(resolve(p).subtasks.length,n);
+    const row = p.subtasks[n-1];
+    const reject = (key, value, reason) => {
+      const invalid = structuredClone(p);
+      invalid.subtasks[n-1][key] = value;
+      assert.throws(()=>resolve(invalid), e=>e.reason === reason && (reason === "score_total" || e.index === n-1) && !JSON.stringify(e).includes(secret));
+    };
+    reject("coverage", [...row.coverage,"one too many"],"coverage_too_many");
+    reject("coverage", ["a".repeat(4001)],"text_too_long");
+    reject("id", "1", "type_mismatch");
+    reject("id", 1001, "out_of_range");
+    if (n > 1) reject("id",1,"id_duplicate");
+    reject("points", row.points + 0.1,"score_total");
+    reject("constraints",null,"type_mismatch");
+    reject(secret, secret, "unknown_key");
+    const partial = structuredClone(p);
+    delete partial.subtasks[n-1].coverage;
+    assert.throws(()=>resolve(partial),e=>e.reason==="missing_field" && e.field==="coverage");
+    partial.subtasks[n-1].coverage=[];
+    partial.subtasks[n-1].points += 5e-7;
+    assert.equal(resolve(partial).subtasks.length,n);
+    partial.subtasks[n-1].points += 1e-6;
+    assert.throws(()=>resolve(partial), /INVALID_SUBTASK_SCORES/);
+  }
+  for (const [type,mode] of [["Traditional","run-twice"],["Interaction","run-twice"],["Communication","grader"],["Communication","run-twice"]]) {
+    const {output,instructions} = initialContract(type,mode);
+    assert.equal(output.schema.additionalProperties,false);
+    assert.equal(output.schema.properties.subtasks.items.properties.coverage.maxItems,12);
+    assert.match(instructions,/0\.\.12/);
+    const provider = structuredOutputBody({type:"responses", structuredOutput:"json_schema"},output);
+    assert.equal(provider.text.format.name,"initial_test_plan_v1");
+    assert.deepEqual(structuredOutputBody({type:"anthropic",structuredOutput:"json_schema"},output),{});
+    assert.deepEqual(structuredOutputBody({type:"chat",structuredOutput:"prompt_fallback"},output),{});
+    const p = { ...plan, ...(type !== "Traditional" && { protocolInputFormat:"integer",protocolDescription:"dialogue" }),
+      ...(type === "Communication" && {communicationMode:mode}),...(mode === "grader" && {publicInterface:"int answer(int x);"}) };
+    assert.deepEqual(Object.keys(p).sort(),output.schema.required.sort());
+    const resolve = value => resolveTestPlan(job,source,value,{...options,problemType:type,communicationMode:mode});
+    assert.equal(resolve(p).timeLimitMs,source.judgeInfo.timeLimit);
+    delete p.fileIo;
+    assert.throws(()=>resolve(p), e=>e.reason==="missing_field" && e.field==="fileIo");
+  }
+});
+
+test("one bounded initial repair is saved before dispatch and revalidated, including on interruption", async () => {
+  for (const scenario of ["accepted","exhausted","JOB_CANCELLED","JOB_LEASE_LOST","interrupted"]) {
+    const {job,svc,source,plan} = current();
+    const calls = [], states = [];
+    const run = () => svc.testdata(job,{id:1},{id:1,type:"Traditional"},{llm:{}},source,0,100);
+    svc.checkpoint = async (current,step) => {
+      states.push(structuredClone(current.state));
+      current.step=step;
+      if (current.state.authoringValidation && scenario.startsWith("JOB_")) throw Error(scenario);
+    };
+    svc.roleModel = async (role,_,prompt,_image,spec) => {
+      calls.push(role);
+      if (role==="testdata.quality-plan") throw Error("QUALITY_REACHED");
+      assert.equal(spec.name,"initial_test_plan_v1");
+      assert.match(prompt,/supplied limits/);
+      if (role==="testdata.plan") return {...plan, [secret]:secret};
+      assert.equal(role,"testdata.plan-repair");
+      assert.match(prompt,/unknown_key/);
+      assert(!prompt.includes(secret));
+      assert.equal(states.at(-1).authoringRepairs["plan-repair"].status,"pending");
+      if (scenario==="interrupted" && calls.length===2) throw Error("INTERRUPTED");
+      return scenario==="exhausted" ? {...plan,subtasks:[]} : plan;
+    };
+    if (scenario==="interrupted") await assert.rejects(run(),/INTERRUPTED/);
+    await assert.rejects(run(),new RegExp(scenario==="exhausted" ? "INVALID_TEST_PLAN" :
+      scenario.startsWith("JOB_") ? scenario : "QUALITY_REACHED"));
+    assert(!JSON.stringify(states).includes(secret));
+    assert.equal(calls.filter(role=>role==="testdata.plan").length,1);
+    assert.equal(job.state.authoringValidation.initialRejected, scenario==="exhausted"?2:1);
+    assert.equal(job.state.planRepair?.spent || 0,0);
+    if (scenario.startsWith("JOB_")) assert.equal(calls.length,1);
+    if (scenario==="exhausted") {
+      assert.equal(job.state.plan,undefined);
+      assert.equal(job.state.authoringRepairs["plan-repair"].status,"exhausted");
+      assert.equal(states.at(-1).authoringValidation.history.at(-1).remaining,0);
+    }
+  }
+});
+
+test("program admission distinguishes malformed envelopes, absent entry, library, byte limit and conflict",()=>{
+  for(const [text,reason] of [["","empty_program"],["```python\nint main(){}\n```","invalid_envelope"],
+    ["```cpp\nint main(){}","invalid_envelope"],["// main(){}","missing_entry"],['const char* s="main(";',"missing_entry"],
+    ["/* main ( */ void f(){}","missing_entry"],["int main(){}"+"测".repeat(100000),"program_too_large"],
+    ["TARGET_INFEASIBLE","target_infeasible"]]) {
+    assert.throws(()=>decodeProgram(text,false,true),e=>e.reason===reason);
+  }
+  assert.equal(decodeProgram("```c++\nint main(){}\n```"),"int main(){}");
+  assert.equal(decodeProgram("int answer(){return 1;}",true),"int answer(){return 1;}");
+  assert.throws(()=>decodeProgram("",true),e=>e.reason==="empty_program");
+});
+
+test("one challenge correction keeps slot, target and durable budget across cancellation",async()=>{
+  const {job} = current();
+  const target = {id:"first"};
+  job.state.qualityPlan={targets:[target,{id:"second"}]};
+  const sent=[];
+  const send = async (role,prompt)=>{
+    sent.push(role);
+    return role.endsWith("repair") ? "int main(){}" : "No program: "+secret;
+  };
+  const run = (t,save) => authorChallenge(job,0,t,"original",send,()=>{},save);
+  await assert.rejects(run(target,async()=>{throw Error("JOB_LEASE_LOST");}),/JOB_LEASE_LOST/);
+  assert.deepEqual(sent,["testdata.challenge"]);
+  assert(!JSON.stringify(job.state).includes(secret));
+  await assert.rejects(run({id:"second"},async()=>{}),/INVALID_AI_QUALITY_PLAN/);
+  assert.equal(await run(target,async()=>{}),"int main(){}");
+  assert.deepEqual(sent,["testdata.challenge","testdata.challenge-repair"]);
+  await assert.rejects(authorChallenge(job,1,{id:"second"},"next",send,()=>{},async()=>{}),/INVALID_GENERATED_CODE/);
+  assert.equal(sent.length,3);
+  assert.equal(job.state.authoringValidation.history.at(-1).ordinal,2);
+});
+
+test("replace only unsuitable obligations with fresh identities, regenerate dependents and requalify retained siblings",()=>{
+  const {job,plan,source} = current();
+  const quality = require("./ai-quality.fixture.cjs").qualityState().qualityPlan;
+  quality.targets.push({...quality.targets[0],id:"qualified",algorithm:"A different defect"});
+  const artifacts={challenges:quality.targets.map(t=>({...t,code:"source-"+t.id}))};
+  Object.assign(job.state,{qualityPlan:quality,plan,qualityArtifacts:artifacts,caseAllocation:{count:20},makeCode:"old",
+    allocationApproval:"old",workflow:{compiled:{stale:true},candidates:[{}],receipts:{stale:true}}});
+  const issue=rejectAuthoring(job,{stage:"preflight",role:"challenge",field:"target",ordinal:1,reason:"public_baseline",next:"replace",sample:1,verdict:"WA"});
+  flagTarget(job,quality.targets[0].id,issue);
+  assert(reserveReplacement(job));
+  assert.equal(reserveReplacement(job),false);
+  const {prompt}=replacementRequest(job,source);
+  assert(!prompt.includes("PRIVATE_SENTINEL"));
+  const valid = {...quality.targets[0],algorithm:"Boundary typo",reason:"Loses an equality",construction:"Use the upper boundary."};
+  for(const raw of [{targets:[]},{targets:[quality.targets[0]]},{targets:[{...valid,subtasks:[123]}]},{targets:[{...valid,kind:"slow"}]},{targets:[valid],extra:true}])
+    assert.throws(()=>replacementPlan(job,raw),/INVALID_AI_QUALITY_PLAN/);
+  const replaced=replacementPlan(job,{targets:[valid]});
+  assert.deepEqual(replacementPlan(job,{targets:[valid]}),replaced);
+  assert.notEqual(replaced.targets[0].id,quality.targets[0].id);
+  assert.equal(replaced.targets[1].id,"qualified");
+  installReplacement(job,replaced);
+  assert.equal(artifacts.challenges[0],undefined);
+  assert.equal(artifacts.challenges[1].code,"source-qualified");
+  assert.deepEqual(job.state.workflow.candidates,[]);
+  for(const key of ["caseAllocation","makeCode","allocationApproval"]) assert.equal(job.state[key],undefined);
+  assert(!reserveReplacement(job));
+});
+
+test("bounded validation projection never exports arbitrary keys, private indexes or explanations",()=>{
+  const {job} = current();
+  for(let i=0;i<21;i++)
+    rejectAuthoring(job,{stage:"preflight",role:"challenge",field:"target",reason:"private_baseline",next:"review",sample:50,verdict:"WA",index:8,bytes:13,raw:secret});
+  job.state.authoringValidation.history[0].field=secret;
+  const safe=visibleValidation(job.state);
+  assert.equal(safe.baselines,21);
+  assert.equal(safe.history.length,15);
+  assert(!/UNEXPECTED_MODEL_VALUE|sample|verdict|index|bytes/.test(JSON.stringify(safe)));
+});
+
+test("only an explicit retry of a legacy rejection may adopt the new contract",()=>{
+  const {job,svc}=current();
+  const { recoveryEnabled }=require("./ai-authoring-validation.ts");
+  delete job.input.features.authoringRecovery;
+  assert(!recoveryEnabled(job.input,job.state));
+  for(const error of ["INVALID_TEST_PLAN","INVALID_GENERATED_CODE","AI_NOVEL_TARGET_REQUIRED: x"]) {
+    job.error=error;
+    assert(recoveryEnabled(job.input,svc.retryState(job)));
+    assert(!recoveryEnabled(job.input,job.state));
+  }
+  for(const error of ["PROBLEM_CHANGED_DURING_AI","RESPONSE_RECOVERY_INTERRUPTED","PROVIDER_ACKNOWLEDGEMENT_UNKNOWN"]) {
+    job.error=error;
+    assert(!recoveryEnabled(job.input,svc.retryState(job)));
+  }
+  job.error="INVALID_TEST_PLAN";
+  job.input.features.authoringRecovery=0;
+  assert(!recoveryEnabled(job.input,svc.retryState(job)));
+  job.input.features.authoringRecovery=1;
+  job.input.features.dispatch=0;
+  assert(!recoveryEnabled(job.input,svc.retryState(job)));
+});
+
+test("retry comparison recognizes the original prompt after both it and a correction fail", async()=>{
+  const {job,svc,source,plan}=current();
+  const { rejectedRequestMatch }=require("./ai-retry-preview.ts");
+  const { renderedIdentity, promptVersionOf }=require("./ai-model-policy.ts");
+  const { SYSTEM }=require("./graph/text-port.ts");
+  svc.checkpoint=async()=>{};
+  svc.roleModel=async(role,_,prompt,image,output)=>{
+    if(role.endsWith("repair")) assert.equal(rejectedRequestMatch(job,source),"correction");
+    job.state.workflow.stages.push({stage:role,status:"completed",
+      renderedDigest:renderedIdentity(promptVersionOf(job,role),SYSTEM,prompt,image,output)});
+    return {...plan,[secret]:secret};
+  };
+  await assert.rejects(svc.testdata(job,{id:1},{id:1,type:"Traditional"},{llm:{}},source,0,100), /INVALID_TEST_PLAN/);
+  assert.equal(rejectedRequestMatch(job,source),"identical");
+  job.input.count++;
+  assert.equal(rejectedRequestMatch(job,source),"changed");
+  delete job.state.rejectedRequests;
+  assert.equal(rejectedRequestMatch(job,source),"unknown");
+});
+
+test("the first confirmed capacity redesign retains independent sources and charges one generator",()=>{
+  const {job,svc,source,plan}=current();
+  const {canRedesignGenerator,generatorPolicy}=require("./ai-authoring-validation.ts");
+  const {promptVersionOf}=require("./ai-model-policy.ts");
+  const {planAttempt}=require("./ai-task-plan.ts");
+  const {generatorDiversity}=require("./ai-authoring-prompts.ts");
+  const {qualityPlan}=require("./ai-quality.fixture.cjs").qualityState();
+  Object.assign(job,{status:"failed",problemId:1,action:"testdata",error:"SANDBOX_GENERATION_FAILED"});
+  delete job.input.features.generatorDiversity;
+  Object.assign(job.state,{
+    dataset:{version:1,id:"retained"},testdataSnapshotHash:"snapshot",plan,qualityPlan,
+    qualityArtifacts:{version:1,smallMakeCode:"s",oracleCode:"o",alternatives:[{code:"alt"}],
+      challenges:qualityPlan.targets.map(t=>({...t,code:"challenge"}))},
+    makeCode:"original",stdCode:"solution",validatorCode:"validator",caseProgress:{generated:4},
+    workflow:{candidates:[{status:"qualified"}],compiled:{std:"v1"},receipts:{old:true},blocking:{kind:"failure"}},
+    repair:{version:1,revisions:[],review:{reason:"CAPACITY",roles:[],kind:"insufficient_case_capacity",role:"make",phase:"generate",observationId:secret}}
+  });
+  assert(canRedesignGenerator(job));
+  assert.equal(generatorPolicy(job),0);
+  assert.equal(svc.retryState(job).makeCode,"original");
+  const state=svc.retryState(job,"regenerate");
+  const next={...job,state};
+  assert.equal(state.makeCode,undefined);
+  assert.equal(state.caseProgress,undefined);
+  assert.deepEqual(state.workflow.candidates,[]);
+  assert(!state.workflow.blocking && !state.workflow.receipts && !state.repair.review);
+  assert.equal(job.state.makeCode,"original");
+  assert.equal(job.state.workflow.candidates.length,1);
+  for(const key of ["stdCode","validatorCode","qualityArtifacts","dataset","qualityPlan","plan"])
+    assert.deepEqual(state[key],job.state[key]);
+  assert.equal(promptVersionOf(next,"testdata.make"),7);
+  assert.equal(state.generatorDiversityVersion,3);
+  for (const version of [1,2]) {
+    const old={...job,state:{...job.state,generatorRedesigned:true,generatorDiversityVersion:version}};
+    assert.equal(promptVersionOf(old,"testdata.make"),2*version+1);
+    assert(canRedesignGenerator(old));
+    const resume=svc.retryState(old);
+    assert.equal(resume.generatorDiversityVersion,version);
+    assert.equal(resume.makeCode,"original");
+    const migrated=svc.retryState(old,"regenerate");
+    assert.equal(promptVersionOf({...job,state:migrated},"testdata.make"),7);
+    assert(!canRedesignGenerator({...old,state:{...old.state,generatorDiversityVersion:migrated.generatorDiversityVersion}}));
+  }
+  assert(!generatorDiversity(true,true).includes(secret));
+  assert.equal(generatorPolicy(next),3);
+  const {repeats,reuses,estimate}=planAttempt({job:next,action:job.action,input:job.input,snapshot:source,mode:"regenerate"});
+  assert.equal(estimate.ordinary.min,1);
+  assert.equal(estimate.ordinary.max,1);
+  for(const step of ["testdata.make","testdata.qualify","testdata.generate-data"])
+    assert(repeats.some(item=>item.step===step),step);
+  for(const step of ["testdata.validator","testdata.std","testdata.challenge","testdata.quality-plan"])
+    assert(reuses.some(item=>item.step===step),step);
+  for(const forbidden of [{pinnedReference:true},{generatorRedesigned:true},{protectedBaseline:true},{generated:{}},{testdataManifestId:"sealed"},
+    {dataset:undefined},{repair:{review:{...job.state.repair.review,kind:"challenge_survived"}}}])
+    assert(!canRedesignGenerator({...job,state:{...job.state,...forbidden}}));
+  assert(!canRedesignGenerator({...job,input:{...job.input,engine:"graph"}}));
+});
+
+test("small-case capacity requests a new paired domain and oracle once, without revealing observations", () => {
+  const {job,svc,source,plan} = current();
+  const {canRedesignDifferential,retainedCorrections} = require("./ai-authoring-validation.ts");
+  const {differentialRequest,acceptDifferential} = require("./ai-differential-plan.ts");
+  const {promptVersionOf} = require("./ai-model-policy.ts");
+  const {planAttempt} = require("./ai-task-plan.ts");
+  Object.assign(job,{status:"failed",problemId:1,action:"testdata",error:"SANDBOX_GENERATION_FAILED"});
+  delete job.input.features.differentialDiversity;
+  Object.assign(job.state,{
+    dataset:{version:1,id:"retained"},testdataSnapshotHash:"snapshot",plan,
+    ...require("./ai-quality.fixture.cjs").qualityState(),
+    makeCode:"original",stdCode:"solution",validatorCode:"validator",
+    caseProgress:{generated:3},sharedQualificationOffset:12345, qualificationReceipts:[secret],
+    workflow:{candidates:[{}],compiled:{std:"v1"},receipts:{old:true},
+      blocking:{kind:"qualification_failed",failureKind:"insufficient_case_capacity",role:"quality-small-make",subject:secret}}
+  });
+  assert(canRedesignDifferential(job));
+  assert(!svc.retryState(job).differentialPlan);
+  const state=svc.retryState(job,"regenerate");
+  const next={...job,state};
+  assert(!canRedesignDifferential(next));
+  assert.equal(promptVersionOf(next,"testdata.quality-plan"),4);
+  for(const field of ["smallMakeCode","oracleCode"]) {
+    assert(!state.qualityArtifacts[field]);
+    assert(job.state.qualityArtifacts[field]);
+  }
+  assert.equal(state.makeCode, "original");
+  for (const field of ["stdCode","validatorCode","qualityPlan","plan","dataset"])
+    assert.deepEqual(state[field],job.state[field]);
+  for (const field of ["alternatives","challenges"])
+    assert.deepEqual(state.qualityArtifacts[field],job.state.qualityArtifacts[field]);
+  assert(!state.workflow.blocking && !state.workflow.receipts && !state.sharedQualificationOffset &&
+    !state.caseProgress && !state.qualificationReceipts);
+  const estimate=planAttempt({job:next,action:job.action,input:job.input,snapshot:source,mode:"regenerate"});
+  assert.deepEqual(estimate.estimate.ordinary,{min:3,max:3});
+  for(const step of ["quality-plan","small-make","oracle"])
+    assert(estimate.repeats.some(item=>item.step==="testdata."+step));
+  for(const step of ["make","alternative","challenge"])
+    assert(estimate.reuses.some(item=>item.step==="testdata."+step));
+  const req=differentialRequest(next,source);
+  assert(!JSON.stringify(req).includes(secret));
+  assert.match(req.prompt,/64 DISTINCT/);
+  assert.deepEqual(req.output.schema.required,["oracleMethod","smallInputStrategy"]);
+  const revision={smallInputStrategy:"A broad legal family",oracleMethod:"Independent exact recurrence"};
+  for(const malformed of [null,42,{},[],{...revision,targets:[]},{...revision,oracleMethod:""},
+    {...revision,smallInputStrategy:42},{...revision,oracleMethod:"x".repeat(4001)}])
+    assert.throws(()=>acceptDifferential(next,malformed),/INVALID_AI_QUALITY_PLAN/);
+  assert.equal(state.differentialPlan.status,"pending");
+  for(const changed of [{protectedBaseline:true},{testdataSnapshotHash:"changed"}])
+    assert.throws(()=>differentialRequest({...next,state:{...state,...changed}},source),/INVALID_RETRY_MODE/);
+  state.differentialPlan.generationId="unsettled";
+  assert.deepEqual(retainedCorrections(state),["unsettled"]);
+  acceptDifferential(next,revision);
+  assert.deepEqual(state.qualityPlan,{...job.state.qualityPlan,...revision});
+  assert.deepEqual(retainedCorrections(state),[]);
+  assert.equal(state.differentialPlan.status,"accepted");
+  assert.throws(()=>acceptDifferential(next,revision),/INVALID_AI_QUALITY_PLAN/);
+  for(const blocked of [{generated:{}},{protectedBaseline:true},{testdataManifestId:"sealed"},
+    {pinnedReference:true},{differentialPlan:state.differentialPlan},{workflow:{blocking:{...job.state.workflow.blocking,role:"std"}}}])
+    assert(!canRedesignDifferential({...job,state:{...job.state,...blocked}}));
+  assert(!canRedesignDifferential({...job,input:{...job.input,engine:"graph"}}));
+});
+
+test("confirmed paired redesign resumes on its original contract and refuses invalid or unsolicited changes", async () => {
+  for (const scenario of ["resume", "invalid"]) {
+    const {job,svc,source,plan} = current();
+    Object.assign(job,{problemId:1,status:"failed",action:"testdata",error:"SANDBOX_GENERATION_FAILED"});
+    Object.assign(job.state,{
+      ...require("./ai-quality.fixture.cjs").qualityState(),plan,
+      testdataSnapshotHash:svc.testdataFingerprint(source),
+      dataset:{version:1,id:"existing"},
+      makeCode:"int main(){}",stdCode:"int main(){}",validatorCode:"int main(){}",stdFileIo:null
+    });
+    const workflow = require("./ai-workflow-state.ts").workflowState(job.state);
+    workflow.blocking={kind:"qualification_failed",failureKind:"insufficient_case_capacity",role:"quality-small-make",subject:secret};
+    job.state=svc.retryState(job,"regenerate");
+    svc.prepareDataset=async()=>{}; // Dataset is already attached in this DB-free test.
+    const run=()=>svc.testdata(job,{id:1},{id:1,type:"Traditional"},{llm:{}},source,0,100);
+    const requests=[];
+    svc.checkpoint=async(j,step)=>{
+      j.step=step;
+      if (j.state.differentialPlan?.status==="accepted") throw Error("PLAN_ACCEPTED");
+    };
+    svc.roleModel=async (role,_,prompt,_image,spec)=>{
+      assert.equal(role,"testdata.quality-plan");
+      assert.equal(spec.name,"differential_plan");
+      assert(!prompt.includes(secret) && !prompt.includes("PRIVATE_SENTINEL"));
+      requests.push(prompt);
+      if (scenario==="invalid") return {oracleMethod:"changed",targets:[]};
+      if (requests.length===1) throw Error("INTERRUPTED");
+      return {smallInputStrategy:"Expanded legal domain",oracleMethod:"Exact enumeration"};
+    };
+    if (scenario==="invalid") {
+      await assert.rejects(run(),/AI_PLAN_REPAIR_EXHAUSTED/);
+      await assert.rejects(run(),/AI_PLAN_REPAIR_EXHAUSTED/);
+      assert.equal(job.state.differentialPlan.status,"review");
+      assert.equal(requests.length,1);
+    } else {
+      await assert.rejects(run(),/INTERRUPTED/);
+      await assert.rejects(run(),/PLAN_ACCEPTED/);
+      assert.equal(job.state.qualityPlan.oracleMethod,"Exact enumeration");
+      assert.equal(requests.length,2);
+      assert.equal(requests[0],requests[1]);
+    }
+  }
+});
+
+test("new coverage rules distinguish published examples from the fresh cases while old in-flight prompts remain stable",async()=>{
+  const {promptVersionOf}=require("./ai-model-policy.ts");
+  for(const version of [1,2,3]){
+    const {svc,job,plan,source,quality}=current();
+    job.input.features.generatorDiversity=version;
+    job.state.dataset={version:1,id:"existing"};
+    svc.prepareDataset=async()=>{};
+    svc.checkpoint=async()=>{};
+    const requests={};
+    svc.roleModel=async(role,_,prompt)=>{
+      requests[role]=prompt;
+      if(role==="testdata.plan")return {...plan,subtasks:[{...plan.subtasks[0],coverage:["Published sample cases"]}]};
+      if(role==="testdata.quality-plan")return quality;
+      throw Error("unexpected role");
+    };
+    const provider=require("./ai-provider.ts");
+    const old=provider.generateText;
+    provider.generateText=async(_,system,prompt)=>{
+      requests.make=prompt;
+      throw Error("MAKE_REACHED");
+    };
+    try{
+      await assert.rejects(svc.testdata(job,{id:1},{id:1,type:"Traditional"},{llm:{}},source,0,100),/MAKE_REACHED/);
+    }finally{provider.generateText=old;}
+    assert.equal(promptVersionOf(job,"testdata.plan"),version===1?2:3);
+    assert.equal(promptVersionOf(job,"testdata.make"),2*version);
+    assert.equal(requests["testdata.plan"].includes("checks published examples separately"),version>=2);
+    assert.equal(requests.make.includes("Implement each case index exactly"),version===1);
+    assert.equal(requests.make.includes("Never assign a slot to reproducing samples"),version>=2);
+    assert.equal(requests.make.includes("within the same legal family"),version<3);
+    assert.equal(requests.make.includes("ordinals 0 through 7"),version===3);
+    assert.equal(requests.make.includes("draws 2 through 7"),version===3);
+    assert.equal(requests.make.includes("EVERY tiny input"),version===3);
+    assert.equal(requests.make.includes("Keep minimum index 1 and maximum index 2 on the first draw."),version===3);
+    assert.equal(requests.make.includes("nearest legal sizes in the same family"),version<3);
+    assert(!requests.make.includes("PRIVATE_SENTINEL"));
+    assert.deepEqual(job.state.plan.subtasks[0].coverage,["Published sample cases"]);
+  }
+});

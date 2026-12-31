@@ -1,7 +1,7 @@
 import { randomUUID } from "crypto";
 import { cpus } from "os";
 
-import { ForbiddenException, Injectable } from "@nestjs/common";
+import { ForbiddenException, Injectable, Optional } from "@nestjs/common";
 import { InjectDataSource } from "@nestjs/typeorm";
 
 import { AI_PROFILE_ROLES, JudgeClientCapabilities, JudgeTaskType, SubmissionStatus } from "@libreoj/judge-protocol";
@@ -27,6 +27,7 @@ import { jobErrorCode } from "../ai/ai-error-code";
 import { diagnosticMetrics } from "../ai/ai-job-metrics";
 import { diagnosticJobIdentity, redactDiagnostic } from "../ai/ai-diagnostic-export";
 import { AI_JOB_STATUSES, AiJobEntity } from "../ai/ai.entity";
+import { MetricsService } from "../metrics/metrics.service";
 import { AuditService } from "../audit/audit.service";
 import { ConfigService } from "../config/config.service";
 import { REQUEST_UUID, unexpectedErrors } from "../event-report/unexpected-errors";
@@ -227,6 +228,7 @@ function finishBundle(bundle: DiagnosticBundleResponseDto, rows: CaseRow[]): Dia
 
 @Injectable()
 export class DiagnosticBundleService {
+  private readonly exported: { inc(): void };
   constructor(
     @InjectDataSource() private readonly db: DataSource,
     private readonly config: ConfigService,
@@ -234,8 +236,11 @@ export class DiagnosticBundleService {
     private readonly policies: AiPolicyService,
     private readonly health: HealthService,
     private readonly clients: JudgeClientService,
-    private readonly audit: AuditService
-  ) {}
+    private readonly audit: AuditService,
+    @Optional() metrics?: MetricsService
+  ) {
+    this.exported = metrics?.counter("libreoj_diagnostic_exports_total");
+  }
 
   async export(
     user: UserEntity,
@@ -299,6 +304,7 @@ export class DiagnosticBundleService {
       submissionIds,
       aiJobIds
     });
+    this.exported?.inc();
     return bundle;
   }
 

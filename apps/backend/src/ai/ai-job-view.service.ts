@@ -9,6 +9,7 @@ import { boundedDiagnosticExport, diagnosticJobIdentity, diagnosticPlanCandidate
 import { AiUsageEntity } from "./ai-usage.entity";
 
 import { jobMeasurements } from "./observability/measurements";
+import { visibleValidation } from "./ai-authoring-validation";
 import { diagnosticMetrics } from "./ai-job-metrics";
 import { mergeStageUsage, type AiStageAttempt } from "./ai-workflow-state";
 import { hasJobActions, unchangedLegacy } from "./v2/access";
@@ -299,6 +300,7 @@ export class AiJobViewService {
           kind
         })),
         counters: detail.counters,
+        ...(detail.authoringValidation && { authoringValidation: detail.authoringValidation }),
         publication: detail.publication,
         blockingReason: detail.blockingReason ? { code: detail.blockingReason.code } : null,
         metrics: diagnosticMetrics(detail.metrics),
@@ -547,6 +549,7 @@ export class AiJobViewService {
       id: job.id,
       revision: job.revision || 1,
       ...(withheld && { testDataWithheld: true }),
+      ...(!withheld && !progressOnly && state.authoringValidation && { authoringValidation: visibleValidation(state) }),
       job: withheld ? withholdJobData(legacyJob) : legacyJob,
       publication,
       ...(!exportProvenance &&
@@ -685,6 +688,9 @@ export class AiJobViewService {
         responsePolls: usage?.polls ?? 0,
         failedProviderRequests: usage?.failed ?? 0,
         rejectedPlans: projection.rejectedPlans,
+        ...(!withheld &&
+          !progressOnly &&
+          state.authoringValidation && { initialPlanRejections: visibleValidation(state)?.initialRejected || 0 }),
         invalidCandidates,
         failedQualifications
       },

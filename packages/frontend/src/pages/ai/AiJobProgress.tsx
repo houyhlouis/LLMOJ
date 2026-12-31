@@ -307,7 +307,13 @@ export function blockerText({ status, blocker, phase, engine, publication }: AiJ
     configuration: aiText("请检查 AI 设置。", "Check your AI settings."),
     ambiguity: aiText("请查看未通过的检查。", "Review the failed checks."),
     permission: aiText("权限已变更。", "Permissions changed."),
-    budget: aiText("已达到用量上限。", "The usage limit was reached."),
+    budget:
+      publication.state === "pending"
+        ? aiText(
+            "已达到用量上限。仍可审核已暂存的数据。如果题解还未完成，请在启用数据后单独生成题解。",
+            "The usage limit was reached. You can still review the staged data. If a tutorial is pending, start it separately after activation."
+          )
+        : aiText("已达到用量上限。", "The usage limit was reached."),
     "stale-input": aiText("题目已变更，请重新核对。", "The problem changed. Review it again."),
     provider: aiText("模型服务暂不可用。", "The model service is unavailable."),
     judge: aiText("评测资源暂不可用。", "Judge capacity is unavailable."),

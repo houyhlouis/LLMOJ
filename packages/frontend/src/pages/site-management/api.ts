@@ -402,17 +402,24 @@ export class DiagnosticBundleRequestError extends Error {
   }
 }
 
-const diagnosticBundle = createPostApi<DiagnosticSelection, Record<string, unknown>>(
-  "site-management/diagnosticBundle",
-  {}
-);
+type DiagnosticBundle = ApiTypes.DiagnosticBundleResponseDto;
+const bundleVersion: DiagnosticBundle["bundle"]["bundleVersion"] = 2;
+
+const diagnosticBundle = createPostApi<DiagnosticSelection, DiagnosticBundle>("site-management/diagnosticBundle", {});
 
 /** The bundle as the server made it. Only a bundle of the version this page knows is accepted. */
-export async function getDiagnosticBundle(selection: DiagnosticSelection): Promise<Record<string, any>> {
+export async function getDiagnosticBundle(selection: DiagnosticSelection): Promise<DiagnosticBundle> {
   const result = await diagnosticBundle(selection);
   if (result.requestError) throw new DiagnosticBundleRequestError(result);
-  const bundle = result.response as Record<string, any>;
-  if (!bundle || typeof bundle !== "object" || bundle.bundle?.bundleVersion !== 1)
+  const bundle = result.response;
+  if (
+    bundle?.bundle?.bundleVersion !== bundleVersion ||
+    typeof bundle.bundle.generatedAt !== "string" ||
+    !Number.isFinite(Date.parse(bundle.bundle.generatedAt)) ||
+    !Array.isArray(bundle.sections) ||
+    !bundle.ai ||
+    !bundle.deployment
+  )
     throw new InvalidSiteSettingsResponse();
   return bundle;
 }

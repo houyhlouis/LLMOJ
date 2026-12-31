@@ -23,6 +23,7 @@ import {
   tutorialStep
 } from "./ai-task-steps";
 import { cleanSavedPlan } from "./ai-test-plan";
+import { pendingCorrection, recoveryEnabled } from "./ai-authoring-validation";
 import { retainedFieldRepair } from "./ai-plan-schema";
 import type { AiStageAttempt } from "./ai-workflow-state";
 
@@ -82,8 +83,17 @@ function dataSteps(
       : attempt.mode === "std"
         ? "unverified_dependencies"
         : "missing_artifact";
-  branch.add(steps.plan, reason);
-  if (steps.quality) branch.add(steps.quality, reason);
+  const recovery = recoveryEnabled(attempt.input, state);
+  if (recovery && steps.plan.generate && pendingCorrection(state, "plan-repair"))
+    branch.add(generation("testdata.plan-repair"), "plan_pending");
+  else {
+    branch.add(steps.plan, reason);
+    if (recovery && steps.plan.generate && !state.authoringRepairs?.["plan-repair"])
+      branch.add(generation("testdata.plan-repair", 0, 1, true), "optional");
+  }
+  if (traditional && state.differentialPlan?.status === "pending")
+    branch.add(generation("testdata.quality-plan"), "owner_requested");
+  else if (steps.quality) branch.add(steps.quality, reason);
   if (steps.fieldRepair) branch.add(steps.fieldRepair, "plan_pending");
   const program = (step: Generation | false) => {
     if (!step) return;
@@ -97,7 +107,9 @@ function dataSteps(
     )
       branch.local(`compile.${step.role.split(".")[1]}`, "verify_runtime", "qualification");
   };
-  program(steps.make);
+  const replacing = traditional && recovery && pendingCorrection(state, "target-replacement");
+  if (replacing) branch.add(generation("testdata.target-replacement"), "plan_pending");
+  program(replacing ? generation("testdata.make") : steps.make);
   program(steps.checker);
   program(steps.validator);
   if (!traditional) program(steps.helper);
@@ -108,7 +120,29 @@ function dataSteps(
     program(steps.smallMake);
     program(steps.oracle);
     program(steps.alternative);
-    for (const challenge of challengeSteps(state)) program(challenge);
+    const challenges = challengeSteps(state);
+    const pending = recovery && pendingCorrection(state, "challenge-repair");
+    for (const [index, challenge] of challenges.entries()) {
+      if (replacing && replacing.targetIds.includes(state.qualityPlan.targets[index].id))
+        program(generation("testdata.challenge"));
+      else if (pending && pending.issue.ordinal === index + 1 && challenge.generate)
+        program(generation("testdata.challenge-repair"));
+      else program(challenge);
+    }
+    if (recovery) {
+      if (!state.authoringRepairs?.["target-replacement"] && !state.protectedBaseline) {
+        branch.add(generation("testdata.target-replacement", 0, 1, true), "optional");
+        branch.add(generation("testdata.make", 0, 1, true), "optional");
+        branch.add(generation("testdata.challenge", 0, state.qualityPlan?.targets?.length || 4, true), "optional");
+      }
+      if (
+        !state.authoringRepairs?.["challenge-repair"] &&
+        (challenges.some(s => s.generate) ||
+          (!state.protectedBaseline && !state.authoringRepairs?.["target-replacement"]) ||
+          replacing)
+      )
+        branch.add(generation("testdata.challenge-repair", 0, 1, true), "optional");
+    }
     branch.local("testdata.qualify", "revalidate_witnesses", "qualification");
   }
   const repairs = repairSteps(state, attempt.repairKind);
@@ -218,6 +252,8 @@ function resumedSteps(job?: AiJobEntity) {
   if (!job) return [];
   const { workflow } = job.state;
   const roles: string[] = [];
+  for (const [role, budget] of Object.entries(job.state.authoringRepairs || {}))
+    if (budget?.status === "pending" && budget.generationId) roles.push(`testdata.${role}`);
   if (retainedFieldRepair(job.state)) roles.push("testdata.field-repair");
   if (job.error?.startsWith("RESPONSE_RECOVERY_INTERRUPTED")) {
     const stages: AiStageAttempt[] = workflow?.stages || [];

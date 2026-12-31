@@ -43,7 +43,7 @@ import { translationPrompt, translateFragments, TranslationReview } from "./ai-t
 import { cleanSavedPlan } from "./ai-test-plan";
 
 import { AiExecutionService } from "./ai-execution.service";
-import { dataRequirements } from "./ai-job-options";
+import { currentGeneratorDiversity, dataRequirements } from "./ai-job-options";
 import { releaseSamples } from "./ai-sample-snapshot";
 
 import { AiEvidenceService } from "./ai-evidence.service";
@@ -86,6 +86,11 @@ import {
 import { validSourceReceipt, verifiedIndependentSources, clearDependentEvidence } from "./ai-dependency-receipts";
 
 import { executionCapabilityGaps } from "./ai-execution-receipts";
+import { sharedQualification } from "./ai-qualification";
+import { canRedesignGenerator, canRedesignDifferential } from "./ai-authoring-validation";
+import { differentialBasis } from "./ai-differential-plan";
+import { canReplace, reserveReplacement } from "./ai-target-recovery";
+import { siteDefaults } from "./configuration/site";
 import { describeAiRetry, retainedOperations, type RetryEvidence } from "./ai-retry-preview";
 import { currentExecution } from "./ai-operation";
 
@@ -654,6 +659,8 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
     if (job.input?.engine === "graph" && retryFrom === "regenerate" && !focused) state.graphRevision = job.revision;
     cleanSavedPlan(state);
     const snapshot = problem ? await this.publisher.snapshot(problem, manager) : undefined;
+    // Both the preview and the locked admission must agree with execution on the reviewed revision.
+    if (snapshot) checkStatement({ ...job, state }, snapshot);
     const factsDigest =
       snapshot &&
       state.tutorialContents &&
@@ -729,6 +736,20 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
   retryState(job: AiJobEntity, retryFrom?: AiRetryFrom, role?: string): AiJobEntity["state"] {
     if (retryFrom && !this.retryOptions(job).includes(retryFrom)) throw new AiError("INVALID_RETRY_MODE");
     const state = { ...job.state };
+    // Only a new, explicitly requested attempt can adopt v1. Never change a retained paid operation.
+    if (
+      job.input?.authoring === 1 &&
+      job.input.features?.dispatch === 1 &&
+      job.input.features.authoringRecovery === undefined &&
+      siteDefaults().features.authoringRecovery === 1 &&
+      !job.input.verification &&
+      !job.input.protocol &&
+      /^(?:INVALID_TEST_PLAN|INVALID_GENERATED_CODE|AI_NOVEL_TARGET_REQUIRED)(?::|$)/.test(job.error || "")
+    ) {
+      state.authoringRecoveryVersion = 1;
+      state.generatorDiversityVersion = currentGeneratorDiversity;
+      state.differentialDiversityVersion = 1;
+    }
     if (job.input?.engine === "graph" && state.graphRejectedTurns) {
       if (state.graphRejectedTurns["quality-plan"]) {
         // A rejected proposal cannot be the input of another field repair. Keep the lifetime repair count.
@@ -736,7 +757,12 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
         delete state.planFieldRepair;
         state.planNewMethod = true;
       }
-      state.graphTurnRevisions = { ...state.graphTurnRevisions, ...state.graphRejectedTurns };
+      const rejected = { ...state.graphRejectedTurns };
+      // A correction uses the same graph slot but its own role and basis. Never rotate a pending turn.
+      if (state.authoringRepairs?.["plan-repair"]?.status === "pending") delete rejected.plan;
+      const correction = state.authoringRepairs?.["challenge-repair"];
+      if (correction?.status === "pending") delete rejected[`quality-challenge-${correction.issue.ordinal - 1}`];
+      state.graphTurnRevisions = { ...state.graphTurnRevisions, ...rejected };
       state.graphLinks = { ...state.graphLinks };
       for (const name of Object.keys(state.graphRejectedTurns)) {
         if (name.startsWith("import.")) delete state.graphLinks.extraction;
@@ -840,8 +866,42 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
       }
       return state;
     }
+    if (retryFrom === "regenerate" && (canRedesignGenerator(job) || canRedesignDifferential(job))) {
+      // The owner requests one redesign. Retain the unrelated sources, never old qualification results.
+      if (canRedesignDifferential(job)) {
+        state.differentialPlan = { version: 1, status: "pending", basis: differentialBasis(state) };
+        state.qualityArtifacts = { ...state.qualityArtifacts };
+        delete state.qualityArtifacts.oracleCode;
+        delete state.qualityArtifacts.smallMakeCode;
+      } else {
+        state.generatorDiversityVersion = currentGeneratorDiversity;
+        state.generatorRedesigned = true;
+        delete state.makeCode;
+      }
+      clearDependentEvidence(state, true);
+      deletePrograms(state, [
+        "caseProgress",
+        "qualityValidation",
+        "qualificationReceipts",
+        "sharedQualificationOffset",
+        "generationFailure"
+      ]);
+      if (state.workflow) {
+        state.workflow = { ...state.workflow, candidates: [], compiled: {} };
+        delete state.workflow.receipts;
+        delete state.workflow.blocking;
+      }
+      return state;
+    }
     if (retryFrom === "regenerate" && regenerateRejected(job, state)) return state;
     if (retryFrom === "regenerate" && state.dataset) {
+      // A fresh owner-requested full design can adopt the current public domain instructions.
+      if (
+        job.input.engine === "legacy" &&
+        job.error?.startsWith("SANDBOX_GENERATION_FAILED") &&
+        job.status === "failed"
+      )
+        state.differentialDiversityVersion = 1;
       state.datasetRevision = (state.datasetRevision || 1) + 1;
       delete state.dataset;
     }
@@ -860,6 +920,8 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
       ]);
     } else if (retryFrom === "regenerate") {
       // Every program written again, from the same plan: the whole run's work is redone
+      if (state.differentialPlan?.status === "review")
+        state.differentialPlan = { ...state.differentialPlan, status: "closed" };
       if (!this.retryOptions(job).includes("regenerate")) throw new AiError("INVALID_RETRY_MODE");
       clearDependentEvidence(state, true);
       delete state.planProposal;
@@ -940,7 +1002,7 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
     const options: AiRetryFrom[] = [];
     if (this.repairRoles(job).length) options.push("repair");
     if (this.canRetrySamples(job)) options.push("validate-samples", "std");
-    const focused = rejectedRoles(job).length > 0;
+    const focused = rejectedRoles(job).length > 0 || canRedesignGenerator(job) || canRedesignDifferential(job);
     // A focused retry never replaces a pinned solution.
     if (
       job.state.plan &&
@@ -1967,7 +2029,42 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
         this.coordinator,
         work
       );
-    return await work();
+    for (;;) {
+      const before = job.state.authoringValidation?.programsRejected || 0;
+      try {
+        return await work();
+      } catch (error) {
+        // Both engines have drained all author siblings. Persist their validation results before the terminal projection.
+        if ((job.state.authoringValidation?.programsRejected || 0) > before) {
+          await this.coordinator.checkpoint(job, job.step, job.progress);
+          if (currentGraph()) await this.coordinator.saveGraph(job);
+        }
+        if (
+          !(error instanceof AiError) ||
+          !["AI_TARGET_INFEASIBLE", "AI_NOVEL_TARGET_REQUIRED"].includes(error.code) ||
+          !canReplace(job)
+        )
+          throw error;
+        // A missing source may have interrupted shared qualification. Check already compiled siblings
+        // before committing to the one replacement round.
+        if (error.code === "AI_TARGET_INFEASIBLE" && !currentGraph() && sharedQualification(job, true)) {
+          const indexes: number[] = job.state.qualityArtifacts.challenges.flatMap((item, index) =>
+            item?.code ? [index] : []
+          );
+          if (indexes.length) {
+            try {
+              await this.qualifyCandidate(job, problem, snapshot, indexes, config);
+            } catch (sibling) {
+              if (!(sibling instanceof AiError) || sibling.code !== "AI_NOVEL_TARGET_REQUIRED" || !canReplace(job))
+                throw sibling;
+            }
+          }
+        }
+        if (!reserveReplacement(job)) throw error;
+        await this.coordinator.checkpoint(job, "testdata.target-replacement", job.progress);
+        if (currentGraph()) await this.coordinator.saveGraph(job);
+      }
+    }
   }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- The versioned runner wire payload is checked by the operation-specific consumers below.
   protected async runSandbox(job: AiJobEntity, request: any, progress: (value: any) => Promise<void>): Promise<any> {

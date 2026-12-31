@@ -85,6 +85,7 @@ function RetryConfirmation({
 }) {
   const [plan, setPlan] = useState<AiRetryPlan>(null),
     [agreed, setAgreed] = useState(false),
+    [requireReview, setRequireReview] = useState(false),
     [busy, setBusy] = useState(false),
     [notice, setNotice] = useState(""),
     [error, setError] = useState(""),
@@ -99,13 +100,22 @@ function RetryConfirmation({
     setPlan(null);
     setAgreed(false);
     setError("");
-    previewRetry(id, choice, controller.signal)
-      .then(setPlan)
+    previewRetry(id, { ...choice, ...(requireReview && { review: "required" as const }) }, controller.signal)
+      .then(answer => {
+        if (controller.signal.aborted) return;
+        if (requireReview && (answer.choice.review !== "required" || answer.approval !== "review")) {
+          setError(
+            aiText("无法确认启用前审核，请刷新任务。", "Could not confirm review before activation. Refresh this job.")
+          );
+          return;
+        }
+        setPlan(answer);
+      })
       .catch(e => {
         if (!controller.signal.aborted) setError(e.message);
       });
     return () => controller.abort();
-  }, [id, choice.mode, choice.role, revision, attempt, appState.token]);
+  }, [id, choice.mode, choice.role, revision, attempt, requireReview, appState.token]);
 
   async function confirm() {
     setBusy(true);
@@ -144,6 +154,7 @@ function RetryConfirmation({
     if (unseen) onReadAgain();
   }, [unseen]);
   const paid = plan?.paid;
+  const turnsLeft = job.budget.maxTurns > 0 ? Math.max(0, job.budget.maxTurns - job.budget.generations) : null;
   const expected = paid && (paid.minimum === paid.ordinary ? `${paid.minimum}` : `${paid.minimum}–${paid.ordinary}`);
   return (
     <Confirmation title={aiText("重试前确认", "Review before retrying")} onBack={onBack}>
@@ -152,6 +163,55 @@ function RetryConfirmation({
       {!plan && !error && <p role="status">{aiText("正在读取…", "Loading…")}</p>}
       {plan && (
         <>
+          {plan.requestMatch === "identical" && (
+            <Message
+              warning
+              visible
+              size="small"
+              role="alert"
+              content={aiText(
+                "这将重复上次被拒绝的请求，可能再次计费。请先检查方案或从当前草稿发起新任务。",
+                "This repeats the rejected request and may incur another charge. Review the plan or start from the current draft first."
+              )}
+            />
+          )}
+          {plan.requestMatch === "unknown" && (
+            <p>
+              {aiText(
+                "无法确认请求是否改变，可能重复计费。",
+                "The previous request could not be compared. A repeat may be billed."
+              )}
+            </p>
+          )}
+          {plan.requestMatch === "changed" && (
+            <p>{aiText("请求内容与上次被拒绝的请求不同。", "The request differs from the rejected one.")}</p>
+          )}
+          {plan.requestMatch === "correction" && (
+            <p>{aiText("继续已安排的修正。", "Resume the pending correction.")}</p>
+          )}
+          {plan.canAddReview && (
+            <label className={style.confirmationCheck}>
+              <input
+                type="checkbox"
+                checked={requireReview}
+                disabled={busy}
+                onChange={event => {
+                  setPlan(null);
+                  setRequireReview(event.target.checked);
+                }}
+              />
+              <span>
+                {aiText("先暂存候选数据，由我确认后再启用", "Stage the data for my approval before activation")}
+              </span>
+            </label>
+          )}
+          {plan.approval && (
+            <p>
+              {plan.approval === "review"
+                ? aiText("通过检查后需确认才能启用。", "Activation requires your approval after checks pass.")
+                : aiText("通过所有检查后将自动启用。", "Activation is automatic after all checks pass.")}
+            </p>
+          )}
           <dl className={style.facts}>
             <dt>{aiText("保留", "Keep")}</dt>
             <dd>{workNames(plan.keep)}</dd>
@@ -171,6 +231,18 @@ function RetryConfirmation({
                 `Reserved tokens ${paid.heldTokens.toLocaleString()}.`
               )}`}
           </p>
+          {turnsLeft != null && paid.maximum > turnsLeft && (
+            <Message
+              warning
+              visible
+              size="small"
+              role="alert"
+              content={aiText(
+                `本任务的生成额度还剩 ${turnsLeft} 次。若需额外处理，任务可能在所有步骤完成前停止。请先检查可以保留的工作。`,
+                `Remaining generation allowance for this job is ${turnsLeft}. Extra work may exhaust it before every step finishes. Check what the retry can keep.`
+              )}
+            />
+          )}
           {(plan as { attemptSeconds?: number | null }).attemptSeconds != null && (
             <p>
               {aiText(

@@ -46,7 +46,7 @@ import {
 } from "./ai-testdata-plan";
 import { verifyPackage } from "./verification/package-proof";
 import { AiCandidateScoreService } from "./ai-candidate-score.service";
-import { decideComparisons, needsReview } from "./ai-candidate-comparisons";
+import { decideComparisons, reviewBeforeInstall } from "./ai-candidate-comparisons";
 import type { AiComparisonWaiverDto } from "./ai.dto";
 import { preservesAuthoredContent } from "./ai-translation";
 import {
@@ -309,7 +309,7 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     validatePublicationFiles(sources);
     if (
       job.state.pinnedReference &&
-      (!needsReview(job.input) ||
+      (!reviewBeforeInstall(job) ||
         sources.find(f => f.type === TEST && f.filename === "std.cpp")?.sha256 !== job.state.pinnedReference.digest)
     )
       throw new AiError("SOLUTION_UNAVAILABLE");
@@ -323,7 +323,7 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     }));
     const oldTest = previous.filter(f => f.type === TEST);
     let changes = { added: 0, removed: 0, kept: 0 };
-    if (needsReview(job.input)) {
+    if (reviewBeforeInstall(job)) {
       const names = new Set(currentTestcases(snapshot, oldTest).flatMap(c => [c.inputFile, c.outputFile]));
       for (const group of info.subtasks || [])
         for (const file of group.testcases || []) {
@@ -386,7 +386,7 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
         problemId: problem.id,
         base,
         digest: publicationDigest(base, problem.type, settings, entries),
-        review: needsReview(job.input),
+        review: reviewBeforeInstall(job),
         installed: false,
         invalidate: false,
         state: "staging",
@@ -663,7 +663,7 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
           row.evidence.baseVersion === 2 ? { ...snapshot, ...publicationMetadata(current.snapshot) } : snapshot;
         await this.publisher.authorizeTestdataCommit(job, expected, manager, current.problem);
         await verifyPackage(manager, job, row.base);
-        if (row.review || needsReview(job.input)) {
+        if (row.review || reviewBeforeInstall(job)) {
           const requests = await this.scores.enqueue(manager, job, user, current.problem, id);
           await manager.update(AiTestdataManifestEntity, id, {
             review: true,

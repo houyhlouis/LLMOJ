@@ -331,3 +331,31 @@ test("an old bound checkpoint without quality analysis rebuilds the generator an
     provider.generateText = generateText;
   }
 });
+
+test("preview and admission refuse edited import drafts before configuration, accounting or dispatch", async () => {
+  const service = bareAiServices();
+  const snapshot = { ...original(), statementRevision: "2.current" };
+  service.snapshot = async () => snapshot;
+  let configReads = 0;
+  service.config = async () => { configReads++; throw new Error("past revision gate"); };
+  const job = {
+    action: "import", status: "failed", problemId: 8, ownerId: 1, attempt: 2,
+    input: { authoring: 1, engine: "legacy" },
+    state: { completed: ["import", "source"], draftRevision: "1.reviewed",
+      sourceRevision: "1.reviewed", workflow: { provenance: { status: "verified" } } }
+  };
+  for (const bind of [false, true]) {
+    await assert.rejects(service.planRetry(job, { id: 8 }, {}, undefined, undefined, bind), /PROBLEM_CHANGED_DURING_AI/);
+    assert.equal(job.attempt, 2);
+    assert.equal(configReads, 0);
+  }
+  snapshot.statementRevision = job.state.sourceRevision;
+  snapshot.tagIds = [15];
+  await assert.rejects(service.planRetry(job, { id: 8 }, {}), /past revision gate/);
+  assert.equal(configReads, 1);
+  const { checkStatement } = require("./graph/authoring.ts");
+  const unverified = { ...job, state: { draftRevision: "old", retrySampleMode: "validate-samples" } };
+  checkStatement(unverified, snapshot);
+  unverified.state.provenanceRequired = true;
+  assert.throws(() => checkStatement(unverified, snapshot), /PROBLEM_CHANGED_DURING_AI/);
+});

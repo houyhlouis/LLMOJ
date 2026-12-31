@@ -132,6 +132,7 @@ export function parseAiEnvironment(env: Environment) {
       wholeProgram: version("WHOLE_PROGRAM", true),
       datasetSeeds: version("DATASET_SEEDS", true),
       dispatch,
+      authoringRecovery: version("AUTHORING_RECOVERY", true) && dispatch,
       prompts: version("PROJECT_PROMPTS", true),
       tutorialFacts: version("TUTORIAL_SCORING", true),
       compactCalibration: version("COMPACT_CALIBRATION", true),
