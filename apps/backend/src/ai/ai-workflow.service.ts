@@ -43,7 +43,7 @@ import { translationPrompt, translateFragments, TranslationReview } from "./ai-t
 import { cleanSavedPlan } from "./ai-test-plan";
 
 import { AiExecutionService } from "./ai-execution.service";
-import { dataRequirements } from "./ai-job-options";
+import { currentGeneratorDiversity, dataRequirements } from "./ai-job-options";
 import { releaseSamples } from "./ai-sample-snapshot";
 
 import { AiEvidenceService } from "./ai-evidence.service";
@@ -747,7 +747,7 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
       /^(?:INVALID_TEST_PLAN|INVALID_GENERATED_CODE|AI_NOVEL_TARGET_REQUIRED)(?::|$)/.test(job.error || "")
     ) {
       state.authoringRecoveryVersion = 1;
-      state.generatorDiversityVersion = 2;
+      state.generatorDiversityVersion = currentGeneratorDiversity;
       state.differentialDiversityVersion = 1;
     }
     if (job.input?.engine === "graph" && state.graphRejectedTurns) {
@@ -874,7 +874,7 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
         delete state.qualityArtifacts.oracleCode;
         delete state.qualityArtifacts.smallMakeCode;
       } else {
-        state.generatorDiversityVersion = 2;
+        state.generatorDiversityVersion = currentGeneratorDiversity;
         state.generatorRedesigned = true;
         delete state.makeCode;
       }

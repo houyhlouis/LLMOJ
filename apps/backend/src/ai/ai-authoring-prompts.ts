@@ -56,13 +56,23 @@ export function challengePrompt(target: AiQualityTarget, context: string) {
 }
 
 /** Generic rules only. The generator never receives a rejected input, hash, position or private verdict. */
-export function generatorDiversity(redesign: boolean) {
+export function generatorDiversity(redesign: boolean, boundedDraws = false) {
   return [
     redesign ? "Design an independent generator from scratch with varied legal families." : "",
     "Generate distinct inputs across samples, boundaries, differential tests and every subtask whenever the domain permits.",
     "Every scenario, including indices 1 and 2, needs alternatives on redraw. When the fourth stdin token is nonzero, never repeat a fixed example.",
-    "For a singleton minimum or maximum use the nearest legal sizes in the same family on redraw, and vary all free data using the private case value.",
-    "For each nonzero redraw, use the case value via testlib to choose from a broad legal range. Cycling a short list by ordinal or index can collide across subtasks even when each slot looks distinct.",
+    ...(boundedDraws
+      ? [
+          "Bounded draw schedule: validation makes at most 8 attempts per slot, with ordinals 0 through 7. There is no draw 8.",
+          "The separate differential suite can already occupy EVERY tiny input, including the entire minimum-size range. Those inputs are unavailable.",
+          "Use the requested minimum, maximum or illustrative family on draw 0. On draw 1 vary free parameters and nearby sizes.",
+          "Branch FIRST on ordinal >= 2, before handling any fixed index. On draws 2 through 7 sample broadly with testlib rnd over the full legal subtask domain. Prefer midrange and large sizes beyond tiny tests. Vary all free parameters.",
+          "This fallback applies even to indices 1 and 2. Never clamp it back to a narrow boundary range, a fixed list or a singleton unless required by the actual subtask. Preserve the distinguishing property for a mandatory target."
+        ]
+      : [
+          "For a singleton minimum or maximum use the nearest legal sizes in the same family on redraw, and vary all free data using the private case value.",
+          "For each nonzero redraw, use the case value via testlib to choose from a broad legal range. Cycling a short list by ordinal or index can collide across subtasks even when each slot looks distinct."
+        ]),
     "Provide eight genuinely different possibilities per scenario where feasible. Preserve every required subtask property and every aggregate constraint.",
     "Vary semantic parameters, never just whitespace. Do not leak the case value."
   ].join(" ");

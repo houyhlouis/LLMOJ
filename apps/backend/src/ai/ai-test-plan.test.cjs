@@ -424,7 +424,7 @@ test("retry comparison recognizes the original prompt after both it and a correc
 
 test("the first confirmed capacity redesign retains independent sources and charges one generator",()=>{
   const {job,svc,source,plan}=current();
-  const {canRedesignGenerator,diverseGenerator}=require("./ai-authoring-validation.ts");
+  const {canRedesignGenerator,generatorPolicy}=require("./ai-authoring-validation.ts");
   const {promptVersionOf}=require("./ai-model-policy.ts");
   const {planAttempt}=require("./ai-task-plan.ts");
   const {generatorDiversity}=require("./ai-authoring-prompts.ts");
@@ -440,7 +440,7 @@ test("the first confirmed capacity redesign retains independent sources and char
     repair:{version:1,revisions:[],review:{reason:"CAPACITY",roles:[],kind:"insufficient_case_capacity",role:"make",phase:"generate",observationId:secret}}
   });
   assert(canRedesignGenerator(job));
-  assert(!diverseGenerator(job));
+  assert.equal(generatorPolicy(job),0);
   assert.equal(svc.retryState(job).makeCode,"original");
   const state=svc.retryState(job,"regenerate");
   const next={...job,state};
@@ -452,16 +452,21 @@ test("the first confirmed capacity redesign retains independent sources and char
   assert.equal(job.state.workflow.candidates.length,1);
   for(const key of ["stdCode","validatorCode","qualityArtifacts","dataset","qualityPlan","plan"])
     assert.deepEqual(state[key],job.state[key]);
-  assert.equal(promptVersionOf(next,"testdata.make"),5);
-  assert.equal(state.generatorDiversityVersion,2);
-  const v1={...job,state:{...job.state,generatorRedesigned:true,generatorDiversityVersion:1}};
-  assert.equal(promptVersionOf(v1,"testdata.make"),3);
-  assert(canRedesignGenerator(v1));
-  const migrated=svc.retryState(v1,"regenerate");
-  assert.equal(promptVersionOf({...job,state:migrated},"testdata.make"),5);
-  assert(!canRedesignGenerator({...v1,state:{...v1.state,generatorDiversityVersion:2}}));
-  assert(!generatorDiversity(true).includes(secret));
-  assert(diverseGenerator(next));
+  assert.equal(promptVersionOf(next,"testdata.make"),7);
+  assert.equal(state.generatorDiversityVersion,3);
+  for (const version of [1,2]) {
+    const old={...job,state:{...job.state,generatorRedesigned:true,generatorDiversityVersion:version}};
+    assert.equal(promptVersionOf(old,"testdata.make"),2*version+1);
+    assert(canRedesignGenerator(old));
+    const resume=svc.retryState(old);
+    assert.equal(resume.generatorDiversityVersion,version);
+    assert.equal(resume.makeCode,"original");
+    const migrated=svc.retryState(old,"regenerate");
+    assert.equal(promptVersionOf({...job,state:migrated},"testdata.make"),7);
+    assert(!canRedesignGenerator({...old,state:{...old.state,generatorDiversityVersion:migrated.generatorDiversityVersion}}));
+  }
+  assert(!generatorDiversity(true,true).includes(secret));
+  assert.equal(generatorPolicy(next),3);
   const {repeats,reuses,estimate}=planAttempt({job:next,action:job.action,input:job.input,snapshot:source,mode:"regenerate"});
   assert.equal(estimate.ordinary.min,1);
   assert.equal(estimate.ordinary.max,1);
@@ -584,7 +589,7 @@ test("confirmed paired redesign resumes on its original contract and refuses inv
 
 test("new coverage rules distinguish published examples from the fresh cases while old in-flight prompts remain stable",async()=>{
   const {promptVersionOf}=require("./ai-model-policy.ts");
-  for(const version of [1,2]){
+  for(const version of [1,2,3]){
     const {svc,job,plan,source,quality}=current();
     job.input.features.generatorDiversity=version;
     job.state.dataset={version:1,id:"existing"};
@@ -607,10 +612,16 @@ test("new coverage rules distinguish published examples from the fresh cases whi
       await assert.rejects(svc.testdata(job,{id:1},{id:1,type:"Traditional"},{llm:{}},source,0,100),/MAKE_REACHED/);
     }finally{provider.generateText=old;}
     assert.equal(promptVersionOf(job,"testdata.plan"),version===1?2:3);
-    assert.equal(promptVersionOf(job,"testdata.make"),version===1?2:4);
-    assert.equal(requests["testdata.plan"].includes("checks published examples separately"),version===2);
+    assert.equal(promptVersionOf(job,"testdata.make"),2*version);
+    assert.equal(requests["testdata.plan"].includes("checks published examples separately"),version>=2);
     assert.equal(requests.make.includes("Implement each case index exactly"),version===1);
-    assert.equal(requests.make.includes("Never assign a slot to reproducing samples"),version===2);
+    assert.equal(requests.make.includes("Never assign a slot to reproducing samples"),version>=2);
+    assert.equal(requests.make.includes("within the same legal family"),version<3);
+    assert.equal(requests.make.includes("ordinals 0 through 7"),version===3);
+    assert.equal(requests.make.includes("draws 2 through 7"),version===3);
+    assert.equal(requests.make.includes("EVERY tiny input"),version===3);
+    assert.equal(requests.make.includes("Keep minimum index 1 and maximum index 2 on the first draw."),version===3);
+    assert.equal(requests.make.includes("nearest legal sizes in the same family"),version<3);
     assert(!requests.make.includes("PRIVATE_SENTINEL"));
     assert.deepEqual(job.state.plan.subtasks[0].coverage,["Published sample cases"]);
   }

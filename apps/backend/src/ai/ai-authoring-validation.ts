@@ -301,33 +301,31 @@ function redesignAllowed(job: AiJobEntity) {
   );
 }
 
+export function generatorPolicy(job: AiJobEntity) {
+  if (!recoveryEnabled(job.input, job.state) || !job.state.dataset) return 0;
+  const feature = job.input.features?.generatorDiversity;
+  const version = job.state.generatorDiversityVersion;
+  if (version === 3 || feature === 3) return 3;
+  if (version === 2 || feature === 2) return 2;
+  return version === 1 || feature === 1 ? 1 : 0;
+}
+
 export function disjointCoverage(job: AiJobEntity) {
-  return (
-    recoveryEnabled(job.input, job.state) &&
-    !!job.state.dataset &&
-    (job.input.features?.generatorDiversity === 2 || job.state.generatorDiversityVersion === 2)
-  );
+  return generatorPolicy(job) >= 2;
 }
 
 export function canRedesignGenerator(job: AiJobEntity) {
   const review = job.state.repair?.review;
   return (
     redesignAllowed(job) &&
-    // A generator last rewritten under v1 can adopt disjoint coverage on explicit review.
-    // New jobs and migrated jobs have at most one focused redesign under v2.
-    (!job.state.generatorRedesigned || (job.state.generatorDiversityVersion === 1 && !disjointCoverage(job))) &&
+    // Only an explicit owner decision can move an older redesign onto the bounded draw schedule.
+    (!job.state.generatorRedesigned ||
+      ((job.state.generatorDiversityVersion === 1 || job.state.generatorDiversityVersion === 2) &&
+        generatorPolicy(job) < 3)) &&
     review?.kind === "insufficient_case_capacity" &&
     review.reason === "CAPACITY" &&
     review.role === "make" &&
     review.phase === "generate"
-  );
-}
-
-export function diverseGenerator(job: AiJobEntity) {
-  return (
-    recoveryEnabled(job.input, job.state) &&
-    !!job.state.dataset &&
-    (job.input.features?.generatorDiversity === 1 || job.state.generatorDiversityVersion === 1 || disjointCoverage(job))
   );
 }
 

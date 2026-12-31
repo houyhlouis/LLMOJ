@@ -11,7 +11,7 @@ import { AiError, type AiConfiguration, type LlmConfiguration } from "./ai.types
 import {
   pendingCorrection,
   recoveryEnabled,
-  diverseGenerator,
+  generatorPolicy,
   diverseDifferential,
   disjointCoverage
 } from "./ai-authoring-validation";
@@ -48,15 +48,17 @@ export function modelPurpose(stage: string): AiModelPurpose {
   return "reasoning";
 }
 export function promptVersionOf(job: AiJobEntity, dispatchedStage: string) {
+  if (dispatchedStage === "testdata.make") {
+    const policy = generatorPolicy(job);
+    if (policy) return policy * 2 + (job.state.generatorRedesigned ? 1 : 0);
+  }
   if (disjointCoverage(job)) {
-    if (dispatchedStage === "testdata.make") return job.state.generatorRedesigned ? 5 : 4;
     if (dispatchedStage === "testdata.plan" || dispatchedStage === "testdata.plan-repair") return 3;
   }
   if (diverseDifferential(job)) {
     if (dispatchedStage === "testdata.quality-plan") return job.state.differentialPlan?.status === "pending" ? 4 : 3;
     if (/^testdata\.(small-make|oracle)$/.test(dispatchedStage)) return job.state.differentialPlan ? 3 : 2;
   }
-  if (dispatchedStage === "testdata.make" && diverseGenerator(job)) return job.state.generatorRedesigned ? 3 : 2;
   return recoveryEnabled(job.input, job.state) &&
     /^testdata\.(plan|plan-repair|quality-plan|challenge|challenge-repair|target-replacement)$/.test(dispatchedStage)
     ? 2
