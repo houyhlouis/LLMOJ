@@ -8,6 +8,7 @@ import { purposeOfStep } from "./ai-session";
 import { mergeStageUsage, startJobStage, workflowState, type AiStageAttempt } from "./ai-workflow-state";
 import type { AiJobEntity } from "./ai.entity";
 import { AiError, type AiConfiguration, type LlmConfiguration } from "./ai.types";
+import { pendingCorrection, recoveryEnabled } from "./ai-authoring-validation";
 import { retainedFieldRepair } from "./ai-plan-schema";
 import { dispatch, type AiModelOutput } from "./ai-model-dispatch";
 
@@ -35,11 +36,30 @@ export const withWorkflowModels = <T>(
 ) => jobs.run({ job, config, persist, writes: Promise.resolve() }, work);
 
 export function modelPurpose(stage: string): AiModelPurpose {
-  if (stage.includes("field-repair")) return "schema_repair";
+  if (/field-repair|plan-repair/.test(stage)) return "schema_repair";
   if (stage.includes("compiler-fix")) return "compiler_fix";
   if (/^(?:tags|translate|source)(?:\.|$)/.test(stage)) return "metadata";
   return "reasoning";
 }
+export function promptVersionOf(job: AiJobEntity, dispatchedStage: string) {
+  return recoveryEnabled(job.input, job.state) &&
+    /^testdata\.(plan|plan-repair|quality-plan|challenge|challenge-repair|target-replacement)$/.test(dispatchedStage)
+    ? 2
+    : job.input?.features?.prompts === 1
+      ? 1
+      : 0;
+}
+
+export function renderedIdentity(
+  version: number,
+  system: string,
+  prompt: string,
+  image?: string,
+  output?: AiModelOutput
+) {
+  return digest([version, system, prompt, image ? digest(image) : null, output || null]);
+}
+
 /** A single writer serializes dispatch/completion checkpoints, including concurrent calls. */
 export async function workflowText(
   config: LlmConfiguration,
@@ -57,13 +77,12 @@ export async function workflowText(
   const usagePurpose =
     versioned && dispatchedStage === "testdata.contract"
       ? "plan"
-      : versioned && /field-repair|compiler-fix/.test(dispatchedStage)
+      : versioned && /field-repair|plan-repair|challenge-repair|target-replacement|compiler-fix/.test(dispatchedStage)
         ? "repairs"
         : purposeOfStep(dispatchedStage);
-  const promptVersion = job.input?.features?.prompts === 1 ? 1 : 0;
-  const renderedDigest = versioned
-    ? digest([promptVersion, system, prompt, image ? digest(image) : null, output || null])
-    : undefined;
+  const correction = pendingCorrection(job.state, dispatchedStage);
+  const promptVersion = promptVersionOf(job, dispatchedStage);
+  const renderedDigest = versioned ? renderedIdentity(promptVersion, system, prompt, image, output) : undefined;
   const operationKey = versioned ? digest(["llmoj-dispatch-v1", dispatchedStage, renderedDigest]) : undefined;
   const purpose = modelPurpose(dispatchedStage);
   const selected = { ...config, ...context.config.modelPolicies?.[purpose] };
@@ -97,7 +116,9 @@ export async function workflowText(
     model: selected.model,
     stageId: randomUUID(),
     generationId: randomUUID(),
-    requiredGenerationId: dispatchedStage.includes("field-repair") ? retainedFieldRepair(job.state) : undefined,
+    requiredGenerationId: dispatchedStage.includes("field-repair")
+      ? retainedFieldRepair(job.state)
+      : correction?.generationId,
     output,
     bindIdentity: async (saved: import("./ai-runtime").AiResponseCheckpoint) => {
       if (!saved.stageId) return; // Historical handles remain unlinked.
@@ -127,6 +148,7 @@ export async function workflowText(
         stage.status = "running";
         delete stage.finishedAt;
       }
+      if (correction) correction.generationId = saved.generationId;
       if (dispatchedStage.includes("field-repair") && job.state.planRepair) {
         job.state.planRepair.generationId = saved.generationId;
         job.state.planRepair.repairGenerationId = saved.generationId;

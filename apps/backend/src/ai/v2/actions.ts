@@ -7,6 +7,7 @@ import { DataSource, EntityManager, MoreThan } from "typeorm";
 import { AiJobReader, jobScope, optionsFor, reservations } from "./read";
 import { cancelResult, retryPreview, retryResult, type RetryChoice, type RetryRequest } from "./views";
 
+import { reviewBeforeInstall, mayAddReview } from "../ai-candidate-comparisons";
 import { AiJobCoordinator } from "../ai-job-coordinator.service";
 import { AiWorkflowService } from "../ai-workflow.service";
 import { AiResponseCheckpointEntity } from "../ai-usage.entity";
@@ -72,6 +73,11 @@ export function previewFor(
     attemptSeconds: preview.attemptSeconds ?? null,
     keep,
     repeat,
+    ...(preview.requestMatch && { requestMatch: preview.requestMatch }),
+    ...(["import", "all", "testdata"].includes(job.action) && {
+      approval: reviewBeforeInstall(job) || choice.review === "required" ? "review" : "automatic",
+      ...(mayAddReview(job) && { canAddReview: true })
+    }),
     paid,
     ...(review && { proposedDigest: review.proposedDigest })
   };
@@ -103,6 +109,7 @@ export class AiJobActions {
     if ((await this.coordinator.policy(manager)).paused) throw new AiError("AI_PAUSED");
     if (!optionsFor(job, this.workflow).some(c => c.mode === choice.mode && c.role === choice.role))
       throw new AiError("INVALID_RETRY_MODE");
+    if (choice.review && !mayAddReview(job)) throw new AiError("INVALID_RETRY_MODE");
     const scope = jobScope(job);
     const plan = await this.workflow.planRetry(
       job,
@@ -112,6 +119,7 @@ export class AiJobActions {
       choice.role,
       true
     );
+    if (choice.review === "required") plan.state.reviewBeforeInstall = true;
     const journal = await manager.find(AiResponseCheckpointEntity, {
       where: scope,
       select: ["requestHash", "lifecycle", "terminalStatus", "generationId"],
@@ -194,6 +202,7 @@ export class AiJobActions {
             current,
             {
               retryFrom: choice.mode,
+              ...(choice.review && { review: choice.review }),
               previewDigest,
               ...(choice.role ? { role: choice.role } : {}),
               ...(review ? { scoringFrom: review.currentDigest, scoringTo: review.proposedDigest } : {})

@@ -198,8 +198,10 @@ async function dataFixture(t, options = {}) {
     sharedQualification: options.shared ? 1 : 0
   });
   const { job, svc, source, plan, quality } = f;
+  if (options.authoring) Object.assign(job.input,{authoring:1,allocationMode:"coverage"});
   if (options.protocolType) {
     Object.assign(plan, {
+      ...(options.protocolType === "Communication" && {communicationMode:"run-twice"}),
       protocolInputFormat: "Two hidden integers",
       protocolDescription: "Communicate their sum using the specified protocol."
     });
@@ -252,7 +254,7 @@ async function dataFixture(t, options = {}) {
   provider.generateText = async (_, system, prompt) => {
     const name =
       activeNode.getStore()?.operation.node ||
-      (prompt.startsWith("Design a test-data plan")
+      (prompt.startsWith("Design a test-data plan") || prompt.startsWith("Correct the rejected initial plan")
         ? "turn.plan"
         : prompt.startsWith("Independently analyze")
           ? "turn.quality-plan"
@@ -261,7 +263,7 @@ async function dataFixture(t, options = {}) {
     calls.push({ name, system, prompt });
     await delay(timed ? timed(prompt) : name === "turn.quality-plan" || name.endsWith("challenge-1") ? 25 : 2);
     ends.push(name);
-    if (name === "turn.plan") return options.initialPlan?.() ?? JSON.stringify(plan);
+    if (name === "turn.plan") return options.initialPlan?.(plan,prompt) ?? JSON.stringify(plan);
     if (name === "turn.quality-plan") return options.qualityPlan?.() ?? JSON.stringify(quality);
     const answer = options.program?.(name, prompt);
     if (answer) return answer;

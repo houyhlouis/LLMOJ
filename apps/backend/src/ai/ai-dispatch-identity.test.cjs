@@ -212,3 +212,30 @@ test("a confirmed expired handle is terminal and eligible for an explicit semant
   assert.equal(saved.lifecycle,"terminal");
   assert.equal(saved.terminalStatus,"expired");
 });
+
+for (const role of ["plan-repair", "challenge-repair", "target-replacement"]) {
+  test("a pending " + role + " recovers only its own paid generation", async t => {
+    const f = fixture(t);
+    f.job.input.authoring=1;
+    f.job.input.features.authoringRecovery=1;
+    f.job.state.authoringRepairs = { [role]: {status:"pending"} };
+    const run = () => withAiRuntime(f.runtime, () => withWorkflowModels(f.job, f.config, async () => {},
+      () => withDispatchRole("testdata."+role, () => workflowText(f.config.llm, "system", "same task"))));
+    f.interrupt=true;
+    await assert.rejects(run(),/JOB_LEASE_LOST/);
+    const retained = require("./ai-authoring-validation.ts").retainedCorrections;
+    const id=f.records[0].generationId;
+    assert.deepEqual(retained(f.job.state),[id]);
+    f.restart();
+    f.interrupt=false;
+    const checkpoint=[...f.journal][0];
+    f.journal.clear();
+    await assert.rejects(run(), /AI_PLAN_REPAIR_EXHAUSTED/);
+    f.journal.set(...checkpoint);
+    assert.equal(await run(),"{}");
+    assert.equal(f.records.filter(r=>r.operation==="generate").length,1);
+    assert(f.records.every(r=>r.generationId===id && r.purpose==="repairs"));
+    f.job.state.authoringRepairs[role].status="accepted";
+    assert.deepEqual(retained(f.job.state),[]);
+  });
+}

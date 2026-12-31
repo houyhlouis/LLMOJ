@@ -7,6 +7,7 @@ import { authorizedHead, hasJobActions, unchangedProgress, type Head } from "./a
 import { statusView, unchangedView, artifactView, verificationView, type RetryChoice, type JobView } from "./views";
 import { ref, eventPayload, obligation, type EventPayload, type JobScope } from "./contracts";
 
+import { visibleValidation } from "../ai-authoring-validation";
 import { AiJobEntity } from "../ai.entity";
 import { AiJobCoordinator } from "../ai-job-coordinator.service";
 import { AiWorkflowService } from "../ai-workflow.service";
@@ -184,6 +185,15 @@ export class AiJobReader {
         "wall"
       )
       .addSelect("JSON_VALUE(j.state,'$.testdataManifestId')", "manifest")
+      .addSelect("JSON_EXTRACT(j.state,'$.authoringValidation')", "validation")
+      .addSelect("JSON_EXTRACT(j.state,'$.completed')", "completed")
+      .addSelect("JSON_VALUE(j.input,'$.workflow')", "workflow")
+      .addSelect("JSON_VALUE(j.input,'$.authoring')", "authoring")
+      .addSelect("JSON_VALUE(j.input,'$.skipTutorial')", "skipTutorial")
+      .addSelect(
+        "COALESCE(JSON_VALUE(j.state,'$.reviewBeforeInstall'),JSON_VALUE(j.input,'$.candidatePreview'))",
+        "review"
+      )
       .addSelect("JSON_VALUE(j.state,'$.caseAllocation.count')", "planned")
       .addSelect(generatedCount, "generated")
       .addSelect(generationResult, "result")
@@ -267,7 +277,30 @@ export class AiJobReader {
       event?.kind === "progress" && event.attempt === head.attempt && event.obligation === "final"
         ? event.count
         : count(row.generated);
+    const readJson = (value: unknown) => (typeof value === "string" ? JSON.parse(value) : value);
+    const completed = readJson(row.completed);
+    const dataWork =
+      !head.progressOnly &&
+      ["import", "all", "testdata"].includes(head.action) &&
+      !["metadata_only", "draft_only"].includes(row.workflow) &&
+      Number(row.authoring) === 1 &&
+      Array.isArray(completed);
     return statusView.parse({
+      ...(!head.progressOnly &&
+        row.validation && {
+          authoringValidation: visibleValidation({ authoringValidation: readJson(row.validation) })
+        }),
+      ...(dataWork && {
+        dataWork: {
+          metadata: ["source", "translate", "tags", "difficulty"].filter(key => completed.includes(key)),
+          tutorialWaiting:
+            head.action !== "testdata" &&
+            !["1", "true"].includes(String(row.skipTutorial)) &&
+            !completed.includes("tutorial") &&
+            !completed.includes("testdata"),
+          approval: ["1", "true"].includes(String(row.review)) ? "review" : "automatic"
+        }
+      }),
       ...identity(head),
       ...(standalone(head) && { solution: await solutionProgress(this.db, await this.job(head)) }),
       unchanged: false,

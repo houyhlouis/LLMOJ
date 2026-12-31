@@ -24,6 +24,8 @@ import { drain } from "./programs";
 
 import { SYSTEM, generateRoleText } from "./text-port";
 
+import { rejectAuthoring } from "../ai-authoring-validation";
+import { canReplace, flagTarget } from "../ai-target-recovery";
 import { admitDataset, redrawAfterSearch } from "../ai-dataset";
 import { type AiModelOutput } from "../ai-model-dispatch";
 import { mathematicalContext } from "../ai-model-policy";
@@ -276,6 +278,7 @@ export abstract class VerificationNodes {
         deps.sources[role] = graph.links[`src.${role}`].ref.digest;
         deps.builds[role] = graph.links[`build.${role}`].ref.digest;
       } else recordAcceptedSource(job, role, source, profiles, execution);
+      if (job.input?.authoring === 1) job.state.compilationPassed = true;
       state.compiled[role] = {
         ...(admission.buildReceipts && { receiptId: result.buildReceiptId }),
         source: sha256Of(source),
@@ -541,7 +544,7 @@ export abstract class VerificationNodes {
           continue;
         }
         record.role = baseline ? "baseline" : "novel";
-        record.status = shared && baseline ? "rejected" : "qualified";
+        record.status = baseline ? "rejected" : "qualified";
         if (baseline) {
           record.reason =
             "The existing validation corpus already exposes this defect; no novel strengthening target was established.";
@@ -554,8 +557,37 @@ export abstract class VerificationNodes {
           });
         }
       }
+      if (job.input?.authoring === 1) {
+        job.state.authoringChecks ||= { count: 0, baseline: 0, novel: 0, public: 0, private: 0 };
+        const checks = job.state.authoringChecks;
+        checks.count += candidates.length;
+        const exposed = new Set(receipt.baselines.map(b => b.id));
+        checks.baseline += exposed.size;
+        checks.novel += candidates.length - exposed.size - (receipt.rejected?.length || 0);
+        checks.public += new Set(receipt.baselines.filter(b => b.sample <= inline.length).map(b => b.id)).size;
+        checks.private += new Set(receipt.baselines.filter(b => b.sample > inline.length).map(b => b.id)).size;
+      }
       const baseline = receipt.baselines[0];
       if (baseline) {
+        // Trust the local sample partition, never a worker-supplied label. No feedback from a private example.
+        if (receipt.baselines.some(item => item.sample > inline.length)) {
+          job.state.protectedBaseline = true;
+          delete job.state.unsuitableTargets;
+        }
+        for (const item of receipt.baselines) {
+          const ordinal = job.state.qualityPlan.targets.findIndex(t => t.id === item.id) + 1;
+          const visible = item.sample <= inline.length;
+          const issue = rejectAuthoring(job, {
+            stage: "preflight",
+            role: "challenge",
+            ordinal,
+            reason: visible ? "public_baseline" : "private_baseline",
+            field: "target",
+            next: visible && canReplace(job) ? "replace" : "review",
+            ...(visible && { sample: item.sample, verdict: item.verdict })
+          });
+          if (visible) flagTarget(job, item.id, issue);
+        }
         const record = state.candidates.find(item => item.id === baseline.id);
         state.blocking = {
           kind: "candidate_baseline",
@@ -568,10 +600,11 @@ export abstract class VerificationNodes {
                   "author_validation"
                 ? "author_validation"
                 : "protected_holdout",
-          sample: `sample ${baseline.sample}`,
+          ...(baseline.sample <= inline.length && { sample: `sample ${baseline.sample}` }),
           reason: record.reason
         };
         await this.coordinator.checkpoint(job, "testdata.baseline-target", job.progress);
+        if (graph) await this.coordinator.saveGraph(job);
         throw new AiError("AI_NOVEL_TARGET_REQUIRED", record.id);
       }
       const failed = indexes.filter((i, ordinal) => {

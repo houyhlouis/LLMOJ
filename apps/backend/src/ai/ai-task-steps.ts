@@ -42,7 +42,7 @@ export type GenerationRole =
   | "tutorial"
   | "tutorial.translate"
   | "tutorial.correct"
-  | `testdata.${Program | "contract" | "plan" | "quality-plan" | "field-repair" | "compiler-fix" | "repair"}`;
+  | `testdata.${Program | "contract" | "plan" | "quality-plan" | "plan-repair" | "challenge-repair" | "target-replacement" | "field-repair" | "compiler-fix" | "repair"}`;
 
 export function generation<R extends GenerationRole>(role: R, min = 1, max = min, contingent = false) {
   return { role, min, max, contingent, generate: max > 0 };

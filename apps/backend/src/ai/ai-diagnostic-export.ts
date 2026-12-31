@@ -1,3 +1,4 @@
+import { visibleValidation, type AuthoringValidation } from "./ai-authoring-validation";
 import { operationRole } from "./observability/role";
 import { validDate } from "./observability/accounting";
 import { retentionDays } from "./observability/events";
@@ -26,6 +27,8 @@ export function redactDiagnostic(value: string) {
 
 const FIELDS = new Set([
   "publication",
+  "authoringValidation",
+  "initialPlanRejections",
   ...KINDS,
   ...KINDS.flatMap(kind => [`${kind}Bytes`, `${kind}Failed`]),
   ...numericFields,
@@ -178,6 +181,12 @@ function project(value: unknown, status: SectionStatus, field: string, depth = 0
     return { items: value.slice(0, 1000).map(v => project(v, status, field, depth + 1)), omitted };
   }
   if (typeof value !== "object") return null;
+  if (field === "authoringValidation") {
+    const validation = visibleValidation({ authoringValidation: value as AuthoringValidation });
+    if (validation) return validation;
+    status.omitted++;
+    return null;
+  }
   if (field === "publication") {
     const { state, activated } = value as Record<string, unknown>;
     if (

@@ -35,7 +35,7 @@ export function purposeOfStep(step: string): AiPurpose {
   if (["import", "source", "translate", "tags", "difficulty", "tutorial"].includes(action)) return action as AiPurpose;
   if (action !== "testdata") return "other";
   if (step === "testdata.plan" || step === "testdata.quality-plan") return "plan";
-  if (step === "testdata.repair") return "repairs";
+  if (/^testdata\.(?:repair|plan-repair|challenge-repair|target-replacement)$/.test(step)) return "repairs";
   return "programs";
 }
 

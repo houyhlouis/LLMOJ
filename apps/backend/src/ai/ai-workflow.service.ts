@@ -86,6 +86,9 @@ import {
 import { validSourceReceipt, verifiedIndependentSources, clearDependentEvidence } from "./ai-dependency-receipts";
 
 import { executionCapabilityGaps } from "./ai-execution-receipts";
+import { sharedQualification } from "./ai-qualification";
+import { canReplace, reserveReplacement } from "./ai-target-recovery";
+import { siteDefaults } from "./configuration/site";
 import { describeAiRetry, retainedOperations, type RetryEvidence } from "./ai-retry-preview";
 import { currentExecution } from "./ai-operation";
 
@@ -731,6 +734,17 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
   retryState(job: AiJobEntity, retryFrom?: AiRetryFrom, role?: string): AiJobEntity["state"] {
     if (retryFrom && !this.retryOptions(job).includes(retryFrom)) throw new AiError("INVALID_RETRY_MODE");
     const state = { ...job.state };
+    // Only a new, explicitly requested attempt can adopt v1. Never change a retained paid operation.
+    if (
+      job.input?.authoring === 1 &&
+      job.input.features?.dispatch === 1 &&
+      job.input.features.authoringRecovery === undefined &&
+      siteDefaults().features.authoringRecovery === 1 &&
+      !job.input.verification &&
+      !job.input.protocol &&
+      /^(?:INVALID_TEST_PLAN|INVALID_GENERATED_CODE|AI_NOVEL_TARGET_REQUIRED)(?::|$)/.test(job.error || "")
+    )
+      state.authoringRecoveryVersion = 1;
     if (job.input?.engine === "graph" && state.graphRejectedTurns) {
       if (state.graphRejectedTurns["quality-plan"]) {
         // A rejected proposal cannot be the input of another field repair. Keep the lifetime repair count.
@@ -738,7 +752,12 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
         delete state.planFieldRepair;
         state.planNewMethod = true;
       }
-      state.graphTurnRevisions = { ...state.graphTurnRevisions, ...state.graphRejectedTurns };
+      const rejected = { ...state.graphRejectedTurns };
+      // A correction uses the same graph slot but its own role and basis. Never rotate a pending turn.
+      if (state.authoringRepairs?.["plan-repair"]?.status === "pending") delete rejected.plan;
+      const correction = state.authoringRepairs?.["challenge-repair"];
+      if (correction?.status === "pending") delete rejected[`quality-challenge-${correction.issue.ordinal - 1}`];
+      state.graphTurnRevisions = { ...state.graphTurnRevisions, ...rejected };
       state.graphLinks = { ...state.graphLinks };
       for (const name of Object.keys(state.graphRejectedTurns)) {
         if (name.startsWith("import.")) delete state.graphLinks.extraction;
@@ -1969,7 +1988,42 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
         this.coordinator,
         work
       );
-    return await work();
+    for (;;) {
+      const before = job.state.authoringValidation?.programsRejected || 0;
+      try {
+        return await work();
+      } catch (error) {
+        // Both engines have drained all author siblings. Persist their validation results before the terminal projection.
+        if ((job.state.authoringValidation?.programsRejected || 0) > before) {
+          await this.coordinator.checkpoint(job, job.step, job.progress);
+          if (currentGraph()) await this.coordinator.saveGraph(job);
+        }
+        if (
+          !(error instanceof AiError) ||
+          !["AI_TARGET_INFEASIBLE", "AI_NOVEL_TARGET_REQUIRED"].includes(error.code) ||
+          !canReplace(job)
+        )
+          throw error;
+        // A missing source may have interrupted shared qualification. Check already compiled siblings
+        // before committing to the one replacement round.
+        if (error.code === "AI_TARGET_INFEASIBLE" && !currentGraph() && sharedQualification(job, true)) {
+          const indexes: number[] = job.state.qualityArtifacts.challenges.flatMap((item, index) =>
+            item?.code ? [index] : []
+          );
+          if (indexes.length) {
+            try {
+              await this.qualifyCandidate(job, problem, snapshot, indexes, config);
+            } catch (sibling) {
+              if (!(sibling instanceof AiError) || sibling.code !== "AI_NOVEL_TARGET_REQUIRED" || !canReplace(job))
+                throw sibling;
+            }
+          }
+        }
+        if (!reserveReplacement(job)) throw error;
+        await this.coordinator.checkpoint(job, "testdata.target-replacement", job.progress);
+        if (currentGraph()) await this.coordinator.saveGraph(job);
+      }
+    }
   }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- The versioned runner wire payload is checked by the operation-specific consumers below.
   protected async runSandbox(job: AiJobEntity, request: any, progress: (value: any) => Promise<void>): Promise<any> {

@@ -8,7 +8,7 @@ type Obligation = JobView["obligation"];
 export function stepObligation(step: string): Obligation {
   if (step === "verification.controls") return "controls";
   if (step === "verification.coverage") return "coverage";
-  if (/repair|replay|compiler-fix/.test(step)) return "repair";
+  if (/repair|replay|compiler-fix|target-replacement/.test(step)) return "repair";
   if (/plan|allocation|contract/.test(step)) return "plan";
   if (/compile/.test(step)) return "compile";
   if (/sample|reference-validate/.test(step)) return "samples";
@@ -17,6 +17,7 @@ export function stepObligation(step: string): Obligation {
   if (/checker/.test(step)) return "checker";
   if (/\bstd\b|reference|solution/.test(step)) return "solution";
   if (/oracle|alternative/.test(step)) return "oracle";
+  if (/baseline-target|candidate-preflight/.test(step)) return "qualification";
   if (/challenge|target/.test(step)) return "challenge";
   if (/differential/.test(step)) return "differential";
   if (/agreement/.test(step)) return "agreement";
@@ -32,6 +33,8 @@ export function stepObligation(step: string): Obligation {
 }
 
 export function failureBlocker(error: string): JobView["blocker"] {
+  if (/INVALID_(?:MODEL_JSON|TEST_PLAN|GENERATED_CODE)|AI_TARGET_INFEASIBLE|AI_NOVEL_TARGET_REQUIRED/.test(error))
+    return "review";
   if (/PERMISSION|PRIVILEGE/.test(error)) return "permission";
   if (/BUDGET|QUOTA|LIMIT|DEADLINE/.test(error)) return "budget";
   if (/ACKNOWLEDGEMENT|UNCERTAIN|DISPATCH_UNKNOWN/.test(error)) return "uncertain";

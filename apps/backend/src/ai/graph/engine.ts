@@ -29,6 +29,7 @@ export const authorAs = <T>(role: string, work: () => Promise<T>) => authoredRol
 const qualityRoles = (role: string) => role === "make" || role.startsWith("quality-");
 const keyFor = (role: GenerationRole) =>
   ({
+    "testdata.plan-repair": "plan",
     "testdata.small-make": "quality-small-make",
     "testdata.oracle": "quality-oracle",
     "testdata.alternative": "quality-alt-0"
@@ -123,6 +124,8 @@ export class GraphRun {
     const generation = quality ? this.links["quality-proposal"] : this.links[`turn.${key}`];
     const parents = [quality ? use(this.links.plan, "plan") : use(this.source, "source")];
     if (generation) parents.push(use(generation, "prerequisite"));
+    if (quality && this.links["turn.target-replacement"])
+      parents.push(use(this.links["turn.target-replacement"], "prerequisite"));
     if (quality && this.links["turn.field-repair"]) parents.push(use(this.links["turn.field-repair"], "prerequisite"));
     return await this.value(
       key,
@@ -147,6 +150,7 @@ export class GraphRun {
     else if (this.links.provenance && job.state.provenanceRequired)
       parents.push(use(this.links.provenance, "evidence"));
     if (qualityRoles(id) && id !== "quality-plan") parents.push(use(this.links["quality-plan"], "plan"));
+    if (id === "target-replacement") parents.push(use(this.links["quality-plan"], "prerequisite"));
     if (id === "field-repair") parents.push(use(this.links["quality-proposal"], "prerequisite"));
     if (repair) parents.push(use(this.links[`src.${id}`], "source"));
     const name = `turn.${id}`;

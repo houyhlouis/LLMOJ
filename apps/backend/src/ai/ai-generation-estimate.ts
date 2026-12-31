@@ -32,7 +32,7 @@ export class TaskBranch {
 
 function phasePurpose(step: string) {
   if (step === "testdata.contract") return "plan";
-  if (/field-repair|compiler-fix/.test(step)) return "repairs";
+  if (/field-repair|plan-repair|challenge-repair|target-replacement|compiler-fix/.test(step)) return "repairs";
   return purposeOfStep(step);
 }
 

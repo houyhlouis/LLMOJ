@@ -1,5 +1,7 @@
 import { randomUUID } from "crypto";
 
+import { visibleValidation } from "./ai-authoring-validation";
+import { authoringSnapshot } from "./observability/authoring";
 import { jobMetrics } from "./ai-job-metrics";
 import type { AiJobEntity } from "./ai.entity";
 import type { Publication } from "./ai-publication";
@@ -85,21 +87,25 @@ export interface AiJobProjection {
   version: 1;
   attention?: AiAttention;
   metrics?: ReturnType<typeof jobMetrics>;
+  authoring?: ReturnType<typeof authoringSnapshot>;
   requested: number;
   planned: number | null;
   generated: number | null;
   qualified: number | null;
   activated: number | null;
   rejectedPlans: number;
+  initialPlanRejections?: number;
   provenance: "verified" | "unverified" | "not_attempted";
 }
 export function stageKind(step: string): AiStageKind {
   if (step?.endsWith(".queued")) return "queued";
   if (["queued", "completed", "cancelled", "import", "source"].includes(step)) return step as AiStageKind;
+  if (/repair|replay|compiler-fix|target-replacement/.test(step)) return "repair";
   if (/plan/.test(step)) return "planning";
-  if (/repair|replay/.test(step)) return "repair";
+  if (/^testdata\.(?:challenge|validator)$/.test(step)) return "programs";
   if (/upload|publish/.test(step)) return "publication";
-  if (/sandbox|validat|qualif|compile|differential|challenge|generate/.test(step)) return "qualification";
+  if (/sandbox|validat|qualif|compile|differential|preflight|baseline|execution|generate/.test(step))
+    return "qualification";
   if (/^testdata/.test(step)) return "programs";
   if (/^(tutorial|difficulty|translate|tags|metadata)/.test(step)) return "metadata";
   if (/^source/.test(step)) return "source";
@@ -157,6 +163,10 @@ export function attention(job: Pick<AiJobEntity, "status" | "error" | "projectio
       "Review the partial-credit effect of the case allocation.",
       false
     ],
+    INVALID_TEST_PLAN: ["plan_repair", "Review the rejected initial plan fields before retrying.", false],
+    INVALID_SUBTASK_SCORES: ["plan_repair", "Check subtask scores and the total before retrying.", false],
+    INVALID_GENERATED_CODE: ["interface_mismatch", "Check the generated program and required entry point.", false],
+    AI_TARGET_INFEASIBLE: ["baseline_challenge", "Choose a feasible challenge that passes every example.", false],
     INVALID_AI_QUALITY_PLAN: ["plan_repair", "The quality plan has fields requiring repair.", true],
     PROVIDER_RESULT_UNRECOVERABLE: [
       "provider_recovery",
@@ -267,14 +277,19 @@ export function projectJob<T extends Pick<AiJobEntity, "state" | "input" | "stat
   const result = state.generated;
   const projection: AiJobProjection = {
     version: 1,
-    ...(job.input?.features?.dispatch === 1 ? { metrics: jobMetrics(job) } : {}),
+    ...(job.input?.features?.dispatch === 1 ? { metrics: jobMetrics(job), authoring: authoringSnapshot(job) } : {}),
     requested: job.input?.count || 0,
     planned: state.caseAllocation?.count ?? null,
     generated: result?.count ?? state.caseProgress?.generated ?? null,
     qualified: result?.count ?? state.caseProgress?.qualified ?? null,
     // A workflow checkpoint precedes installation. Only the live reader can attribute active cases.
-    activated: publication ? publication.activated : state.testdataManifestId || job.input?.candidatePreview ? 0 : null,
+    activated: publication
+      ? publication.activated
+      : state.testdataManifestId || state.reviewBeforeInstall || job.input?.candidatePreview
+        ? 0
+        : null,
     rejectedPlans: state.planRejections || 0,
+    ...(state.authoringValidation && { initialPlanRejections: visibleValidation(state)?.initialRejected || 0 }),
     provenance:
       state.workflow?.provenance?.status ||
       (state.sourceSearch?.status === "verified" || state.sourceEvidence?.verified === true

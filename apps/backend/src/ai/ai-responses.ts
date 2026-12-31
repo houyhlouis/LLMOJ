@@ -71,7 +71,7 @@ export async function recoverableResponse(
   if (dispatch?.requiredGenerationId && checkpoint?.generationId !== dispatch.requiredGenerationId)
     throw new AiError(
       "AI_PLAN_REPAIR_EXHAUSTED",
-      "The original field-repair request cannot be recovered under this configuration"
+      "The original repair request cannot be recovered under this configuration"
     );
   let fresh = !checkpoint;
   const pricing = () => ({ model: config.model, price: prices(`${config.type}/${config.model}`) });

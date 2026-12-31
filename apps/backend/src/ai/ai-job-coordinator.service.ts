@@ -17,6 +17,7 @@ import type { AiAction } from "./ai.entity";
 import { traceWriter } from "./observability/writer";
 import { withJobEvents, sweepEvents } from "./observability/events";
 import { measure, milestone, currentSpan, wallWait, logicalId } from "./observability/trace";
+import { registerAuthoringMetrics } from "./observability/authoring";
 import { recordQueueWait } from "./ai-job-metrics";
 import { currentModelDispatch } from "./ai-model-dispatch";
 import { EMPTY_HEAD, lockJob, lockRun } from "./operation/job-lock";
@@ -42,6 +43,7 @@ import { aiJobFeatures } from "./ai-job-options";
 import { checkLiveBinding } from "./ai-source-safety";
 import { searchSessions } from "./ai-search-session";
 import { compileAiTask } from "./ai-task-definition";
+import { retainedCorrections } from "./ai-authoring-validation";
 import { retainedFieldRepair } from "./ai-plan-schema";
 import { tallyWorkflowRequest } from "./ai-workflow-state";
 import { advanceStage, projectJob, stageKind, queueStage, syncWorkflowTimeline } from "./ai-job-view";
@@ -725,7 +727,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
         // permit a fresh generation rather than replaying an already rejected model result forever.
         const state = await retryState(current, problem, manager, owner);
         const deadline = await renewAttempt(manager, current, state);
-        const repairGeneration = retainedFieldRepair(state);
+        const repairGenerations = [retainedFieldRepair(state), ...retainedCorrections(state)].filter(Boolean);
         if (current.input?.engine === "graph") {
           state.graphDeadline = deadline;
           const blocked = await manager.findBy(AiOperationEntity, {
@@ -772,10 +774,10 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
               ownerId: user.id,
               jobId: job.id,
               ...(job.input?.features?.dispatch === 1 ? { lifecycle: In(["terminal", "prepared"]) } : {}),
-              ...(repairGeneration
+              ...(repairGenerations.length
                 ? {
-                    generationId: Raw(alias => `(${alias} IS NULL OR ${alias} != :repairGeneration)`, {
-                      repairGeneration
+                    generationId: Raw(alias => `(${alias} IS NULL OR ${alias} NOT IN (:...repairGenerations))`, {
+                      repairGenerations
                     })
                   }
                 : {})
@@ -914,6 +916,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
   /** Jobs and provider requests, read when the metrics are read. */
   private registerMetrics() {
     if (!this.metricsService) return;
+    registerAuthoringMetrics(this.metricsService, sql => this.db.query(sql));
     this.metricWorkerErrors = this.metricsService.counter("libreoj_ai_worker_errors", ["stage"]);
     const jobs = sharedReading(async () => {
       const [row]: Record<string, string | number | null>[] = await this.db.query(
