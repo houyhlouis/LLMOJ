@@ -30,6 +30,7 @@ import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-
 import { ProblemFileService } from "../problem/problem-file.service";
 import { ProblemLockService } from "../problem/problem-lock.service";
 import { pinSnapshot, releaseSnapshot } from "../problem/active-task-file";
+import { transactionWithRetry } from "../database/transaction-retry";
 import { lockProblemRow } from "../problem/problem-row-lock";
 import { ProblemEntity, ProblemType } from "../problem/problem.entity";
 import { ProblemFileType } from "../problem/problem-file.entity";
@@ -488,7 +489,7 @@ export class SelfEvalService implements JudgeTaskService<SelfEvalProgress, Recor
         .where("e.submitterId = :id AND e.taskId IS NOT NULL", { id: user.id })
         .getCount();
       if (active >= 3) throw new BadRequestException("At most three self evaluations may be pending");
-      const record = await this.db.transaction("SERIALIZABLE", async manager => {
+      const record = await transactionWithRetry(this.db, "SERIALIZABLE", async manager => {
         if (!(await lockProblemRow(manager, ctx.problem.id))) throw new NotFoundException();
         await manager
           .createQueryBuilder()
