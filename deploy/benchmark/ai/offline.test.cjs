@@ -50,6 +50,26 @@ test("offline dispatch accounts for all prompt bytes, admissions, validation and
   assert.equal(report.scope.billedTokens, null);
 });
 
+test("incident retries preserve targets, replace only public baselines and reach fresh final dispatch", () => {
+  const groups = {
+    plan: [10, 20, 1, 0],
+    fourth: [13, 20, 4, 0],
+    grouped: [12, 35, 3, 0],
+    baseline: [16, 20, 3, 1],
+    mixed: [15, 20, 3, 1]
+  };
+  for (const [name, expected] of Object.entries(groups)) {
+    const result = report.recovery[name];
+    assert.deepEqual([result.generations, result.finalCases, result.finalTargets, result.replacements], expected, name);
+    assert.equal(result.judgeCalls.at(-1), "generate");
+    const count = role => result.calls.filter(call => call.role === "testdata." + role).length;
+    assert.equal(count("plan-repair"), Number(name === "plan"));
+    assert.equal(count("challenge-repair"), Number(name === "grouped" || name === "fourth"));
+    assert.equal(count("make"), 1 + result.replacements);
+    assert.equal(count("challenge"), result.finalTargets + (name === "mixed" ? 2 : name === "baseline" ? 3 : 0));
+  }
+});
+
 test("sensitivity, no-match searches and non-exact difficulty record separate prompt and calibration bytes", () => {
   assert.deepEqual(Object.fromEntries(Object.entries(sensitivity).map(([name, value]) => [name, value.promptBytes])), {
     10: 24485,

@@ -230,6 +230,7 @@ async function workflow(api, options, prepare) {
           fuzzPassed: request.quality.fuzzCases.length,
           candidates: request.quality.challenges.map(item => item.id),
           baselines: [],
+          ...options.qualification?.(request),
           ...(request.sharedQualification
             ? {
                 sharedQualification: 1,
@@ -400,6 +401,66 @@ async function metadata(api, shortlist) {
   };
 }
 
+// Run the actual authoring path up to the final dispatch on synthetic incident shapes.
+// The old workload stays separate so its exact byte and checkpoint comparisons remain useful.
+async function recoveryScenarios(api) {
+  const records = {};
+  for (const [name, shape] of Object.entries({
+    plan: { invalid: true },
+    fourth: { targets: 4, malformed: 4 },
+    grouped: { targets: 3, malformed: 3, groups: 16 },
+    baseline: { targets: 3, baseline: 3 },
+    mixed: { targets: 3, baseline: 2 }
+  })) {
+    let targetCalls = 0, replacements = 0, finalCases, finalTargets;
+    const run = await workflow(api, {
+      shared: true,
+      four: true,
+      qualification(request) {
+        if (replacements || !shape.baseline) return {};
+        const group = request.quality.challenges;
+        return {
+          baselines: group.slice(0, shape.baseline).map(c => ({ id: c.id, sample: 1, verdict: "WA", corpus: "public_example" })),
+          fuzzPassed: group.length === shape.baseline ? 0 : request.quality.fuzzCases.length
+        };
+      },
+      observeQuality(request) {
+        if (request.operation === "qualify") return;
+        finalCases = request.cases.length;
+        finalTargets = request.quality.challenges.length;
+      }
+    }, ({job,plan,quality}) => {
+      Object.assign(job.input, { authoring: 1, engine: "legacy", allocationMode: "coverage", count: 20 });
+      quality.targets.length = shape.targets || 1;
+      if (shape.groups) {
+        plan.subtasks = Array.from({length: shape.groups}, (_, i) => ({
+          ...plan.subtasks[0], id: i + 1, points: 100 / shape.groups
+        }));
+        quality.targets.forEach((target, i) => { target.subtasks = [i + 1]; });
+      }
+      return {
+        reply(role, prompt) {
+          if (role === "testdata.plan" && shape.invalid)
+            return { ...plan, subtasks: [{ ...plan.subtasks[0], coverage: Array(13).fill("boundary") }] };
+          if (role === "testdata.plan-repair") return plan;
+          if (role === "testdata.challenge" && ++targetCalls === shape.malformed)
+            return "No executable program";
+          if (role === "testdata.challenge-repair") return "int main() {return 0;}";
+          if (role === "testdata.target-replacement") {
+            replacements++;
+            const slots = JSON.parse(prompt.split("Slots to replace: ")[1].split("\n")[0]);
+            return {targets: slots.map((slot,index) => ({
+              ...slot, algorithm: "Synthetic alternate algorithm " + index, construction: "New boundary family " + index
+            }))};
+          }
+        }
+      };
+    });
+    records[name] = { ...run, finalCases, finalTargets, replacements };
+  }
+  return records;
+}
+
 async function replay(tree) {
   const api = load(tree);
   const workflows = {},
@@ -427,6 +488,7 @@ async function replay(tree) {
       measuredSqlBytes: null
     },
     workflows,
+    recovery: await recoveryScenarios(api),
     sensitivity,
     qualitySchemaBytes: jsonBytes(api.qualityPlanSchema([{ id: 1 }])),
     metadata: { full: await metadata(api, false), shortlist: await metadata(api, true) },
