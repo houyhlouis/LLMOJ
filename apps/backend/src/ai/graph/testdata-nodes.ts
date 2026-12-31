@@ -82,6 +82,7 @@ import {
   programRole,
   recoveryEnabled,
   diverseGenerator,
+  disjointCoverage,
   diverseDifferential,
   rejectAuthoring
 } from "../ai-authoring-validation";
@@ -98,7 +99,8 @@ import {
   challengePrompt,
   programContext,
   priorFailure,
-  generatorDiversity
+  generatorDiversity,
+  disjointScenarios
 } from "../ai-authoring-prompts";
 
 import { reviewBeforeInstall } from "../ai-candidate-comparisons";
@@ -805,7 +807,8 @@ export abstract class TestdataNodes extends VerificationNodes {
         projected,
         contract,
         protocolInstructions,
-        data
+        data,
+        disjointCoverage(job)
       );
       for (;;) {
         const correction = pendingCorrection(job.state, "plan-repair");
@@ -960,7 +963,7 @@ export abstract class TestdataNodes extends VerificationNodes {
               programSystem,
               `Generate ONLY make.cpp, self-contained GCC 14 C++17. Input argv[1] is subtask id, argv[2] is a positive case index (also available on stdin as "subtask caseIndex"). The case index selects coverage scenarios; it is NOT a random seed. Output exactly ONE legal complete test input to stdout; no files, network or debug output. Use case index 1 for minimum edge cases, case index 2 for maximum bounds, subsequent indices for maximum-size adversarial/degenerate/random cases. ${job.state.dataset ? deterministicGenerator : "For ALL random choices, initialize once per process using this exact compilable initialization: std::random_device rd; const auto seed = rd(); std::mt19937_64 rnd(seed);. Call rd() to obtain an integer seed; never pass the rd object itself to the engine. Include <random>. Use this rnd engine with std::uniform_int_distribution or std::shuffle as appropriate; avoid modulo bias. Never seed the engine with a fixed constant, case index, subtask id, time(), or a deterministic fallback. If random_device construction or drawing throws, exit nonzero. Do NOT reject or exit based on rd.entropy(): a working random_device implementation may report zero; entropy() == 0 does not mean failure. Do not call entropy() as a readiness check and do not add a deterministic fallback. Fixed boundary constructions remain intentional; randomize values, order and shapes where legal without weakening the requested boundary or adversarial property. Fresh entropy seeding is required, but do not claim perfect randomness, unique outputs or exhaustive coverage."} Every output must obey that subtask's specific bounds/properties and all global constraints. Track cumulative budgets and every intermediate state using overflow-safe arithmetic (e.g. __int128). In update problems, reserve enough capacity for ALL future updates before initializing at a boundary; if no legal positive update remains, emit a different legal operation such as a query, never force a zero budget to a positive value. Maximum-size cases must still be jointly feasible; do not independently maximize conflicting quantities. Check your constructed input against every constraint before printing; exit nonzero if invalid. Produce near-maximum cases on most indices; cover different shapes, ties, duplicates, extreme values as relevant. Hard limits 16MiB input, 512MiB memory, 5 seconds per generated case; if required maximum cannot fit, exit nonzero instead of silently weakening constraints.\nProblem: ${data}\nPlan: ${JSON.stringify(
                 projected ? planDomain(plan, "make") : plan
-              )}\nRequired early family scenarios: ${JSON.stringify(this.boundaryCases(job))}. Implement each case index exactly as its family describes.\n${protocolInstructions}${adversarialInstructions}${diverseGenerator(job) ? `\n${generatorDiversity(!!job.state.generatorRedesigned)}` : ""}${repair}`
+              )}\nRequired early family scenarios: ${JSON.stringify(this.boundaryCases(job))}. ${disjointCoverage(job) ? disjointScenarios : "Implement each case index exactly as its family describes."}\n${protocolInstructions}${adversarialInstructions}${diverseGenerator(job) ? `\n${generatorDiversity(!!job.state.generatorRedesigned)}` : ""}${repair}`
             )
           );
           if (!graph) await this.coordinator.checkpoint(job, "testdata.make", base + share * 0.2);

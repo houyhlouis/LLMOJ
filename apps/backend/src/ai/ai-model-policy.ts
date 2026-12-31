@@ -8,7 +8,13 @@ import { purposeOfStep } from "./ai-session";
 import { mergeStageUsage, startJobStage, workflowState, type AiStageAttempt } from "./ai-workflow-state";
 import type { AiJobEntity } from "./ai.entity";
 import { AiError, type AiConfiguration, type LlmConfiguration } from "./ai.types";
-import { pendingCorrection, recoveryEnabled, diverseGenerator, diverseDifferential } from "./ai-authoring-validation";
+import {
+  pendingCorrection,
+  recoveryEnabled,
+  diverseGenerator,
+  diverseDifferential,
+  disjointCoverage
+} from "./ai-authoring-validation";
 import { retainedFieldRepair } from "./ai-plan-schema";
 import { dispatch, type AiModelOutput } from "./ai-model-dispatch";
 
@@ -42,6 +48,10 @@ export function modelPurpose(stage: string): AiModelPurpose {
   return "reasoning";
 }
 export function promptVersionOf(job: AiJobEntity, dispatchedStage: string) {
+  if (disjointCoverage(job)) {
+    if (dispatchedStage === "testdata.make") return job.state.generatorRedesigned ? 5 : 4;
+    if (dispatchedStage === "testdata.plan" || dispatchedStage === "testdata.plan-repair") return 3;
+  }
   if (diverseDifferential(job)) {
     if (dispatchedStage === "testdata.quality-plan") return job.state.differentialPlan?.status === "pending" ? 4 : 3;
     if (/^testdata\.(small-make|oracle)$/.test(dispatchedStage)) return job.state.differentialPlan ? 3 : 2;

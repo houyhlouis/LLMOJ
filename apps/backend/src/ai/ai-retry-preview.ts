@@ -14,7 +14,13 @@ import { renderedIdentity, promptVersionOf } from "./ai-model-policy";
 import { PROGRAM_SYSTEM, independentTask, promptSource } from "./ai-prompt-projection";
 import { resolveAiFileIo } from "./ai-file-io";
 import { existingScoring } from "./ai-judging-contract";
-import { pendingCorrection, recoveryEnabled, visibleValidation, retainedCorrections } from "./ai-authoring-validation";
+import {
+  pendingCorrection,
+  recoveryEnabled,
+  visibleValidation,
+  retainedCorrections,
+  disjointCoverage
+} from "./ai-authoring-validation";
 import { retainedFieldRepair } from "./ai-plan-schema";
 
 /** Read only operation identities, never response handles or payloads. Prepared requests have not run yet. */
@@ -70,7 +76,8 @@ export function rejectedRequestMatch(job: AiJobEntity, snapshot?: AiProblemSnaps
       true,
       contract,
       "",
-      JSON.stringify(source)
+      JSON.stringify(source),
+      disjointCoverage(job)
     );
     rendered = renderedIdentity(promptVersionOf(job, "testdata.plan"), SYSTEM, prompt, undefined, contract?.output);
   } else if (issue.ordinal && state.qualityPlan && state.plan) {

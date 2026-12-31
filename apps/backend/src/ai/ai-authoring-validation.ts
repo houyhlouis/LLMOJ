@@ -301,11 +301,21 @@ function redesignAllowed(job: AiJobEntity) {
   );
 }
 
+export function disjointCoverage(job: AiJobEntity) {
+  return (
+    recoveryEnabled(job.input, job.state) &&
+    !!job.state.dataset &&
+    (job.input.features?.generatorDiversity === 2 || job.state.generatorDiversityVersion === 2)
+  );
+}
+
 export function canRedesignGenerator(job: AiJobEntity) {
   const review = job.state.repair?.review;
   return (
     redesignAllowed(job) &&
-    !job.state.generatorRedesigned &&
+    // A generator last rewritten under v1 can adopt disjoint coverage on explicit review.
+    // New jobs and migrated jobs have at most one focused redesign under v2.
+    (!job.state.generatorRedesigned || (job.state.generatorDiversityVersion === 1 && !disjointCoverage(job))) &&
     review?.kind === "insufficient_case_capacity" &&
     review.reason === "CAPACITY" &&
     review.role === "make" &&
@@ -317,7 +327,7 @@ export function diverseGenerator(job: AiJobEntity) {
   return (
     recoveryEnabled(job.input, job.state) &&
     !!job.state.dataset &&
-    (job.input.features?.generatorDiversity === 1 || job.state.generatorDiversityVersion === 1)
+    (job.input.features?.generatorDiversity === 1 || job.state.generatorDiversityVersion === 1 || disjointCoverage(job))
   );
 }
 

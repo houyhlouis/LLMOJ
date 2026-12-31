@@ -100,7 +100,7 @@ export class AiJobEntity {
       Record<import("./ai-authoring-validation").RecoveryRole, import("./ai-authoring-validation").AuthoringRecovery>
     >;
     authoringRecoveryVersion?: 1;
-    generatorDiversityVersion?: 1;
+    generatorDiversityVersion?: 1 | 2;
     differentialDiversityVersion?: 1;
     generatorRedesigned?: true;
     differentialPlan?: {

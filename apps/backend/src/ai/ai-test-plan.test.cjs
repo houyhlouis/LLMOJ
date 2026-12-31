@@ -452,7 +452,14 @@ test("the first confirmed capacity redesign retains independent sources and char
   assert.equal(job.state.workflow.candidates.length,1);
   for(const key of ["stdCode","validatorCode","qualityArtifacts","dataset","qualityPlan","plan"])
     assert.deepEqual(state[key],job.state[key]);
-  assert.equal(promptVersionOf(next,"testdata.make"),3);
+  assert.equal(promptVersionOf(next,"testdata.make"),5);
+  assert.equal(state.generatorDiversityVersion,2);
+  const v1={...job,state:{...job.state,generatorRedesigned:true,generatorDiversityVersion:1}};
+  assert.equal(promptVersionOf(v1,"testdata.make"),3);
+  assert(canRedesignGenerator(v1));
+  const migrated=svc.retryState(v1,"regenerate");
+  assert.equal(promptVersionOf({...job,state:migrated},"testdata.make"),5);
+  assert(!canRedesignGenerator({...v1,state:{...v1.state,generatorDiversityVersion:2}}));
   assert(!generatorDiversity(true).includes(secret));
   assert(diverseGenerator(next));
   const {repeats,reuses,estimate}=planAttempt({job:next,action:job.action,input:job.input,snapshot:source,mode:"regenerate"});
@@ -572,5 +579,39 @@ test("confirmed paired redesign resumes on its original contract and refuses inv
       assert.equal(requests.length,2);
       assert.equal(requests[0],requests[1]);
     }
+  }
+});
+
+test("new coverage rules distinguish published examples from the fresh cases while old in-flight prompts remain stable",async()=>{
+  const {promptVersionOf}=require("./ai-model-policy.ts");
+  for(const version of [1,2]){
+    const {svc,job,plan,source,quality}=current();
+    job.input.features.generatorDiversity=version;
+    job.state.dataset={version:1,id:"existing"};
+    svc.prepareDataset=async()=>{};
+    svc.checkpoint=async()=>{};
+    const requests={};
+    svc.roleModel=async(role,_,prompt)=>{
+      requests[role]=prompt;
+      if(role==="testdata.plan")return {...plan,subtasks:[{...plan.subtasks[0],coverage:["Published sample cases"]}]};
+      if(role==="testdata.quality-plan")return quality;
+      throw Error("unexpected role");
+    };
+    const provider=require("./ai-provider.ts");
+    const old=provider.generateText;
+    provider.generateText=async(_,system,prompt)=>{
+      requests.make=prompt;
+      throw Error("MAKE_REACHED");
+    };
+    try{
+      await assert.rejects(svc.testdata(job,{id:1},{id:1,type:"Traditional"},{llm:{}},source,0,100),/MAKE_REACHED/);
+    }finally{provider.generateText=old;}
+    assert.equal(promptVersionOf(job,"testdata.plan"),version===1?2:3);
+    assert.equal(promptVersionOf(job,"testdata.make"),version===1?2:4);
+    assert.equal(requests["testdata.plan"].includes("checks published examples separately"),version===2);
+    assert.equal(requests.make.includes("Implement each case index exactly"),version===1);
+    assert.equal(requests.make.includes("Never assign a slot to reproducing samples"),version===2);
+    assert(!requests.make.includes("PRIVATE_SENTINEL"));
+    assert.deepEqual(job.state.plan.subtasks[0].coverage,["Published sample cases"]);
   }
 });

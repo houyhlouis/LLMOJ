@@ -4,6 +4,13 @@ import type { TaskState } from "./ai-task-definition";
 import type { existingScoring } from "./ai-judging-contract";
 import type { initialContract } from "./ai-initial-plan";
 
+export const coverageFamilies = [
+  "The judge checks published examples separately and excludes copies from new data.",
+  "Each coverage entry creates ONE extra input slot, in addition to minimum, maximum and challenge slots.",
+  "Describe a varied family of NEW legal inputs per entry, never an exact sample, fixed list, duplicate slot, group quota or output check.",
+  "Use nearby parameters and similar behaviors for sample-inspired coverage. Keep all stated subtask requirements."
+].join(" ");
+
 export function initialPrompt(
   count: number,
   effectiveFileIo: unknown,
@@ -11,7 +18,8 @@ export function initialPrompt(
   projected: boolean,
   contract: ReturnType<typeof initialContract> | undefined,
   protocolInstructions: string,
-  data: string
+  data: string,
+  disjoint = false
 ) {
   const recovery = !!contract;
   return `Design a test-data plan following EXACTLY the subtask constraints and scores in this statement. There will be ${count} input/output pairs. Return JSON {"subtasks":[{"id":1,"points":100,"constraints":"precise legal bounds and special properties","coverage":["minimum","maximum","adversarial structures"]}],"needsSpj":false,"spjReason":"...","caseSensitive":true,"outputComparison":"tokens","timeLimitMs":1000,"memoryLimitMiB":256,"fileIo":null}. The effective judging fileIo is already verified as ${JSON.stringify(
@@ -26,7 +34,7 @@ export function initialPrompt(
           establishedScoring.policy.subtasks.length
         } and these points. Otherwise return the statement's own subtasks; never invent a correspondence. `
       : ""
-  }If no subtasks exist create one full-constraint subtask worth 100. Each subtask must have at least one generated case; retain every stated subtask, at most 1000 subtasks; coverage mode allocates minimum/maximum and adversarial families independently of score denominators; legacy score_ratio mode preserves equal points per case. Scores must sum to 100. Parse the stated time limit into milliseconds and memory limit into MiB (1 MB is treated as 1 MiB). If not stated, use the supplied ${recovery && projected ? "limits" : "judgeInfo limits"}. Decide whether multiple valid answers or floating tolerance require a special checker. Case-insensitive exact token equality uses the builtin token comparator. caseSensitive must be a boolean: false if the statement accepts any letter case, true otherwise. For case-insensitive token equality alone, use needsSpj=false and caseSensitive=false. Preserve every explicitly permitted output format. outputComparison is tokens by default, so legal spaces, CRLF and line wrapping are equivalent; use lines ONLY if the statement explicitly makes line structure significant. Floating tolerance is never approximated by token equality: require SPJ with the exact stated tolerance, including absolute/relative combination. Reject nonfinite values and extra tokens. State both per-field bounds and global constraints (including sums over test cases, relationships, and invariants after EVERY update) in each subtask. Maximum individual values must never violate a combined bound. Do not invent missing ranges. ${protocolInstructions}${contract ? ` ${contract.instructions}` : ""}\n${data}`;
+  }If no subtasks exist create one full-constraint subtask worth 100. Each subtask must have at least one generated case; retain every stated subtask, at most 1000 subtasks; coverage mode allocates minimum/maximum and adversarial families independently of score denominators; legacy score_ratio mode preserves equal points per case. Scores must sum to 100. Parse the stated time limit into milliseconds and memory limit into MiB (1 MB is treated as 1 MiB). If not stated, use the supplied ${recovery && projected ? "limits" : "judgeInfo limits"}. Decide whether multiple valid answers or floating tolerance require a special checker. Case-insensitive exact token equality uses the builtin token comparator. caseSensitive must be a boolean: false if the statement accepts any letter case, true otherwise. For case-insensitive token equality alone, use needsSpj=false and caseSensitive=false. Preserve every explicitly permitted output format. outputComparison is tokens by default, so legal spaces, CRLF and line wrapping are equivalent; use lines ONLY if the statement explicitly makes line structure significant. Floating tolerance is never approximated by token equality: require SPJ with the exact stated tolerance, including absolute/relative combination. Reject nonfinite values and extra tokens. State both per-field bounds and global constraints (including sums over test cases, relationships, and invariants after EVERY update) in each subtask. Maximum individual values must never violate a combined bound. Do not invent missing ranges. ${disjoint ? `${coverageFamilies} ` : ""}${protocolInstructions}${contract ? ` ${contract.instructions}` : ""}\n${data}`;
 }
 
 export function priorFailure(state: TaskState) {
@@ -59,3 +67,12 @@ export function generatorDiversity(redesign: boolean) {
     "Vary semantic parameters, never just whitespace. Do not leak the case value."
   ].join(" ");
 }
+
+export const disjointScenarios = [
+  "Follow the behavior of each family. The statement and subtask constraints are binding.",
+  "Examples, fixed lists and counts in coverage descriptions are illustrations. They do not restrict the domain of a slot.",
+  "Official samples are tested separately and excluded from the generated dataset. Never assign a slot to reproducing samples or draw from a pool of examples.",
+  "For a sample family, produce an analogous NEW input with different legal parameters, including on the first draw.",
+  "For nonzero redraws give uniqueness precedence over illustrative families. After narrow alternatives, sample broadly across the legal subtask domain using the case value.",
+  "For target slots retain the distinguishing property. Always enforce each actual limit and subtask rule, even on fallback draws."
+].join(" ");
