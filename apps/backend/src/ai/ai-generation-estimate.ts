@@ -105,10 +105,23 @@ export function estimateBranches(branches: TaskBranch[], config?: AiConfiguratio
     maximum,
     contingencies: [...contingencies].map(([step, max]) => ({ step, max }))
   };
+  // A replacement contingency can coexist with a complete set of reusable sources.
+  // Show what the ordinary retry actually does. Keep worst-case redraws in the paid ceiling.
+  const retained = new Set(
+    [...reuses].filter(
+      step =>
+        !repeats.has(step) ||
+        (["testdata.make", "testdata.challenge"].includes(step) &&
+          repeats.get(step) === "optional" &&
+          branches.every(branch =>
+            branch.steps.every(s => s.step !== step || s.reason === "reuse" || s.model?.contingent)
+          ))
+    )
+  );
   return {
     estimate,
     phases: order.map(step => phases.get(step)),
-    repeats: order.map(step => ({ step, reason: repeats.get(step) })),
-    reuses: [...reuses].filter(step => !repeats.has(step)).map(step => ({ step }))
+    repeats: order.filter(step => !retained.has(step)).map(step => ({ step, reason: repeats.get(step) })),
+    reuses: [...retained].map(step => ({ step }))
   };
 }

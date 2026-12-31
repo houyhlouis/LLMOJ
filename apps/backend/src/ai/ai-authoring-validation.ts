@@ -281,3 +281,36 @@ export function decodeProgram(text: string, library = false, challenge = false) 
   if (!library && !/\bmain\s*\(/.test(tokens)) reject("missing_entry");
   return source;
 }
+
+/** Only a confirmed redesign after a final-generator capacity stop. No automatic feedback on a holdout. */
+export function canRedesignGenerator(job: AiJobEntity) {
+  const { state, input } = job;
+  const review = state.repair?.review;
+  return (
+    job.status === "failed" &&
+    input?.engine === "legacy" &&
+    recoveryEnabled(input, state) &&
+    state.dataset?.version === 1 &&
+    !!state.plan &&
+    !state.pinnedReference &&
+    !state.generatorRedesigned &&
+    !state.protectedBaseline &&
+    !state.generated &&
+    !state.testdataManifestId &&
+    !!state.testdataSnapshotHash &&
+    !!state.qualityPlan?.targets?.length &&
+    !!state.makeCode &&
+    review?.kind === "insufficient_case_capacity" &&
+    review.reason === "CAPACITY" &&
+    review.role === "make" &&
+    review.phase === "generate"
+  );
+}
+
+export function diverseGenerator(job: AiJobEntity) {
+  return (
+    recoveryEnabled(job.input, job.state) &&
+    !!job.state.dataset &&
+    (job.input.features?.generatorDiversity === 1 || job.state.generatorDiversityVersion === 1)
+  );
+}

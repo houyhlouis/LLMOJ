@@ -87,6 +87,7 @@ import { validSourceReceipt, verifiedIndependentSources, clearDependentEvidence 
 
 import { executionCapabilityGaps } from "./ai-execution-receipts";
 import { sharedQualification } from "./ai-qualification";
+import { canRedesignGenerator } from "./ai-authoring-validation";
 import { canReplace, reserveReplacement } from "./ai-target-recovery";
 import { siteDefaults } from "./configuration/site";
 import { describeAiRetry, retainedOperations, type RetryEvidence } from "./ai-retry-preview";
@@ -743,8 +744,10 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
       !job.input.verification &&
       !job.input.protocol &&
       /^(?:INVALID_TEST_PLAN|INVALID_GENERATED_CODE|AI_NOVEL_TARGET_REQUIRED)(?::|$)/.test(job.error || "")
-    )
+    ) {
       state.authoringRecoveryVersion = 1;
+      state.generatorDiversityVersion = 1;
+    }
     if (job.input?.engine === "graph" && state.graphRejectedTurns) {
       if (state.graphRejectedTurns["quality-plan"]) {
         // A rejected proposal cannot be the input of another field repair. Keep the lifetime repair count.
@@ -861,6 +864,27 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
       }
       return state;
     }
+    if (retryFrom === "regenerate" && canRedesignGenerator(job)) {
+      // Keep the plan, dataset coordinates and independent sources, never their old validation results.
+      // The owner's explicit retry permits one new generator under the original budget.
+      state.generatorDiversityVersion = 1;
+      state.generatorRedesigned = true;
+      clearDependentEvidence(state, true);
+      deletePrograms(state, [
+        "makeCode",
+        "caseProgress",
+        "qualityValidation",
+        "qualificationReceipts",
+        "sharedQualificationOffset",
+        "generationFailure"
+      ]);
+      if (state.workflow) {
+        state.workflow = { ...state.workflow, candidates: [], compiled: {} };
+        delete state.workflow.receipts;
+        delete state.workflow.blocking;
+      }
+      return state;
+    }
     if (retryFrom === "regenerate" && regenerateRejected(job, state)) return state;
     if (retryFrom === "regenerate" && state.dataset) {
       state.datasetRevision = (state.datasetRevision || 1) + 1;
@@ -961,7 +985,7 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
     const options: AiRetryFrom[] = [];
     if (this.repairRoles(job).length) options.push("repair");
     if (this.canRetrySamples(job)) options.push("validate-samples", "std");
-    const focused = rejectedRoles(job).length > 0;
+    const focused = rejectedRoles(job).length > 0 || canRedesignGenerator(job);
     // A focused retry never replaces a pinned solution.
     if (
       job.state.plan &&

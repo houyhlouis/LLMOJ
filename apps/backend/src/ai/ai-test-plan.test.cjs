@@ -421,3 +421,49 @@ test("retry comparison recognizes the original prompt after both it and a correc
   delete job.state.rejectedRequests;
   assert.equal(rejectedRequestMatch(job,source),"unknown");
 });
+
+test("the first confirmed capacity redesign retains independent sources and charges one generator",()=>{
+  const {job,svc,source,plan}=current();
+  const {canRedesignGenerator,diverseGenerator}=require("./ai-authoring-validation.ts");
+  const {promptVersionOf}=require("./ai-model-policy.ts");
+  const {planAttempt}=require("./ai-task-plan.ts");
+  const {generatorDiversity}=require("./ai-authoring-prompts.ts");
+  const {qualityPlan}=require("./ai-quality.fixture.cjs").qualityState();
+  Object.assign(job,{status:"failed",problemId:1,action:"testdata",error:"SANDBOX_GENERATION_FAILED"});
+  delete job.input.features.generatorDiversity;
+  Object.assign(job.state,{
+    dataset:{version:1,id:"retained"},testdataSnapshotHash:"snapshot",plan,qualityPlan,
+    qualityArtifacts:{version:1,smallMakeCode:"s",oracleCode:"o",alternatives:[{code:"alt"}],
+      challenges:qualityPlan.targets.map(t=>({...t,code:"challenge"}))},
+    makeCode:"original",stdCode:"solution",validatorCode:"validator",caseProgress:{generated:4},
+    workflow:{candidates:[{status:"qualified"}],compiled:{std:"v1"},receipts:{old:true},blocking:{kind:"failure"}},
+    repair:{version:1,revisions:[],review:{reason:"CAPACITY",roles:[],kind:"insufficient_case_capacity",role:"make",phase:"generate",observationId:secret}}
+  });
+  assert(canRedesignGenerator(job));
+  assert(!diverseGenerator(job));
+  assert.equal(svc.retryState(job).makeCode,"original");
+  const state=svc.retryState(job,"regenerate");
+  const next={...job,state};
+  assert.equal(state.makeCode,undefined);
+  assert.equal(state.caseProgress,undefined);
+  assert.deepEqual(state.workflow.candidates,[]);
+  assert(!state.workflow.blocking && !state.workflow.receipts && !state.repair.review);
+  assert.equal(job.state.makeCode,"original");
+  assert.equal(job.state.workflow.candidates.length,1);
+  for(const key of ["stdCode","validatorCode","qualityArtifacts","dataset","qualityPlan","plan"])
+    assert.deepEqual(state[key],job.state[key]);
+  assert.equal(promptVersionOf(next,"testdata.make"),3);
+  assert(!generatorDiversity(true).includes(secret));
+  assert(diverseGenerator(next));
+  const {repeats,reuses,estimate}=planAttempt({job:next,action:job.action,input:job.input,snapshot:source,mode:"regenerate"});
+  assert.equal(estimate.ordinary.min,1);
+  assert.equal(estimate.ordinary.max,1);
+  for(const step of ["testdata.make","testdata.qualify","testdata.generate-data"])
+    assert(repeats.some(item=>item.step===step),step);
+  for(const step of ["testdata.validator","testdata.std","testdata.challenge","testdata.quality-plan"])
+    assert(reuses.some(item=>item.step===step),step);
+  for(const forbidden of [{pinnedReference:true},{generatorRedesigned:true},{protectedBaseline:true},{generated:{}},{testdataManifestId:"sealed"},
+    {dataset:undefined},{repair:{review:{...job.state.repair.review,kind:"challenge_survived"}}}])
+    assert(!canRedesignGenerator({...job,state:{...job.state,...forbidden}}));
+  assert(!canRedesignGenerator({...job,input:{...job.input,engine:"graph"}}));
+});

@@ -46,3 +46,16 @@ export function challengePrompt(target: AiQualityTarget, context: string) {
     target
   )}. This is a deliberate test-data strength probe, NOT an answer generator. Preserve its natural logical defect or asymptotic behavior from the target; do not repair it into the fully correct algorithm. It must compile, parse the original input correctly, pass ALL official samples and at least one small legal input in EACH applicable subtask. No artificial sleeps, deliberate infinite loop/crash, empty output, constant answers, sample hardcoding or undefined behavior inserted solely to cause rejection. A slow target must compute correct answers on ALL tractable differential inputs and official samples, and fail only with TLE/MLE from real worst-case time/memory complexity at legal full bounds; WA/RE invalidates this probe. A wrong target must produce legitimate plausible answers on normal cases and diverge on its specified natural counterexample. ${context}`;
 }
+
+/** Generic rules only. The generator never receives a rejected input, hash, position or private verdict. */
+export function generatorDiversity(redesign: boolean) {
+  return [
+    redesign ? "Design an independent generator from scratch with varied legal families." : "",
+    "Generate distinct inputs across samples, boundaries, differential tests and every subtask whenever the domain permits.",
+    "Every scenario, including indices 1 and 2, needs alternatives on redraw. When the fourth stdin token is nonzero, never repeat a fixed example.",
+    "For a singleton minimum or maximum use the nearest legal sizes in the same family on redraw, and vary all free data using the private case value.",
+    "For each nonzero redraw, use the case value via testlib to choose from a broad legal range. Cycling a short list by ordinal or index can collide across subtasks even when each slot looks distinct.",
+    "Provide eight genuinely different possibilities per scenario where feasible. Preserve every required subtask property and every aggregate constraint.",
+    "Vary semantic parameters, never just whitespace. Do not leak the case value."
+  ].join(" ");
+}

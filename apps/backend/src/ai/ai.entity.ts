@@ -100,6 +100,8 @@ export class AiJobEntity {
       Record<import("./ai-authoring-validation").RecoveryRole, import("./ai-authoring-validation").AuthoringRecovery>
     >;
     authoringRecoveryVersion?: 1;
+    generatorDiversityVersion?: 1;
+    generatorRedesigned?: true;
     reviewBeforeInstall?: true;
     rejectedRequests?: Record<string, string>;
     translationReview?: import("./ai-translation").TranslationReview;
