@@ -236,6 +236,23 @@ Pausing AI doesn't empty the queue: the [upgrader](Upgrade.md) still waits for q
 
 ## Test data validation and coverage
 
+### When an import stops after creating a draft
+
+Open the existing private draft from the job. Check its source, statement, examples, constraints and limits before retrying. A completed translation or tutorial does not make a dataset active. A tutorial that needs a verified solution can wait for the data. After activation, check both languages and request any missing tutorial on the same problem.
+
+| Job detail | Next step |
+| --- | --- |
+| `PROBLEM_CHANGED_DURING_AI` | Review the current revision and start a fresh task on that problem. Keep the author's edits. A preview becomes invalid after a relevant edit. |
+| `INVALID_TEST_PLAN`, `INVALID_MODEL_JSON` | Check the field and subtask index if recorded. A missing key, extra key, wrong type, duplicate ID or more than 12 coverage entries can trigger one initial-plan correction. The separate quality-plan repair allowance stays intact. |
+| `score_total`, `resource_limits`, `protocol_conflict` | Review the statement and judging settings. Keep authoritative limits, comparison, file I/O and scoring. Resolve any scoring or allocation question explicitly. |
+| `INVALID_GENERATED_CODE` | Check role and target number. An empty reply, broken fence, oversized source or missing entry point can use one challenge correction per job. Compilation and runtime checks still apply. |
+| `AI_TARGET_INFEASIBLE` or `AI_NOVEL_TARGET_REQUIRED` | A challenge that fails an example proves no added coverage. Public failures or an infeasible method can trigger one target replacement round with a new generator and fresh qualification. A protected failure stops for review. |
+| `replacement_invalid` or no remaining correction | Review the method and source. Repeating the same paid request may fail again. Old jobs can have an unknown field or reason. |
+
+The initial plan uses unique integer IDs from 1 to 1000 and positive numeric points summing to 100 within `0.000001`. Each coverage string is at most 4000 UTF-16 units. The backend checks the same contract with and without structured output. The validation history contains up to 16 recent entries. Subtask indexes start at zero. Challenge and public example numbers start at one. Protected checks expose no example number, verdict or content to the model.
+
+**Review retry** lists work to keep and repeat, expected and maximum new generations, and any uncertain requests. A pending correction resumes its original generation. Compare the request warning before confirming. The comparison covers reproducible projected prompts on Traditional tasks. An unavailable comparison or changed prompt gives no guarantee of success. On eligible legacy retries, select **Stage the data for my approval before activation** and check the refreshed terms. An existing approval requirement stays in force. Check the staged candidate, case changes, judge settings, independent agreement, witnesses and any comparison results before approving once. A failed check, discarded candidate or unapproved preview leaves the active data unchanged.
+
 For traditional problems, generated test data passes these checks before it's published:
 
 1. **Plan.** The model analyses the limits, degenerate cases and complexity, and plans the coverage: correct algorithms, an exact checker for small inputs (the "oracle"), and one to four plausible wrong or too-slow programs to defeat, at least one of them wrong.

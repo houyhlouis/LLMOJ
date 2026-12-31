@@ -99,6 +99,12 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 
 ## AI
 
+**恢复受阻的导入。** 保留原有私有草稿，参阅[任务恢复说明](AI.zh-CN.md#导入已创建草稿但未完成)。先检查来源复核与状态不确定的服务商操作。按 [AI 限制](AI-Environment.zh-CN.md) 为试运行单独设置账号或任务上限，先运行一个需审核的任务。`complete` 默认上限为 32 轮、600000 个词元，`data` 为 24 轮、400000 个词元。站点和用户设置的更低上限仍然有效。核对预览、现有文件、分值及可用预算。确认候选在批准前保持暂存。启用后核对文件、样例、独立解法、差分检查、挑战见证和双语题解。同一错误重复发生或意外启用时暂停扩大范围。
+
+**监测恢复情况。** `libreoj_ai_authoring_last_day` 按引擎、流程和阶段汇总近期有投影记录的任务，分开统计任务与尝试次数。旧记录可能缺少投影。基线和新增覆盖按候选检查次数计数，包含重复验证。分母存在时，`libreoj_ai_authoring_ratio_last_day` 提供基线比例和用量缺失比例。`libreoj_ai_installed_mean_seconds_last_day` 统计已启用数据从接收到暂存的平均秒数，不含等待批准的时间。`libreoj_ai_installed_mean_tokens_last_day` 仅统计用量完整的已启用任务，需结合 `complete_usage_datasets` 查看。`libreoj_ai_transport_errors_last_day` 按状态类别汇总轮询与搜索错误。轮询出错后恢复的任务仍可成功。
+
+**回退恢复功能。** 为新任务设置 `LLMOJ_AI_AUTHORING_RECOVERY=0`，按正常部署流程重启后端。用兼容版本处理完现有任务。重试前核对待处理的生成请求。在任务页丢弃未批准的候选。已启用数据有误时停用并还原已验证的旧题目版本，保留任务及审核历史。
+
 **“N 个 AI 任务在等待”**
 - **AI 已在站点管理中暂停**：准备好后恢复。
 - **限额已满**：`libreoj_ai_provider_requests{state="waiting"}` 持续增长。在 **站点管理** 中提高 **同时进行的 AI 请求数**，或等待。
@@ -174,6 +180,8 @@ doctor 只读取。下面每节列出 doctor 的提示、含义以及处理方�
 **“升级……中途停止”**：见[升级失败时](Upgrade.zh-CN.md#升级失败时)：修正原因后用相同的选项再次运行升级器，或[回滚](Upgrade.zh-CN.md#回滚)。
 
 ## 收集诊断包
+
+升级后刷新原有标签页。浏览器仅接受第 2 版。下载失败时检查该次导出请求的状态，确认前后端版本匹配后重新加载。`libreoj_diagnostic_exports_total` 统计已审计的导出。浏览器中可用 `performance.getEntriesByType("mark")` 查看 `llmoj.diagnostics.` 开头的 `requested`、`response-rejected`、`handoff-failed` 或 `started` 标记。开始下载仅表示已交给浏览器处理。私下分享前请在下载目录核对保存的 JSON 文件。
 
 要把排查问题所需的信息发给为你的站点提供支持的人，请下载**诊断包**：**站点管理** → **诊断包**（仅站点管理员）。它是一个 JSON 文件（格式版本 2，`bundleVersion: 2`），包含：
 
