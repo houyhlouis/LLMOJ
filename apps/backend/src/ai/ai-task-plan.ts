@@ -91,7 +91,9 @@ function dataSteps(
     if (recovery && steps.plan.generate && !state.authoringRepairs?.["plan-repair"])
       branch.add(generation("testdata.plan-repair", 0, 1, true), "optional");
   }
-  if (steps.quality) branch.add(steps.quality, reason);
+  if (traditional && state.differentialPlan?.status === "pending")
+    branch.add(generation("testdata.quality-plan"), "owner_requested");
+  else if (steps.quality) branch.add(steps.quality, reason);
   if (steps.fieldRepair) branch.add(steps.fieldRepair, "plan_pending");
   const program = (step: Generation | false) => {
     if (!step) return;

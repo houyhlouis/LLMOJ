@@ -82,12 +82,14 @@ import {
   programRole,
   recoveryEnabled,
   diverseGenerator,
+  diverseDifferential,
   rejectAuthoring
 } from "../ai-authoring-validation";
 import { cleanSavedPlan, configuredChecker, resolveTestPlan, runnerChecker, type TestPlan } from "../ai-test-plan";
 
 import { type SampleLease } from "../ai-sample-snapshot";
 import { caseSources } from "../ai-promotion";
+import { acceptDifferential, differentialDomain, differentialDraw, differentialRequest } from "../ai-differential-plan";
 
 import { safeKind } from "../ai-evidence-policy";
 import { replacementReceipt } from "../ai-holdout";
@@ -210,7 +212,7 @@ export abstract class TestdataNodes extends VerificationNodes {
       const raw = await this.roleModel(
         steps.quality.role,
         config,
-        `Independently analyze this programming problem to design an executable test-data quality gate. ${qualityPlanInstructions(plan.subtasks, job.input?.features?.prompts !== 1 || config.llm?.structuredOutput !== "json_schema" || config.llm.type === "anthropic")} Describe exact oracle method and legal tiny domain feasible in 5 seconds/512 MiB. Every natural wrong/slow target must have a precise defect and legal construction; no crashes, sleeps, constant answers, fingerprints or sample hardcoding. A slow method must really exceed the stated limits on legal shapes, never be rejected by name. Preserve all combined bounds. Existing private validation fixtures may already expose a defect; never assume visible examples are the entire corpus.${recoveryEnabled(job.input, job.state) ? ` ${noveltyInstructions} Start with one well justified wrong target. Add another only if a separate mandatory obligation requires it.` : ""}\nProblem: ${JSON.stringify(job.input?.features?.prompts === 1 ? promptSource(snapshot) : mathematicalContext(snapshot))}\nPlan: ${JSON.stringify(job.input?.features?.prompts === 1 ? planDomain(plan, "quality") : plan)}\nCorpus: ${JSON.stringify(corpusContext(state, job.input?.corpusPolicy))}${repair}`,
+        `Independently analyze this programming problem to design an executable test-data quality gate. ${qualityPlanInstructions(plan.subtasks, job.input?.features?.prompts !== 1 || config.llm?.structuredOutput !== "json_schema" || config.llm.type === "anthropic")} Describe exact oracle method and legal tiny domain feasible in 5 seconds/512 MiB. Every natural wrong/slow target must have a precise defect and legal construction; no crashes, sleeps, constant answers, fingerprints or sample hardcoding. A slow method must really exceed the stated limits on legal shapes, never be rejected by name. Preserve all combined bounds. Existing private validation fixtures may already expose a defect; never assume visible examples are the entire corpus.${recoveryEnabled(job.input, job.state) ? ` ${noveltyInstructions} Start with one well justified wrong target. Add another only if a separate mandatory obligation requires it.` : ""}${diverseDifferential(job) ? ` ${differentialDomain}` : ""}\nProblem: ${JSON.stringify(job.input?.features?.prompts === 1 ? promptSource(snapshot) : mathematicalContext(snapshot))}\nPlan: ${JSON.stringify(job.input?.features?.prompts === 1 ? planDomain(plan, "quality") : plan)}\nCorpus: ${JSON.stringify(corpusContext(state, job.input?.corpusPolicy))}${repair}`,
         undefined,
         { name: "quality_plan", schema: qualityPlanSchema(plan.subtasks) }
       );
@@ -1130,6 +1132,32 @@ export abstract class TestdataNodes extends VerificationNodes {
     };
     if ((graph || job.state.graphRepair?.admission) && !job.input.verification && job.state.graphRepair)
       await this.ownerRepair(job, config, problem, snapshot);
+    if (!protocolProblem && job.state.differentialPlan?.status === "review")
+      throw new AiError("AI_PLAN_REPAIR_EXHAUSTED");
+    if (!protocolProblem && job.state.differentialPlan?.status === "pending") {
+      const request = differentialRequest(job, generationInput);
+      const stage = "testdata.quality-plan";
+      await saveValidation(stage);
+      try {
+        const raw = await this.roleModel(stage, config, request.prompt, undefined, request.output);
+        acceptDifferential(job, raw);
+      } catch (error) {
+        if (error instanceof AiError && ["INVALID_MODEL_JSON", "INVALID_AI_QUALITY_PLAN"].includes(error.code)) {
+          job.state.differentialPlan.status = "review";
+          workflowState(job.state).blocking = {
+            kind: "plan_feasibility",
+            issues:
+              error instanceof AiPlanError
+                ? error.issues
+                : [{ path: "$", rule: "type", expected: "object", repairClass: "format" }]
+          };
+          await saveValidation(stage);
+          throw new AiError("AI_PLAN_REPAIR_EXHAUSTED");
+        }
+        throw error;
+      }
+      await saveValidation(stage);
+    }
     if (!protocolProblem && pendingCorrection(job.state, "target-replacement")) {
       const role = "testdata.target-replacement";
       const request = replacementRequest(job, generationInput);
@@ -1246,13 +1274,13 @@ export abstract class TestdataNodes extends VerificationNodes {
           field: "smallMakeCode",
           role: "quality-small-make",
           step: programs.smallMake,
-          prompt: `Generate ONLY small-make.cpp, an independently designed small-case input generator for differential testing. argv[1]=subtask id, argv[2]=positive case index, also provided on stdin. Output ONE legal complete original input to stdout. Obey that subtask and all global constraints; never shrink below required minimum sizes, weaken fixed-size/permutation/graph properties or invent bounds. Implement the smallInputStrategy; first indices must exercise minimum, empty-if-legal, ties, extreme values and distinct exhaustive tiny configurations, later indices cover varied random families. These are SMALL differential cases, never full-size test data (make.cpp writes those, and the oracle never sees them): every input must be solved by the exact oracleMethod within 5 seconds and 512 MiB, and is at most 1 MiB. Derive a size cap from the oracle's complexity (for example at most 8 to 10 elements for an exponential search, a few hundred for a cubic one), write it as a named constant, and never draw a size, count or length above the smaller of that cap and the subtask's bound; never use a subtask's maximum sizes. "Extreme values" here means numeric values (include large legal values to catch overflow), not sizes. An input outside the oracle's domain is rejected as this generator's fault. If no legal tiny instance exists follow the plan's exact independent oracle at minimum legal size. ${job.state.dataset ? deterministicGenerator : "Random choices must initialize std::random_device rd; const auto seed=rd(); std::mt19937_64 rnd(seed); once; no deterministic fallback, time-based seed or entropy readiness check."} Ensure each subtask can produce at least one legal instance. ${independentContext("small-make")}`
+          prompt: `Generate ONLY small-make.cpp, an independently designed small-case input generator for differential testing. argv[1]=subtask id, argv[2]=positive case index, also provided on stdin. Output ONE legal complete original input to stdout. Obey that subtask and all global constraints; never shrink below required minimum sizes, weaken fixed-size/permutation/graph properties or invent bounds. Implement the smallInputStrategy; first indices must exercise minimum, empty-if-legal, ties, extreme values and distinct exhaustive tiny configurations, later indices cover varied random families. These are SMALL differential cases, never full-size test data (make.cpp writes those, and the oracle never sees them): every input must be solved by the exact oracleMethod within 5 seconds and 512 MiB, and is at most 1 MiB. Derive a size cap from the oracle's complexity (for example at most 8 to 10 elements for an exponential search, a few hundred for a cubic one), write it as a named constant, and never draw a size, count or length above the smaller of that cap and the subtask's bound; never use a subtask's maximum sizes. "Extreme values" here means numeric values (include large legal values to catch overflow), not sizes. An input outside the oracle's domain is rejected as this generator's fault. If no legal tiny instance exists follow the plan's exact independent oracle at minimum legal size. ${job.state.dataset ? deterministicGenerator : "Random choices must initialize std::random_device rd; const auto seed=rd(); std::mt19937_64 rnd(seed); once; no deterministic fallback, time-based seed or entropy readiness check."} Ensure each subtask can produce at least one legal instance. ${diverseDifferential(job) ? `${differentialDraw} ` : ""}${independentContext("small-make")}`
         },
         {
           field: "oracleCode",
           role: "quality-oracle",
           step: programs.oracle,
-          prompt: `Generate ONLY oracle.cpp, a simple exact independent solver using ${projected ? "the specified oracleMethod" : `this method: ${qualityPlan.oracleMethod}`}. Prefer exhaustive enumeration or a mathematically direct algorithm rather than the efficient reference algorithms. Must be correct for every legal small input described by smallInputStrategy, including minimum/degenerate cases and extreme numeric values; do not trust guessed outputs or share the optimized solution's recurrence without independent justification. ${independentContext("oracle")}`
+          prompt: `Generate ONLY oracle.cpp, a simple exact independent solver using ${projected ? "the specified oracleMethod" : `this method: ${qualityPlan.oracleMethod}`}. Prefer exhaustive enumeration or a mathematically direct algorithm rather than the efficient reference algorithms. Must be correct for every legal small input described by smallInputStrategy, including minimum/degenerate cases and extreme numeric values; do not trust guessed outputs or share the optimized solution's recurrence without independent justification. ${diverseDifferential(job) ? "Support every legal file in the complete small-input domain, including its broad fallback. Do not restrict the domain to a few convenient tiny examples. " : ""}${independentContext("oracle")}`
         }
       ];
 

@@ -7,6 +7,7 @@ export function aiJobFeatures(env?: Record<string, string | undefined>) {
   return {
     ...(env ? parseAiEnvironment(env) : aiSite()).features,
     generatorDiversity: 1 as const,
+    differentialDiversity: 1 as const,
     smallGeneratorSearch: 1 as const,
     searchBatches: 1 as const,
     targetMeanings: 1 as const

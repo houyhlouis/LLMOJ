@@ -101,7 +101,14 @@ export class AiJobEntity {
     >;
     authoringRecoveryVersion?: 1;
     generatorDiversityVersion?: 1;
+    differentialDiversityVersion?: 1;
     generatorRedesigned?: true;
+    differentialPlan?: {
+      version: 1;
+      status: "pending" | "accepted" | "review" | "closed";
+      basis: string;
+      generationId?: string;
+    };
     reviewBeforeInstall?: true;
     rejectedRequests?: Record<string, string>;
     translationReview?: import("./ai-translation").TranslationReview;

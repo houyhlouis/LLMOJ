@@ -117,7 +117,7 @@ export function pendingCorrection(state: TaskState, role: string): AuthoringReco
   return item?.status === "pending" ? item : undefined;
 }
 export function retainedCorrections(state: TaskState) {
-  return Object.values(state.authoringRepairs || {}).flatMap(item =>
+  return [...Object.values(state.authoringRepairs || {}), state.differentialPlan].flatMap(item =>
     item?.status === "pending" && item.generationId ? [item.generationId] : []
   );
 }
@@ -282,10 +282,9 @@ export function decodeProgram(text: string, library = false, challenge = false) 
   return source;
 }
 
-/** Only a confirmed redesign after a final-generator capacity stop. No automatic feedback on a holdout. */
-export function canRedesignGenerator(job: AiJobEntity) {
+/** An owner may request a new design. A protected sample never triggers another model call. */
+function redesignAllowed(job: AiJobEntity) {
   const { state, input } = job;
-  const review = state.repair?.review;
   return (
     job.status === "failed" &&
     input?.engine === "legacy" &&
@@ -293,13 +292,20 @@ export function canRedesignGenerator(job: AiJobEntity) {
     state.dataset?.version === 1 &&
     !!state.plan &&
     !state.pinnedReference &&
-    !state.generatorRedesigned &&
     !state.protectedBaseline &&
     !state.generated &&
     !state.testdataManifestId &&
     !!state.testdataSnapshotHash &&
     !!state.qualityPlan?.targets?.length &&
-    !!state.makeCode &&
+    !!state.makeCode
+  );
+}
+
+export function canRedesignGenerator(job: AiJobEntity) {
+  const review = job.state.repair?.review;
+  return (
+    redesignAllowed(job) &&
+    !job.state.generatorRedesigned &&
     review?.kind === "insufficient_case_capacity" &&
     review.reason === "CAPACITY" &&
     review.role === "make" &&
@@ -312,5 +318,30 @@ export function diverseGenerator(job: AiJobEntity) {
     recoveryEnabled(job.input, job.state) &&
     !!job.state.dataset &&
     (job.input.features?.generatorDiversity === 1 || job.state.generatorDiversityVersion === 1)
+  );
+}
+
+/** This covers both development preflight and final differential verification. No failure details enter the prompt. */
+export function canRedesignDifferential(job: AiJobEntity) {
+  const { state } = job;
+  const blocking = state.workflow?.blocking;
+  return (
+    redesignAllowed(job) &&
+    !state.differentialPlan &&
+    !!state.qualityArtifacts?.smallMakeCode &&
+    !!state.qualityArtifacts?.oracleCode &&
+    blocking?.kind === "qualification_failed" &&
+    blocking.failureKind === "insufficient_case_capacity" &&
+    blocking.role === "quality-small-make"
+  );
+}
+
+export function diverseDifferential(job: AiJobEntity) {
+  return (
+    recoveryEnabled(job.input, job.state) &&
+    !!job.state.dataset &&
+    (job.input.features?.differentialDiversity === 1 ||
+      job.state.differentialDiversityVersion === 1 ||
+      job.state.differentialPlan?.version === 1)
   );
 }

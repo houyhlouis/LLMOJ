@@ -8,7 +8,7 @@ import { purposeOfStep } from "./ai-session";
 import { mergeStageUsage, startJobStage, workflowState, type AiStageAttempt } from "./ai-workflow-state";
 import type { AiJobEntity } from "./ai.entity";
 import { AiError, type AiConfiguration, type LlmConfiguration } from "./ai.types";
-import { pendingCorrection, recoveryEnabled, diverseGenerator } from "./ai-authoring-validation";
+import { pendingCorrection, recoveryEnabled, diverseGenerator, diverseDifferential } from "./ai-authoring-validation";
 import { retainedFieldRepair } from "./ai-plan-schema";
 import { dispatch, type AiModelOutput } from "./ai-model-dispatch";
 
@@ -42,6 +42,10 @@ export function modelPurpose(stage: string): AiModelPurpose {
   return "reasoning";
 }
 export function promptVersionOf(job: AiJobEntity, dispatchedStage: string) {
+  if (diverseDifferential(job)) {
+    if (dispatchedStage === "testdata.quality-plan") return job.state.differentialPlan?.status === "pending" ? 4 : 3;
+    if (/^testdata\.(small-make|oracle)$/.test(dispatchedStage)) return job.state.differentialPlan ? 3 : 2;
+  }
   if (dispatchedStage === "testdata.make" && diverseGenerator(job)) return job.state.generatorRedesigned ? 3 : 2;
   return recoveryEnabled(job.input, job.state) &&
     /^testdata\.(plan|plan-repair|quality-plan|challenge|challenge-repair|target-replacement)$/.test(dispatchedStage)
@@ -81,7 +85,10 @@ export async function workflowText(
       : versioned && /field-repair|plan-repair|challenge-repair|target-replacement|compiler-fix/.test(dispatchedStage)
         ? "repairs"
         : purposeOfStep(dispatchedStage);
-  const correction = pendingCorrection(job.state, dispatchedStage);
+  const correction =
+    dispatchedStage === "testdata.quality-plan" && job.state.differentialPlan?.status === "pending"
+      ? job.state.differentialPlan
+      : pendingCorrection(job.state, dispatchedStage);
   const promptVersion = promptVersionOf(job, dispatchedStage);
   const renderedDigest = versioned ? renderedIdentity(promptVersion, system, prompt, image, output) : undefined;
   const operationKey = versioned ? digest(["llmoj-dispatch-v1", dispatchedStage, renderedDigest]) : undefined;

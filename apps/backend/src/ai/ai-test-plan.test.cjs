@@ -467,3 +467,110 @@ test("the first confirmed capacity redesign retains independent sources and char
     assert(!canRedesignGenerator({...job,state:{...job.state,...forbidden}}));
   assert(!canRedesignGenerator({...job,input:{...job.input,engine:"graph"}}));
 });
+
+test("small-case capacity requests a new paired domain and oracle once, without revealing observations", () => {
+  const {job,svc,source,plan} = current();
+  const {canRedesignDifferential,retainedCorrections} = require("./ai-authoring-validation.ts");
+  const {differentialRequest,acceptDifferential} = require("./ai-differential-plan.ts");
+  const {promptVersionOf} = require("./ai-model-policy.ts");
+  const {planAttempt} = require("./ai-task-plan.ts");
+  Object.assign(job,{status:"failed",problemId:1,action:"testdata",error:"SANDBOX_GENERATION_FAILED"});
+  delete job.input.features.differentialDiversity;
+  Object.assign(job.state,{
+    dataset:{version:1,id:"retained"},testdataSnapshotHash:"snapshot",plan,
+    ...require("./ai-quality.fixture.cjs").qualityState(),
+    makeCode:"original",stdCode:"solution",validatorCode:"validator",
+    caseProgress:{generated:3},sharedQualificationOffset:12345, qualificationReceipts:[secret],
+    workflow:{candidates:[{}],compiled:{std:"v1"},receipts:{old:true},
+      blocking:{kind:"qualification_failed",failureKind:"insufficient_case_capacity",role:"quality-small-make",subject:secret}}
+  });
+  assert(canRedesignDifferential(job));
+  assert(!svc.retryState(job).differentialPlan);
+  const state=svc.retryState(job,"regenerate");
+  const next={...job,state};
+  assert(!canRedesignDifferential(next));
+  assert.equal(promptVersionOf(next,"testdata.quality-plan"),4);
+  for(const field of ["smallMakeCode","oracleCode"]) {
+    assert(!state.qualityArtifacts[field]);
+    assert(job.state.qualityArtifacts[field]);
+  }
+  assert.equal(state.makeCode, "original");
+  for (const field of ["stdCode","validatorCode","qualityPlan","plan","dataset"])
+    assert.deepEqual(state[field],job.state[field]);
+  for (const field of ["alternatives","challenges"])
+    assert.deepEqual(state.qualityArtifacts[field],job.state.qualityArtifacts[field]);
+  assert(!state.workflow.blocking && !state.workflow.receipts && !state.sharedQualificationOffset &&
+    !state.caseProgress && !state.qualificationReceipts);
+  const estimate=planAttempt({job:next,action:job.action,input:job.input,snapshot:source,mode:"regenerate"});
+  assert.deepEqual(estimate.estimate.ordinary,{min:3,max:3});
+  for(const step of ["quality-plan","small-make","oracle"])
+    assert(estimate.repeats.some(item=>item.step==="testdata."+step));
+  for(const step of ["make","alternative","challenge"])
+    assert(estimate.reuses.some(item=>item.step==="testdata."+step));
+  const req=differentialRequest(next,source);
+  assert(!JSON.stringify(req).includes(secret));
+  assert.match(req.prompt,/64 DISTINCT/);
+  assert.deepEqual(req.output.schema.required,["oracleMethod","smallInputStrategy"]);
+  const revision={smallInputStrategy:"A broad legal family",oracleMethod:"Independent exact recurrence"};
+  for(const malformed of [null,42,{},[],{...revision,targets:[]},{...revision,oracleMethod:""},
+    {...revision,smallInputStrategy:42},{...revision,oracleMethod:"x".repeat(4001)}])
+    assert.throws(()=>acceptDifferential(next,malformed),/INVALID_AI_QUALITY_PLAN/);
+  assert.equal(state.differentialPlan.status,"pending");
+  for(const changed of [{protectedBaseline:true},{testdataSnapshotHash:"changed"}])
+    assert.throws(()=>differentialRequest({...next,state:{...state,...changed}},source),/INVALID_RETRY_MODE/);
+  state.differentialPlan.generationId="unsettled";
+  assert.deepEqual(retainedCorrections(state),["unsettled"]);
+  acceptDifferential(next,revision);
+  assert.deepEqual(state.qualityPlan,{...job.state.qualityPlan,...revision});
+  assert.deepEqual(retainedCorrections(state),[]);
+  assert.equal(state.differentialPlan.status,"accepted");
+  assert.throws(()=>acceptDifferential(next,revision),/INVALID_AI_QUALITY_PLAN/);
+  for(const blocked of [{generated:{}},{protectedBaseline:true},{testdataManifestId:"sealed"},
+    {pinnedReference:true},{differentialPlan:state.differentialPlan},{workflow:{blocking:{...job.state.workflow.blocking,role:"std"}}}])
+    assert(!canRedesignDifferential({...job,state:{...job.state,...blocked}}));
+  assert(!canRedesignDifferential({...job,input:{...job.input,engine:"graph"}}));
+});
+
+test("confirmed paired redesign resumes on its original contract and refuses invalid or unsolicited changes", async () => {
+  for (const scenario of ["resume", "invalid"]) {
+    const {job,svc,source,plan} = current();
+    Object.assign(job,{problemId:1,status:"failed",action:"testdata",error:"SANDBOX_GENERATION_FAILED"});
+    Object.assign(job.state,{
+      ...require("./ai-quality.fixture.cjs").qualityState(),plan,
+      testdataSnapshotHash:svc.testdataFingerprint(source),
+      dataset:{version:1,id:"existing"},
+      makeCode:"int main(){}",stdCode:"int main(){}",validatorCode:"int main(){}",stdFileIo:null
+    });
+    const workflow = require("./ai-workflow-state.ts").workflowState(job.state);
+    workflow.blocking={kind:"qualification_failed",failureKind:"insufficient_case_capacity",role:"quality-small-make",subject:secret};
+    job.state=svc.retryState(job,"regenerate");
+    svc.prepareDataset=async()=>{}; // Dataset is already attached in this DB-free test.
+    const run=()=>svc.testdata(job,{id:1},{id:1,type:"Traditional"},{llm:{}},source,0,100);
+    const requests=[];
+    svc.checkpoint=async(j,step)=>{
+      j.step=step;
+      if (j.state.differentialPlan?.status==="accepted") throw Error("PLAN_ACCEPTED");
+    };
+    svc.roleModel=async (role,_,prompt,_image,spec)=>{
+      assert.equal(role,"testdata.quality-plan");
+      assert.equal(spec.name,"differential_plan");
+      assert(!prompt.includes(secret) && !prompt.includes("PRIVATE_SENTINEL"));
+      requests.push(prompt);
+      if (scenario==="invalid") return {oracleMethod:"changed",targets:[]};
+      if (requests.length===1) throw Error("INTERRUPTED");
+      return {smallInputStrategy:"Expanded legal domain",oracleMethod:"Exact enumeration"};
+    };
+    if (scenario==="invalid") {
+      await assert.rejects(run(),/AI_PLAN_REPAIR_EXHAUSTED/);
+      await assert.rejects(run(),/AI_PLAN_REPAIR_EXHAUSTED/);
+      assert.equal(job.state.differentialPlan.status,"review");
+      assert.equal(requests.length,1);
+    } else {
+      await assert.rejects(run(),/INTERRUPTED/);
+      await assert.rejects(run(),/PLAN_ACCEPTED/);
+      assert.equal(job.state.qualityPlan.oracleMethod,"Exact enumeration");
+      assert.equal(requests.length,2);
+      assert.equal(requests[0],requests[1]);
+    }
+  }
+});
