@@ -111,6 +111,25 @@ function setup({ machineCount=1, failedCount=1, size = 1, rowsPerSubmission = 1,
   return { controller, job, cases, caps, queries, log };
 }
 
+// Exercise the shipping consumer with the controller's serialized DTO. This catches
+// a stale version guard even when both isolated fixtures are internally consistent.
+async function assertDownload(bundle) {
+  const { componentHarness } = require("../../../../packages/frontend/test/helpers/component-harness.cjs");
+  const response = JSON.parse(JSON.stringify(bundle));
+  const saved = [];
+  const h = componentHarness("pages/site-management/DiagnosticsSection.tsx", {
+    admin: true,
+    api: name => name === "site-management/diagnosticBundle" ? { response } : undefined,
+    globals: { Blob },
+    deps: { "@/utils/downloadFile": { saveBlob: blob => saved.push(blob) } }
+  });
+  await h.settle();
+  await h.find("Button").props.onClick();
+  await h.settle();
+  assert.equal(saved.length, 1);
+  assert.deepEqual(JSON.parse(await saved[0].text()), response);
+}
+
 let documentPromise;
 async function schemaTools() {
   documentPromise ||= (async () => {
@@ -164,6 +183,7 @@ test("the exported JSON conforms to the closed Swagger response schema and conta
   const bundle = await controller.diagnosticBundle(admin, { submissionIds: [1, 234], aiJobIds: [jobId.toUpperCase(), missing] }, { requestId });
   const check = await schemaTools();
   check(bundle);
+  await assertDownload(bundle);
   assert.doesNotMatch(JSON.stringify(bundle), /PRIVATE_FIXTURE_/);
   assert.deepEqual(bundle.bundle, { bundleVersion: 2, generatedAt: bundle.bundle.generatedAt, requestId, administratorId: admin.id });
   const { deploymentBuildIdentity } = require("../health/deployment-identity.ts");
@@ -245,6 +265,7 @@ test("absent and empty selection skip private data queries and keep the selected
   const { controller, queries, log } = setup({ redisFails: true });
   for (const body of [{}, { aiJobIds: [], submissionIds: [] }]) {
     const bundle = await controller.diagnosticBundle(admin, body, { requestId });
+    await assertDownload(bundle);
     (await schemaTools())(bundle);
     assert.equal(Object.hasOwn(bundle, "selected"), false);
     assert.equal(bundle.health.redis.status, "failed");

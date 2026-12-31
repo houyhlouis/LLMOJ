@@ -52,7 +52,7 @@ return {
     ai_job_ids_note:
       "Separated by spaces or commas; at most {limit}. Their status, stage and failure codes, without prompts or results.",
     download: "Download diagnostic bundle",
-    downloaded: "Bundle saved ({size}).",
+    downloaded: "Bundle download started ({size}).",
     missing: "Not found: {ids}.",
     invalid_ids: "Submission IDs are numbers, and AI job IDs look like 1b4e28ba-2fa1-4d2b-883f-0016d3cca427.",
     too_many: "Name at most {limit} submissions and {limit} AI jobs."

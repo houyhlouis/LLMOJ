@@ -34,6 +34,7 @@ export default observer(function DiagnosticsSection() {
     [error, setError] = useState(""),
     [message, setMessage] = useState("");
   const mounted = useRef(true);
+  const downloading = useRef(false);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -48,7 +49,7 @@ export default observer(function DiagnosticsSection() {
   }
 
   async function download() {
-    if (pending) return;
+    if (downloading.current) return;
     const submissionIds = parseSubmissionIds(submissions),
       aiJobIds = parseAiJobIds(jobs);
     if (!submissionIds || !aiJobIds) {
@@ -59,6 +60,7 @@ export default observer(function DiagnosticsSection() {
       setError(_(".diagnostics.too_many", { limit: String(DIAGNOSTIC_SELECTION_LIMIT) }));
       return;
     }
+    downloading.current = true;
     setPending(true);
     setError("");
     setMessage("");
@@ -75,6 +77,7 @@ export default observer(function DiagnosticsSection() {
     } catch (value) {
       if (mounted.current) setError(errorMessage(value));
     } finally {
+      downloading.current = false;
       if (mounted.current) setPending(false);
     }
   }
