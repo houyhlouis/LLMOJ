@@ -258,6 +258,10 @@ const errors: Record<string, [string, string]> = {
     "AI 返回的题解未通过格式或事实校验，请重试生成。",
     "The tutorial failed format or factual validation. Retry generation."
   ],
+  AI_TARGET_INFEASIBLE: [
+    "需要选择可通过所有公开样例的错误解法。",
+    "Choose a feasible challenge that passes all public examples."
+  ],
   INVALID_GENERATED_CODE: ["AI 生成的 C++ 源码无效或过大。", "The generated C++ source is invalid or too large."],
   INVALID_GENERATED_JUDGE_INFO: ["生成的评测配置未通过校验。", "The generated judge configuration failed validation."],
   INVALID_SANDBOX_FILE: ["沙箱产物不符合文件或大小要求。", "A sandbox output failed file or size validation."],
@@ -322,8 +326,8 @@ const errors: Record<string, [string, string]> = {
   ],
   UPLOAD_GENERATED_FILE_FAILED: ["保存生成的数据文件失败。", "Saving a generated data file failed."],
   PROBLEM_CHANGED_DURING_AI: [
-    "题面或评测配置在执行期间发生了修改。任务已停止覆盖，请核对后重试。",
-    "The problem changed while AI was running. Updates stopped; review and retry."
+    "已审核的题面、来源或评测设置发生了变化。请重新核对草稿，从当前版本发起任务。",
+    "The reviewed statement, source or judging settings changed. Review the draft and start a task from its current revision."
   ],
   PERMISSION_DENIED: ["没有执行此操作的权限。", "You do not have permission for this action."],
   LLM_NOT_CONFIGURED: ["请先配置 LLM API Key 和模型。", "Configure an LLM API key and model first."],
@@ -1578,6 +1582,7 @@ export interface AiTranslationReview {
 }
 
 export interface AiJobDetail {
+  authoringValidation?: ApiTypes.AiAuthoringValidationDto;
   /** The person may not read the problem's test data: what could show some of it is left out, or empty */
   testDataWithheld?: boolean;
   /** Absent on older servers */
@@ -1677,6 +1682,7 @@ export interface AiJobDetail {
     responsePolls: number;
     failedProviderRequests: number;
     rejectedPlans: number;
+    initialPlanRejections?: number;
     invalidCandidates: number;
     failedQualifications: number;
   };
@@ -1722,6 +1728,11 @@ const steps: Record<string, [string, string]> = {
   "import.file-io": ["再次核对图片中的输入输出文件名", "Check the input and output file names in the picture again"],
   "source.review": ["核对检索到的题目", "Check the problems that the search found"],
   "tutorial.correct": ["在题解中改用标程的代码", "Put the reference solution's code into the tutorials"],
+  "testdata.plan-repair": ["修正初始测试方案", "Correct the initial test plan"],
+  "testdata.challenge-repair": ["补全待拦截的程序", "Complete the challenge program"],
+  "testdata.target-replacement": ["替换不适用的错误解法", "Replace unsuitable challenges"],
+  "testdata.baseline-target": ["检查现有样例", "Check existing examples"],
+  "testdata.candidate-preflight": ["检查错误解法", "Qualify challenge programs"],
   "testdata.repair": ["修复未通过检查的程序", "Repair a program that failed a check"],
   "testdata.generate-data": ["生成测试数据", "Generate the test data"],
   "testdata.publish": ["发布测试数据", "Publish the test data"]
@@ -1755,6 +1766,8 @@ export const attentionText = (attention: AiAttention) =>
       attention.message === "This task needs a newer judge."
         ? aiText("评测机需要更新", "The judges need an update")
         : aiText("评测机不支持此题的执行方式", "Judges don't support this task's execution model"),
+    draft_changed: aiText("草稿已更改，请重新审核", "Review the changed draft"),
+    interface_mismatch: aiText("请检查程序入口和接口", "Check the program entry point and interface"),
     plan_repair: aiText("测试方案的字段需要修复", "Testing plan fields need repair"),
     baseline_challenge: aiText("待拦截算法已被现有样例拦截", "A challenge is already caught by existing samples"),
     alternative_timeout: aiText("另一种正解超时", "The alternative solution timed out"),

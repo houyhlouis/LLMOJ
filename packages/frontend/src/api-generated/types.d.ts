@@ -188,6 +188,84 @@ declare namespace ApiTypes {
     concurrentRequests: number;
     paused: boolean;
   }
+  export interface AiAuthoringValidationDto {
+    version: 1;
+    initialRejected: number;
+    programsRejected: number;
+    baselines: number;
+    history: {
+      stage: "initial_plan" | "program" | "preflight" | "target_selection";
+      role:
+        | "plan"
+        | "plan-repair"
+        | "make"
+        | "checker"
+        | "validator"
+        | "interactor"
+        | "manager"
+        | "grader"
+        | "std"
+        | "small-make"
+        | "oracle"
+        | "alternative"
+        | "challenge"
+        | "challenge-repair"
+        | "target-replacement";
+      attempt: number;
+      reason:
+        | "unknown_key"
+        | "missing_field"
+        | "type_mismatch"
+        | "invalid_json"
+        | "out_of_range"
+        | "id_duplicate"
+        | "score_total"
+        | "coverage_too_many"
+        | "text_too_long"
+        | "empty_text"
+        | "resource_limits"
+        | "protocol_conflict"
+        | "invalid_envelope"
+        | "empty_program"
+        | "program_too_large"
+        | "missing_entry"
+        | "target_infeasible"
+        | "public_baseline"
+        | "private_baseline"
+        | "replacement_invalid";
+      field:
+        | "plan"
+        | "subtasks"
+        | "subtask"
+        | "id"
+        | "points"
+        | "constraints"
+        | "coverage"
+        | "needsSpj"
+        | "spjReason"
+        | "caseSensitive"
+        | "outputComparison"
+        | "timeLimitMs"
+        | "memoryLimitMiB"
+        | "fileIo"
+        | "inputFilename"
+        | "outputFilename"
+        | "protocolInputFormat"
+        | "protocolDescription"
+        | "publicInterface"
+        | "communicationMode"
+        | "program"
+        | "target";
+      next: "correct" | "replace" | "review";
+      remaining: number;
+      index?: number;
+      ordinal?: number;
+      bytes?: number;
+      limit?: number;
+      sample?: number;
+      verdict?: "WA" | "TLE" | "MLE" | "RE";
+    }[];
+  }
   export interface AiBackendIdentityDto {
     sha256: string | null;
     status: "available" | "missing" | "truncated";
@@ -293,6 +371,7 @@ declare namespace ApiTypes {
   }
   export interface AiConflictV2Dto {
     error:
+      | "PROBLEM_CHANGED_DURING_AI"
       | "AI_SCOPE_CHANGED"
       | "AI_OPERATION_CONFLICT"
       | "SOLUTION_UNAVAILABLE"
@@ -307,6 +386,7 @@ declare namespace ApiTypes {
       | "ARTIFACT_UNAVAILABLE"
       | "WORKSPACE_QUOTA";
     message:
+      | "PROBLEM_CHANGED_DURING_AI"
       | "AI_SCOPE_CHANGED"
       | "AI_OPERATION_CONFLICT"
       | "SOLUTION_UNAVAILABLE"
@@ -683,6 +763,7 @@ declare namespace ApiTypes {
     legacyGenerationRequests: number;
     responsePolls: number;
     failedProviderRequests: number;
+    initialPlanRejections?: number;
     rejectedPlans: number;
     invalidCandidates: number;
     failedQualifications: number;
@@ -897,6 +978,89 @@ declare namespace ApiTypes {
     step: string;
   }
   export interface AiJobStatusV2Dto {
+    authoringValidation?: {
+      version: 1;
+      initialRejected: number;
+      programsRejected: number;
+      baselines: number;
+      history: {
+        stage: "initial_plan" | "program" | "preflight" | "target_selection";
+        role:
+          | "plan"
+          | "plan-repair"
+          | "make"
+          | "checker"
+          | "validator"
+          | "interactor"
+          | "manager"
+          | "grader"
+          | "std"
+          | "small-make"
+          | "oracle"
+          | "alternative"
+          | "challenge"
+          | "challenge-repair"
+          | "target-replacement";
+        attempt: number;
+        reason:
+          | "unknown_key"
+          | "missing_field"
+          | "type_mismatch"
+          | "invalid_json"
+          | "out_of_range"
+          | "id_duplicate"
+          | "score_total"
+          | "coverage_too_many"
+          | "text_too_long"
+          | "empty_text"
+          | "resource_limits"
+          | "protocol_conflict"
+          | "invalid_envelope"
+          | "empty_program"
+          | "program_too_large"
+          | "missing_entry"
+          | "target_infeasible"
+          | "public_baseline"
+          | "private_baseline"
+          | "replacement_invalid";
+        field:
+          | "plan"
+          | "subtasks"
+          | "subtask"
+          | "id"
+          | "points"
+          | "constraints"
+          | "coverage"
+          | "needsSpj"
+          | "spjReason"
+          | "caseSensitive"
+          | "outputComparison"
+          | "timeLimitMs"
+          | "memoryLimitMiB"
+          | "fileIo"
+          | "inputFilename"
+          | "outputFilename"
+          | "protocolInputFormat"
+          | "protocolDescription"
+          | "publicInterface"
+          | "communicationMode"
+          | "program"
+          | "target";
+        next: "correct" | "replace" | "review";
+        remaining: number;
+        index?: number;
+        ordinal?: number;
+        bytes?: number;
+        limit?: number;
+        sample?: number;
+        verdict?: "WA" | "TLE" | "MLE" | "RE";
+      }[];
+    };
+    dataWork?: {
+      metadata: ("source" | "translate" | "tags" | "difficulty")[];
+      tutorialWaiting: boolean;
+      approval: "review" | "automatic";
+    };
     version: 1;
     id: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
     revision: number;
@@ -1070,6 +1234,7 @@ declare namespace ApiTypes {
     resume: {
       mode: "continue" | "validate-samples" | "std" | "replace-scoring" | "repair" | "regenerate";
       role?: string; // ^(?:make|std|checker|validator|interactor|manager|quality-small-make|quality-oracle|quality-alt-[0-9]{1,2}|quality-challenge-[0-9]{1,2})$
+      review?: "required";
     }[];
     cursor: string; // ^(0|[1-9][0-9]*)$
     createdAt: string; // date-time
@@ -2146,6 +2311,7 @@ declare namespace ApiTypes {
     role?: string;
   }
   export interface AiRetryPreviewResponseDto {
+    requestMatch?: "identical" | "changed" | "correction" | "unknown";
     attemptSeconds?: number | null;
     repeats?: ApiTypes.AiRepeatedStepDto[];
     reuses?: ApiTypes.AiRetryStepDto[];
@@ -2162,8 +2328,12 @@ declare namespace ApiTypes {
     choice: {
       mode: "continue" | "validate-samples" | "std" | "replace-scoring" | "repair" | "regenerate";
       role?: string; // ^(?:make|std|checker|validator|interactor|manager|quality-small-make|quality-oracle|quality-alt-[0-9]{1,2}|quality-challenge-[0-9]{1,2})$
+      review?: "required";
     };
     previewDigest: string; // ^[a-f0-9]{64}$
+    requestMatch?: "identical" | "changed" | "unknown" | "correction";
+    approval?: "review" | "automatic";
+    canAddReview?: boolean;
     proposedDigest?: string; // ^[a-f0-9]{64}$
     keep: (
       | "snapshot"
@@ -2242,6 +2412,7 @@ declare namespace ApiTypes {
   export interface AiRetryV2Dto {
     mode: "continue" | "validate-samples" | "std" | "replace-scoring" | "repair" | "regenerate";
     role?: string; // ^(?:make|std|checker|validator|interactor|manager|quality-small-make|quality-oracle|quality-alt-[0-9]{1,2}|quality-challenge-[0-9]{1,2})$
+    review?: "required";
     expectedRevision: number;
     previewDigest: string; // ^[a-f0-9]{64}$
   }
@@ -5146,6 +5317,7 @@ declare namespace ApiTypes {
     export type ProblemId = number;
     export type Query = string;
     export type ReferenceSubmissionId = number;
+    export type Review = "required";
     export type Role = string;
     export type StandardCode = string;
     export interface StandardCompileAndRunOptions {

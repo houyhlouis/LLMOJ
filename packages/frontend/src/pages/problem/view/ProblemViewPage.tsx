@@ -612,6 +612,12 @@ let ProblemViewPage: React.FC<ProblemViewPageProps> = props => {
       />
       <div className={style.statementView} style={{ display: inSubmitView ? "none" : null }}>
         <div className={style.leftContainer}>
+          {!props.problem.meta.isPublic &&
+            !props.problem.meta.isArchived &&
+            !submittable &&
+            props.problem.permissionOfCurrentUser.includes("Modify") && (
+              <Message warning visible size="small" content={_(".draft_readiness")} />
+            )}
           {props.problem.meta.isArchived && <Message icon="archive" size="small" content={_(".archived_notice")} />}
           {/* A submission from before a reload is looked up without opening the submit view */}
           {!inSubmitView && receiptStatus()}

@@ -266,6 +266,18 @@ export const AiJobList = observer(function AiJobList({ problemId, refreshKey = 0
             {elapsed != null && ` · ${elapsedText(elapsed)}`}
           </div>
         )}
+        {job.action === "import" &&
+          job.state === "failed" &&
+          job.problem &&
+          job.problem.displayId == null &&
+          job.stage.step?.startsWith("testdata") &&
+          job.publication?.state === "none" && (
+            <div className={style.jobRowStage}>
+              <Link href={`/p/id/${job.problem.id}`}>{aiText("打开私有草稿", "Open private draft")}</Link>
+              {" · "}
+              {aiText("测试数据受阻，尚未启用", "Test data blocked. No activation.")}
+            </div>
+          )}
         {publicationText(job.publication) && (
           <div className={style.jobRowStage}>
             {aiText("生成的测试数据：", "Generated test data: ")}

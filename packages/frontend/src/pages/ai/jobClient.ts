@@ -169,13 +169,17 @@ export const readJobVerification = (id: string, signal: AbortSignal) =>
   call<AiJobVerification>(id, "/verification", { method: "get", signal });
 export const readVerificationReport = (id: string, signal: AbortSignal) =>
   call<AiVerificationReport>(id, "/verification-report", { method: "get", signal });
-export const previewRetry = (id: string, { mode, role }: AiRetryChoice, signal: AbortSignal) =>
-  call<AiRetryPlan>(id, "/retry", { method: "get", signal, params: { mode, ...(role ? { role } : {}) } });
+export const previewRetry = (id: string, { mode, role, review }: AiRetryChoice, signal: AbortSignal) =>
+  call<AiRetryPlan>(id, "/retry", {
+    method: "get",
+    signal,
+    params: { mode, ...(role ? { role } : {}), ...(review && { review }) }
+  });
 /** Sent again with the same body, a confirmed retry is still the same one */
-export const confirmRetry = (id: string, { choice: { mode, role }, revision, previewDigest }: AiRetryPlan) =>
+export const confirmRetry = (id: string, { choice: { mode, role, review }, revision, previewDigest }: AiRetryPlan) =>
   call<unknown>(id, "/retry", {
     method: "post",
-    body: { mode, ...(role ? { role } : {}), expectedRevision: revision, previewDigest }
+    body: { mode, ...(role ? { role } : {}), ...(review && { review }), expectedRevision: revision, previewDigest }
   });
 /** Stops this attempt, however far it has got meanwhile */
 export const cancelJob = (id: string, expectedRevision: number, attempt: number) =>

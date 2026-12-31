@@ -9,6 +9,7 @@ import formatDateTime from "@/utils/formatDateTime";
 import { actionName, aiCall, aiError, aiText, attentionText, AiJobDetail, stageKindName, stepText } from "./api";
 import { elapsedText, problemLabel } from "./AiJobs";
 import AiAllocationReview from "./AiAllocationReview";
+import { AiAuthoringStatus } from "./AiAuthoringStatus";
 import AiBlocking from "./AiBlocking";
 import { AiCandidatePanel } from "./AiCandidatePanel";
 import AiCoverage from "./AiCoverage";
@@ -93,7 +94,8 @@ function Setbacks({ counters }: { counters: AiJobDetail["counters"] }) {
   const lines = (
     [
       [counters.failedProviderRequests, aiText("次服务请求失败", "failed provider requests")],
-      [counters.rejectedPlans, aiText("个方案被拒绝", "rejected plans")],
+      [counters.initialPlanRejections, aiText("次初始测试方案被拒绝", "rejected initial plans")],
+      [counters.rejectedPlans, aiText("次质量方案被拒绝", "rejected quality plans")],
       [counters.invalidCandidates, aiText("个无效的错误解法", "invalid incorrect solutions")],
       [counters.failedQualifications, aiText("次检查未通过", "failed checks")]
     ] as [number, string][]
@@ -410,6 +412,7 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
           {feed.checking && feed.behind && <p role="status">{aiText("正在确认访问权限…", "Checking your access…")}</p>}
           <div className={feed.checking ? style.jobChecking : undefined}>
             {!isActive(job.status) && !solution?.result && <BlockingReason detail={detail} />}
+            {!solution && <AiAuthoringStatus job={job} detail={detail} />}
             {solution && !isActive(job.status) && (
               <SolutionOutcome job={job} report={report} onViewChecks={viewChecks} />
             )}

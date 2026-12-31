@@ -146,6 +146,8 @@ test("a retry shows what it keeps and may cost, and starts once, when confirmed"
             ...{ version: 1, id: JOB_ID, revision: state.job.revision, previewDigest: digest },
             choice: { mode: query.get("mode"), ...(query.get("role") ? { role: query.get("role") } : {}) },
             ...{ keep: ["generator", "validator"], repeat: ["solution", "qualification"] },
+            requestMatch: "identical",
+            approval: "review",
             paid: { minimum: 1, ordinary: 2, maximum: 5, uncertain: 1, resumable: 0, heldTokens: 4096 }
           };
         if (++tries === 1) {
@@ -164,6 +166,8 @@ test("a retry shows what it keeps and may cost, and starts once, when confirmed"
   await tab.evaluate(`${byText("button", "Review retry")}.focus()`);
   await press(tab, " ", 32);
   await tab.sees("Expected new generations 1–2. Up to 5 with extra work.");
+  await tab.sees("This repeats the rejected request");
+  await tab.sees("Activation requires your approval");
   assert.equal(await tab.evaluate(focused), "Review before retrying");
   // Escape goes back to the button
   await press(tab, "Escape", 27);
@@ -386,4 +390,90 @@ test("a job that began with a link says where the statement was read", options, 
     [["_blank", "noopener noreferrer"]]
   );
   fits(await tab.settled(), "with its origin");
+});
+
+for (const locale of ["en_US", "zh_CN"])
+  test("a private draft shows its blocked data and waiting tutorial " + locale, options, async t => {
+    const status = failed({
+      attempt: 2,
+      action: "import",
+      goal: "import",
+      engine: "legacy",
+      problemId: 12,
+      dataWork: { metadata: ["translate", "tags"], tutorialWaiting: true, approval: "review" },
+      authoringValidation: {
+        version: 1,
+        initialRejected: 1,
+        programsRejected: 0,
+        baselines: 0,
+        history: [
+          {
+            stage: "initial_plan",
+            role: "plan",
+            attempt: 2,
+            reason: "coverage_too_many",
+            field: "coverage",
+            index: 0,
+            limit: 12,
+            next: "review",
+            remaining: 0
+          }
+        ]
+      }
+    });
+    const detail = recordOf(status);
+    detail.errorCode = "INVALID_TEST_PLAN";
+    Object.assign(detail.summary, {
+      action: "import",
+      problem: { id: 12, displayId: null, title: "Private draft" },
+      stage: { kind: "planning", step: "testdata.plan" }
+    });
+    const { tab } = await open(t, status, { locale, answers: { "ai/jobDetail": () => detail } });
+    const zh = locale === "zh_CN";
+    await tab.sees(zh ? "私有草稿已创建" : "Private draft created");
+    await tab.sees(zh ? "题解正在等待测试数据" : "The tutorial is waiting for test data");
+    await tab.sees(zh ? "覆盖项太多" : "Too many coverage entries");
+    await tab.sees(zh ? "限制 12" : "Limit 12");
+    assert(await tab.evaluate(`!!document.querySelector('a[href="/p/id/12"]')`));
+    assert.deepEqual(await tab.evaluate("pageErrors"), []);
+  });
+
+test("selecting candidate approval refreshes the bound retry terms before queueing", options, async t => {
+  const digest = "b".repeat(64);
+  const { tab, state, asked } = await open(t, failed({ resume: [{ mode: "continue" }] }), {
+    answers: {
+      [jobRoute("/retry")]: (_site, body, query) => {
+        if (body) {
+          state.job = working({ status: "queued", phase: "admitted", obligation: null, revision: 63 });
+          return { version: 1, id: JOB_ID, revision: 63, queued: true, previewDigest: digest };
+        }
+        const review = query.get("review") === "required";
+        return {
+          version: 1,
+          id: JOB_ID,
+          revision: 62,
+          previewDigest: review ? digest : "a".repeat(64),
+          choice: { mode: "continue", ...(review && { review: "required" }) },
+          keep: [],
+          repeat: ["generator"],
+          canAddReview: true,
+          approval: review ? "review" : "automatic",
+          paid: { minimum: 1, ordinary: 1, maximum: 2, uncertain: 0, resumable: 0, heldTokens: 0 }
+        };
+      }
+    }
+  });
+  await tab.sees("Job failed");
+  await tap(tab, byText("button", "Review retry"));
+  await tab.sees("Activation is automatic");
+  await tap(tab, `document.querySelector('section input[type="checkbox"]')`);
+  await tab.sees("Activation requires your approval");
+  assert.equal(asked(jobRoute("/retry"), "get").length, 2);
+  assert.equal(asked(jobRoute("/retry"), "post").length, 0);
+  await tap(tab, byText("button", "Confirm retry"));
+  await tab.sees("Queued");
+  assert.deepEqual(
+    asked(jobRoute("/retry"), "post").map(r => r.body),
+    [{ mode: "continue", review: "required", expectedRevision: 62, previewDigest: digest }]
+  );
 });

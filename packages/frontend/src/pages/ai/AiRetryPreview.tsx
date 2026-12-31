@@ -7,6 +7,7 @@ import { AiEstimate, AiEstimateView } from "./AiEstimate";
 interface RetryPreview {
   repeats: { step: string; reason: string }[];
   reuses: { step: string }[];
+  requestMatch?: "identical" | "unknown" | "changed" | "correction";
   newGenerations: AiEstimate;
 }
 
@@ -50,6 +51,16 @@ export const AiRetryPreview: React.FC<{
         {!preview && !error && <Loader active inline="centered" />}
         {preview && (
           <>
+            {preview.requestMatch === "identical" && (
+              <Message
+                warning
+                visible
+                content={aiText(
+                  "请求与上次被拒绝的请求相同，可能重复计费。",
+                  "This repeats the rejected request and may incur another charge."
+                )}
+              />
+            )}
             <AiEstimateView estimate={preview.newGenerations} />
             {preview.repeats.length > 0 && (
               <>

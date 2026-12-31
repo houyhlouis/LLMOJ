@@ -108,3 +108,21 @@ test("a refusal or an answer that isn't a bundle is shown, and nothing is saved"
     assert.equal(odd.saved.length, 0);
   }
 });
+
+test("one slow response makes one download and the displayed text confirms only the handoff", async () => {
+  let finish;
+  const delayed = new Promise(done => {
+    finish = done;
+  });
+  const page = section(() => delayed);
+  await page.h.settle();
+  const click = page.h.find("Button").props.onClick;
+  const a = click(),
+    b = click();
+  finish({ response: bundle() });
+  await Promise.all([a, b]);
+  await page.h.settle();
+  assert.equal(page.requests().length, 1);
+  assert.equal(page.saved.length, 1);
+  assert.equal(page.message("positive"), ".diagnostics.downloaded");
+});

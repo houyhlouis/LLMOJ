@@ -414,6 +414,17 @@ let ProblemJudgeSettingsPage: React.FC<ProblemJudgeSettingsPageProps> = props =>
             </div>
           </Grid.Column>
           <Grid.Column width={9}>
+            {base.testData?.length === 0 && (
+              <Message
+                warning
+                visible
+                size="small"
+                content={aiText(
+                  "尚无测试数据。使用此题前，请上传或生成数据并验证评测设置。",
+                  "There are no test data files. Add or generate data and verify judging settings before use."
+                )}
+              />
+            )}
             <Form className={style.problemTypeForm}>
               <Form.Group inline>
                 <Form.Field inline width={16} className={style.field}>

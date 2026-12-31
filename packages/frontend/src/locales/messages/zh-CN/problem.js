@@ -5,6 +5,7 @@ return {
     no_display_id: "未设置 ID",
     archived: "已归档"
   },
+  draft_readiness: "此私有题目尚不能接受提交。比赛使用前，请检查测试数据和评测设置。",
   archived_notice: "此题已归档，无法提交新答案。已有记录仍可查看。",
   lifecycle: {
     title: "归档或删除",
