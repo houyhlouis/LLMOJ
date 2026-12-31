@@ -654,6 +654,8 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
     if (job.input?.engine === "graph" && retryFrom === "regenerate" && !focused) state.graphRevision = job.revision;
     cleanSavedPlan(state);
     const snapshot = problem ? await this.publisher.snapshot(problem, manager) : undefined;
+    // Both the preview and the locked admission must agree with execution on the reviewed revision.
+    if (snapshot) checkStatement({ ...job, state }, snapshot);
     const factsDigest =
       snapshot &&
       state.tutorialContents &&

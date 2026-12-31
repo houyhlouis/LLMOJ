@@ -23,6 +23,7 @@ export type AiAttentionCode =
   | "provider_recovery"
   | "provider_accounting_unknown"
   | "qualification_failed"
+  | "draft_changed"
   | "permission_changed"
   | "job_failed";
 export interface AiAttention {
@@ -125,6 +126,7 @@ export function attention(job: Pick<AiJobEntity, "status" | "error" | "projectio
       "provider_recovery",
       "provider_accounting_unknown",
       "qualification_failed",
+      "draft_changed",
       "permission_changed",
       "job_failed"
     ];
@@ -177,6 +179,7 @@ export function attention(job: Pick<AiJobEntity, "status" | "error" | "projectio
       "The provider acknowledgement was lost; usage and remote outcome are unknown.",
       false
     ],
+    PROBLEM_CHANGED_DURING_AI: ["draft_changed", "Review the current draft and start a new task from it.", false],
     PERMISSION_DENIED: ["permission_changed", "Current permissions do not authorize this job.", false],
     AI_CAPABILITY_UNSUPPORTED: [
       "needs_configuration",
