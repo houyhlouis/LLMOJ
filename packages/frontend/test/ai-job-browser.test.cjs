@@ -136,7 +136,8 @@ test("a connection that ends is opened again where it was, and lost access clear
 test("a retry shows what it keeps and may cost, and starts once, when confirmed", options, async t => {
   const digest = "e".repeat(64);
   let tries = 0;
-  const { tab, state, asked } = await open(t, failed(), {
+  const budget = { ...jobStatus().budget, generations: 28, maxTurns: 32 };
+  const { tab, state, asked } = await open(t, failed({ budget }), {
     size: [1280, 800],
     touch: false,
     answers: {
@@ -167,6 +168,7 @@ test("a retry shows what it keeps and may cost, and starts once, when confirmed"
   await press(tab, " ", 32);
   await tab.sees("Expected new generations 1–2. Up to 5 with extra work.");
   await tab.sees("This repeats the rejected request");
+  await tab.sees("Remaining generation allowance for this job is 4.");
   await tab.sees("Activation requires your approval");
   assert.equal(await tab.evaluate(focused), "Review before retrying");
   // Escape goes back to the button
@@ -466,6 +468,7 @@ test("selecting candidate approval refreshes the bound retry terms before queuei
   await tab.sees("Job failed");
   await tap(tab, byText("button", "Review retry"));
   await tab.sees("Activation is automatic");
+  await tab.misses("Remaining generation allowance");
   await tap(tab, `document.querySelector('section input[type="checkbox"]')`);
   await tab.sees("Activation requires your approval");
   assert.equal(asked(jobRoute("/retry"), "get").length, 2);

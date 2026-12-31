@@ -154,6 +154,7 @@ function RetryConfirmation({
     if (unseen) onReadAgain();
   }, [unseen]);
   const paid = plan?.paid;
+  const turnsLeft = job.budget.maxTurns > 0 ? Math.max(0, job.budget.maxTurns - job.budget.generations) : null;
   const expected = paid && (paid.minimum === paid.ordinary ? `${paid.minimum}` : `${paid.minimum}–${paid.ordinary}`);
   return (
     <Confirmation title={aiText("重试前确认", "Review before retrying")} onBack={onBack}>
@@ -230,6 +231,18 @@ function RetryConfirmation({
                 `Reserved tokens ${paid.heldTokens.toLocaleString()}.`
               )}`}
           </p>
+          {turnsLeft != null && paid.maximum > turnsLeft && (
+            <Message
+              warning
+              visible
+              size="small"
+              role="alert"
+              content={aiText(
+                `本任务的生成额度还剩 ${turnsLeft} 次。若需额外处理，任务可能在所有步骤完成前停止。请先检查可以保留的工作。`,
+                `Remaining generation allowance for this job is ${turnsLeft}. Extra work may exhaust it before every step finishes. Check what the retry can keep.`
+              )}
+            />
+          )}
           {(plan as { attemptSeconds?: number | null }).attemptSeconds != null && (
             <p>
               {aiText(
