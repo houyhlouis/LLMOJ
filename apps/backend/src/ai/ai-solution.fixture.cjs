@@ -163,7 +163,11 @@ function tables() {
       manager: m,
       connect: async () => {},
       release: async () => {},
-      query: async () => [{ acquired: 1 }]
+      query: async (sql, params) => {
+        if (sql.includes("GET_LOCK")) return [{ acquired: 1 }];
+        if (sql.includes("RELEASE_LOCK")) return [{ released: 1 }];
+        return m.query(sql, params);
+      }
     })
   };
   const files = {
