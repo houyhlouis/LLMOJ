@@ -54,6 +54,8 @@ These optional backend environment variables control AI prompt projection, dispa
 | `LLMOJ_AI_DISPATCH_IDENTITY` | `1` (on) | Records an immutable per-operation dispatch identity, binds background provider recovery to the original provider/account/model, and records per-role `metrics` on jobs. Required by `LLMOJ_AI_DEPENDENCY_RECEIPTS` and `LLMOJ_AI_SHARED_QUALIFICATION`. |
 | `LLMOJ_AI_PROJECT_PROMPTS` | `1` (on) | Uses role-projected prompts and reuses the canonical authored task-contract summary across stages. |
 | `LLMOJ_AI_AUTHORING_RECOVERY` | `1` (on) | With dispatch identity enabled, use the versioned initial plan and bounded corrections for standard authoring. Existing settings are pinned. An explicit retry can opt an older job missing this flag into recovery after `INVALID_TEST_PLAN`, `INVALID_GENERATED_CODE` or `AI_NOVEL_TARGET_REQUIRED`. Set to `0` to stop new admissions and this adoption. |
+| `LLMOJ_AI_GROUP_SCORING` | `1` (on) | With dispatch identity and authoring recovery, enable group methods, dependencies, per-group limits and linked interaction plans for new jobs. Saved plans keep their version. |
+| `LLMOJ_AI_TUTORIAL_REVISION` | `1` (on) | With dispatch identity, budget one revision for a language that fails a tutorial fact check in a new job. |
 | `LLMOJ_AI_TUTORIAL_SCORING` | `1` (on) | Feeds effective active subtask scoring facts into tutorial generation and correction, and checks both locales against them before publishing. |
 | `LLMOJ_AI_COMPACT_CALIBRATION` | `1` (on) | Uses the compact all-anchor Codeforces difficulty calibration table. |
 | `LLMOJ_AI_CALIBRATION_SHORTLIST` | `0` (off) | Trial retrieval shortlist across rating bands for difficulty calibration (independent of `LLMOJ_AI_COMPACT_CALIBRATION`). |

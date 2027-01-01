@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { appState } from "@/appState";
 import { newOperationId } from "@/utils/operationKey";
-import { aiText } from "./api";
+import { aiText, judgeErrorMessages } from "./api";
 import type { AiAttachmentReview } from "./AiAttachmentReview";
 import type { AiEstimate } from "./AiEstimate";
 import type { AiStartOptionValues } from "./AiStartOptions";
@@ -151,37 +151,7 @@ const REFERENCE: Text = ["请先验证并启用兼容的参考程序。", "Verif
 const LIMIT: Text = ["已达到使用上限，请调整范围或稍后重试。", "Usage limit reached. Reduce the scope or try later."];
 const UNSAFE: Text = ["已拦截不安全的回复，请检查服务设置。", "Unsafe response blocked. Check provider settings."];
 const conditions: Record<string, Text> = {
-  AI_LARGE_INPUT_CONFIRMATION_REQUIRED: [
-    "原题含超大输入，请确认使用大文件评测。",
-    "Confirm large-file judging for the source bounds."
-  ],
-  AI_DECIMAL_INPUT_TOO_LARGE: [
-    "所需输入超出 32 MiB，请先创建私有草稿并人工设置测试数据。",
-    "The input can exceed 32 MiB. Create a private draft and configure its data manually."
-  ],
-  AI_JUDGE_CONFIRMATION_REQUIRED: ["请确认对评测设置的修改。", "Confirm the changes to judging settings."],
-  AI_CHECKER_CONFLICT: [
-    "所选检查方式与题面或现有检查器冲突。请核对允许的答案与误差范围。",
-    "The checker conflicts with the statement or the existing checker. Review accepted answers and the tolerance rule."
-  ],
-  AI_ATTACHMENT_CONFIRMATION_REQUIRED: [
-    "题目列出了外部附件。请确认可脱离附件评测，或先创建私有草稿并添加评测文件。",
-    "The source lists external files. Confirm judging can proceed without them or create a draft and add the required files first."
-  ],
-  AI_LIMIT_MAPPING_REQUIRED: [
-    "原测试点限制不一致。请确认新测试点的统一限制，或在草稿中配置分组限制。",
-    "Source cases have different limits. Confirm uniform limits for new cases or set group limits in a private draft."
-  ],
-  AI_IMPORT_TYPE_REVIEW_REQUIRED: ["请确认交互方式和题目类型。", "Choose the intended problem type and interface."],
-  AI_MISSING_IO_REQUIRED: ["请填写缺失的输入输出格式。", "Fill in the missing input and output formats."],
-  AI_LINKED_INTERFACE_REVIEW_REQUIRED: [
-    "此函数接口需要配置适配器。请先创建私有草稿，并手动核对函数签名与评分规则。",
-    "This function interface requires a compatible adapter. Save a private draft to review its signatures and scoring rules."
-  ],
-  AI_FIXTURE_APPROVAL_REQUIRED: [
-    "请提供并明确确认评测机输入。交互记录不能作为隐藏数据。",
-    "Provide and approve simulator input. A dialogue cannot act as hidden data."
-  ],
+  ...judgeErrorMessages,
   AI_PROTOCOL_HELPER_MISSING: [
     "找不到已配置的评测文件，请先上传并保存。",
     "A configured judge file is missing. Upload the file and save the settings first."

@@ -200,7 +200,8 @@ export class ContestProblemService {
     explicit: { filename: string; uuid: string; size: number }[],
     onlyName?: string
   ): Promise<{ filename: string; uuid: string; size: number; derived: true }[]> {
-    if (problem.type !== ProblemType.Communication || !judgeInfo?.grader) return [];
+    if ((problem.type !== ProblemType.Communication && problem.type !== ProblemType.Interaction) || !judgeInfo?.grader)
+      return [];
     const aliases = Object.entries<unknown>(judgeInfo.extraSourceFiles?.cpp || {})
       .filter(
         ([name, target]) =>
@@ -264,7 +265,7 @@ export class ContestProblemService {
   }
 
   /**
-   * The files the contest problem page lists: the contest's attachments, and the public headers of a communication
+   * The files the contest problem page lists: the contest's attachments, and the public headers of a linked
    * problem for participants and managers. Downloading them also needs the privilege to download attachments.
    */
   async visibleAttachments(
@@ -298,7 +299,7 @@ export class ContestProblemService {
       type: problem.type,
       // Public submission capability only; helper names and judge data stay private.
       hasGrader:
-        problem.type === ProblemType.Communication &&
+        (problem.type === ProblemType.Communication || problem.type === ProblemType.Interaction) &&
         !!(judgeInfo as Partial<ProblemJudgeInfoCommunication> & Partial<ProblemJudgeInfoTraditional>)?.grader,
       locales: problem.locales,
       locale: selected,

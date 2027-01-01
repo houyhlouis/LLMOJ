@@ -1466,3 +1466,30 @@ test("jobDetail declares a closed metrics-only administrator variant in its actu
   assert.equal(schemas.AiSpanDto.properties.leaseFence.type, "number");
   assert.equal(schemas.AiMeasurementsDto.properties.counters.additionalProperties.nullable, true);
 });
+
+test("import reporting keeps billing, retry counts and completion distinct with bounded labels", async () => {
+  const { importSnapshot, importRoute, importCounts, registerImportMetrics } = require("./observability/imports.ts");
+  assert.equal(importRoute({ urlMaterial: { judge:"luogu" } }), "luogu");
+  assert.equal(importRoute({ image:"private" }), "image");
+  const snapshot = importSnapshot({ input:{problemType:"Interaction"},state:{ importRoute:"luogu",
+    technical:{protocolMode:"linked_cpp"}, discussionIds:{zh_CN:8,en_US:9} } });
+  assert.equal(snapshot.mode,"linked_cpp");
+  assert.equal(snapshot.tutorial,1);
+  const result = importCounts([
+    {...snapshot, attempt:1, status:"completed", draft:1, installed:1, qualified:1, price:2.5, currency:"USD",generations:5},
+    {...snapshot, attempt:3, status:"failed", draft:1, installed:1, qualified:1, tutorial:0, generations:9,unreported:1,
+      failure:"INVALID_AI_TUTORIAL: private-prose"},
+    {mode:"private-source",route:"private-link",attempt:2,status:"completed",price:1,currency:"private-currency",generations:4}
+  ]);
+  assert(!JSON.stringify(result).includes("private-"));
+  const measured = name => result.find(r=>r.route==="luogu"&&r.measure===name)?.value;
+  assert.deepEqual(["admitted","attempts","retries","first_pass","tutorial","installed","qualified","llm_cost_USD",
+    "generations","unreported","unpriced_jobs","rejected_INVALID_AI_TUTORIAL"].map(measured),
+    [2,4,2,1,1,2,2,2.5,14,1,1,1]);
+  const recorded=[];
+  const observe = registerImportMetrics({gauge:()=>{},counter:()=>({inc:data=>recorded.push(data)})},async()=>[]);
+  observe("luogu","linked_cpp",false);
+  observe("private-link","private-mode",true,"private-prose");
+  assert.deepEqual(recorded,[{route:"luogu",mode:"linked_cpp",kind:"initial",result:"ready"},
+    {route:"unknown",mode:"unknown",kind:"revision",result:"UNCLASSIFIED_ERROR"}]);
+});

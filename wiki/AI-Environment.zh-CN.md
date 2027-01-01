@@ -54,6 +54,8 @@
 | `LLMOJ_AI_DISPATCH_IDENTITY` | `1`（开启） | 为每次逻辑模型操作记录不可变的分派标识，将后台响应断线恢复绑定到原服务商/账号/模型，并在任务上记录分角色 `metrics`。`LLMOJ_AI_DEPENDENCY_RECEIPTS` 和 `LLMOJ_AI_SHARED_QUALIFICATION` 依赖此项开启 |
 | `LLMOJ_AI_PROJECT_PROMPTS` | `1`（开启） | 按角色裁剪提示词，并在各阶段间复用规范化的任务契约摘要 |
 | `LLMOJ_AI_AUTHORING_RECOVERY` | `1`（开启） | 开启派发标识后，普通出题任务可使用新版初始计划与限次修正。已保存的设置保持不变。缺少此开关的旧任务因 `INVALID_TEST_PLAN`、`INVALID_GENERATED_CODE` 或 `AI_NOVEL_TARGET_REQUIRED` 失败时，可在用户明确重试后启用恢复。设为 `0` 则新任务及上述重试均不再启用。 |
+| `LLMOJ_AI_GROUP_SCORING` | `1`（开启） | 同时开启派发标识和出题恢复时，新任务使用含分组计分、依赖、分组限制和适配函数交互的计划。已有任务保留原版本。 |
+| `LLMOJ_AI_TUTORIAL_REVISION` | `1`（开启） | 同时开启派发标识时，新任务可在预算内针对未通过事实检查的语言修正一次。 |
 | `LLMOJ_AI_TUTORIAL_SCORING` | `1`（开启） | 将当前实际生效的子任务计分事实传入题解生成与修正，并在发布前校验中英文题解是否矛盾 |
 | `LLMOJ_AI_COMPACT_CALIBRATION` | `1`（开启） | 使用紧凑的全锚点 Codeforces 难度校准表 |
 | `LLMOJ_AI_CALIBRATION_SHORTLIST` | `0`（关闭） | 按分数段检索候选短名单进行难度校准的试验开关（与 `LLMOJ_AI_COMPACT_CALIBRATION` 相互独立） |

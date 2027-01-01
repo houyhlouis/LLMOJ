@@ -17,6 +17,7 @@ import type { AiAction } from "./ai.entity";
 import { traceWriter } from "./observability/writer";
 import { withJobEvents, sweepEvents } from "./observability/events";
 import { measure, milestone, currentSpan, wallWait, logicalId } from "./observability/trace";
+import { importRoute, registerImportMetrics } from "./observability/imports";
 import { registerAuthoringMetrics } from "./observability/authoring";
 import { recordQueueWait } from "./ai-job-metrics";
 import { currentModelDispatch } from "./ai-model-dispatch";
@@ -140,6 +141,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     this.stops = worker;
   }
 
+  observeImportPreview?: ReturnType<typeof registerImportMetrics>;
   private metricWorkerErrors: { inc(labels: { stage: string }): void };
 
   private workerErrorLoggedAt = -Infinity;
@@ -469,6 +471,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           input: captured,
           state: {
             completed: [],
+            ...(input.action === "import" && { importRoute: importRoute(input) }),
             ...(engine === "graph"
               ? { graphBase: EMPTY_HEAD, sharedQualificationOffset: randomInt(4096, 1073741824) }
               : {}),
@@ -921,6 +924,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
   private registerMetrics() {
     if (!this.metricsService) return;
     registerAuthoringMetrics(this.metricsService, sql => this.db.query(sql));
+    this.observeImportPreview = registerImportMetrics(this.metricsService, sql => this.db.query(sql));
     this.metricWorkerErrors = this.metricsService.counter("libreoj_ai_worker_errors", ["stage"]);
     const jobs = sharedReading(async () => {
       const [row]: Record<string, string | number | null>[] = await this.db.query(

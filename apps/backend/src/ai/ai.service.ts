@@ -30,6 +30,7 @@ import { planAttempt } from "./ai-task-plan";
 import { aiJobFeatures } from "./ai-job-options";
 import { stageMaterial, openMaterial } from "./ai-import-material";
 import { packageStatement, deterministicStatement, type StructuredImport } from "./ai-import-extraction";
+import { importMode, importRoute } from "./observability/imports";
 import { judgePreview, reviewedUrl } from "./ai-judge-review";
 import { checkedSnapshot, enabledUrlJudge, requireEnabledJudge, urlReview } from "./ai-url-material";
 import { UrlImportService } from "./url-import/url-import.service";
@@ -712,6 +713,20 @@ export class AiService {
         ...(preview.searchPolicy === "off" ? { optionalUnavailable: ["source"] } : { optionalUnavailable: [] })
       }
     };
+    this.coordinator.observeImportPreview?.(
+      importRoute(result),
+      importMode(
+        judging.type,
+        judging.adapter,
+        ["constructive", "tolerance", "points", "special"].includes(
+          result.judgeReview?.checker === "auto" || !result.judgeReview?.checker
+            ? judging.comparison
+            : result.judgeReview.checker
+        )
+      ),
+      !!input.materialHandle,
+      gaps[0] || (scope?.unavailable?.length ? "PERMISSION_DENIED" : undefined)
+    );
     return { view, config, route, run };
   }
 

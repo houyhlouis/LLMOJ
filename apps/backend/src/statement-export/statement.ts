@@ -207,7 +207,7 @@ export interface StatementParts {
 function ioOf(parts: StatementParts): StatementIo {
   switch (parts.type) {
     case "Interaction":
-      return { kind: "interactive" };
+      return parts.judgeInfo?.grader ? { kind: "grader" } : { kind: "interactive" };
     case "Communication":
       return parts.judgeInfo?.grader ? { kind: "grader" } : { kind: "communication" };
     case "SubmitAnswer":

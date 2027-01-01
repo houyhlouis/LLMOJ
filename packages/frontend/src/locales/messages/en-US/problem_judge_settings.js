@@ -174,8 +174,10 @@ return {
     grader_filename: "Grader source file"
   },
   interactor: {
-    grader_description:"Link a C++ adapter that provides main and the callbacks. Keep private inputs, limits and scores in the separate interactor. Use standard streams and add the declared public headers below.",
-    submission_grader:"Submit the required C++ function without main. The grader provides the callbacks and calls your function. Include the header specified in the statement.",
+    grader_description:
+      "Link a C++ adapter that provides main and the callbacks. Keep private inputs, limits and scores in the separate interactor. Use standard streams and add the declared public headers below.",
+    submission_grader:
+      "Submit the required C++ function without main. The grader provides the callbacks and calls your function. Include the header specified in the statement.",
     interactor: "Interactor",
     interfaces: {
       stdio: "Standard Input/Output",

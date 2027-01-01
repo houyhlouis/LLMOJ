@@ -264,7 +264,7 @@ export default function AiJudgeReview({ authoring, disabled }: { authoring: Auth
           {select(
             "samples",
             aiText("样例用途", "Examples"),
-            hasDialogue ? ["transcript", "none","fixture"] : ["transcript", "harness", "none", "fixture"],
+            hasDialogue ? ["transcript", "none", "fixture"] : ["transcript", "harness", "none", "fixture"],
             hasDialogue
               ? "transcript"
               : judging.samples === "harness"
@@ -275,10 +275,15 @@ export default function AiJudgeReview({ authoring, disabled }: { authoring: Auth
           )}
           {options.samples === "fixture" && (
             <label>
-              {hasDialogue?aiText("请单独提供评测机输入。交互记录仅用于展示。","Enter separate simulator input. Dialogue is for display only."):aiText(
-                "评测机输入。留空表示使用所有成对样例的输入。",
-                "Simulator input. Leave empty to approve all paired sample inputs."
-              )}
+              {hasDialogue
+                ? aiText(
+                    "请单独提供评测机输入。交互记录仅用于展示。",
+                    "Enter separate simulator input. Dialogue is for display only."
+                  )
+                : aiText(
+                    "评测机输入。留空表示使用所有成对样例的输入。",
+                    "Simulator input. Leave empty to approve all paired sample inputs."
+                  )}
               <textarea
                 name="judge-fixture"
                 rows={3}

@@ -42,7 +42,7 @@ export function judgeTaskFiles(snapshot: Snapshot, work: Work) {
         const helper = work.problemType === "Interaction" ? info.interactor : info.manager;
         names.add(helper?.filename);
         use(helper);
-        if (work.problemType === "Communication") names.add(info.grader?.filename);
+        names.add(info.grader?.filename);
       }
       if (info.runSamples && !(work.content as { skipSamples?: boolean })?.skipSamples) {
         for (const pair of hiddenSamples ?? []) names.add(pair.inputFile).add(pair.outputFile);

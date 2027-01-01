@@ -58,6 +58,7 @@ export interface AiRunnerCapabilities {
   protocolExecution?: 1;
   linkedCpp?: 1;
   groupCost?: 1;
+  groupLimits?: 1;
   protocolDefaults?: 1;
   holdoutExclusion?: 1;
   protectedSamples?: 1;
@@ -89,6 +90,7 @@ export const AI_RUNNER_CAPABILITIES: AiRunnerCapabilities = {
   protocolExecution: 1,
   linkedCpp: 1,
   groupCost: 1,
+  groupLimits: 1,
   protocolDefaults: 1,
   holdoutExclusion: 1,
   protectedSamples: 1,
@@ -144,7 +146,7 @@ export function taskCapabilityGaps(contract: AiTaskContract, available?: AiRunne
   if (contract.linked && !linkedContractValid(contract)) missing.push("linked_interface");
   if (
     linked &&
-    (!available.linkedCpp ||
+    (available.linkedCpp !== 1 ||
       contract.roles?.length !== 1 ||
       !contract.interface.headers?.length ||
       contract.interface.functions.filter(f => f.owner === "contestant").length !== 1)
@@ -152,7 +154,8 @@ export function taskCapabilityGaps(contract: AiTaskContract, available?: AiRunne
     missing.push("linked_cpp");
   if (
     !available.scoring?.includes(scoring) ||
-    (scoring === "subtask:min" && (!available.groupCost || !contract.linked?.cost || !linkedContractValid(contract)))
+    (scoring === "subtask:min" &&
+      (available.groupCost !== 1 || !contract.linked?.cost || !linkedContractValid(contract)))
   )
     missing.push(`scoring:${scoring}`);
   for (const feature of ["compileLink", "qualification", "receipts"] as const)

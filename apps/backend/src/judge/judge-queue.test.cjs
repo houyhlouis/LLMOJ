@@ -1643,7 +1643,7 @@ test("a fully featured seeded final fits the queue and skips every incompatible 
     verification: { official: 1, targetMeanings: 1, developmentCases: 16 },
     quality: { smallGeneratorSearch: 1 },
     checkerCode: "custom",
-    profiles: { roles: { generator: { wholeProgram: true } } },
+    profiles: { subtaskLimits: [{timeLimitMs:500,memoryLimitMiB:64}], roles: { generator: { wholeProgram: true } } },
     selfEvalProbe: 1,
     sharedQualification: 1,
     holdoutExclusion: {}
@@ -1931,4 +1931,26 @@ test("a submission turn expires without a new arrival and never delays a cancele
       await workers.stop();
     }
   }
+});
+
+test("older judges cannot take linked submissions, cost aggregation or per-group budgets", async t => {
+  const { skippedAiRequirements, aiRequirements, linkedSubmission, submissionRequirements } = require("./ai-requirements.ts");
+  const { AI_RUNNER_CAPABILITIES } = require("@libreoj/judge-protocol");
+  const { queue, add, job } = waitingJobs(t);
+  const extraInfo = { problemType:"Interaction",judgeInfo:{grader:{filename:"bridge.cpp"}} };
+  const required = aiRequirements({ taskContract:{ linked:{cost:{}} }, profiles:{ subtaskLimits:[{}] } });
+  assert(required.includes(linkedSubmission));
+  for (const feature of ["groupLimits","linkedCpp","groupCost"]) {
+    const old = skippedAiRequirements({...AI_RUNNER_CAPABILITIES,[feature]:undefined});
+    assert(old.some(key => required.includes(key)), feature);
+  }
+  assert.deepEqual(submissionRequirements({ ...extraInfo,problemType:"Communication" }),[]);
+  add("linked", 4, 0, null, "Submission");
+  queue.taskServices.set("Submission", {
+    getTaskToBeSentToJudgeByTaskId: async taskId => ({type:"Submission",taskId,priority:1,priorityType:4,extraInfo})
+  });
+  const claim = skipRequirements => queue.claim({connectionId:"peer",judgeClientId:1},["Submission"],{skipRequirements});
+  assert.equal(await claim([linkedSubmission]), null);
+  assert.equal(job("linked").requirements, linkedSubmission);
+  assert.equal((await claim([])).task.taskId,"linked");
 });

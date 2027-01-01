@@ -167,6 +167,7 @@ declare namespace ApiTypes {
     scope?: ApiTypes.AiImportScopeDto;
     extraction?: "structured" | "model";
     searchPolicy?: "required" | "optional" | "off";
+    judging?: {};
     goal: "import" | "metadata" | "translate" | "tutorial" | "complete";
     urlReview?: ApiTypes.AiUrlReviewDto;
     scopeDigest?: string;
@@ -237,12 +238,15 @@ declare namespace ApiTypes {
         | "plan"
         | "subtasks"
         | "subtask"
+        | "scoringType"
+        | "dependencies"
         | "id"
         | "points"
         | "constraints"
         | "coverage"
         | "needsSpj"
         | "spjReason"
+        | "checkerExample"
         | "caseSensitive"
         | "outputComparison"
         | "timeLimitMs"
@@ -326,6 +330,20 @@ declare namespace ApiTypes {
     expectedOwnerId?: number;
     problemId?: number;
     expectedRevision?: string;
+    judgeReview?: {
+      sourceDigest?: string; // ^[a-f0-9]{64}$
+      confirmed?: boolean;
+      type?: "Traditional" | "Interaction" | "Communication";
+      mode?: "grader" | "run-twice";
+      timeLimit?: number;
+      memoryLimit?: number;
+      input?: string;
+      output?: string;
+      checker?: "auto" | "exact" | "tolerance" | "constructive" | "points" | "existing";
+      scoring?: "source" | "Sum" | "GroupMin";
+      samples?: "transcript" | "fixture" | "harness" | "none";
+      fixture?: string;
+    };
     materialHandle?: string;
     attachmentSelection?: {
       digest: string; // ^[a-f0-9]{64}$
@@ -353,6 +371,20 @@ declare namespace ApiTypes {
     scopeDigest: string; // ^[a-f0-9]{64}$
     problemId?: number;
     expectedRevision?: string;
+    judgeReview?: {
+      sourceDigest?: string; // ^[a-f0-9]{64}$
+      confirmed?: boolean;
+      type?: "Traditional" | "Interaction" | "Communication";
+      mode?: "grader" | "run-twice";
+      timeLimit?: number;
+      memoryLimit?: number;
+      input?: string;
+      output?: string;
+      checker?: "auto" | "exact" | "tolerance" | "constructive" | "points" | "existing";
+      scoring?: "source" | "Sum" | "GroupMin";
+      samples?: "transcript" | "fixture" | "harness" | "none";
+      fixture?: string;
+    };
     materialHandle?: string;
     attachmentSelection?: {
       digest: string; // ^[a-f0-9]{64}$
@@ -674,6 +706,20 @@ declare namespace ApiTypes {
   export interface AiImportEstimateV2Dto {
     goal: "import";
     expectedOwnerId?: number;
+    judgeReview?: {
+      sourceDigest?: string; // ^[a-f0-9]{64}$
+      confirmed?: boolean;
+      type?: "Traditional" | "Interaction" | "Communication";
+      mode?: "grader" | "run-twice";
+      timeLimit?: number;
+      memoryLimit?: number;
+      input?: string;
+      output?: string;
+      checker?: "auto" | "exact" | "tolerance" | "constructive" | "points" | "existing";
+      scoring?: "source" | "Sum" | "GroupMin";
+      samples?: "transcript" | "fixture" | "harness" | "none";
+      fixture?: string;
+    };
     materialHandle?: string;
     attachmentSelection?: {
       digest: string; // ^[a-f0-9]{64}$
@@ -733,6 +779,20 @@ declare namespace ApiTypes {
     expectedOwnerId: number;
     clientOperationId: string; // uuid ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$
     scopeDigest: string; // ^[a-f0-9]{64}$
+    judgeReview?: {
+      sourceDigest?: string; // ^[a-f0-9]{64}$
+      confirmed?: boolean;
+      type?: "Traditional" | "Interaction" | "Communication";
+      mode?: "grader" | "run-twice";
+      timeLimit?: number;
+      memoryLimit?: number;
+      input?: string;
+      output?: string;
+      checker?: "auto" | "exact" | "tolerance" | "constructive" | "points" | "existing";
+      scoring?: "source" | "Sum" | "GroupMin";
+      samples?: "transcript" | "fixture" | "harness" | "none";
+      fixture?: string;
+    };
     materialHandle: string;
     attachmentSelection?: {
       digest: string; // ^[a-f0-9]{64}$
@@ -1027,12 +1087,15 @@ declare namespace ApiTypes {
           | "plan"
           | "subtasks"
           | "subtask"
+          | "scoringType"
+          | "dependencies"
           | "id"
           | "points"
           | "constraints"
           | "coverage"
           | "needsSpj"
           | "spjReason"
+          | "checkerExample"
           | "caseSensitive"
           | "outputComparison"
           | "timeLimitMs"
@@ -1283,6 +1346,20 @@ declare namespace ApiTypes {
     message?: string;
     unchanged?: boolean;
   }
+  export interface AiJudgeReviewDto {
+    sourceDigest?: string; // ^[a-f0-9]{64}$
+    confirmed?: boolean;
+    type?: "Traditional" | "Interaction" | "Communication";
+    mode?: "grader" | "run-twice";
+    timeLimit?: number;
+    memoryLimit?: number;
+    input?: string;
+    output?: string;
+    checker?: "auto" | "exact" | "tolerance" | "constructive" | "points" | "existing";
+    scoring?: "source" | "Sum" | "GroupMin";
+    samples?: "transcript" | "fixture" | "harness" | "none";
+    fixture?: string;
+  }
   export interface AiMeasurementsDto {
     version: number;
     complete: boolean;
@@ -1382,6 +1459,20 @@ declare namespace ApiTypes {
     expectedOwnerId?: number;
     problemId?: number;
     expectedRevision?: string;
+    judgeReview?: {
+      sourceDigest?: string; // ^[a-f0-9]{64}$
+      confirmed?: boolean;
+      type?: "Traditional" | "Interaction" | "Communication";
+      mode?: "grader" | "run-twice";
+      timeLimit?: number;
+      memoryLimit?: number;
+      input?: string;
+      output?: string;
+      checker?: "auto" | "exact" | "tolerance" | "constructive" | "points" | "existing";
+      scoring?: "source" | "Sum" | "GroupMin";
+      samples?: "transcript" | "fixture" | "harness" | "none";
+      fixture?: string;
+    };
     materialHandle?: string;
     attachmentSelection?: {
       digest: string; // ^[a-f0-9]{64}$
@@ -1402,6 +1493,20 @@ declare namespace ApiTypes {
     scopeDigest: string; // ^[a-f0-9]{64}$
     problemId?: number;
     expectedRevision?: string;
+    judgeReview?: {
+      sourceDigest?: string; // ^[a-f0-9]{64}$
+      confirmed?: boolean;
+      type?: "Traditional" | "Interaction" | "Communication";
+      mode?: "grader" | "run-twice";
+      timeLimit?: number;
+      memoryLimit?: number;
+      input?: string;
+      output?: string;
+      checker?: "auto" | "exact" | "tolerance" | "constructive" | "points" | "existing";
+      scoring?: "source" | "Sum" | "GroupMin";
+      samples?: "transcript" | "fixture" | "harness" | "none";
+      fixture?: string;
+    };
     materialHandle?: string;
     attachmentSelection?: {
       digest: string; // ^[a-f0-9]{64}$
@@ -2821,6 +2926,18 @@ declare namespace ApiTypes {
       memory: string;
     };
     statementDigest: string; // ^[a-f0-9]{64}$
+    review?: {
+      attachments?: string[];
+      limits?: {
+        timeMs: number;
+        memoryMiB: number;
+        count: number;
+      }[];
+      missing?: ("input" | "output" | "samples" | "type")[];
+      samples?: "dialogue" | "unclassified" | "absent" | "harness";
+      linked?: boolean;
+      sourceDigest?: string; // ^[a-f0-9]{64}$
+    };
     sourceTags?: string[];
     statement: {
       localizedContents: {
@@ -6211,6 +6328,7 @@ declare namespace ApiTypes {
   export interface StartAiJobDto {
     operationId?: string; // uuid
     expectedOwnerId?: number;
+    judgeReview?: ApiTypes.AiJudgeReviewDto;
     translationTarget?: "en_US" | "zh_CN";
     translationMode?: "fill_missing" | "review";
     candidatePreview?: boolean;

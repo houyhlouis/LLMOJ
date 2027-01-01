@@ -233,3 +233,14 @@ test("an explicit DownloadProblemAttachments deny also blocks explicit contest a
   await assert.rejects(f.service.download(f.user, 10, 20, "communication.h"), ForbiddenException);
   assert.deepEqual(f.signed, []);
 });
+
+test("linked interactive tasks offer only the explicitly published matching header", async () => {
+  const f = fixture();
+  f.problem.type = "Interaction";
+  const result = await f.service.problem(f.user, 10, 20, "en_US");
+  assert.equal(result.hasGrader, true);
+  assert.deepEqual(result.problem.attachments.map(x => x.filename), ["communication.h"]);
+  assert.equal((await f.service.download(f.user, 10, 20, "communication.h")).url, "signed:public");
+  assert.deepEqual(f.signed, ["public"]);
+  cleanReads(f);
+});

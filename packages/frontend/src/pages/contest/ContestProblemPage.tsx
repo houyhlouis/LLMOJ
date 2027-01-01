@@ -44,7 +44,7 @@ function initialOptions(value: string) {
 }
 function problemLanguages(data: any) {
   const languages = normalizeContestLanguages(data.contest.languages);
-  return data.type === "Communication" && data.hasGrader
+  return (data.type === "Communication" || data.type === "Interaction") && data.hasGrader
     ? languages.filter(language => language.split(":")[0] === CodeLanguage.Cpp)
     : languages;
 }
@@ -329,13 +329,15 @@ export function ContestProblemPage({ detail, initial }: { detail: any; initial: 
         {data.limits.memoryLimit} MiB
       </p>
       <p>
-        {data.type === "Communication"
-          ? data.hasGrader
-            ? tr("函数接口（C++ grader）", "Function interface (C++ grader)")
-            : tr("通信（两次独立运行）", "Communication (two separate runs)")
-          : data.problem.inputFilename
-            ? `${tr("文件输入输出", "File I/O")}: ${data.problem.inputFilename} / ${data.problem.outputFilename}`
-            : tr("标准输入输出", "Standard I/O")}
+        {data.hasGrader
+          ? tr("函数接口（C++ grader）", "Function interface (C++ grader)")
+          : data.type === "Communication"
+            ? tr("通信（两次独立运行）", "Communication (two separate runs)")
+            : data.type === "Interaction"
+              ? tr("交互（标准输入输出）", "Interaction (standard streams)")
+              : data.problem.inputFilename
+                ? `${tr("文件输入输出", "File I/O")}: ${data.problem.inputFilename} / ${data.problem.outputFilename}`
+                : tr("标准输入输出", "Standard I/O")}
       </p>
       {data.content
         .filter((section: any) => isVisibleProblemSection(section, data.samples))
@@ -404,6 +406,14 @@ export function ContestProblemPage({ detail, initial }: { detail: any; initial: 
             initialContent={{ language, code, compileAndRunOptions: options }}
           />
         )}
+      {data.type === "Interaction" && data.hasGrader && (
+        <Message info>
+          {tr(
+            "请按题面和头文件用 C++ 实现指定函数。入口和回调函数由 grader 提供，请勿定义 main。",
+            "Implement the requested C++ function using the signature and header in the statement. The grader supplies main and the callbacks."
+          )}
+        </Message>
+      )}
       {data.type === "Communication" && data.hasGrader && (
         <Message info>
           {tr(

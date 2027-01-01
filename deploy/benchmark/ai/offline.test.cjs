@@ -11,13 +11,13 @@ before(async () => {
 
 test("offline dispatch accounts for all prompt bytes, admissions, validation and qualification requests", () => {
   const expected = {
-    existing: [10, 24485, 8, 2, 70],
-    import: [15, 69280, 8, 2, 95],
-    tutorial: [14, 67369, 8, 2, 95],
-    shortlist: [14, 50817, 8, 2, 95],
-    checker: [16, 72183, 9, 2, 101],
-    four: [18, 78335, 11, 4, 121],
-    metadata: [4, 32832, 0, 0, 20]
+    existing: [10, 24083, 8, 2, 70],
+    import: [15, 69192, 8, 2, 95],
+    tutorial: [14, 67281, 8, 2, 95],
+    shortlist: [14, 50729, 8, 2, 95],
+    checker: [16, 72095, 9, 2, 101],
+    four: [18, 78247, 11, 4, 121],
+    metadata: [4, 33146, 0, 0, 20]
   };
   for (const [name, row] of Object.entries(expected)) {
     const value = workflows[name];
@@ -40,7 +40,7 @@ test("offline dispatch accounts for all prompt bytes, admissions, validation and
   assert.ok(!workflows.tutorial.calls.some(item => item.role === "testdata.std"));
   assert.deepEqual(
     workflows.existing.calls.map(item => item.systemBytes + item.promptBytes),
-    [3755, 2862, 4847, 2037, 1264, 2689, 1511, 1313, 2132, 2075]
+    [3755, 2862, 4750, 2037, 1264, 2384, 1511, 1313, 2132, 2075]
   );
   // Real duration fields grow in decimal width on a slower host.
   assert.ok(workflows.existing.stateBytes > 650000);
@@ -72,12 +72,12 @@ test("incident retries preserve targets, replace only public baselines and reach
 
 test("sensitivity, no-match searches and non-exact difficulty record separate prompt and calibration bytes", () => {
   assert.deepEqual(Object.fromEntries(Object.entries(sensitivity).map(([name, value]) => [name, value.promptBytes])), {
-    10: 24485,
-    300: 24486,
-    long: 65445,
-    bilingual: 26205,
-    interaction: 15584,
-    unprojected: 38873
+    10: 24083,
+    300: 24084,
+    long: 65043,
+    bilingual: 25803,
+    interaction: 15391,
+    unprojected: 38471
   });
   assert.equal(sensitivity.interaction.generations, 5);
   assert.equal(sensitivity.long.userBytes - sensitivity["10"].userBytes, 40960);
