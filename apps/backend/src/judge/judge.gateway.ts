@@ -36,7 +36,7 @@ import {
   JudgeUploadTarget
 } from "@libreoj/judge-protocol";
 
-import { seededPreparation, skippedAiRequirements } from "./ai-requirements";
+import { linkedSubmission, seededPreparation, skippedAiRequirements } from "./ai-requirements";
 import { collectTaskFileUuids } from "./judge-task-files";
 import { JudgeClientChange, JudgeClientService, REDIS_CHANNEL_JUDGE_CLIENT_CHANGED } from "./judge-client.service";
 
@@ -711,6 +711,12 @@ export class JudgeGateway implements OnGatewayConnection, OnGatewayDisconnect, O
       state.capabilities.aiCapabilities?.datasetSeeds !== 1
     )
       skipRequirements.push(seededPreparation);
+    if (
+      (state.capabilities?.taskTypes ?? LEGACY_TASK_TYPES).includes(JudgeTaskType.Submission) &&
+      state.capabilities?.aiCapabilities?.linkedCpp !== 1 &&
+      !skipRequirements.includes(linkedSubmission)
+    )
+      skipRequirements.push(linkedSubmission);
     const threads = state.capabilities?.consumerThreads ?? 0;
     const background =
       active.filter(task => judgeWorkClass(task) === "background").length + (state.submissionTurn ? 1 : 0);

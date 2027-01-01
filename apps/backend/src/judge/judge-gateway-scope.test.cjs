@@ -766,7 +766,7 @@ test("judge clients that can't run AI programs with their execution profiles are
 test("while a contest runs, judge machines keep the policy's task threads for its submissions", async () => {
   const { gateway, queue, claimOptions, contest, connect } = fixture();
   gateway.judgePolicyService = { current: async () => ({ contestReservedThreads: 1, agingMinutes: 30 }) };
-  const options = liveContestOnly => ({ liveContestOnly, agingSeconds: 1800, skipRequirements: ["ai:datasetSeeds:1"] });
+  const options = liveContestOnly => ({ liveContestOnly, agingSeconds: 1800, skipRequirements: ["ai:datasetSeeds:1", "ai:linkedCpp:1"] });
   const a = await connect(1);
   await gateway.onCapabilities(a.client, capabilities({ consumerThreads: 3 }));
   contest.running = true;
@@ -796,7 +796,7 @@ test("while a contest runs, judge machines keep the policy's task threads for it
   queue.push(submissionTask("practice-5", []), submissionTask("practice-6", []));
   await gateway.onConsumeTask(c.client, 0);
   await gateway.onConsumeTask(legacy.client, 0);
-  assert.deepEqual(claimOptions, [options(false), options(false), options(false), { liveContestOnly: false, agingSeconds: 1800 }]);
+  assert.deepEqual(claimOptions, [options(false), options(false), options(false), { liveContestOnly: false, agingSeconds: 1800, skipRequirements: ["ai:linkedCpp:1"] }]);
 });
 
 async function consumeThreeThreads({ gateway, queue }, { client, emitted }, nextArrival) {
@@ -1090,14 +1090,14 @@ test("judge clients that build no 32-bit programs leave those tasks to ones that
   await gateway.onCapabilities(arm.client, capabilities({ protocolVersion: 5, architectures: ["64", "x32", 64] }));
   assert.deepEqual(stored.at(-1), [1, capabilities({ protocolVersion: 5, architectures: ["64"] })]);
   gateway.judgeQueueService.waitForJobs = async () => {
-    assert.deepEqual(claimOptions, [{ skipRequirements: ["32", "ai:datasetSeeds:1"] }]);
+    assert.deepEqual(claimOptions, [{ skipRequirements: ["32", "ai:datasetSeeds:1", "ai:linkedCpp:1"] }]);
     queue.push(submissionTask("task-1", []));
   };
   await gateway.onConsumeTask(arm.client, 0);
-  assert.deepEqual(claimOptions.at(-1), { skipRequirements: ["32", "ai:datasetSeeds:1"] });
+  assert.deepEqual(claimOptions.at(-1), { skipRequirements: ["32", "ai:datasetSeeds:1", "ai:linkedCpp:1"] });
   // With no judge client that builds them, it's sent them too
   fleet = ["64"];
-  assert.deepEqual(await consume(arm, "task-2"), { skipRequirements: ["ai:datasetSeeds:1"] });
+  assert.deepEqual(await consume(arm, "task-2"), { skipRequirements: ["ai:datasetSeeds:1", "ai:linkedCpp:1"] });
 
   // x86-64 ones build everything: nothing to skip, and the site's judge clients aren't even read
   fleet = ["64", "32"];
@@ -1105,22 +1105,22 @@ test("judge clients that build no 32-bit programs leave those tasks to ones that
   const x86 = await connect(2);
   await gateway.onCapabilities(x86.client, capabilities({ protocolVersion: 5, architectures: ["32", "64"] }));
   assert.deepEqual(stored.at(-1), [2, capabilities({ protocolVersion: 5, architectures: ["64", "32"] })]);
-  assert.deepEqual(await consume(x86, "task-3"), { skipRequirements: ["ai:datasetSeeds:1"] });
+  assert.deepEqual(await consume(x86, "task-3"), { skipRequirements: ["ai:datasetSeeds:1", "ai:linkedCpp:1"] });
   const legacy = await connect(3);
   await gateway.onCapabilities(legacy.client, capabilities({ protocolVersion: 4, runtime: runtime() }));
-  assert.deepEqual(await consume(legacy, "task-4"), { skipRequirements: ["ai:datasetSeeds:1"] });
+  assert.deepEqual(await consume(legacy, "task-4"), { skipRequirements: ["ai:datasetSeeds:1", "ai:linkedCpp:1"] });
   assert.equal(fleetReads, reads);
 
   // An older judge client on arm64 is known by its runtime; an invalid announcement of architectures is left out
   const oldArm = await connect(4);
   await gateway.onCapabilities(oldArm.client, capabilities({ protocolVersion: 4, runtime: runtime({ arch: "arm64" }), architectures: "64" }));
   assert.deepEqual(stored.at(-1), [4, capabilities({ protocolVersion: 4, runtime: runtime({ arch: "arm64" }) })]);
-  assert.deepEqual(await consume(oldArm, "task-5"), { skipRequirements: ["32", "ai:datasetSeeds:1"] });
+  assert.deepEqual(await consume(oldArm, "task-5"), { skipRequirements: ["32", "ai:datasetSeeds:1", "ai:linkedCpp:1"] });
 
   // Together with the live contest policy
   gateway.judgePolicyService = { current: async () => ({ contestReservedThreads: 0, agingMinutes: 30 }) };
-  assert.deepEqual(await consume(arm, "task-6"), { skipRequirements: ["32", "ai:datasetSeeds:1"], liveContestOnly: false, agingSeconds: 1800 });
-  assert.deepEqual(await consume(x86, "task-7"), { skipRequirements: ["ai:datasetSeeds:1"], liveContestOnly: false, agingSeconds: 1800 });
+  assert.deepEqual(await consume(arm, "task-6"), { skipRequirements: ["32", "ai:datasetSeeds:1", "ai:linkedCpp:1"], liveContestOnly: false, agingSeconds: 1800 });
+  assert.deepEqual(await consume(x86, "task-7"), { skipRequirements: ["ai:datasetSeeds:1", "ai:linkedCpp:1"], liveContestOnly: false, agingSeconds: 1800 });
 });
 
 test("admission caps a fourth simultaneous request and releases capacity after confirmed final progress", async () => {
@@ -1518,3 +1518,20 @@ for (const reason of ["canceled", "expired"]) {
     assert.equal(client.disconnected, true);
   });
 }
+
+test("linked interactive dispatch includes its C++ bridge, interactor and mapped header only", () => {
+  const { judgeTaskFiles } = require("./judge-task-files.ts");
+  const judgeInfo = {
+    interactor: { filename: "manager.cpp", language: "cpp" },
+    grader: { filename: "linked.cpp" },
+    extraSourceFiles: { cpp: { "task.h": "public.h" }, java: { "Task.java": "other.java" } },
+    subtasks: [{ testcases: [{ inputFile: "1.in" }] }]
+  };
+  const testData = { "manager.cpp": "1", "linked.cpp": "2", "public.h": "3", "1.in": "4", "other.java": "5", "unused.cpp":"6" };
+  const work = { kind: "submission", problemType: "Interaction", content: { language: "cpp" } };
+  const projected = judgeTaskFiles({ judgeInfo, testData }, work);
+  assert.deepEqual(projected.testData, { "manager.cpp":"1", "linked.cpp":"2", "public.h":"3", "1.in":"4" });
+  assert.deepEqual(projected.judgeInfo.extraSourceFiles, { cpp: { "task.h":"public.h" } });
+  assert.equal(judgeTaskFiles({ judgeInfo: { ...judgeInfo, grader: undefined }, testData }, work).testData["linked.cpp"], undefined);
+  assert.equal(Object.keys(testData).length, 6);
+});

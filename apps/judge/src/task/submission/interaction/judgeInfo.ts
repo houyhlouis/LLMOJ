@@ -62,6 +62,9 @@ export interface JudgeInfoInteraction {
     dependencies?: number[];
   }[];
 
+  /** C++ translation unit linked only into the contestant process. The separate interactor owns all private state. */
+  grader?: { filename: string };
+
   interactor: {
     interface: "stdio" | "shm";
     sharedMemorySize?: number;
@@ -93,6 +96,18 @@ export async function validateJudgeInfo(
   if (!(judgeInfo.interactor.filename in testData)) throw `Interactor ${judgeInfo.interactor.filename} doesn't exist.`;
 
   validateJudgeInfoExtraSourceFiles(judgeInfo, testData);
+  if (judgeInfo.grader) {
+    const { filename } = judgeInfo.grader;
+    if (
+      judgeInfo.interactor.interface !== "stdio" ||
+      typeof filename !== "string" ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9._-]*\.cpp$/.test(filename) ||
+      ["main.cpp", judgeInfo.interactor.filename].includes(filename) ||
+      Object.hasOwn(judgeInfo.extraSourceFiles?.cpp || {}, filename) ||
+      !Object.hasOwn(testData, filename)
+    )
+      throw "A linked interactive task requires a separate C++ grader and a standard-stream interactor.";
+  }
 }
 /* eslint-enable no-throw-literal */
 

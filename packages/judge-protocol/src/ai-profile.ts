@@ -91,6 +91,8 @@ export interface AiRoleProfile {
 export interface AiExecutionProfiles {
   version: typeof AI_PROFILE_VERSION;
   roles: Partial<Record<AiProfileRole, AiRoleProfile>>;
+  /** One entry per group in publication order. Samples use the problem limits. */
+  subtaskLimits?: { timeLimitMs: number; memoryLimitMiB: number }[];
 }
 
 /** Link the published helpers without eliminating unused functions. Only
@@ -112,7 +114,7 @@ export function selfEvalProfiles(profiles: AiExecutionProfiles): AiExecutionProf
       origin: "ai"
     };
   }
-  return { version: profiles.version, roles };
+  return { ...profiles, roles };
 }
 
 export function needsSelfEvalProbe(request: {
@@ -226,7 +228,12 @@ function parseRoleProfile(value: unknown): AiRoleProfile | null {
 
 /** A run's profiles, checked and copied field by field; null if they aren't valid. */
 export function parseAiExecutionProfiles(value: unknown): AiExecutionProfiles | null {
-  if (!isObject(value) || !hasOnly(value, ["version", "roles"]) || value.version !== AI_PROFILE_VERSION) return null;
+  if (
+    !isObject(value) ||
+    !hasOnly(value, ["version", "roles", "subtaskLimits"]) ||
+    value.version !== AI_PROFILE_VERSION
+  )
+    return null;
   if (!isObject(value.roles) || !hasOnly(value.roles, AI_PROFILE_ROLES)) return null;
   const roles: AiExecutionProfiles["roles"] = {};
   for (const role of AI_PROFILE_ROLES) {
@@ -239,7 +246,28 @@ export function parseAiExecutionProfiles(value: unknown): AiExecutionProfiles | 
       return null;
     roles[role] = profile;
   }
-  return { version: AI_PROFILE_VERSION, roles };
+  const profiles: AiExecutionProfiles = { version: AI_PROFILE_VERSION, roles };
+  if (value.subtaskLimits !== undefined) {
+    if (
+      !Array.isArray(value.subtaskLimits) ||
+      !value.subtaskLimits.length ||
+      value.subtaskLimits.length > 1000 ||
+      !roles.std
+    )
+      return null;
+    profiles.subtaskLimits = [];
+    for (const entry of value.subtaskLimits) {
+      if (
+        !isObject(entry) ||
+        !hasOnly(entry, ["timeLimitMs", "memoryLimitMiB"]) ||
+        !isWithin(entry.timeLimitMs, AI_PROFILE_LIMITS.timeLimitMs) ||
+        !isWithin(entry.memoryLimitMiB, AI_PROFILE_LIMITS.memoryLimitMiB)
+      )
+        return null;
+      profiles.subtaskLimits.push({ timeLimitMs: entry.timeLimitMs, memoryLimitMiB: entry.memoryLimitMiB });
+    }
+  }
+  return profiles;
 }
 
 // JSON with sorted keys, so that equal profiles have equal digests whatever order their fields were written in

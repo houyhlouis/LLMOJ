@@ -1,3 +1,8 @@
+// Long decimal inputs such as 10^30000000 need more space than a result
+// bundle. A large input travels separately and is still hashed end to end.
+export const AI_INPUT_BYTES = 32 * 1024 * 1024;
+export const AI_OUTPUT_BYTES = 16 * 1024 * 1024;
+export const generatedFileLimit = (name: string) => (/^[1-9]\d*\.in$/.test(name) ? AI_INPUT_BYTES : AI_OUTPUT_BYTES);
 export const AI_BUNDLE = "results-v1.bundle";
 export const AI_BUNDLE_LIMIT = 16 * 1024 * 1024;
 export const AI_BUNDLE_DATA = 12 * 1024 * 1024;

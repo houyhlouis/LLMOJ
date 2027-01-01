@@ -30,6 +30,15 @@ export const urlExample = () => JUDGES[urlJudges()[0] ?? "atcoder"].example;
 export interface AiUrlReviewData {
   judge: string;
   problemKey: string;
+  statementDigest?: string;
+  review?: {
+    sourceDigest?: string;
+    attachments?: string[];
+    missing?: ("input" | "output" | "type" | "samples")[];
+    samples?: "dialogue" | "unclassified" | "absent" | "harness";
+    linked?: boolean;
+    limits?: { timeMs: number; memoryMiB: number; count: number }[];
+  };
   canonicalUrl: string;
   retrievedAt: string;
   /** The limits in the page's own words */

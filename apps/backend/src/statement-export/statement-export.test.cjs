@@ -238,6 +238,7 @@ test("in a contest, the contest's own file I/O applies, never the problem's", ()
     output: "a.out"
   });
   assert.deepEqual(buildStatement({ ...base, type: "Interaction" }).io, { kind: "interactive" });
+  assert.deepEqual(buildStatement({ ...base, type: "Interaction", judgeInfo: { grader: {} } }).io, { kind: "grader" });
   assert.deepEqual(buildStatement({ ...base, type: "Communication", judgeInfo: { grader: {} } }).io, { kind: "grader" });
   const answer = buildStatement({ ...base, type: "SubmitAnswer" });
   assert.deepEqual([answer.io, answer.timeLimit, answer.memoryLimit], [{ kind: "answer" }, null, null]);

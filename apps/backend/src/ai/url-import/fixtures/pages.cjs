@@ -50,7 +50,7 @@ const atcoder = {
     "en_US",
     "Tracks",
     [
-      text("Score", "Score : $40$ points"),
+      text("AtCoder contest score", "Score : $40$ points\n\nThe local maximum is 100 points."),
       text("Description", "Count tracks with $N$ bends."),
       text("Constraints", "- $1 < N$\n- Integer"),
       text("Input", "From standard input:\n\n$N$ $K$  \n$A_1$"),

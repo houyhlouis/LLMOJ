@@ -14,7 +14,12 @@ import fs from "fs";
 import path from "path";
 
 import winston from "winston";
-import { aiContractDigest, type AiCompileOptions, type AiRuntimeIdentity } from "@libreoj/judge-protocol";
+import {
+  AI_INPUT_BYTES,
+  aiContractDigest,
+  type AiCompileOptions,
+  type AiRuntimeIdentity
+} from "@libreoj/judge-protocol";
 
 import { AI_RECEIPTS } from "./aiReceipts";
 
@@ -65,7 +70,11 @@ async function readKept(filename: string, binding?: string): Promise<Buffer | nu
   }
   try {
     const stat = await file.stat();
-    if (!stat.isFile() || stat.size > MAX_FILE + (binding ? DIGEST_BYTES : 0)) return null;
+    if (
+      !stat.isFile() ||
+      stat.size > (filename.endsWith(".in") ? AI_INPUT_BYTES : MAX_FILE) + (binding ? DIGEST_BYTES : 0)
+    )
+      return null;
     const raw = await file.readFile();
     if (!binding) return raw;
     if (raw.length < DIGEST_BYTES || raw.length !== stat.size) return null;
@@ -85,7 +94,7 @@ async function writeKept(
   binding?: string,
   isCanceled?: () => boolean
 ) {
-  if (binding && data.length > MAX_FILE) return;
+  if (binding && data.length > (name.endsWith(".in") ? AI_INPUT_BYTES : MAX_FILE)) return;
   await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
   const temporary = path.join(directory, `.${name}.${crypto.randomUUID()}`);
   try {
@@ -239,7 +248,7 @@ export class GeneratorInputs {
           // eslint-disable-next-line no-await-in-loop -- Once per run
           this.kept += (await fs.promises.lstat(path.join(this.directory, file)).catch(() => ({ size: 0 }))).size;
       }
-      if (this.kept + bytes > this.limit || input.length > MAX_FILE) return;
+      if (this.kept + bytes > this.limit || input.length > AI_INPUT_BYTES) return;
       await writeKept(this.directory, name, input, 0o400, this.binding && `${this.binding}:${name}`);
       this.kept += bytes;
       await touch(path.dirname(this.directory));

@@ -161,6 +161,10 @@ return {
     grader_filename: "Grader 源文件"
   },
   interactor: {
+    grader_description:
+      "将提供 main 和回调的 C++ 适配器与选手代码链接。隐藏输入、交互次数和计分由独立交互库管理。请选择标准输入输出并在下方添加公开的头文件。",
+    submission_grader:
+      "请提交题目要求的 C++ 函数，无需编写 main。评测程序提供回调函数并调用你的函数。请按题面要求包含头文件。",
     interactor: "交互器",
     interfaces: {
       stdio: "标准输入/输出",

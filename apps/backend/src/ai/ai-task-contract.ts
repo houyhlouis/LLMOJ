@@ -1,4 +1,9 @@
-import { aiContractDigest, type AiTaskContract, type AiTaskInterface } from "@libreoj/judge-protocol";
+import {
+  linkedContractValid,
+  aiContractDigest,
+  type AiTaskContract,
+  type AiTaskInterface
+} from "@libreoj/judge-protocol";
 
 import { AiError } from "./ai.types";
 
@@ -18,7 +23,11 @@ export function parseTaskContract(value: unknown): AiTaskContract {
     persistent_duplex: "two_live_isolated_roles"
   };
   if (
-    !fieldsOnly(c, ["version", "mode", "lifetime", "interface", "roles", "framing", "scoring"]) ||
+    !fieldsOnly(c, ["version", "mode", "lifetime", "interface", "roles", "framing", "scoring", "linked"]) ||
+    (c.linked !== undefined &&
+      (!fieldsOnly(c.linked, ["version", "style", "entryPoint", "callbacks", "result", "cost"]) ||
+        (c.linked.cost !== undefined &&
+          !fieldsOnly(c.linked.cost, ["metric", "reset", "maximum", "invocations", "aggregate", "curve"])))) ||
     !fieldsOnly(c.scoring, ["scope", "reduction", "metric"]) ||
     !fieldsOnly(c.interface, ["headers", "functions"]) ||
     typeof c.mode !== "string" ||
@@ -65,6 +74,7 @@ export function parseTaskContract(value: unknown): AiTaskContract {
         !["contestant", "grader"].includes(f.owner) ||
         !c.roles.some(r => r.name === f.role)
     ) ||
+    (c.linked !== undefined && !linkedContractValid(c)) ||
     (c.mode === "persistent_duplex" && (c.roles.length < 2 || !c.interface.functions.length))
   )
     throw new AiError("INVALID_AI_TASK_CONTRACT");

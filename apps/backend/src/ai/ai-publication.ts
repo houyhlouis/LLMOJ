@@ -6,6 +6,7 @@ import {
   AiManifestFileEntity,
   ManifestFile
 } from "./ai-testdata-manifest.entity";
+import { reviewedCount } from "./ai-reviewed-installation";
 import { compatibleLegacyJudging, matchesPublicationBase } from "./ai-testdata-plan";
 import type { AiJobEntity } from "./ai.entity";
 
@@ -96,8 +97,10 @@ export function manifestPublication(
       proof.count < 0
     )
       return inactive("unknown");
-    if (!current || current.dataVersion !== proof.dataVersion) return inactive("superseded");
-    if (current.count !== proof.count) return inactive("unknown");
+    if (!current) return inactive("superseded");
+    const count = current.dataVersion === proof.dataVersion ? proof.count : reviewedCount(row, current.dataVersion);
+    if (count === null) return inactive("superseded");
+    if (current.count !== count) return inactive("unknown");
     return { publication: { state: "active", activated: current.count }, reference: proof.reference };
   }
   if (row.installed) return inactive("unknown");
@@ -139,7 +142,7 @@ export async function readPublications(
   });
   const live = manifests.filter(row => row.state === "pending" || (row.state === "approved" && row.installed));
   const problemIds = [...new Set(live.map(row => row.problemId))];
-  const pending = live.filter(row => row.state === "pending" && row.evidence.baseVersion === 2);
+  const pending = live.filter(row => row.state === "pending" && row.evidence.baseVersion !== undefined);
   const legacy = live.filter(row => row.state === "pending" && row.evidence.baseVersion === undefined);
   const staged = legacy.length
     ? await manager.findBy(AiManifestFileEntity, { manifestId: In(legacy.map(row => row.id)) })
@@ -176,7 +179,7 @@ export async function readPublications(
         identity = judgingIdentity(types, sampleLimit, problem, info.judgeInfo as Manifest["judgeInfo"], rows, sample);
       if (row.state === "pending" && byJob.get(row.jobId).status !== "cancelled") {
         const snapshot: AiProblemSnapshot =
-          row.evidence.baseVersion === 2
+          row.evidence.baseVersion !== undefined
             ? {
                 id: problem.id,
                 type: problem.type,

@@ -15,7 +15,7 @@ import {
   checkCodeFileExtension
 } from "@/interfaces/CodeLanguage";
 import { useLocalizer } from "@/utils/hooks";
-import { Segment, Form, Header, Menu, Input } from "semantic-ui-react";
+import { Segment, Form, Header, Menu, Input, Message } from "semantic-ui-react";
 import TestDataFileSelector from "../common/TestDataFileSelector";
 import CodeLanguageAndOptions from "@/components/CodeLanguageAndOptions";
 import { actsAsButton } from "@/utils/keyboard";
@@ -47,6 +47,7 @@ interface InteractorConfig {
 
 interface JudgeInfoWithInteractor {
   interactor: InteractorConfig;
+  grader?: { filename: string };
 }
 
 export type JudgeInfoInteraction = JudgeInfoWithMeta &
@@ -90,7 +91,7 @@ let InteractionProblemEditor: React.FC<InteractionProblemEditorProps> = props =>
   const _ = useLocalizer("problem_judge_settings");
 
   const interactorInterfaces: InteractorInterface[] = ["stdio", "shm"];
-  const interactor = props.judgeInfo.interactor;
+  const { interactor, grader } = props.judgeInfo;
   function onUpdateInteractor(delta: Partial<InteractorConfig>) {
     props.onUpdateJudgeInfo(({ interactor }) => ({
       interactor: Object.assign({}, interactor, delta)
@@ -202,6 +203,29 @@ let InteractionProblemEditor: React.FC<InteractionProblemEditorProps> = props =>
             </Form.Group>
           </div>
         </Segment>
+        <Form.Checkbox
+          disabled={props.pending}
+          label={_(".communication.use_grader")}
+          checked={!!grader}
+          onChange={(_event, { checked }) =>
+            props.onUpdateJudgeInfo({
+              grader: checked ? { filename: "" } : null
+            })
+          }
+        />
+        {grader && (
+          <>
+            <Message info content={_(".interactor.grader_description")} />
+            <TestDataFileSelector
+              type="FormSelect"
+              label={_(".communication.grader_filename")}
+              placeholder={_(".interactor.filename_no_file")}
+              value={grader.filename}
+              testData={props.testData}
+              onChange={filename => !props.pending && props.onUpdateJudgeInfo({ grader: { filename } })}
+            />
+          </>
+        )}
       </Form>
       <SubtasksEditor {...props} options={subtasksEditorOptions} />
       <ExtraSourceFilesEditor {...props} />
@@ -217,7 +241,8 @@ const judgeInfoProcessor: JudgeInfoProcessor<JudgeInfoInteraction> = {
       {},
       MetaEditor.parseJudgeInfo(raw, testData, metaEditorOptions),
       {
-        interactor: parseInteractorConfig(raw.interactor || {}, testData)
+        interactor: parseInteractorConfig(raw.interactor || {}, testData),
+        ...(raw.grader && { grader: { filename: typeof raw.grader.filename === "string" ? raw.grader.filename : "" } })
       },
       SubtasksEditor.parseJudgeInfo(raw, testData, subtasksEditorOptions),
       ExtraSourceFilesEditor.parseJudgeInfo(raw, testData)
@@ -225,6 +250,7 @@ const judgeInfoProcessor: JudgeInfoProcessor<JudgeInfoInteraction> = {
   },
   normalizeJudgeInfo(judgeInfo) {
     MetaEditor.normalizeJudgeInfo(judgeInfo, metaEditorOptions);
+    if (!judgeInfo.grader) delete judgeInfo.grader;
     if (!judgeInfo.interactor.sharedMemorySize) delete judgeInfo.interactor.sharedMemorySize;
     if (judgeInfo.interactor.timeLimit == null) delete judgeInfo.interactor.timeLimit;
     if (judgeInfo.interactor.memoryLimit == null) delete judgeInfo.interactor.memoryLimit;

@@ -41,6 +41,7 @@ import {
   CONTROL_WALL_MS,
   validProtocolRequest,
   taskCapabilityGaps,
+  generatedFileLimit,
   type AiRunnerCapabilities,
   type AiTaskContract
 } from "@libreoj/judge-protocol";
@@ -133,7 +134,6 @@ type RunnerOperation = Pick<AiExecutionProvenance, "origin" | "result" | "task" 
 
 const OBJECT_PREFIX = `${TEMPORARY_OBJECT_PREFIX}ai-execution/`;
 const MAX_REQUEST = 16 * 1024 * 1024;
-const MAX_FILE = 16 * 1024 * 1024;
 const MAX_TOTAL = 8 * 1024 * 1024 * 1024;
 const MAX_FILES = 20000;
 // What a generation writes, as the AI runner names its files: the test data (1.in, 1.out, …) and the sources it
@@ -1286,7 +1286,7 @@ export class AiExecutionService
         names.has(file.name) ||
         !Number.isSafeInteger(file.size) ||
         file.size < 0 ||
-        file.size > MAX_FILE ||
+        file.size > generatedFileLimit(file.name) ||
         (!execution.result.bundle && allowed.get(file.name) !== file.size) ||
         typeof file.sha256 !== "string" ||
         !SHA256.test(file.sha256)
@@ -1860,7 +1860,7 @@ export class AiExecutionService
         names.has(file.name) ||
         !Number.isSafeInteger(file.size) ||
         file.size < 0 ||
-        file.size > MAX_FILE
+        file.size > generatedFileLimit(file.name)
       )
         return [];
       names.add(file.name);
@@ -1906,7 +1906,7 @@ export class AiExecutionService
         names.has(file.name) ||
         !Number.isSafeInteger(file.size) ||
         file.size < 0 ||
-        file.size > AI_EVIDENCE_LIMITS.artifactBytes
+        file.size > (file.name.endsWith(".input") ? AI_EVIDENCE_LIMITS.inputBytes : AI_EVIDENCE_LIMITS.artifactBytes)
       )
         return [];
       names.add(file.name);

@@ -272,7 +272,7 @@ test("every actually supported language remains submittable, with option validat
   assert(isContestLanguageAllowed(["cpp"], "cpp", cpp("c++11")));
 });
 
-test("contest statement exposes only a safe Communication grader capability", async () => {
+test("contest statement exposes only a safe linked grader capability", async () => {
   const { contestProblems: service, access } = fixture(["python", "cpp:c++17"]);
   const internal = {
     timeLimit: 3000,
@@ -287,7 +287,8 @@ test("contest statement exposes only a safe Communication grader capability", as
   for (const [type, judgeInfo, expected] of [
     ["Communication", internal, true],
     ["Communication", { ...internal, grader: undefined }, false],
-    ["Interaction", internal, false],
+    ["Interaction", internal, true],
+    ["Interaction", { ...internal, grader: undefined }, false],
     ["Traditional", internal, false],
     ["SubmitAnswer", internal, false]
   ]) {

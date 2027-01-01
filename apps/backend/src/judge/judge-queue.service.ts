@@ -24,7 +24,7 @@ import {
 } from "./judge-task-service.interface";
 import { JudgeTaskProgress } from "./judge-task-progress.interface";
 import { JudgeJobAttemptEntity, JudgeJobAttemptOutcome, JudgeJobEntity, JudgeJobState } from "./judge-job.entity";
-import { preparedAiRequirements, selfEvalRequirements } from "./ai-requirements";
+import { preparedAiRequirements, selfEvalRequirements, submissionRequirements } from "./ai-requirements";
 import { taskArchitectures } from "./judge-architecture";
 
 import { afterPrimary } from "../database/primary-key";
@@ -602,6 +602,7 @@ export class JudgeQueueService implements OnModuleInit, OnApplicationBootstrap, 
 
     // Jobs from earlier backends may not declare all their requirements.
     const required = skip.length ? taskArchitectures(task.extraInfo) : [];
+    if (job.type === JudgeTaskType.Submission && skip.length) required.push(...submissionRequirements(task.extraInfo));
     if (job.type === JudgeTaskType.AiExecution && skip.length)
       required.push(...preparedAiRequirements(task.extraInfo, skip));
     if (job.type === JudgeTaskType.SelfEvalPrepare && skip.length)

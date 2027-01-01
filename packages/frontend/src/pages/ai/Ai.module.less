@@ -1344,3 +1344,16 @@
     font-weight: 700;
   }
 }
+
+.judgeReview {
+  margin: 1rem 0;
+  padding: 1rem;
+  min-width: 0;
+  border: 1px solid rgba(100,115,130,.32);
+  border-radius: .35rem;
+  legend {padding: 0 .4rem;font-weight:600}
+  label { display:block; margin:.7rem 0; }
+  select,textarea,input[type="number"] {display:block;width:100%;margin-top:.35rem;}
+  input[type="checkbox"] { vertical-align: middle; }
+  .judgeColumns {display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:0 1rem;}
+}

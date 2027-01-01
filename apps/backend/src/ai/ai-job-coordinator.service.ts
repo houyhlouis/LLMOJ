@@ -17,6 +17,7 @@ import type { AiAction } from "./ai.entity";
 import { traceWriter } from "./observability/writer";
 import { withJobEvents, sweepEvents } from "./observability/events";
 import { measure, milestone, currentSpan, wallWait, logicalId } from "./observability/trace";
+import { importRoute, registerImportMetrics } from "./observability/imports";
 import { registerAuthoringMetrics } from "./observability/authoring";
 import { recordQueueWait } from "./ai-job-metrics";
 import { currentModelDispatch } from "./ai-model-dispatch";
@@ -85,7 +86,10 @@ import { AuditService, AuditLogObjectType } from "../audit/audit.service";
 
 /** Runs a job's steps; the workflow service registers itself. */
 export interface AiWorkflowRunner {
-  problemSnapshot(problem: ProblemEntity, manager?: EntityManager): Promise<{ statementRevision: string }>;
+  problemSnapshot(
+    problem: ProblemEntity,
+    manager?: EntityManager
+  ): Promise<{ statementRevision: string; judgeInfo?: unknown }>;
   canDiscuss(owner: UserEntity, manager?: EntityManager): Promise<boolean>;
   execute(job: AiJobEntity): Promise<void>;
   beforeGeneration(job: AiJobEntity): Promise<void>;
@@ -137,6 +141,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
     this.stops = worker;
   }
 
+  observeImportPreview?: ReturnType<typeof registerImportMetrics>;
   private metricWorkerErrors: { inc(labels: { stage: string }): void };
 
   private workerErrorLoggedAt = -Infinity;
@@ -338,19 +343,17 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
             !!(task.testdata && (problem?.type ?? input.problemType ?? "Traditional") !== "Traditional")
         )
           throw new AiError("AI_SCOPE_CHANGED");
+        const reviewed =
+          problem && request.expectedRevision ? await this.workflow.problemSnapshot(problem, manager) : undefined;
+        if (reviewed && reviewed.statementRevision !== request.expectedRevision)
+          throw new AiError("PROBLEM_CHANGED_DURING_AI");
         if (request.scopeDigest) {
           if (
             request.scopeDigest !==
-            scopeDigest(owner.id, request, config, limits, settings, input.urlMaterial?.statement)
+            scopeDigest(owner.id, request, config, limits, settings, input.urlMaterial?.statement, reviewed?.judgeInfo)
           )
             throw new AiError("AI_SCOPE_CHANGED");
         }
-        if (
-          problem &&
-          request.expectedRevision &&
-          (await this.workflow.problemSnapshot(problem, manager)).statementRevision !== request.expectedRevision
-        )
-          throw new AiError("PROBLEM_CHANGED_DURING_AI");
         const repository = manager.getRepository(AiJobEntity);
         if (projected) await repository.update(projected.id, { clientOperationId: null, requestDigest: null });
         if (input.problemId) {
@@ -371,6 +374,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
                   ) &&
                   (existing.input.workflow || "default") === (input.workflow || "default") &&
                   !!existing.input.skipTutorial === !!input.skipTutorial &&
+                  JSON.stringify(existing.input.judgeReview) === JSON.stringify(input.judgeReview) &&
                   JSON.stringify(existing.input.metadataSteps) === JSON.stringify(input.metadataSteps) &&
                   (input.action !== "translate" ||
                     (existing.input.translationTarget === input.translationTarget &&
@@ -389,11 +393,13 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
         const captured: AiJobEntity["input"] = {
           features,
           authoring: 1,
+          ...(features.groupScoring && features.authoringRecovery && { scoringPlanVersion: 2 as const }),
           confirmedSettings,
           confirmedRevision: request.expectedRevision,
           settings,
           candidatePreview: review || (task.testdata && settings.review),
           candidateSubmissionIds: input.candidateSubmissionIds,
+          ...(input.judgeReview && { judgeReview: input.judgeReview }),
           ...(input.action === "translate"
             ? { translationTarget: input.translationTarget, translationMode: input.translationMode }
             : {}),
@@ -465,6 +471,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           input: captured,
           state: {
             completed: [],
+            ...(input.action === "import" && { importRoute: importRoute(input) }),
             ...(engine === "graph"
               ? { graphBase: EMPTY_HEAD, sharedQualificationOffset: randomInt(4096, 1073741824) }
               : {}),
@@ -917,6 +924,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
   private registerMetrics() {
     if (!this.metricsService) return;
     registerAuthoringMetrics(this.metricsService, sql => this.db.query(sql));
+    this.observeImportPreview = registerImportMetrics(this.metricsService, sql => this.db.query(sql));
     this.metricWorkerErrors = this.metricsService.counter("libreoj_ai_worker_errors", ["stage"]);
     const jobs = sharedReading(async () => {
       const [row]: Record<string, string | number | null>[] = await this.db.query(

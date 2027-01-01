@@ -2,8 +2,18 @@ import { aiContractDigest, type AiOutputComparison } from "@libreoj/judge-protoc
 
 import type { AiProblemSnapshot } from "./ai-artifact-publisher.service";
 import { AuthoringError, recoveryEnabled, type ValidationField } from "./ai-authoring-validation";
-import { initialContract, initialLimits, initialRecord, initialSubtask, initialIo } from "./ai-initial-plan";
+import {
+  type CheckerMode,
+  initialContract,
+  initialLimits,
+  initialRecord,
+  initialSubtask,
+  initialGroup,
+  initialIo
+} from "./ai-initial-plan";
 import { COVERAGE_SCORE_TOLERANCE } from "./ai-case-allocation";
+import { readCheckerExample } from "./ai-checker-example";
+import { multipleAnswers, specialJudge, sourceScoringStyle } from "./ai-judge-detection";
 import { parseAiImportHints } from "./ai-import-hints";
 import { checkProposalShape } from "./ai-plan-schema";
 import { outputCaseRule } from "./ai-output-rules";
@@ -16,7 +26,16 @@ import { AiError } from "./ai.types";
 import type { Checker } from "../problem-type/common/checker";
 
 type FileIo = { inputFilename: string; outputFilename: string } | null;
-type Subtask = { id: number; points: number; constraints?: string; coverage?: string[] };
+type Subtask = {
+  id: number;
+  points: number;
+  constraints?: string;
+  coverage?: string[];
+  scoringType?: "Sum" | "GroupMin" | "GroupMul";
+  dependencies?: number[];
+  timeLimitMs?: number | null;
+  memoryLimitMiB?: number | null;
+};
 export type TestPlan = {
   subtasks: Subtask[];
   needsSpj: boolean;
@@ -52,21 +71,22 @@ const fields = [
   "communicationMode"
 ];
 
-function decodeSubtasks(value: unknown, resumed: boolean, coverageMode = false): Subtask[] {
-  if (!Array.isArray(value))
-    throw new AuthoringError(value === undefined ? "missing_field" : "type_mismatch", "subtasks");
-  if (!value.length || value.length > initialLimits.subtasks)
+function decodeSubtasks(items: unknown, resumed: boolean, coverageMode = false, groups = false): Subtask[] {
+  if (!Array.isArray(items))
+    throw new AuthoringError(items === undefined ? "missing_field" : "type_mismatch", "subtasks");
+  if (!items.length || items.length > initialLimits.subtasks)
     throw new AuthoringError("out_of_range", "subtasks", undefined, initialLimits.subtasks);
   const ids = new Set<number>();
   let score = 0;
-  const subtasks = value.map((item, index) => {
-    const { id, points, constraints, coverage } = initialRecord(
+  const subtasks = items.map((item, index) => {
+    const value = initialRecord(
       item,
-      initialSubtask.required,
+      (groups ? initialGroup : initialSubtask).required,
       "subtask",
       index,
-      !resumed
+      !resumed || groups
     );
+    const { id, points, constraints, coverage } = value;
     if (!integer(id, initialLimits.id))
       throw new AuthoringError(
         typeof id === "number" ? "out_of_range" : "type_mismatch",
@@ -80,6 +100,28 @@ function decodeSubtasks(value: unknown, resumed: boolean, coverageMode = false):
     ids.add(id);
     score += points;
     const row: Subtask = { id, points };
+    if (groups) {
+      if (id !== index + 1) throw new AuthoringError("out_of_range", "id", index);
+      const { scoringType, dependencies } = value;
+      if (scoringType !== "Sum" && scoringType !== "GroupMin" && scoringType !== "GroupMul")
+        throw new AuthoringError("type_mismatch", "scoringType", index);
+      if (
+        !Array.isArray(dependencies) ||
+        dependencies.length > index ||
+        new Set(dependencies).size !== dependencies.length ||
+        dependencies.some(d => !integer(d, index))
+      )
+        throw new AuthoringError("out_of_range", "dependencies", index);
+      row.scoringType = scoringType;
+      row.dependencies = [...dependencies].sort((a, b) => a - b);
+      for (const key of ["timeLimitMs", "memoryLimitMiB"] as const) {
+        const limit = key === "timeLimitMs" ? initialLimits.time : initialLimits.memory;
+        const resource = value[key];
+        if (resource !== null && !integer(resource, limit))
+          throw new AuthoringError("out_of_range", key, index, limit, "INVALID_AI_RESOURCE_LIMITS");
+        row[key] = resource as number | null;
+      }
+    }
     if (!resumed || constraints !== undefined) {
       if (typeof constraints !== "string") throw new AuthoringError("type_mismatch", "constraints", index);
       if (!constraints.trim()) throw new AuthoringError("empty_text", "constraints", index);
@@ -179,7 +221,7 @@ export function cleanSavedPlan(state: AiJobEntity["state"]) {
   }
   try {
     validateFields(state.plan);
-    decodeSubtasks(state.plan.subtasks, true);
+    decodeSubtasks(state.plan.subtasks, true, false, state.plan.subtasks?.[0]?.scoringType !== undefined);
   } catch (error) {
     delete state.plan;
     throw error;
@@ -229,6 +271,21 @@ export function configuredChecker(
 }
 
 /** Resolve the model's proposal before persisting anything. Only the server supplies the effective I/O and checker. */
+export function requiredCheckerTest(
+  job: Pick<AiJobEntity, "input">,
+  snapshot: AiProblemSnapshot
+): CheckerMode | undefined {
+  if (job.input?.scoringPlanVersion !== 2 || job.input?.verification || snapshot.type !== "Traditional")
+    return undefined;
+  const mode = job.input.judgeReview?.checker;
+  if (mode === "points") return "points";
+  const text = snapshot.statements?.flatMap(s => s.contentSections?.map(c => c.text) || []).join("\n") || "";
+  if (mode === "constructive" || multipleAnswers(text)) return "constructive";
+  if (mode === "tolerance" || hasFloatingOutputTolerance(snapshot.statements)) return "tolerance";
+  if (specialJudge(text) || (mode === "existing" && snapshot.judgeInfo?.checker?.type === "custom")) return "special";
+  return undefined;
+}
+
 export function resolveTestPlan(
   job: AiJobEntity,
   snapshot: AiProblemSnapshot,
@@ -236,9 +293,12 @@ export function resolveTestPlan(
   options: { resumed: boolean; fileIo: FileIo; problemType: string; communicationMode: "grader" | "run-twice" }
 ): TestPlan {
   const strict = !options.resumed && recoveryEnabled(job.input, job.state);
+  const check = requiredCheckerTest(job, snapshot);
   const proposed = validateFields(
     value,
-    strict ? initialContract(options.problemType, options.communicationMode).fields : undefined
+    strict
+      ? initialContract(options.problemType, options.communicationMode, job.input.scoringPlanVersion, check).fields
+      : undefined
   );
   if (strict && options.problemType === "Communication" && proposed.communicationMode !== options.communicationMode)
     throw new AuthoringError("protocol_conflict", "communicationMode", undefined, undefined, "INVALID_AI_PROTOCOL");
@@ -253,7 +313,12 @@ export function resolveTestPlan(
   if (!integer(time, initialLimits.time) || !integer(memory, initialLimits.memory))
     throw new AiError("INVALID_AI_RESOURCE_LIMITS");
   const plan: TestPlan = {
-    subtasks: decodeSubtasks(proposed.subtasks, options.resumed, job.input.allocationMode === "coverage"),
+    subtasks: decodeSubtasks(
+      proposed.subtasks,
+      options.resumed,
+      job.input.allocationMode === "coverage",
+      job.input.scoringPlanVersion === 2
+    ),
     needsSpj: proposed.needsSpj === true,
     timeLimitMs: time,
     memoryLimitMiB: memory,
@@ -261,6 +326,16 @@ export function resolveTestPlan(
     outputComparison: proposed.outputComparison === "lines" ? "lines" : "tokens",
     caseSensitive: proposed.caseSensitive !== false
   };
+  const review = job.input.judgeReview;
+  const text = snapshot.statements?.flatMap(s => s.contentSections?.map(c => c.text) || []).join("\n") || "";
+  if (job.input.scoringPlanVersion === 2) {
+    for (const group of plan.subtasks) {
+      if (review?.confirmed && review.scoring && review.scoring !== "source") group.scoringType = review.scoring;
+      else if (group.scoringType === "Sum" && sourceScoringStyle(text) === "GroupMin") group.scoringType = "GroupMin";
+      if (review?.confirmed && review.timeLimit) group.timeLimitMs = null;
+      if (review?.confirmed && review.memoryLimit) group.memoryLimitMiB = null;
+    }
+  }
   if (typeof proposed.spjReason === "string") plan.spjReason = proposed.spjReason;
   if (options.problemType !== "Traditional") {
     const { protocolInputFormat, protocolDescription } = proposed;
@@ -278,18 +353,61 @@ export function resolveTestPlan(
       (options.problemType === "Communication" && options.communicationMode === "grader")
     )
       plan.publicInterface = decodeInterface(proposed.publicInterface);
-    plan.communicationMode = options.communicationMode;
+    if (options.problemType === "Communication") plan.communicationMode = options.communicationMode;
     plan.needsSpj = false;
     return plan;
   }
+  const selection = review?.checker ?? "auto";
+  if (check) {
+    const example = readCheckerExample(
+      options.resumed ? job.state.checkerExample : proposed.checkerExample,
+      check,
+      plan.subtasks.length
+    );
+    job.state.checkerExample = example;
+    plan.needsSpj = true;
+  }
+  const constructive = multipleAnswers(text);
+  const tolerance = hasFloatingOutputTolerance(snapshot.statements);
   const current = configuredChecker(job, snapshot);
+  if (
+    (selection === "existing" && !current) ||
+    (selection === "exact" && (constructive || tolerance || check)) ||
+    (selection === "tolerance" && (!tolerance || constructive)) ||
+    (current &&
+      selection !== "auto" &&
+      selection !== "existing" &&
+      (selection === "exact"
+        ? ["custom", "floats"].includes(current.type)
+        : selection === "tolerance"
+          ? !["custom", "floats"].includes(current.type)
+          : current.type !== "custom"))
+  )
+    throw new AiError("AI_CHECKER_CONFLICT");
   if (current) {
+    if (check && current.type !== "custom" && !(check === "tolerance" && current.type === "floats"))
+      throw new AiError("AI_CHECKER_CONFLICT");
     plan.needsSpj = current.type === "custom";
     if (current.type === "tokens" || current.type === "lines") {
       plan.outputComparison = current.type;
       plan.caseSensitive = current.caseSensitive;
     }
     return plan;
+  }
+  if (selection === "points") {
+    plan.needsSpj = true;
+    const instruction =
+      "Score each output on the published continuous or partial scale. Return testlib points from 0 through 100. Full credit is exactly 100 and malformed or invalid output earns zero.";
+    if (!plan.spjReason?.includes(instruction))
+      plan.spjReason = [plan.spjReason, instruction].filter(Boolean).join(" ");
+  }
+  if (selection === "exact") plan.needsSpj = false;
+  if (selection === "constructive" || constructive) {
+    plan.needsSpj = true;
+    const instruction =
+      "Validate the contestant's complete construction and objective independently. Accept every valid alternative, even if different from the reference. Reject infeasible, malformed, excess or suboptimal answers.";
+    if (!plan.spjReason?.includes(instruction))
+      plan.spjReason = [plan.spjReason, instruction].filter(Boolean).join(" ");
   }
   const rule = outputCaseRule(snapshot.statements);
   if (rule.caseSensitive != null) plan.caseSensitive = rule.caseSensitive;

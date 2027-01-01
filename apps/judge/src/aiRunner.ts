@@ -54,7 +54,9 @@ import {
   type AiFailureKind,
   type AiOutputComparison,
   type AiReplayRequest,
-  type AiReplayRun
+  type AiReplayRun,
+  AI_INPUT_BYTES,
+  generatedFileLimit
 } from "@libreoj/judge-protocol";
 
 import winston from "winston";
@@ -103,7 +105,7 @@ import {
   qualitySources,
   validateQuality
 } from "./aiQuality";
-import { describe, detailsOf, reclassify, runnerDiagnostic, within } from "./aiFailure";
+import { describe, detailsOf, reclassify, runnerDiagnostic, runningSubtask, within } from "./aiFailure";
 import { LocalOperations, operationDirectory, pruneScratchOutputs } from "./aiLocalOperations";
 import { CancelScope, runInTurn } from "./cancelScope";
 import { CanceledError } from "./error";
@@ -485,7 +487,14 @@ export function validate(request: Request) {
       validating)
   )
     throw new Error("Unsupported shared qualification request");
-  if (request.graderCode && request.problemType !== "Communication") throw new Error("A grader requires Communication");
+  if (request.graderCode && !protocol) throw new Error("A grader requires a protocol task");
+  if (
+    request.problemType === "Interaction" &&
+    request.graderCode &&
+    (!request.taskContract?.interface?.functions?.some(f => f.owner === "contestant") ||
+      request.taskContract.mode !== "interactive_stdio")
+  )
+    throw new Error("A linked interactor requires a contestant entry point");
   const validName = (name: string) => typeof name === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(name);
   if (
     request.extraSourceFiles != null &&
@@ -586,6 +595,7 @@ export function validate(request: Request) {
       !Number.isSafeInteger(testcase.subtask) ||
       testcase.subtask < 1 ||
       testcase.subtask > 1000 ||
+      (request.profiles?.subtaskLimits && testcase.subtask > request.profiles.subtaskLimits.length) ||
       !Number.isSafeInteger(testcase.seed) ||
       testcase.seed < 0 ||
       testcase.seed > 2147483647
@@ -886,7 +896,7 @@ async function execute(
   generatorDraw?: AiGeneratorDraw,
   observed?: (score: number, measure?: AiExecutionMeasure) => void
 ): Promise<Buffer> {
-  const profile = roleProfile(request.profiles, name);
+  const profile = roleProfile(request.profiles, name, runningSubtask());
   checkBatch();
   return await runTaskQueued({ memory: profile.memoryLimitMiB, ai: true }, async (taskDirectory, disposer) => {
     const working = path.join(taskDirectory, "working");
@@ -1033,7 +1043,10 @@ async function execute(
           outputMeasures.set(outputFile, measure);
           return Buffer.alloc(0);
         }
-        const bytes = await readRegular(path.join(working, fileIo?.outputFilename || "stdout"));
+        const bytes = await readRegular(
+          path.join(working, fileIo?.outputFilename || "stdout"),
+          name === "make" ? AI_INPUT_BYTES : MAX_FILE
+        );
         outputMeasures.set(bytes, measure);
         return bytes;
       } catch (error) {
@@ -1103,7 +1116,7 @@ async function executeProtocol(
 ) {
   const communication = request.problemType === "Communication";
   const program = communication ? "manager" : "interactor";
-  const solution = roleProfile(request.profiles, "std");
+  const solution = roleProfile(request.profiles, "std", runningSubtask());
   const helper = roleProfile(request.profiles, program);
   const judgeInfo = {
     timeLimit: solution.timeLimitMs,
@@ -1610,7 +1623,7 @@ async function generateWithSamples(
         build: key,
         input: await hashData(input),
         arguments: parameters,
-        profile: roleProfile(request.profiles, name),
+        profile: roleProfile(request.profiles, name, runningSubtask()),
         runtime,
         policy: `execution-v${AI_EXECUTION_PROTOCOL_VERSION}`
       },
@@ -1639,8 +1652,8 @@ async function generateWithSamples(
   async function publish(filename: string, contents: Buffer | string) {
     if (validating || request.operation === "qualify") return;
     totalBytes += Buffer.byteLength(contents);
-    if (Buffer.byteLength(contents) > MAX_FILE || totalBytes > MAX_TOTAL)
-      throw new Error("Generated data exceeds the 16 MiB/file or 8 GiB/job limit");
+    if (Buffer.byteLength(contents) > generatedFileLimit(filename) || totalBytes > MAX_TOTAL)
+      throw new Error("Generated data exceeds the 32 MiB input, 16 MiB output or 8 GiB job limit");
     const space = await (
       fs.promises as unknown as { statfs: (filename: string) => Promise<{ bavail: number; bsize: number }> }
     ).statfs(layout.outputRoot);
@@ -1658,7 +1671,7 @@ async function generateWithSamples(
     const replacementBytes = input.length + answer.length;
     const replacedBytes = old[0].size + old[1].size;
     if (
-      input.length > MAX_FILE ||
+      input.length > AI_INPUT_BYTES ||
       answer.length > MAX_FILE ||
       totalBytes - replacedBytes + replacementBytes > MAX_TOTAL
     )

@@ -135,7 +135,10 @@ async function fetchData(idType: "id" | "displayId", id: number, locale: Locale)
 
   // Public grader headers have an independent capability; denying downloads must not hide the statement.
   const judgeInfo = response.judgeInfo as any;
-  if (response.meta.type === ProblemType.Communication && judgeInfo?.grader) {
+  if (
+    (response.meta.type === ProblemType.Communication || response.meta.type === ProblemType.Interaction) &&
+    judgeInfo?.grader
+  ) {
     const publicAliases = new Set(
       Object.keys(judgeInfo.extraSourceFiles?.cpp || {}).filter(
         name => name.length <= 256 && /^[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:h|hpp)$/.test(name) && !name.includes("..")

@@ -4,7 +4,61 @@ import { OperationKeys } from "@/utils/operationKey";
 import { describeFailure, send } from "@/utils/transport";
 import type { AiPublication } from "./AiPublication";
 export const aiText = (zh: string, en: string) => (appState.locale === "zh_CN" ? zh : en);
+export const judgeErrorMessages: Record<string, [string, string]> = {
+  AI_LARGE_INPUT_CONFIRMATION_REQUIRED: [
+    "原题含超大输入，请确认使用大文件评测。",
+    "Confirm large-file judging for the source bounds."
+  ],
+  AI_DECIMAL_INPUT_TOO_LARGE: [
+    "所需输入超出 32 MiB，请先创建私有草稿并人工设置测试数据。",
+    "The input can exceed 32 MiB. Create a private draft and configure its data manually."
+  ],
+  AI_JUDGE_CONFIRMATION_REQUIRED: ["请确认对评测设置的修改。", "Confirm the changes to judging settings."],
+  AI_CHECKER_CONFLICT: [
+    "所选检查方式与题面或现有检查器冲突。请核对允许的答案与误差范围。",
+    "The checker conflicts with the statement or the existing checker. Review accepted answers and the tolerance rule."
+  ],
+  AI_ATTACHMENT_CONFIRMATION_REQUIRED: [
+    "题目列出了外部附件。请确认可脱离附件评测，或先创建私有草稿并添加评测文件。",
+    "The source lists external files. Confirm judging can proceed without them or create a draft and add the required files first."
+  ],
+  AI_LIMIT_MAPPING_REQUIRED: [
+    "原测试点限制不一致。请确认新测试点的统一限制，或在草稿中配置分组限制。",
+    "Source cases have different limits. Confirm uniform limits for new cases or set group limits in a private draft."
+  ],
+  AI_IMPORT_TYPE_REVIEW_REQUIRED: ["请确认交互方式和题目类型。", "Choose the intended problem type and interface."],
+  AI_MISSING_IO_REQUIRED: ["请填写缺失的输入输出格式。", "Fill in the missing input and output formats."],
+  AI_LINKED_INTERFACE_REVIEW_REQUIRED: [
+    "此函数接口需要配置适配器。请先创建私有草稿，并手动核对函数签名与评分规则。",
+    "This function interface requires a compatible adapter. Save a private draft to review its signatures and scoring rules."
+  ],
+  AI_FIXTURE_APPROVAL_REQUIRED: [
+    "请提供并明确确认评测机输入。交互记录不能作为隐藏数据。",
+    "Provide and approve simulator input. A dialogue cannot act as hidden data."
+  ]
+};
+
+const tutorialErrors: Record<string, [string, string]> = {
+  CODE_NOT_REFERENCE: [
+    "改写后的题解没有准确包含标程，题解未被修改。请重试。",
+    "The corrected tutorial didn't show exactly the reference solution, so the tutorial wasn't changed. Retry."
+  ],
+  SCORING_CONTRACT_CONTRADICTION: [
+    "题解中的计分说明与当前评测设置不一致。请核对各子任务的分值、计分方式和依赖。",
+    "A tutorial claim conflicts with the judge settings. Check the points, scoring method and dependencies for each subtask."
+  ],
+  UNSUPPORTED_NO_PARTIAL_SCORE_CLAIM: [
+    "题解中的部分分说明缺少依据，请重试生成。",
+    "The tutorial makes an unsupported claim about partial scoring. Retry generation."
+  ],
+  UNVERIFIED_SOURCE_PROVENANCE_CLAIM: [
+    "题解中的原题来源说明缺少依据，请重试生成。",
+    "The tutorial makes an unverified claim about the original source. Retry generation."
+  ]
+};
 const errors: Record<string, [string, string]> = {
+  ...tutorialErrors,
+  ...judgeErrorMessages,
   // Work on a solution
   AI_SOLUTION_DISABLED: ["本站尚未启用此功能。", "This feature is off on this site."],
   AI_GRAPH_STOPPED: [
@@ -312,9 +366,13 @@ const errors: Record<string, [string, string]> = {
     "交互题和通信题使用协议验证；当前独立对拍和错误算法拦截仅适用于传统题。",
     "Interactive and communication problems use protocol validation. Independent differential and adversarial checks currently apply to traditional problems."
   ],
+  AI_CHECKER_CONTROL_FAILED: [
+    "检查器未通过独立样例校验，请核对合法解、错解和分值，重新生成或在草稿中配置检查器。",
+    "The checker failed a separate test. Review valid alternatives, wrong answers and scores, then regenerate or configure the checker on the draft."
+  ],
   PARTIAL_SCORE_CHECKER_NOT_ALLOWED: [
-    "SPJ 必须采用通过或失败的二元评分。",
-    "The SPJ must use binary pass/fail scoring."
+    "当前检查器仅允许通过或失败。如原题有部分分，请在评测预览中选择按题面打分。",
+    "This checker requires a pass or fail verdict. If the source awards partial credit, choose partial scoring in the preview."
   ],
   SAMPLES_TOO_LARGE: ["样例和源码请求总大小超过 16 MiB。", "Samples and source exceed the 16 MiB request limit."],
   SANDBOX_DISCONNECTED: ["沙箱连接中断，请重试。", "The sandbox disconnected. Please retry."],
@@ -662,23 +720,8 @@ export function aiError(value: string) {
     );
   if (code === "TUTORIAL_CORRECTION_UNAVAILABLE" && detail === "NOTHING_TO_CORRECT")
     return aiText("题解中的代码已经是标程，无需替换。", "The tutorials' code is already the reference solution.");
-  if (code === "INVALID_AI_TUTORIAL" && detail === "CODE_NOT_REFERENCE")
-    return aiText(
-      "改写后的题解没有准确包含标程，题解未被修改。请重试。",
-      "The corrected tutorial didn't show exactly the reference solution, so the tutorial wasn't changed. Retry."
-    );
-  if (code === "INVALID_AI_TUTORIAL") {
-    if (detail === "UNSUPPORTED_NO_PARTIAL_SCORE_CLAIM")
-      return aiText(
-        "题解中的部分分说明缺少依据，请重试生成。",
-        "The tutorial makes an unsupported claim about partial scoring. Retry generation."
-      );
-    if (detail === "UNVERIFIED_SOURCE_PROVENANCE_CLAIM")
-      return aiText(
-        "题解中的原题来源说明缺少依据，请重试生成。",
-        "The tutorial makes an unverified claim about the original source. Retry generation."
-      );
-  }
+  if (code === "INVALID_AI_TUTORIAL" && Object.prototype.hasOwnProperty.call(tutorialErrors, detail))
+    return aiText(...tutorialErrors[detail]);
   const status = /^\d{3}$/.test(detail) ? Number(detail) : undefined;
   if (code === "PROVIDER_HTTP_ERROR" && status) {
     const messages: Record<number, [string, string]> = {
@@ -1602,6 +1645,18 @@ export interface AiJobDetail {
   blockingReason: (AiAttention & { kind?: string; data?: AiBlockingReason }) | null;
   warnings: string[];
   errorCode: string | null;
+  failureDetail?: { reason: string; locale?: string; group?: number };
+  challengeCoverage?: Array<{
+    ordinal: number;
+    group: number;
+    passed: number;
+    wrong: number;
+    resource: number;
+    runtime: number;
+  }>;
+  repeatedZeroPass?: boolean;
+  activeCases?: number;
+  missingTutorials?: string[];
   requestFailures: Array<{
     id: string;
     purpose: string | null;

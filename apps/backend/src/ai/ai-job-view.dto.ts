@@ -388,6 +388,18 @@ export class AiJobDetailResponseDto extends AiViewResponseDto {
   @ApiProperty({ nullable: true, required: false, type: AiJobMetricsDto }) metrics?: AiJobMetricsDto;
 
   @ApiProperty({ nullable: true, required: false }) errorCode?: string;
+  @ApiProperty({ type: Object, required: false }) failureDetail?: { reason: string; locale?: string; group?: number };
+  @ApiProperty({ type: [Object], required: false }) challengeCoverage?: Array<{
+    ordinal: number;
+    group: number;
+    passed: number;
+    wrong: number;
+    resource: number;
+    runtime: number;
+  }>;
+  repeatedZeroPass?: boolean;
+  activeCases?: number;
+  missingTutorials?: string[];
 
   requestFailures?: AiProviderRequestFailureDto[];
 

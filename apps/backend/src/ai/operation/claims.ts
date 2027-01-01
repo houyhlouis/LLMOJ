@@ -72,17 +72,20 @@ export async function claim(
     const [lock] = await runner.query("SELECT GET_LOCK(?, 2) AS acquired", [key]);
     if (Number(lock.acquired) !== 1) return null;
     try {
-      return await transactionWithRetry(runner.manager, "READ COMMITTED", async (manager: EntityManager) => {
-        const [{ active }] = await manager.query(
-          `SELECT COUNT(*) AS active FROM ${operations}
+      // Rank under the same connection's pool lock, before opening a transaction.
+      // A repeatable-read snapshot taken by the ranking query can otherwise be
+      // stale by the time another progress writer lets us lock this job (1020).
+      // Only this pool's claimant can increase the number of live leases.
+      const [{ active }] = await runner.query(
+        `SELECT COUNT(*) AS active FROM ${operations}
           WHERE kind IN (?) AND status IN ('claimed','running') AND leaseUntil > CURRENT_TIMESTAMP(3)`,
-          [kinds]
-        );
-        if (Number(active) >= slots) return null;
-        // Live counts are bounded by pool capacity. Fairness across coordinators uses a
-        // bounded primary-key tail of the event log, independent of operation retention.
-        const [next] = await manager.query(
-          `SELECT op.id, op.jobId, op.ownerId FROM ${operations} op
+        [kinds]
+      );
+      if (Number(active) >= slots) return null;
+      // Live counts are bounded by pool capacity. Fairness across coordinators uses a
+      // bounded primary-key tail of the event log, independent of operation retention.
+      const [next] = await runner.query(
+        `SELECT op.id, op.jobId, op.ownerId FROM ${operations} op
           JOIN ${jobs} j ON j.id=op.jobId AND j.ownerId=op.ownerId
           LEFT JOIN (SELECT ownerId, COUNT(*) AS busy FROM ${operations}
             WHERE status IN ('claimed','running') AND leaseUntil > CURRENT_TIMESTAMP(3) AND kind IN (?)
@@ -105,9 +108,12 @@ export async function claim(
             WHERE (other.problemId=j.problemId OR other.id=j.id) AND w.kind IN ('seal','publish')
             AND w.status IN ('claimed','running') AND w.leaseUntil > CURRENT_TIMESTAMP(3)))
           ORDER BY COALESCE(owners.busy,0), history.lastWork, op.nextEligibleAt, op.createdAt, op.id LIMIT 1`,
-          [kinds, ...(eligible ? [eligible] : []), kinds, kinds, perOwner, ...(eligible ? [eligible] : [])]
-        );
-        if (!next) return null;
+        [kinds, ...(eligible ? [eligible] : []), kinds, kinds, perOwner, ...(eligible ? [eligible] : [])]
+      );
+      if (!next) return null;
+      return await transactionWithRetry(runner.manager, "READ COMMITTED", async (manager: EntityManager) => {
+        // Take a current lock first, then check the live run, deadline, dependencies
+        // and operation fence. Search results are never themselves a lease.
         const job = await lockJob(manager, next);
         if (job.status !== "running" || !job.runToken) return null;
         const row = await manager

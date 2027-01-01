@@ -1,3 +1,4 @@
+import { linkedInterface } from "./ai-judge-detection";
 import { AiError, AiStatementText } from "./ai.types";
 
 export type AiImportProblemType = "Traditional" | "Interaction" | "Communication";
@@ -63,7 +64,7 @@ export function resolveAiImportType(
   requested?: AiImportProblemType
 ): AiImportProblemType {
   const original = declaredAiProblemType(markdown);
-  const parts = (Array.isArray(extracted?.localizedContents) ? extracted.localizedContents : []).flatMap(content => [
+  const byLanguage = (Array.isArray(extracted?.localizedContents) ? extracted.localizedContents : []).map(content => [
     content?.description,
     content?.input,
     content?.output,
@@ -72,7 +73,8 @@ export function resolveAiImportType(
       ? content.contentSections.filter(s => s?.type === "Text").map(s => s.text)
       : [])
   ]);
-  const extractedDeclaration = parts
+  const extractedDeclaration = byLanguage
+    .flat()
     .map(value => (typeof value === "string" ? declaredAiProblemType(value) : undefined))
     .find(Boolean);
   const classified = extracted?.problemType;
@@ -83,6 +85,14 @@ export function resolveAiImportType(
   if (requested && original && requested !== original) throw new AiError("AI_PROBLEM_TYPE_MISMATCH");
   if (requested === "Traditional" && (extractedDeclaration || (classified && classified !== "Traditional")))
     throw new AiError("AI_PROBLEM_TYPE_MISMATCH");
+  // The header, entry point and callback instructions often live in separate sections.
+  const linked =
+    linkedInterface(markdown) ||
+    byLanguage.some(parts => linkedInterface(parts.filter(value => typeof value === "string").join("\n")));
+  if (linked && !original && !extractedDeclaration && classified !== "Communication") {
+    if (requested && requested !== "Interaction") throw new AiError("AI_PROBLEM_TYPE_MISMATCH");
+    return "Interaction";
+  }
   return requested || original || extractedDeclaration || classified || "Traditional";
 }
 

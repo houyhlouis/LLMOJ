@@ -42,6 +42,37 @@ const isActive = (state: string) => state === "queued" || state === "running";
 
 /** Why the job stopped or waits, as its own record tells it */
 function BlockingReason({ detail }: { detail: AiJobDetail }) {
+  if (detail.failureDetail && detail.summary.state === "failed") {
+    const { reason, locale, group } = detail.failureDetail;
+    const changes: Record<string, [string, string]> = {
+      judging: ["评测设置", "judge settings"],
+      files: ["评测文件", "problem files"],
+      statement: ["题面或样例", "statement or samples"],
+      access: ["题目身份或可见范围", "problem identity or visibility"]
+    };
+    return (
+      <Message warning visible role="status">
+        <Message.Header>
+          {stepText(detail.summary.stage.step)}
+          {locale && " · " + (locale === "zh_CN" ? aiText("中文", "Chinese") : aiText("英文", "English"))}
+          {group && " · " + aiText("子任务 ", "Subtask ") + group}
+        </Message.Header>
+        <p>
+          {reason === "invalid_challenge"
+            ? aiText(
+                "用于检验数据的错误解法未通过基础检查。请检查各子任务的通过数，并分别准备正确样例和反例。",
+                "A challenge solution failed qualification. Check pass counts for each group and separate passing inputs from counterexamples."
+              )
+            : changes[reason]
+              ? aiText(
+                  `${changes[reason][0]}发生了变化。请核对后再继续。`,
+                  `Review the changed ${changes[reason][1]} before continuing.`
+                )
+              : aiError(detail.errorCode + ": " + reason)}
+        </p>
+      </Message>
+    );
+  }
   const reason = detail.blockingReason;
   if (reason?.data) return <AiBlocking reason={reason.data} />;
   if (reason)
@@ -54,6 +85,86 @@ function BlockingReason({ detail }: { detail: AiJobDetail }) {
   return detail.summary.state === "failed" && detail.errorCode ? (
     <p className={style.jobError}>{aiError(detail.errorCode)}</p>
   ) : null;
+}
+
+function RecoverySummary({ detail, job }: { detail: AiJobDetail; job: AiJobStatus }) {
+  if (job.status !== "failed" || detail.testDataWithheld) return null;
+  const { generations, maxTurns } = job.budget;
+  const remaining = maxTurns && generations != null ? Math.max(0, maxTurns - generations) : null;
+  const languages = detail.missingTutorials
+    ?.map(locale => (locale === "zh_CN" ? aiText("中文", "Chinese") : aiText("英文", "English")))
+    .join(", ");
+  return (
+    <div className={style.notes}>
+      {!!detail.challengeCoverage?.length && (
+        <details open={detail.repeatedZeroPass}>
+          <summary>{aiText("错误解法的分组检查结果", "Challenge qualification by group")}</summary>
+          {detail.repeatedZeroPass && (
+            <p>{aiText("多次检查中，同一组始终没有通过的完整输入。", "The same groups again had no passing file.")}</p>
+          )}
+          <table className="ui compact unstackable table">
+            <thead>
+              <tr>
+                {[
+                  aiText("解法", "Probe"),
+                  aiText("组", "Group"),
+                  aiText("通过", "Pass"),
+                  aiText("答案错误", "Wrong"),
+                  aiText("运行错误", "Runtime"),
+                  aiText("超限", "Limit")
+                ].map(h => (
+                  <th key={h}>{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {detail.challengeCoverage.map(row => (
+                <tr key={row.ordinal + "." + row.group} className={!row.passed ? "warning" : undefined}>
+                  <td>{row.ordinal}</td>
+                  <td>{row.group}</td>
+                  <td>{row.passed}</td>
+                  <td>{row.wrong}</td>
+                  <td>{row.runtime}</td>
+                  <td>{row.resource}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </details>
+      )}
+      {detail.activeCases === 0 && (
+        <p>
+          <strong>{aiText("草稿未完成，当前没有测试点。", "Draft incomplete. There are no test cases.")}</strong>
+        </p>
+      )}
+      {detail.activeCases > 0 && (
+        <p>
+          {aiText(
+            `当前题目有 ${detail.activeCases} 个测试点。`,
+            `The problem currently has ${detail.activeCases} cases.`
+          )}
+        </p>
+      )}
+      {languages && (
+        <p>
+          {aiText(`尚缺题解语言为 ${languages}。`, `Missing tutorial languages include ${languages}.`)}
+          {job.publication.state === "active" &&
+            aiText(
+              " 已启用的测试数据将保留。继续时只需要完成题解。",
+              " The data stays active. Continue to finish the tutorial."
+            )}
+        </p>
+      )}
+      {remaining != null && (
+        <p>
+          {aiText(
+            `已使用 ${generations} 次模型生成，还剩 ${remaining} 次。重试前可以查看新增用量估算。`,
+            `${generations} model generations used, ${remaining} remaining. Review the estimate for additional work before retrying.`
+          )}
+        </p>
+      )}
+    </div>
+  );
 }
 
 /** What the job prepared, apart from what judges submissions now: checked data isn't in use until it's activated */
@@ -424,6 +535,7 @@ const AiJobPage = observer(function AiJobPage({ id }: { id: string }) {
               </div>
             )}
             {!solution && <JobOutcome job={job} />}
+            {!solution && <RecoverySummary job={job} detail={detail} />}
             {verified && <AiVerification job={job} part={verification} />}
             {job.cancellation && <StopFacts stop={job.cancellation} />}
             {!solution && (

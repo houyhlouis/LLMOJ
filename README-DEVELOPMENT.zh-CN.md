@@ -226,7 +226,7 @@ sudo bash /opt/LLMOJ/deploy/sandbox/self-test.sh
 sudo bash /opt/LLMOJ/deploy/qualify.sh --prefix /opt/LLMOJ
 ```
 
-`deploy/qualify.sh`（`node deploy/qualify.mjs --prefix /opt/LLMOJ [--json] [--ci]`）在隔离的委派 systemd 单元（`libreoj-judge-qualification`）中运行 68 个判题语料用例（`deploy/qualification-corpus.mjs`、`apps/judge/qualify.mjs`：覆盖全部校验器协议、内置校验器、子任务计分方式、语言、题型与错误类型的 64 个通用预期，加 4 个 x86 32 位 `-m32` 用例），不向正式题库或对象存储写入数据。
+`deploy/qualify.sh`（`node deploy/qualify.mjs --prefix /opt/LLMOJ [--json] [--ci]`）在隔离的委派 systemd 单元（`libreoj-judge-qualification`）中运行 78 个判题语料用例（`deploy/qualification-corpus.mjs`、`apps/judge/qualify.mjs`：覆盖全部校验器协议、内置校验器、子任务计分方式、语言、题型与错误类型的 74 个通用预期，加 4 个 x86 32 位 `-m32` 用例），不向正式题库或对象存储写入数据。
 
 `node deploy/test/run-tests.mjs --ci native` 会设置 `LLMOJ_REQUIRE_NATIVE=1`，按 [deploy/test/suite-inventory.mjs](deploy/test/suite-inventory.mjs) 中的七组显式原生计划依次运行：`packages/simple-sandbox/test/cgroup-events.test.mjs`、`packages/simple-sandbox/test/io-redirection.test.mjs`、`apps/judge/native/builtin_checkers/smoke-test.mjs`、`apps/judge/src/checkers/builtin.test.cjs`、`apps/judge/src/architecture.test.cjs`，以及以 root 在委派 cgroup 的 `systemd-run` 单元中运行的 `packages/simple-sandbox/demo/demo.js` 和 `apps/judge/test/launcher-server.root.cjs`。运行器按用例名称核对全部 43 个必跑用例均实际通过（其中包括 21 个内置校验器冒烟比对用例和 `builtin.test.cjs` 中的两个真实校验器包装探针）；在 **Native** 中只有 `builtin.test.cjs` 里的 `optional (prlimit): a check without descriptors rejects and cleans up` 允许在缺少 `prlimit` 时跳过。
 

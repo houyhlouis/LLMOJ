@@ -1,6 +1,7 @@
 import { promises as fs } from "fs";
 import path from "path";
 
+import { generatedFileLimit } from "@libreoj/judge-protocol";
 import { EntityManager, In } from "typeorm";
 
 import { aiSite } from "./configuration/site";
@@ -65,7 +66,7 @@ export async function caseSources(
         data = path.join(directory, name);
         // eslint-disable-next-line no-await-in-loop -- Bound the file before opening its digest stream.
         const stat = await fs.lstat(data);
-        if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 16 * 1024 * 1024)
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.size > generatedFileLimit(name))
           throw new AiError("INVALID_SANDBOX_FILE");
         size = stat.size;
         const member = verified?.get(name);
@@ -75,6 +76,7 @@ export async function caseSources(
         // eslint-disable-next-line no-await-in-loop -- One digest stream at a time.
         sha256 = member?.sha256 || (await hashLocalFile(data));
       }
+      if (size > generatedFileLimit(name)) throw new AiError("INVALID_SANDBOX_FILE");
       totalSize += size;
       if (totalSize > 8 * 1024 * 1024 * 1024) throw new AiError("TESTDATA_TOO_LARGE");
       hashes.set(name, { sha256, size });

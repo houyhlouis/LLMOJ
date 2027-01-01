@@ -628,3 +628,61 @@ for (const [locale, words] of [
     assert.equal(place, true);
     assert.deepEqual(await tab.evaluate("pageErrors"), []);
   });
+
+test("Separate simulator inputs require a fresh linked interface approval on a phone", options, async t => {
+  const { tab, sent } = await openLink(t, {
+    answers: {
+      "ai/v2/estimate": (_state, body) => {
+        const review = urlReview();
+        review.review = { attachments: ["hack.zip"], samples: "dialogue", missing:["samples"] };
+        review.statement.problemType = "Interaction";
+        review.statement.samples = [];
+        review.statement.localizedContents[0].contentSections = review.statement.localizedContents[0].contentSections.slice(0, 1);
+        const view = urlPlan(body, {
+          urlReview:review,
+          judging:{ type:"Interaction", adapter:"apio-hack", comparison:"protocol", scoring:"GroupMin",
+            samples:"dialogue", publicInterface: { headers:[{name:"hack.h"}],functions:[
+              {owner:"contestant",signature:"int hack()"},
+              {owner:"grader",signature:"long long collisions(std::vector<long long> x)"}
+            ]}, cost:{maximum:1000000}, gaps:[] }
+        });
+        if(!body.judgeReview?.confirmed) view.scope.gaps = ["AI_ATTACHMENT_CONFIRMATION_REQUIRED"];
+        return view;
+      }
+    }
+  });
+  await tab.link(LINK);
+  await tab.pick("Complete authoring");
+  await tab.click("Check and preview");
+  await tab.sees("hack.zip");
+  await tab.sees("int hack()");
+  await tab.sees("1,000,000");
+  assert.equal(await tab.isOff("Start authoring"), true);
+  await tab.evaluate(`{
+    const field = document.querySelector('[name="judge-samples"]');
+    field.value = "fixture";
+    field.dispatchEvent(new Event("change", {bubbles:true}));
+  }`);
+  await tab.sees("Enter separate simulator input");
+  const fill = value => tab.evaluate(`{
+    const field = document.querySelector('[name="judge-fixture"]');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, ${JSON.stringify(value)});
+    field.dispatchEvent(new Event("input",{bubbles:true}));
+  }`);
+  const approve = () => tab.evaluate(`document.querySelector('[name="judge-confirmed"]').click()`);
+  await fill("1\n5\n");
+  await approve();
+  await tab.until(`!!document.querySelector('[name="judge-confirmed"]:checked')`,true);
+  await fill("2\n5\n2\n");
+  await tab.until(`!!document.querySelector('[name="judge-confirmed"]:checked')`,false);
+  assert.equal(await tab.isOff("Start authoring"), true);
+  fits(await tab.settled(), "linked grader");
+  await approve();
+  await tab.click("Start authoring");
+  await tab.until("location.pathname", STARTED);
+  const [body] = sent("ai/v2/jobs");
+  assert.equal(body.materialHandle,HANDLE);
+  assert.deepEqual(body.judgeReview,{sourceDigest:"a".repeat(64),samples:"fixture",fixture:"2\n5\n2\n",confirmed:true});
+  assert.equal(sent("ai/v2/estimate").filter(row=>row.problemUrl).length,1);
+  assert.deepEqual(await tab.evaluate("pageErrors"),[]);
+});

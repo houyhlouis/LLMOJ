@@ -44,7 +44,7 @@ export function normalizeAiSections<T extends { locale: string; contentSections:
   const title = content.locale === "zh_CN" ? "数据范围与提示" : "Limits and Hints";
   const isLimits = (s: ProblemContentSection) =>
     s.type === "Text" &&
-    /^(?:limits?(?:\s+and\s+hints?)?|constraints?|hints?|subtasks?|scoring|data\s+range|数据范围(?:与提示)?|数据范围和提示|限制(?:与提示)?|提示|子任务|评分(?:标准|规则)?)$/i.test(
+    /^(?:limits?(?:\s+and\s+hints?)?|constraints?|hints?|subtasks?|scoring|data\s+range|数据范围(?:与提示)?|数据范围和提示|限制(?:与提示)?|说明\s*\/\s*提示|提示|子任务|评分(?:标准|规则)?)$/i.test(
       String(s.sectionTitle || "").trim()
     );
   const sections = content.contentSections.map(s => ({

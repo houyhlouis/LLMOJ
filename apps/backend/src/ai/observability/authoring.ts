@@ -1,3 +1,5 @@
+import { importSnapshot } from "./imports";
+
 import type { AiJobEntity } from "../ai.entity";
 import { sharedReading, type MetricsService } from "../../metrics/metrics.service";
 
@@ -37,6 +39,7 @@ export function authoringSnapshot(job: Pick<AiJobEntity, "input" | "state" | "st
   const selected = input.metadataSteps || ["source", "translate", "tags", "difficulty"];
   const checks = state.authoringChecks;
   return {
+    ...importSnapshot(job),
     engine: input.engine,
     workflow: workflows.includes(input.workflow) ? input.workflow : "default",
     draft: Number(completed.includes("import")),

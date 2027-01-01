@@ -108,13 +108,13 @@ sudo systemctl disable libreoj.target
 sudo journalctl -u libreoj-backend -u libreoj-judge -u libreoj-nginx -n 100 --no-pager
 ```
 
-在完整安装（`--role all`）的服务器上，可以运行包含 68 个用例的原生判题语料检验本机评测机与沙箱，无需创建账号，也不会向正式题库或对象存储写入数据（加 `--json` 输出 JSON；仅网站 `--role web` 服务器没有本机评测机和沙箱镜像，请在远程评测机上运行）：
+在完整安装（`--role all`）的服务器上，可以运行包含 78 个用例的原生判题语料检验本机评测机与沙箱，无需创建账号，也不会向正式题库或对象存储写入数据（加 `--json` 输出 JSON；仅网站 `--role web` 服务器没有本机评测机和沙箱镜像，请在远程评测机上运行）：
 
 ```bash
 sudo bash /opt/LLMOJ/deploy/qualify.sh --prefix /opt/LLMOJ
 ```
 
-`qualify.sh` 在隔离的委派 systemd 单元（`libreoj-judge-qualification`，上限 15 分钟）中运行 `apps/judge/qualify.mjs`，覆盖 64 个跨架构通用预期（全部六种自定义校验器协议 `testlib`、`domjudge`、`hustoj`、`qduoj`、`lemon` 和 `legacy`，全部五种内置校验器 `integers`、`floats`、`tokens`、`lines` 和 `binary`，`Sum`/`GroupMin`/`GroupMul` 与不取整的部分分子任务依赖，全部受支持语言，交互题、`run-twice` 与 C++ `grader` 通信题、提交答案题，以及资源超限、编译、运行时和文件读写错误）加 4 个 x86 32 位（`-m32`）专用预期（在 `amd64` 上检验 32 位编译运行，在 `arm64` 上检验架构处理）。它要求当前部署版本已通过验证，分别记录 `rootfsId`（沙箱镜像配方 ID）与 `rootfsSha256`（`runtime/sandbox-archives/rootfs-<rootfsId>.tar.gz` 经校验后的 SHA-256，归档文件不存在时为 `null`）：68 个预期全部匹配时退出码为 `0`，结果不符或运行环境未验证时为 `1`，参数有误时为 `2`。
+`qualify.sh` 在隔离的委派 systemd 单元（`libreoj-judge-qualification`，上限 15 分钟）中运行 `apps/judge/qualify.mjs`，覆盖 74 个跨架构通用预期（全部六种自定义校验器协议 `testlib`、`domjudge`、`hustoj`、`qduoj`、`lemon` 和 `legacy`，全部五种内置校验器 `integers`、`floats`、`tokens`、`lines` 和 `binary`，`Sum`/`GroupMin`/`GroupMul` 与不取整的部分分子任务依赖，全部受支持语言，交互题、`run-twice` 与 C++ `grader` 通信题、提交答案题，以及资源超限、编译、运行时和文件读写错误）加 4 个 x86 32 位（`-m32`）专用预期（在 `amd64` 上检验 32 位编译运行，在 `arm64` 上检验架构处理）。它要求当前部署版本已通过验证，分别记录 `rootfsId`（沙箱镜像配方 ID）与 `rootfsSha256`（`runtime/sandbox-archives/rootfs-<rootfsId>.tar.gz` 经校验后的 SHA-256，归档文件不存在时为 `null`）：78 个预期全部匹配时退出码为 `0`，结果不符或运行环境未验证时为 `1`，参数有误时为 `2`。
 
 之后修改设置请参阅[配置总览](Configuration.zh-CN.md)；服务、端口、邮件和存储见[安装后运维](Operations-Configuration.zh-CN.md)。安装新版本请使用[升级器](Upgrade.zh-CN.md)，而不是安装器。
 

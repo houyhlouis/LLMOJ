@@ -15,11 +15,11 @@ import {
   type AiVerificationReport
 } from "@libreoj/judge-protocol";
 
+import { runningSubtask, detailsOf } from "./aiFailure";
 import { openRegularFile } from "./safeFile";
 import { floatEpsilon, near, numberToken } from "./checkers/builtinBatch";
 import { inParallelGroup, isolatedRetry } from "./aiBatch";
 import { AiPreparation, preparations } from "./aiPreparation";
-import { detailsOf } from "./aiFailure";
 import type { QualityData } from "./aiQuality";
 import type { AiReceipts } from "./aiReceipts";
 import type { Request } from "./aiRunner";
@@ -237,6 +237,7 @@ export class AiChecks {
   ) {
     const item: AiCheck = {
       phase: this.phase,
+      ...(this.request.profiles?.subtaskLimits && runningSubtask() && { subtask: runningSubtask() }),
       ...(this.trial && { trial: this.trial }),
       ...(draw && { draw }),
       role: this.role(name),
@@ -257,6 +258,7 @@ export class AiChecks {
   ) {
     const item: AiCheck = {
       phase: this.phase,
+      ...(this.request.profiles?.subtaskLimits && runningSubtask() && { subtask: runningSubtask() }),
       role: this.role(name),
       ...(await inputIdentity(input)),
       args: this.request.checkerCode

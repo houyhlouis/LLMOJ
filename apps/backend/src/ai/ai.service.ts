@@ -30,6 +30,8 @@ import { planAttempt } from "./ai-task-plan";
 import { aiJobFeatures } from "./ai-job-options";
 import { stageMaterial, openMaterial } from "./ai-import-material";
 import { packageStatement, deterministicStatement, type StructuredImport } from "./ai-import-extraction";
+import { importMode, importRoute } from "./observability/imports";
+import { judgePreview, reviewedUrl } from "./ai-judge-review";
 import { checkedSnapshot, enabledUrlJudge, requireEnabledJudge, urlReview } from "./ai-url-material";
 import { UrlImportService } from "./url-import/url-import.service";
 import { UrlImportError } from "./url-import/types";
@@ -446,6 +448,7 @@ export class AiService {
         if (!authoring) throw new AiError("AI_SCOPE_CONFIRMATION_REQUIRED");
         checkUrlSource(input, true);
         requireEnabledJudge(material.urlMaterial.judge);
+        material.urlMaterial = reviewedUrl(material.urlMaterial, input.judgeReview);
         result.problemType = material.urlMaterial.statement.problemType;
         result.communicationMode = material.urlMaterial.statement.communicationMode;
       }
@@ -516,6 +519,10 @@ export class AiService {
       if (!input.problemId) throw new AiError("NO_SUCH_PROBLEM");
       problem = await this.coordinator.editable(user, input.problemId);
     }
+    if (input.action === "import" && !pendingUrl && !input.problemType && input.markdown) {
+      const detected = resolveAiImportType(input.markdown);
+      if (detected !== "Traditional") input.problemType = detected;
+    }
     const config = await this.configuration.config(user.id, undefined, true);
     const task = compileAiTask(input.action, input, config);
     if (!preview)
@@ -532,6 +539,25 @@ export class AiService {
       task.testdata
     );
     const snapshot = problem && (await this.workflow.problemSnapshot(problem));
+    const judging = snapshot && task.testdata ? judgePreview(input, undefined, snapshot) : undefined;
+    if (judging) {
+      if (!preview && judging.gaps.length) throw new AiError(judging.gaps[0]);
+      const info = snapshot.judgeInfo;
+      if (
+        info &&
+        (info.checker?.type === "custom" || info.interactor || info.manager || info.grader || info.extraSourceFiles)
+      ) {
+        const allowed = await this.coordinator.previewScope(user, input);
+        if (!allowed.unavailable.length) {
+          try {
+            await this.workflow.preflightHelpers(problem, snapshot);
+          } catch (error) {
+            if (!preview || !(error instanceof AiError)) throw error;
+            judging.gaps.push(error.code);
+          }
+        }
+      }
+    }
     const plan = planAttempt({
       action: input.action,
       pendingUrl,
@@ -543,7 +569,7 @@ export class AiService {
     const run = authoringBudget(input.action, plan.task, plan.estimate, pendingUrl);
     const limits = policy ?? (await this.coordinator.policy());
     run(() => checkWorkflowBudget(input.action, task.testdata, limits, config.workflowLimits));
-    return { config, route, snapshot, plan, run };
+    return { config, route, snapshot, plan, run, judging };
   }
 
   async estimateAuthoring(user: UserEntity, input: AuthoringInput, signal?: AbortSignal) {
@@ -569,14 +595,14 @@ export class AiService {
         )
       };
     }
-    const { config, route, snapshot, plan } = await this.validateStart(user, input, true, limits);
+    const { config, route, snapshot, plan, judging } = await this.validateStart(user, input, true, limits);
     const { engine } = route;
     const expectedRevision = snapshot.statementRevision;
     if (input.expectedRevision && input.expectedRevision !== expectedRevision)
       throw new AiError("PROBLEM_CHANGED_DURING_AI");
     const { task, estimate, phases } = plan;
     const summary = await this.coordinator.previewScope(user, input);
-    const gaps: string[] = [];
+    const gaps: string[] = [...(judging?.gaps || [])];
     if (engine === "graph" && task.testdata && snapshot.type !== "Traditional")
       gaps.push("UNSUPPORTED_AI_TASK_CONTRACT");
     const optionalUnavailable = task.searchPolicy === "off" ? ["source"] : [];
@@ -597,11 +623,20 @@ export class AiService {
       engine,
       limits,
       expectedRevision,
+      ...(judging && { judging }),
       phases,
       estimatedGenerations: estimate,
       searchPolicy: task.searchPolicy,
       expectedCases: task.testdata ? task.count : 0,
-      scopeDigest: scopeDigest(user.id, { ...input, expectedRevision }, config, limits, route)
+      scopeDigest: scopeDigest(
+        user.id,
+        { ...input, expectedRevision },
+        config,
+        limits,
+        route,
+        undefined,
+        snapshot.judgeInfo
+      )
     };
   }
 
@@ -640,7 +675,8 @@ export class AiService {
       input.stageMaterial || input.materialHandle ? await this.coordinator.previewScope(user, result) : undefined;
     const { task } = plan;
     const proposed = deterministicStatement(result);
-    const gaps: string[] = [];
+    const judging = judgePreview(result, proposed);
+    const gaps: string[] = [...judging.gaps];
     if (
       task.testdata &&
       route.engine === "graph" &&
@@ -667,6 +703,7 @@ export class AiService {
       ...preview,
       ...stage,
       ...(result.urlMaterial && { urlReview: urlReview(result.urlMaterial) }),
+      judging,
       ...(Number.isFinite(deadline) && { materialExpiresAt: new Date(deadline).toISOString() }),
       attachmentReview,
       scope: scope && {
@@ -676,6 +713,20 @@ export class AiService {
         ...(preview.searchPolicy === "off" ? { optionalUnavailable: ["source"] } : { optionalUnavailable: [] })
       }
     };
+    this.coordinator.observeImportPreview?.(
+      importRoute(result),
+      importMode(
+        judging.type,
+        judging.adapter,
+        ["constructive", "tolerance", "points", "special"].includes(
+          result.judgeReview?.checker === "auto" || !result.judgeReview?.checker
+            ? judging.comparison
+            : result.judgeReview.checker
+        )
+      ),
+      !!input.materialHandle,
+      gaps[0] || (scope?.unavailable?.length ? "PERMISSION_DENIED" : undefined)
+    );
     return { view, config, route, run };
   }
 
@@ -687,6 +738,7 @@ export class AiService {
 
   async start(user: UserEntity, input: StartAiJobDto, confirmation?: "v2") {
     if ("problemUrl" in input) throw new AiError("INVALID_IMPORT_MATERIAL");
+    if (input.judgeReview && confirmation !== "v2") throw new AiError("AI_SCOPE_CONFIRMATION_REQUIRED");
     // Old browser tabs must not re-enable the removed automatic-on-save workflow.
     if (input.automatic) return { skipped: true };
     const retry = input.action === "import" && input.operationId;
@@ -704,6 +756,10 @@ export class AiService {
         });
         if (result.urlMaterial && (!input.scopeDigest || !input.operationId || input.expectedOwnerId !== user.id))
           throw new AiError("AI_SCOPE_CONFIRMATION_REQUIRED");
+        if (result.action === "import") {
+          const gap = judgePreview(result, deterministicStatement(result)).gaps[0];
+          if (gap) throw new AiError(gap);
+        }
         const { run } = await this.validateStart(user, result);
         const attachment = result.action === "import" && result.attachmentToken && !result.nativeStatement;
         if (attachment) {

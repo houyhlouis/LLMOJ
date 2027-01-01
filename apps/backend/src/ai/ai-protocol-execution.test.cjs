@@ -119,7 +119,7 @@ test("persistent duplex, cross-case scoring and unsupported helpers stop before 
     [s => (s.judgeInfo.interactor = { filename: "a.cpp", interface: "shm", language: "cpp" }), /standard-I\/O/],
     [s => (s.judgeInfo.interactor = { filename: "a.cpp", interface: "stdio", language: "python" }), /standard-I\/O/],
     [s => (s.judgeInfo.manager = {}), /standard-I\/O/],
-    [s => (s.judgeInfo.grader = { filename: "grader.cpp" }), /standard-I\/O/],
+    [s => (s.judgeInfo.grader = { filename: "grader.cpp" }), /missing from the snapshot/],
     [s => s.contract.interface.headers.push({ name: "missing.h", identity: "1" }), /public header/]
   ]) {
     const saved = structuredClone(s);

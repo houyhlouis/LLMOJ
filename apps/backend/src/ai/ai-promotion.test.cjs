@@ -2,6 +2,33 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { exercisePromotion, transferFixture } = require("./ai-transfer.fixture.cjs");
 
+test("a 30,000,001 digit input survives signed transfer, promotion and installation while output limits stay unchanged",async t=>{
+  const {deliveryFixture}=require("./ai-transfer.fixture.cjs");
+  const {parseAiCorpus,generatedFileLimit,AI_INPUT_BYTES}=require("@libreoj/judge-protocol");
+  const input=Buffer.alloc(30000002,48);
+  input[0]=49;
+  input[input.length-1]=10;
+  const f=await deliveryFixture({large:input});
+  t.after(()=>f.dispose());
+  await f.send();
+  assert.equal(f.execution.uploads.length,2);
+  const result=await f.receive();
+  const cases=parseAiCorpus(result.corpus,5);
+  assert.equal(cases[0].input.size,30000002);
+  assert.equal(generatedFileLimit("1.out"),16*1024*1024);
+  assert.equal(generatedFileLimit("make.cpp"),16*1024*1024);
+  const bad=structuredClone(cases);
+  bad[0].input.size=AI_INPUT_BYTES+1;
+  assert.equal(parseAiCorpus(bad,5),null);
+  bad[0].input.size=input.length;
+  bad[0].output.size=input.length;
+  assert.equal(parseAiCorpus(bad,5),null);
+  await f.publish();
+  await f.finish();
+  assert.equal(f.registry.length,10);
+  assert.equal(f.totals().copy.bytes,input.length);
+});
+
 test("remote case promotion and rollback preserve the G publication contract", async t => {
   await exercisePromotion(t);
 });

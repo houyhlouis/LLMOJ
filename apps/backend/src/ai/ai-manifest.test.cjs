@@ -32,6 +32,13 @@ test("review ignores only editorial fields and the composite revision, retaining
   for (const file of rows) assert.notEqual(digest({},rows.map(f=>f===file?{...f,uuid:"c"}:f)),digest());
   assert.notEqual(digest({},rows,{...problem,publicTime:new Date(0)}),digest());
   assert.equal(digest({},[...rows].reverse()),digest());
+  for (const version of [2,3]) {
+    const sealed={problemId:7,base:publicationBase(initial,rows,problem,version),evidence:{baseVersion:version}};
+    assert.equal(matchesPublicationBase(sealed,initial,rows,problem),true);
+    assert.equal(matchesPublicationBase(sealed,initial,rows,{...problem,displayId:30}),version===3);
+    assert.equal(matchesPublicationBase(sealed,initial,rows,{...problem,id:8}),false);
+    assert.equal(matchesPublicationBase({...sealed,evidence:{baseVersion:4}},initial,rows,problem),false);
+  }
   const legacy=hash(require("../problem/canonical-json.ts").canonicalJson({
     snapshot:initial,displayId:20,locales:problem.locales,publicTime:null,files:[["AdditionalFile","public.h","a"],["TestData","private.h","b"]]}));
   const row={problemId:7,evidence:{},base:legacy};
@@ -70,11 +77,11 @@ test("a legacy full-image proof cannot authorize new judging semantics or replac
 });
 
 test("only the exact pending job's additive translation survives review, including a partial language", async () => {
-  for (const statements of [[author],[author,partial]]) {
+  for (const version of [2,3]) for (const statements of [[author],[author,partial]]) {
     const before={...initial,statements};
     const problem={id:7,locales:statements.map(entry=>entry.locale)};
     const job={id:"producer",problemId:7,state:{testdataManifestId:"attempt"}};
-    const row={jobId:job.id,problemId:7,id:"attempt",state:"pending",base:publicationBase(before,[],problem),evidence:{baseVersion:2}};
+    const row={jobId:job.id,problemId:7,id:"attempt",state:"pending",base:publicationBase(before,[],problem,version),evidence:{baseVersion:version}};
     const manager={findOne:async(_type,{where})=>Object.keys(where).every(k=>row[k]===where[k])?row:null,
       findBy:async()=>[],update:async(_type,id,patch)=>{assert.equal(id,row.id); Object.assign(row,patch);}};
     const svc=new AiTestdataManifestService();
@@ -127,7 +134,7 @@ test("an attempt contributes only the committed cases and reference matching the
   const sample={problemId:7,data:[{inputData:"1",outputData:"2"},{inputData:"3",outputData:"4"}]};
   const row={jobId:job.id,problemId:7,id:"attempt",digest:hash("candidate"),state:"pending",installed:false,
     base:publicationBase({...initial,judgeInfo:info,samples:sample.data},files,problem),
-    evidence:{baseVersion:2,cases:{added:4,kept:16,removed:2}},expiresAt:new Date(Date.now()+60000)};
+    evidence:{baseVersion:3,cases:{added:4,kept:16,removed:2}},expiresAt:new Date(Date.now()+60000)};
   const tables={AiTestdataManifestEntity:[row],ProblemEntity:[problem],ProblemJudgeInfoEntity:[settings],
     ProblemSampleEntity:[sample],ProblemFileEntity:files,LocalizedContentEntity:[
       {objectId:7,type:"ProblemTitle",locale:"en_US",data:author.title},
@@ -638,7 +645,7 @@ test("the approval endpoint validates the waiver under lock and returns no priva
   const jobId=require("node:crypto").randomUUID();
   Object.assign(job,{id:jobId,state:{testdataManifestId:manifest.id}});
   Object.assign(manifest,{jobId,review:true,createdAt:new Date(),base:publicationBase(snapshot,[],problem)});
-  manifest.evidence.baseVersion=2;
+  manifest.evidence.baseVersion=3;
   manager.existsBy=async (entity,where)=>!!await manager.findOneBy(entity,where);
   let manage=false,installs=0;
   const logs=[];
@@ -720,4 +727,75 @@ test("manual replacement detaches only old installation ownership and leaves rea
   await detachManifestFiles(tx,7,["kept"]);
   assert(!installed);
   assert.deepEqual(entries.map(e=>e.uuid),["waiting"]);
+});
+
+test("publication differences contain only a category and display changes do not create one",()=>{
+  const {publicationSections,changedSection}=require("./ai-testdata-plan.ts");
+  const problem={id:7,locales:["en_US"],displayId:5};
+  const parts=(patch={},rows=[],extra={})=>publicationSections({...initial,...patch},rows,{...problem,...extra});
+  for(const [expected,after] of [[undefined,parts({},[],{displayId:7})],["judging",parts({judgeInfo:{timeLimit:7}})],
+   ["statement",parts({samples:[]})],["files",parts({},[{type:TestData,filename:"a",uuid:"id"}])],["access",parts({ownerId:999})]])
+    assert.equal(changedSection(parts(),after),expected);
+});
+
+test("an owner-reviewed correction needs both full replays and never rewrites the original proof", () => {
+  const {reviewScope,verifiedRevision}=require("./ai-reviewed-installation.ts");
+  const {manifestPublication}=require("./ai-publication.ts");
+  const {dataVersionDigest}=require("../problem/problem-data-version.service.ts");
+  const file = filename=>({filename,uuid:"id-"+filename,sha256:hash(filename)});
+  const before = {
+    problemType:"Traditional",problemId:7,version:1,
+    judgeInfo:{checker:{type:"tokens"},timeLimit:3000,memoryLimit:512,
+      subtasks:[{points:100,scoringType:"Sum",testcases:[{inputFile:"1.in",outputFile:"1.out"}]}]},
+    samples:[{inputData:"1",outputData:"2"}],testData:["1.in","1.out","std.cpp"].map(file)
+  };
+  before.digest=dataVersionDigest(before);
+  const manifest={id:"M",jobId:"J",problemId:7,digest:hash("sealed"),state:"approved",installed:true,evidence:{
+    referenceAgreement:{agreed:1,total:1}
+  }};
+  const identity={dataVersion:before.digest,count:1};
+  const files=before.testData.map(f=>({...f,type:"TestData"}));
+  const proof=manifest.evidence.installation=installationProof(manifest,files,identity);
+  const original=structuredClone(proof);
+  for (const change of ["group-min","boundary"]){
+    const v=structuredClone(before);
+    v.version=2;
+    if(change==="boundary"){
+      v.testData.splice(2,0,file("2.in"),file("2.out"));
+      v.judgeInfo.subtasks[0].testcases.push({inputFile:"2.in",outputFile:"2.out"});
+    } else v.judgeInfo.subtasks[0].scoringType="GroupMin";
+    v.digest=dataVersionDigest(v);
+    const decision={problemId:7,jobId:"J",original:before.digest,proposed:v.digest,change,statementRevision:"pinned"};
+    const hashes=Object.fromEntries(v.testData.map(f=>[f.uuid,f.sha256]));
+    const verify=(requested,current,stored=hashes,alternatives=[{code:"different"}])=>
+      reviewScope(requested,manifest,before,current,stored,alternatives);
+    const {scope}=verify(decision,v);
+    assert.equal(scope.count,change==="boundary"?2:1);
+    const reviewed={dataVersion:v.digest,count:scope.count};
+    assert.equal(manifestPublication(manifest,reviewed).publication.state,"superseded");
+    for(const edit of [
+      x=>x.judgeInfo.timeLimit++,x=>x.judgeInfo.checker.type="binary",
+      x=>x.judgeInfo.subtasks[0].points--,x=>x.samples[0].inputData="different",
+      x=>x.testData[0].uuid="other",x=>x.problemType="Interaction",
+      x=>x.judgeInfo.subtasks[0].testcases[0].inputFile="different.in"
+    ]){
+      const current=structuredClone(v);edit(current);current.digest=dataVersionDigest(current);
+      assert.throws(()=>verify({...decision,proposed:current.digest},current),/CANDIDATE_DIGEST_MISMATCH/);
+    }
+    assert.throws(()=>verify(decision,v,{}),/CANDIDATE_DIGEST_MISMATCH/);
+    assert.throws(()=>verify(decision,v,hashes,[{code:"std.cpp"}]),/CANDIDATE_DIGEST_MISMATCH/);
+    const runs=[hash("std.cpp"),hash("different")].map(source=>({
+      source,dataVersion:v.digest,status:"Accepted",score:100,acceptedCases:scope.count,acceptedSamples:1
+    }));
+    for(const bad of [{status:"PartiallyCorrect"},{acceptedCases:0},{acceptedSamples:0},{score:99},{source:"other"},{dataVersion:before.digest}])
+      assert.throws(()=>verifiedRevision(scope,5,[runs[0],{...runs[1],...bad}]),/CANDIDATE_DIGEST_MISMATCH/);
+    const record=manifest.evidence.reviewedInstallation=verifiedRevision(scope,5,runs);
+    assert.deepEqual(manifest.evidence.installation,original);
+    assert.equal(manifestPublication(manifest,identity).publication.state,"active");
+    assert.equal(manifestPublication(manifest,reviewed).publication.activated,scope.count);
+    assert.throws(()=>verify(decision,v),/CANDIDATE_DIGEST_MISMATCH/);
+    record.actorId++;
+    assert.equal(manifestPublication(manifest,reviewed).publication.state,"superseded");
+    delete manifest.evidence.reviewedInstallation;
+  }
 });

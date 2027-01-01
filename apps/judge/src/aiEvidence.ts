@@ -33,7 +33,7 @@ const sha256 = (data: Buffer | string) => crypto.createHash("sha256").update(dat
 function kindOfMessage(message: string): { kind: AiFailureKind; role?: string } {
   if (message.startsWith("Generation canceled")) return { kind: "canceled" };
   if (message.includes("execution budget")) return { kind: "budget_exhausted" };
-  if (/exceeds the 16 MiB\/file or 8 GiB\/job limit|^Replacement data exceeds/.test(message))
+  if (/exceeds the 32 MiB input|exceeds the 16 MiB\/file or 8 GiB\/job limit|^Replacement data exceeds/.test(message))
     return { kind: "output_limit", role: "make" };
   return { kind: "infrastructure_error" };
 }
@@ -70,7 +70,10 @@ export async function pinEvidence(error: unknown, directory: string) {
       const value = details?.data?.[role];
       if (value && !Buffer.isBuffer(value) && path.resolve(value.path).startsWith(`${path.resolve(directory)}/`))
         // eslint-disable-next-line no-await-in-loop -- At most four
-        details.data[role] = await readStart(value, AI_EVIDENCE_LIMITS.artifactBytes)
+        details.data[role] = await readStart(
+          value,
+          role === "input" ? AI_EVIDENCE_LIMITS.inputBytes : AI_EVIDENCE_LIMITS.artifactBytes
+        )
           .then(({ bytes }) => bytes)
           .catch(() => undefined);
     }
@@ -141,7 +144,10 @@ export async function keepFailure(error: unknown, phase: string, options: Eviden
       if (!value) continue;
       try {
         // eslint-disable-next-line no-await-in-loop -- One artifact at a time, within the run's budget
-        const { bytes, originalSize } = await readStart(value, Math.min(AI_EVIDENCE_LIMITS.artifactBytes, budget));
+        const { bytes, originalSize } = await readStart(
+          value,
+          Math.min(role === "input" ? AI_EVIDENCE_LIMITS.inputBytes : AI_EVIDENCE_LIMITS.artifactBytes, budget)
+        );
         // eslint-disable-next-line no-await-in-loop -- Once
         await prepare();
         const name = aiEvidenceFileName(index, role);

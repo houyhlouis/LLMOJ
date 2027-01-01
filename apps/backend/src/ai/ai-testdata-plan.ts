@@ -66,7 +66,7 @@ function baseDigest(snapshot: AiProblemSnapshot, rows: ProblemFileEntity[], prob
   return hash({
     version,
     snapshot,
-    displayId: problem?.displayId,
+    ...(version === 3 ? {} : { displayId: problem?.displayId }),
     locales: problem?.locales,
     publicTime: problem?.publicTime ? +problem.publicTime : null,
     files: rows
@@ -81,10 +81,44 @@ export function publicationMetadata(snapshot: AiProblemSnapshot) {
 }
 
 /** The full snapshot fences editorial writes. Review tracks the authored text independently of the revision counter. */
-export function publicationBase(snapshot: AiProblemSnapshot, rows: ProblemFileEntity[], problem: ProblemEntity) {
+export function publicationBase(
+  snapshot: AiProblemSnapshot,
+  rows: ProblemFileEntity[],
+  problem: ProblemEntity,
+  version: 2 | 3 = 3
+) {
   const inputs = { ...snapshot };
   for (const key of Object.keys(publicationMetadata(snapshot))) delete inputs[key];
-  return baseDigest(inputs, rows, problem, 2);
+  // A display number can be assigned while generation runs. Identity, access and judging
+  // inputs remain part of the proof. Never reinterpret a saved v2 digest under the new rule.
+  return baseDigest(inputs, rows, problem, version);
+}
+
+// Diagnostic hashes are separate from the proof and cannot authorize publication.
+export function publicationSections(snapshot: AiProblemSnapshot, rows: ProblemFileEntity[], problem: ProblemEntity) {
+  return {
+    access: hash([
+      snapshot.id,
+      snapshot.type,
+      snapshot.ownerId,
+      snapshot.isPublic,
+      problem?.publicTime ? +problem.publicTime : null
+    ]),
+    statement: hash([snapshot.statements, snapshot.samples, problem?.locales]),
+    judging: hash([snapshot.judgeInfo, snapshot.submittable]),
+    files: hash(
+      rows
+        .map(f => [f.type, f.filename, f.uuid])
+        .sort(([a, b], [c, d]) => a.localeCompare(c) || compareTestcaseFilenames(b, d))
+    )
+  };
+}
+
+export function changedSection(
+  before: ReturnType<typeof publicationSections> | undefined,
+  after: ReturnType<typeof publicationSections>
+) {
+  return before && (["access", "statement", "judging", "files"] as const).find(key => before[key] !== after[key]);
 }
 
 export function matchesPublicationBase(
@@ -101,8 +135,8 @@ export function matchesPublicationBase(
     delete legacy.statementRevision;
     return row.base === baseDigest(legacy, rows, problem);
   }
-  if (row.evidence.baseVersion !== 2) return false;
-  const base = publicationBase(snapshot, rows, problem);
+  if (row.evidence.baseVersion !== 2 && row.evidence.baseVersion !== 3) return false;
+  const base = publicationBase(snapshot, rows, problem, row.evidence.baseVersion);
   const proof = row.evidence.translation;
   return proof
     ? proof.jobId === row.jobId &&

@@ -110,7 +110,7 @@ AI 目录变量（`HYHOJ_AI_STATE_DIR`、`HYHOJ_AI_GENERATED_DIR`、`HYHOJ_AI_SA
 | `deploy/build-frontend-offline.mjs` | 构建并发布前端：`--build`、`--assets-only`，见[前端配置](Frontend-Configuration.zh-CN.md) |
 | `deploy/docker-support.py` | 检查 Docker 下载源（`--source`、`--mirrors`），加 `--configure` 时把镜像源写入 Docker 配置，但不重启 Docker |
 | `deploy/sandbox/build.sh` | 构建沙箱镜像：`plan`（默认）、`build` 或 `stage ARCHIVE` |
-| `deploy/qualify.sh`、`deploy/qualify.mjs` | 在隔离的委派 systemd 单元中对 `all` 安装的真实评测机和沙箱运行 68 个原生判题语料用例（64 个跨架构通用加 4 个 x86 32 位专用），不写入正式题库或对象存储：`--prefix DIRECTORY`（默认 `/opt/LLMOJ`）、`--json`（`qualify.mjs` 还支持 `--ci`；全部通过退出码 `0`，结果不符或版本/运行环境未验证退出码 `1`，参数错误 `2`）。见[安装](Installation.zh-CN.md#安装之后) |
+| `deploy/qualify.sh`、`deploy/qualify.mjs` | 在隔离的委派 systemd 单元中对 `all` 安装的真实评测机和沙箱运行 78 个原生判题语料用例（74 个跨架构通用加 4 个 x86 32 位专用），不写入正式题库或对象存储：`--prefix DIRECTORY`（默认 `/opt/LLMOJ`）、`--json`（`qualify.mjs` 还支持 `--ci`；全部通过退出码 `0`，结果不符或版本/运行环境未验证退出码 `1`，参数错误 `2`）。见[安装](Installation.zh-CN.md#安装之后) |
 | `deploy/rehearse-site.mjs` | 在可丢弃的本机回环 `hyhoj_test_*` 测试栈（`HYHOJ_TEST_CONFIG`、`HYHOJ_TEST_STATE`、`HYHOJ_TEST_BASE`）上执行恢复前后的冒烟校验：`--before FILE`、`--after FILE`、`--remote`。切勿对生产站点运行 |
 | `deploy/export-wiki.py` | 导出 Wiki：`--repository OWNER/REPO --output DIR`，或与本地 Wiki 检出比对（`--compare DIR`）；见[发布](Publishing.zh-CN.md) |
 | `deploy/prepare-github.py` | 用 Git 跟踪的文件生成源码压缩包（`--archive PATH`）；不会覆盖已有的压缩包 |

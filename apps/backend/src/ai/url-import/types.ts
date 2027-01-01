@@ -25,6 +25,15 @@ export type UrlMaterial = {
   parserVersion: string;
   /** The limits in the page's own words */
   resourceLabels: { time: string; memory: string };
+  /** Page metadata that cannot be silently assigned to generated cases or executed. */
+  review?: {
+    attachments?: string[];
+    limits?: { timeMs: number; memoryMiB: number; count: number }[];
+    missing?: ("input" | "output" | "samples" | "type")[];
+    samples?: "dialogue" | "unclassified" | "absent" | "harness";
+    linked?: boolean;
+    sourceDigest?: string;
+  };
   statement: ImportedStatement;
   statementDigest: string;
   sourceTags?: string[];

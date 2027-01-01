@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { appState } from "@/appState";
 import { newOperationId } from "@/utils/operationKey";
-import { aiText } from "./api";
+import { aiText, judgeErrorMessages } from "./api";
 import type { AiAttachmentReview } from "./AiAttachmentReview";
 import type { AiEstimate } from "./AiEstimate";
 import type { AiStartOptionValues } from "./AiStartOptions";
@@ -34,7 +34,45 @@ export interface AuthoringOptions {
   translationMode?: "fill_missing" | "review";
 }
 
+export interface JudgeReviewOptions {
+  sourceDigest?: string;
+  confirmed?: boolean;
+  type?: "Traditional" | "Interaction" | "Communication";
+  mode?: "grader" | "run-twice";
+  timeLimit?: number;
+  memoryLimit?: number;
+  input?: string;
+  output?: string;
+  checker?: "auto" | "exact" | "tolerance" | "constructive" | "points" | "existing";
+  scoring?: "source" | "Sum" | "GroupMin";
+  samples?: "transcript" | "fixture" | "harness" | "none";
+  fixture?: string;
+}
 export interface AuthoringPlan {
+  judging?: {
+    saved?: {
+      timeLimit?: number;
+      memoryLimit?: number;
+      checker?: string;
+      groups?: {
+        points?: number;
+        scoringType: string;
+        timeLimit?: number;
+        memoryLimit?: number;
+        dependencies?: number[];
+      }[];
+    };
+    publicInterface?: { headers: { name: string }[]; functions: { signature: string; owner: string }[] };
+    cost?: { maximum: number; invocations: number };
+    type: string;
+    decimalInput?: { bytes: number; limit: number; possible: boolean };
+    sourcePoints?: string;
+    comparison: string;
+    adapter: string;
+    scoring: string;
+    samples: string;
+    gaps: string[];
+  };
   engine: string;
   phases: { action: string; purpose: string; model?: string; optional: boolean }[];
   sources?: { kind: "photo" | "markdown" | "text" | "package" | "url"; attachment: boolean };
@@ -113,6 +151,16 @@ const REFERENCE: Text = ["请先验证并启用兼容的参考程序。", "Verif
 const LIMIT: Text = ["已达到使用上限，请调整范围或稍后重试。", "Usage limit reached. Reduce the scope or try later."];
 const UNSAFE: Text = ["已拦截不安全的回复，请检查服务设置。", "Unsafe response blocked. Check provider settings."];
 const conditions: Record<string, Text> = {
+  ...judgeErrorMessages,
+  AI_PROTOCOL_HELPER_MISSING: [
+    "找不到已配置的评测文件，请先上传并保存。",
+    "A configured judge file is missing. Upload the file and save the settings first."
+  ],
+  AI_HELPER_SETTINGS_UNSUPPORTED: [
+    "请核对辅助程序的编译参数和资源限制。",
+    "Check the helper program’s compiler options, time and memory limits."
+  ],
+  AI_PROTOCOL_HELPER_UNSUPPORTED: ["当前接口需要手动配置评测程序。", "This interface requires manual judge setup."],
   AI_SCOPE_CHANGED: CHANGED,
   AI_SCOPE_CONFIRMATION_REQUIRED: CHANGED,
   PROBLEM_CHANGED_DURING_AI: STALE,
@@ -196,6 +244,7 @@ export function useAuthoring(
   }
 ) {
   const [plan, setPlan] = useState<{ of: string; view: AuthoringPlan }>(null),
+    [judgeReview, setJudgeReview] = useState<JudgeReviewOptions>(null),
     [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set()),
     [phase, setPhase] = useState<"" | "checking" | "starting" | "lost">(""),
     [error, setError] = useState<{ text: string; code?: string; retryAt?: number }>(null);
@@ -210,9 +259,12 @@ export function useAuthoring(
 
   const review = plan?.view.attachmentReview;
   const published = review ? review.entries.filter(({ id, selectable }) => selectable && selected.has(id)) : [];
-  const selection = published.length
-    ? { attachmentSelection: { digest: review.digest, publicFileIds: published.map(({ id }) => id) } }
-    : {};
+  const selection = {
+    ...(published.length && {
+      attachmentSelection: { digest: review.digest, publicFileIds: published.map(({ id }) => id) }
+    }),
+    ...(judgeReview && { judgeReview })
+  };
   const asked = JSON.stringify({ ...fields, ...selection });
 
   function stop() {
@@ -224,6 +276,7 @@ export function useAuthoring(
     material.current = null;
     attempt.current = null;
     setExpiresAt(null);
+    setJudgeReview(null);
     setPlan(null);
     setSelected(new Set());
     setPhase("");
@@ -352,6 +405,8 @@ export function useAuthoring(
 
   return {
     view: plan?.view ?? null,
+    judgeReview,
+    setJudgeReview,
     isCurrent,
     phase,
     error,

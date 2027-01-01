@@ -345,8 +345,7 @@ export function validProtocolRequest(r: ProtocolRequest): boolean {
     ) ||
     new Set(c.interface.functions.map(f => f.name)).size !== c.interface.functions.length ||
     (c.interface.functions.length
-      ? !communication ||
-        !c.interface.headers.length ||
+      ? !c.interface.headers.length ||
         !source(r.graderCode!) ||
         c.roles.some(role => !c.interface.functions.some(f => f.owner === "contestant" && f.role === role.name))
       : r.graderCode !== undefined) ||

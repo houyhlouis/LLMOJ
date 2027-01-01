@@ -5,12 +5,14 @@ import { currentGraph } from "./context";
 import { use } from "./dependencies";
 import { TestdataNodes } from "./testdata-nodes";
 
+import { linkedStatement } from "../adapters/linked-statement";
 import { installImportFiles } from "../ai-attachment-install";
 import { checkedSelection, withAttachment } from "../ai-attachment-review";
 import type { AiConfigurationService } from "../ai-configuration.service";
 import { normalizeAiSections } from "../ai-content";
 import { canonicalizeAiEditorStatement } from "../ai-editor-template";
 import { resolveAiFileIo, detectAiFileIo } from "../ai-file-io";
+import { approvedFixtures } from "../ai-judge-review";
 import { deterministicStatement } from "../ai-import-extraction";
 import { extractionOutput, repairExtractedField } from "../ai-import-fields";
 import { parseAiImportHints } from "../ai-import-hints";
@@ -345,13 +347,23 @@ export abstract class ImportNodes extends TestdataNodes {
     )
       throw new AiError("INVALID_AI_PROTOCOL");
     const statement = this.normalizeStatement(structured ? result : canonicalizeAiEditorStatement(result), true);
+    if (
+      !urlMaterial &&
+      !job.state.importStatement &&
+      importedType === "Interaction" &&
+      job.input.scoringPlanVersion === 2 &&
+      job.input.features?.groupScoring
+    )
+      statement.localizedContents = linkedStatement(statement.localizedContents);
     const importedFileIo =
       importedType === "Traditional"
         ? structured
           ? (structured.judgeInfo.fileIo ?? null)
           : await this.resolveImportedFileIo(job, config, statement, result)
         : null;
-    const indices = urlMaterial ? [] : result?.protocolSampleIndices || [];
+    // A dialogue or a sample harness is documentation. Executable hidden fixtures require an author decision.
+    const reviewFixtures = job.input.scoringPlanVersion === 2 || job.input.judgeReview;
+    const indices = reviewFixtures || urlMaterial ? [] : result?.protocolSampleIndices || [];
     if (
       !Array.isArray(indices) ||
       indices.length > 100 ||
@@ -361,7 +373,9 @@ export abstract class ImportNodes extends TestdataNodes {
     job.state.protocolSamples =
       importedType === "Traditional"
         ? []
-        : [...new Set<number>(indices)].map(index => ({ input: statement.samples[index].inputData }));
+        : reviewFixtures
+          ? approvedFixtures(job.input.judgeReview, statement)
+          : [...new Set<number>(indices)].map(index => ({ input: statement.samples[index].inputData }));
     if (importedType === "Communication") job.state.communicationMode = communicationMode;
     const tags = urlMaterial ? urlMaterial.sourceTags : result.sourceTags;
     if (Array.isArray(tags))

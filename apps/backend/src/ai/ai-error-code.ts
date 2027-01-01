@@ -66,6 +66,17 @@ const JOB_ERROR_CODES = new Set([
   "AI_SCORING_REVIEW_REQUIRED",
   "AI_SOURCE_BUDGET_EXHAUSTED",
   "AI_SCOPE_CHANGED",
+  "AI_CHECKER_CONFLICT",
+  "AI_CHECKER_CONTROL_FAILED",
+  "AI_JUDGE_CONFIRMATION_REQUIRED",
+  "AI_LARGE_INPUT_CONFIRMATION_REQUIRED",
+  "AI_DECIMAL_INPUT_TOO_LARGE",
+  "AI_ATTACHMENT_CONFIRMATION_REQUIRED",
+  "AI_LIMIT_MAPPING_REQUIRED",
+  "AI_IMPORT_TYPE_REVIEW_REQUIRED",
+  "AI_MISSING_IO_REQUIRED",
+  "AI_LINKED_INTERFACE_REVIEW_REQUIRED",
+  "AI_FIXTURE_APPROVAL_REQUIRED",
   "AI_TASK_NEEDS_CONFIGURATION",
   "ALLOCATION_REVIEW_CHANGED",
   "AMBIGUOUS_ZIP_PAIR",
@@ -201,4 +212,37 @@ const JOB_ERROR_CODES = new Set([
 export function jobErrorCode(error?: string): string | null {
   const code = typeof error === "string" && error.split(":", 1)[0];
   return !error ? null : JOB_ERROR_CODES.has(code) ? code : "UNCLASSIFIED_ERROR";
+}
+
+// These exact values are public. Stored suffixes, provider messages and traces are never forwarded.
+export function jobFailureReason(
+  error?: string,
+  failureKind?: string,
+  issue?: { reason: string; locale: string; group?: number }
+) {
+  const [code, reason] = (error || "").split(": ");
+  if (
+    code === "INVALID_AI_TUTORIAL" &&
+    [
+      "SCORING_CONTRACT_CONTRADICTION",
+      "UNSUPPORTED_NO_PARTIAL_SCORE_CLAIM",
+      "UNVERIFIED_SOURCE_PROVENANCE_CLAIM",
+      "CODE_NOT_REFERENCE"
+    ].includes(reason)
+  ) {
+    const trusted = issue?.reason === reason;
+    return {
+      reason,
+      ...(trusted && ["zh_CN", "en_US"].includes(issue.locale) && { locale: issue.locale }),
+      ...(trusted &&
+        Number.isSafeInteger(issue.group) &&
+        issue.group > 0 &&
+        issue.group <= 1000 && { group: issue.group })
+    };
+  }
+  if (code === "TESTDATA_QUALITY_GATE_FAILED" && failureKind === "invalid_challenge")
+    return { reason: "invalid_challenge" };
+  if (code === "PROBLEM_CHANGED_DURING_AI" && ["files", "judging", "statement", "access"].includes(reason))
+    return { reason };
+  return undefined;
 }

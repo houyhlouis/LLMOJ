@@ -361,6 +361,15 @@ export async function runTask(
   const { judgeInfo } = task.extraInfo;
 
   task.events.compiling();
+  const { submissionContent, testData } = task.extraInfo;
+  if (judgeInfo.grader && submissionContent.language !== "cpp") {
+    task.events.compiled({
+      success: false,
+      message: "This function-based interactive task requires a C++ submission."
+    });
+    task.events.finished(SubmissionStatus.CompilationError, 0);
+    return;
+  }
 
   const interactorCompileResult = await compile({
     language: judgeInfo.interactor.language,
@@ -378,15 +387,15 @@ export async function runTask(
 
   let submissionCompileResult: CompileResultSuccess;
   try {
+    const extraSourceFiles = getExtraSourceFiles(judgeInfo, testData, submissionContent.language);
+    const grader = judgeInfo.grader?.filename;
+    if (grader) extraSourceFiles[grader] = testData[grader];
     const compileResult = await compile({
-      language: task.extraInfo.submissionContent.language,
-      code: task.extraInfo.submissionContent.code,
-      compileAndRunOptions: task.extraInfo.submissionContent.compileAndRunOptions,
-      extraSourceFiles: getExtraSourceFiles(
-        judgeInfo,
-        task.extraInfo.testData,
-        task.extraInfo.submissionContent.language
-      )
+      language: submissionContent.language,
+      code: submissionContent.code,
+      compileAndRunOptions: submissionContent.compileAndRunOptions,
+      extraSourceFiles,
+      additionalSourceFiles: grader ? [grader] : undefined
     });
 
     if (compileResult instanceof CompileResultSuccess) submissionCompileResult = compileResult;

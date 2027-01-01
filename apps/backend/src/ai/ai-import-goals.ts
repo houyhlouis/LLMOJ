@@ -34,6 +34,22 @@ function unique<T>(item: Schema<T>, max: number) {
 }
 
 const material = {
+  judgeReview: optional(
+    object({
+      sourceDigest: optional(digest),
+      confirmed: optional(flag),
+      type: optional(choice("Traditional", "Interaction", "Communication")),
+      mode: optional(choice("grader", "run-twice")),
+      timeLimit: optional(integer(1, 60000)),
+      memoryLimit: optional(integer(1, 4096)),
+      input: optional(string(10000)),
+      output: optional(string(10000)),
+      checker: optional(choice("auto", "exact", "tolerance", "constructive", "points", "existing")),
+      scoring: optional(choice("source", "Sum", "GroupMin")),
+      samples: optional(choice("transcript", "fixture", "harness", "none")),
+      fixture: optional(string(500000))
+    })
+  ),
   materialHandle: optional(string(1024)),
   attachmentSelection: optional(object({ digest, publicFileIds: list(digest, 4096) })),
   problemType: optional(choice("Traditional", "Interaction", "Communication")),
@@ -86,13 +102,13 @@ const otherSources = [
 export function checkUrlSource(input: Partial<AuthoringInput>, reopening: boolean) {
   if (
     otherSources.some(key => input[key] !== undefined) ||
-    (reopening ? input.problemUrl !== undefined : input.materialHandle !== undefined)
+    (reopening ? input.problemUrl !== undefined : input.materialHandle !== undefined || input.judgeReview !== undefined)
   )
     throw new AiError("INVALID_IMPORT_MATERIAL");
 }
 
 function uploadEstimate<T extends Partial<AuthoringInput>>(schema: Schema<T>): Schema<T> {
-  const conflicts = [...otherSources, "materialHandle"].filter(key => schema.spec.properties[key]);
+  const conflicts = [...otherSources, "materialHandle", "judgeReview"].filter(key => schema.spec.properties[key]);
   return {
     spec: { ...schema.spec, not: { required: ["problemUrl"], anyOf: conflicts.map(key => ({ required: [key] })) } },
     parse(value) {
@@ -174,7 +190,8 @@ export function scopeDigest(
   config: AiConfiguration,
   policy: AiPolicy,
   route?: Pick<AdmittedSettings, "engine" | "revision" | "review">,
-  detected?: Pick<StartAiJobDto, "problemType" | "communicationMode">
+  detected?: Pick<StartAiJobDto, "problemType" | "communicationMode">,
+  judging?: unknown
 ) {
   const engine = route?.engine ?? engineAtAdmission(input.action);
   const task = compileAiTask(input.action, { ...input, engine, authoring: 1 }, config);
@@ -193,6 +210,8 @@ export function scopeDigest(
     problem: input.problemId,
     revision: input.expectedRevision,
     material: input.materialHandle,
+    judgeReview: input.judgeReview,
+    ...(task.testdata && input.problemId && judging && { savedJudging: aiContractDigest(judging) }),
     release: input.attachmentSelection,
     workflow: input.workflow,
     problemType: detected?.problemType ?? input.problemType,

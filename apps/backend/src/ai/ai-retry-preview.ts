@@ -7,6 +7,7 @@ import type { AiConfiguration, AiRetryFrom } from "./ai.types";
 import type { AiProblemSnapshot } from "./ai-artifact-publisher.service";
 import { planAttempt } from "./ai-task-plan";
 import { priorFailure, programContext, challengePrompt, initialPrompt } from "./ai-authoring-prompts";
+import { requiredCheckerTest } from "./ai-test-plan";
 import { initialContract } from "./ai-initial-plan";
 import { challengeContract } from "./ai-target-recovery";
 import { SYSTEM } from "./graph/text-port";
@@ -68,7 +69,9 @@ export function rejectedRequestMatch(job: AiJobEntity, snapshot?: AiProblemSnaps
   if (issue.stage === "initial_plan" && !state.plan) {
     if (pendingCorrection(state, "plan-repair")) return "correction";
     if (snapshot.submittable && !Array.isArray(snapshot.judgeInfo.subtasks)) return "unknown";
-    const contract = enabled ? initialContract("Traditional", "run-twice") : undefined;
+    const contract = enabled
+      ? initialContract("Traditional", "run-twice", input.scoringPlanVersion, requiredCheckerTest(job, snapshot))
+      : undefined;
     const prompt = initialPrompt(
       input.count,
       fileIo,

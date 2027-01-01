@@ -405,7 +405,8 @@ test("evidence is checked against what the judge reported, and bounded", { skip 
   for (const files of [
     [{ name: "../x", size: 1 }],
     [{ name: "8.input", size: 1 }],
-    [{ name: "0.input", size: 16 * 1024 * 1024 + 1 }],
+    [{ name: "0.input", size: 32 * 1024 * 1024 + 1 }],
+    [{ name: "0.actual", size: 16 * 1024 * 1024 + 1 }],
     [
       { name: "0.input", size: 1 },
       { name: "0.input", size: 1 }

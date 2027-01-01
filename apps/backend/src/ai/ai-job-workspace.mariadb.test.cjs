@@ -616,7 +616,12 @@ test(
                 return lease.operationId;
               })
             );
-            for (const result of writes) if (result.status === "rejected") throw result.reason;
+            for (const result of writes) if (result.status === "rejected") {
+              const { conflictPlace } = require("../../dist/database/transaction-retry");
+              const site = conflictPlace(result.reason);
+              if (site) t.diagnostic("Retry limit reached in " + site);
+              throw result.reason;
+            }
             assert.equal(new Set(writes.map(result => result.value)).size, contenders.length);
             for (const run of runs) {
               const logs = await b.events.after(run);
@@ -642,6 +647,37 @@ test(
           }
         });
       }
+      await t.test("a cancellation after ranking supersedes the pending claim", async () => {
+        await clear();
+        const run = await job();
+        const { operation } = await a.ops.enqueue(run, plan(run, "cancel-after-selection"));
+        const createRunner = first.createQueryRunner;
+        let ranked = false;
+        first.createQueryRunner = function (...args) {
+          const runner = createRunner.apply(this, args);
+          const query = runner.query.bind(runner);
+          runner.query = async (sql, ...params) => {
+            const result = await query(sql, ...params);
+            if (!ranked && sql.includes("SELECT op.id, op.jobId, op.ownerId")) {
+              ranked = true;
+              assert.equal(runner.isTransactionActive, false, "avoid a stale repeatable-read snapshot");
+              await cancel(second, run);
+            }
+            return result;
+          };
+          return runner;
+        };
+        try {
+          assert.equal(await claim(a.ops), null);
+          assert.equal(ranked, true);
+        } finally {
+          first.createQueryRunner = createRunner;
+        }
+        const row = await operations.findOneByOrFail({ id: operation.id });
+        assert.equal(row.status, "cancelled");
+        assert.equal(row.leaseOwner, null);
+        assert.equal(row.attempt, 0);
+      });
       await t.test("owner fairness, site capacity, separate pools and one conflicting problem writer", async () => {
         await clear();
         const x = await job(),

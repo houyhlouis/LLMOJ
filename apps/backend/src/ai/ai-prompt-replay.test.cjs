@@ -371,3 +371,119 @@ test("metadata requests omit persistence fields and do not grow with generated f
   }
   assert.deepEqual(lengths[0], lengths[1]);
 });
+
+test("single predicates and zero-credit outcomes do not mask a separate false claim", () => {
+  const { tutorialFactIssue, tutorialJudgingNotes } = require("./ai-tutorial-facts.ts");
+  const facts = activeTutorialFacts(
+    {
+      subtasks: [
+        { scoringType: "Sum", points: 40, testcases: [{}, {}] },
+        { scoringType: "GroupMin", points: 60, testcases: [{}] }
+      ]
+    },
+    "active",
+    {}
+  );
+  for (const sentence of [
+    "A submission failing every test gets no credit.",
+    "Do not claim that this problem has no partial scores.",
+    "Subtask 2 does not depend on subtask 1 and is worth 60 points.",
+    "A wrong output receives no credit.",
+    "若未通过任何测试，则得不到部分分。"
+  ])
+    assert.equal(tutorialFactIssue(sentence, facts), null, sentence);
+  for (const sentence of [
+    "Subtask 2 does not depend on subtask 1 and is worth 99 points.",
+    "Subtask 2 is not worth 60 points.",
+    "子任务2不依赖子任务1，但是占99分。",
+    "Subtask 2 uses Sum scoring."
+  ]) {
+    assert.deepEqual(
+      tutorialFactIssue(sentence, facts),
+      { reason: "SCORING_CONTRACT_CONTRADICTION", group: 2 },
+      sentence
+    );
+  }
+  assert.equal(
+    aiTutorialFactViolation("This task does not allow partial credit.", facts),
+    "UNSUPPORTED_NO_PARTIAL_SCORE_CLAIM"
+  );
+  for (const locale of ["zh_CN", "en_US"]) {
+    const table = tutorialJudgingNotes(facts, locale, { inputFilename: "a.in", outputFilename: "a.out" }, "stdio");
+    assert.match(table, /a\.in/);
+    assert.match(table, /\| 2 \| 60 \| 1 \|/);
+    assert.equal(aiTutorialFactViolation(table, facts), null);
+  }
+});
+
+test("failed job details expose only safe enumerated reasons, locale and group",()=>{
+ const {jobFailureReason}=require("./ai-error-code.ts");
+ for(const reason of ["SCORING_CONTRACT_CONTRADICTION","UNSUPPORTED_NO_PARTIAL_SCORE_CLAIM"]){
+ const error="INVALID_AI_TUTORIAL: "+reason;
+ assert.deepEqual(jobFailureReason(error,null,{reason,locale:"zh_CN",group:3,private:"data"}),{reason,locale:"zh_CN",group:3});
+ assert.deepEqual(jobFailureReason(error,null,{reason,locale:"other",group:-1}),{reason});
+ }
+ assert.deepEqual(jobFailureReason("TESTDATA_QUALITY_GATE_FAILED: private","invalid_challenge"),{reason:"invalid_challenge"});
+ assert.equal(jobFailureReason("INVALID_AI_TUTORIAL: other reason"),undefined);
+ assert.equal(jobFailureReason("UNAUTHORIZED: SCORING_CONTRACT_CONTRADICTION"),undefined);
+});
+
+test("reject stale installed counts in both languages without confusing examples with judge data", () => {
+  const { tutorialFactIssue } = require("./ai-tutorial-facts.ts");
+  const actual = { subtasks: [{ scoringType: "Sum", points: 100, testcases: Array(21).fill({}) }] };
+  const facts = activeTutorialFacts(actual, "active", {});
+  for (const text of [
+    "The active configuration lists subtask 1, with no dependencies and zero listed cases.",
+    "Its recorded case count is 0.",
+    "Subtask 1 has 20 cases including the sample.",
+    "The listed case count is $0$.",
+    "It lists a case count of $0$.",
+    "Subtask 1, with 20 test cases, is worth 100 points.",
+    "当前只有子任务 1，共 20 个测试点、满分 100 分。",
+    "记录中的测试用例数为 0。",
+    "元数据列出的测试用例数为 $0$。"
+  ])
+    assert.deepEqual(tutorialFactIssue(text, facts), { reason: "SCORING_CONTRACT_CONTRADICTION", group: 1 }, text);
+
+  for (const text of [
+    "Subtask 1, with 21 test cases, is worth 100 points.",
+    "当前只有子任务 1，共 21 个测试点、满分 100 分。",
+    "Its recorded case count is 21.",
+    "The sample input contains 20 test cases.",
+    "For subtask 1, try a small input with 2 test cases.",
+    "子任务 1，示例输入共有 2 个测试点。",
+    "The old configuration had zero listed cases.",
+    "The previous recorded case count is 0.",
+    "The sample file has a listed case count of 4.",
+    "The recorded case count is not 0.",
+    "Do not claim the recorded case count is 0.",
+    "```cpp\n// Its recorded case count is 0.\n```"
+  ])
+    assert.equal(tutorialFactIssue(text, facts), null, text);
+  const mixed = activeTutorialFacts(
+    {
+      subtasks: [
+        { scoringType: "Sum", points: 25, testcases: [{}] },
+        { scoringType: "GroupMin", points: 75, testcases: [{}, {}] }
+      ]
+    },
+    "active",
+    {}
+  );
+  assert.deepEqual(tutorialFactIssue("Subtask 2, with 3 test cases.", mixed), {
+    reason: "SCORING_CONTRACT_CONTRADICTION",
+    group: 2
+  });
+  assert.equal(tutorialFactIssue("Subtask 2, with 2 test cases.", mixed), null);
+  assert.equal(tutorialFactIssue("有 2 个子任务，共 3 个测试点。", mixed), null);
+  assert.equal(tutorialFactIssue("第 2 个子任务，共 2 个测试点。", mixed), null);
+  assert.equal(tutorialFactIssue("The 2 subtasks contain 3 test cases.", mixed), null);
+  for (const label of ["第 2 个子任务", "子任务 $2$", "测试组 2"])
+    assert.deepEqual(tutorialFactIssue(label + "，共 3 个测试点。", mixed), {
+      reason: "SCORING_CONTRACT_CONTRADICTION",
+      group: 2
+    });
+  assert.equal(tutorialFactIssue("Its recorded case count is 1.", mixed), null);
+  for (const status of ["pending", "replacement_approved", "unconfigured"])
+    assert.equal(tutorialFactIssue("Its recorded case count is 0.", activeTutorialFacts(actual, status, {})), null);
+});

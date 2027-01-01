@@ -119,7 +119,7 @@ export function checkSettings(snapshot: ProtocolSnapshot, extract = false) {
     info.checker?.type === "custom" ||
     (helper &&
       (!helper.filename || helper.language !== "cpp" || helper.interface !== (interactive ? "stdio" : "run-twice"))) ||
-    (info.grader && (!info.grader.filename || interactive || (info.grader.language && info.grader.language !== "cpp")))
+    (info.grader && (!info.grader.filename || (info.grader.language && info.grader.language !== "cpp")))
   )
     blocked(
       "Keep the author's files unchanged. Only C++ standard-I/O interactors and run-twice managers with a C++ grader are supported."
@@ -132,9 +132,9 @@ export function checkSettings(snapshot: ProtocolSnapshot, extract = false) {
   if (
     (!extract && !!functions.length !== !!snapshot.grader) ||
     (snapshot.grader && !headers.length) ||
-    (functions.length && (!snapshot.grader || interactive || !headers.length))
+    (functions.length && (!snapshot.grader || !headers.length))
   )
-    blocked("A function interface needs a public header, declared functions and its communication grader.");
+    blocked("A function interface needs a public header, declared functions and a separate C++ grader.");
   if (functions.length && c.roles.some(role => !functions.some(f => f.owner === "contestant" && f.role === role.name)))
     blocked("Identify each role's contestant entry point separately from the grader's callbacks.");
   const aliases = Object.keys(info.extraSourceFiles?.cpp || {});

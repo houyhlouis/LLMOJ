@@ -1,5 +1,7 @@
-import { standardSectionId, statementTemplate, StandardSectionId } from "@libreoj/judge-protocol";
+import { headingKey, standardSectionId, statementTemplate, StandardSectionId } from "@libreoj/judge-protocol";
 
+import { hackDirections } from "./adapters/linked-statement";
+import { contestPoints, localizedContestPoints, sourceScoreHeading } from "./ai-contest-points";
 import { normalizeAiMarkdown } from "./ai-content";
 import { AiError } from "./ai.types";
 
@@ -17,6 +19,7 @@ type Plan = {
   locale: Locale;
   state: TranslationState;
   fields: Key[];
+  fragments: Map<Key, number[]>;
   title: boolean;
   review: boolean;
   sampleCount: number;
@@ -35,6 +38,39 @@ function slots(content: Content) {
     if (id) result.set(id, result.has(id) ? -1 : index);
   });
   return result;
+}
+
+// Source adapters may preserve several labelled sections for a single editor field.
+// Keep their source positions so the prompt cannot silently skip a second limits table.
+function sourceFragments(source: Content, count: number) {
+  const existing = slots(source);
+  const map = new Map<Key, number[]>();
+  source.contentSections.forEach((section, i) => {
+    if (!section.text?.trim()) return;
+    let id = key(section);
+    if (!id && section.type === Kind.Text) {
+      // Some adapters place required submission instructions in the background.
+      // Retain both parts in source order even when a description is already present.
+      if (
+        /^(?:problembackground|background|题目背景|背景|implementationdetails|实现细节|提交说明|submissioninstructions)$/.test(
+          headingKey(section.sectionTitle || "")
+        )
+      )
+        id = "description";
+      const explanation = /^(?:sample\s+explanation|explanation\s+(?:of\s+)?sample|样例解释|样例说明)\s*#?(\d+)$/i.exec(
+        section.sectionTitle?.normalize("NFKC").trim()
+      );
+      if (explanation) {
+        const index = Number(explanation[1]) - 1;
+        const link = `sample:${index}` as const;
+        // Free-standing prose may only attach to a unique, real sample.
+        if (index >= 0 && index < count && existing.get(link) >= 0) id = link;
+      }
+    }
+    if (!id || (id !== "limitsAndHints" && existing.get(id) === -1)) return;
+    map.set(id, [...(map.get(id) || []), i]);
+  });
+  return map;
 }
 
 function outline(content: Content, count: number) {
@@ -67,10 +103,8 @@ export function translationPlan(
   const locale = source.locale === Locale.zh_CN ? Locale.en_US : Locale.zh_CN;
   const target = contents.find(content => content.locale === locale);
   const existing = slots(target);
-  const available = [...slots(source)]
-    .filter(([, index]) => index >= 0 && source.contentSections[index].text?.trim())
-    .map(([id]) => id)
-    .filter(id => existing.get(id) !== -1);
+  const fragments = sourceFragments(source, sampleCount);
+  const available = [...fragments.keys()].filter(id => existing.get(id) !== -1);
   // A new outline has a description slot for free-form rules. Never guess
   // which authored custom section on the other side would correspond to them.
   if (
@@ -79,7 +113,12 @@ export function translationPlan(
     source.contentSections.some(section => section.type === Kind.Text && !key(section) && section.text?.trim())
   )
     available.push("description");
-  const missing = available.filter(id => !target?.contentSections[existing.get(id)]?.text?.trim());
+  // A standalone numbered explanation also fills its sample in the reverse direction.
+  // Looking only at the inline slot would duplicate it on the next translation.
+  const filled = target && sourceFragments(target, sampleCount);
+  const missing = available.filter(id =>
+    id.startsWith("sample:") ? !filled?.has(id) : !target?.contentSections[existing.get(id)]?.text?.trim()
+  );
   const needsTitle = !!source.title.trim() && !target?.title.trim();
   const state = !target
     ? "absent"
@@ -92,12 +131,15 @@ export function translationPlan(
   const fields = review ? available : missing;
   const title = review ? !!source.title.trim() : needsTitle;
   if (!fields.length && !title) return undefined;
-  return { source, target, locale, state, fields, title, review, sampleCount };
+  return { source, target, locale, state, fields, fragments, title, review, sampleCount };
 }
 
 export function translationPrompt(plan: Plan, data: string) {
   const requested = [...(plan.title ? ["title"] : []), ...plan.fields];
-  return `Translate the statement into ${plan.locale}, preserving all real rules, math, constraints and sample meaning. Translate only these fields: ${JSON.stringify(requested)}. Return JSON {"locale":"${plan.locale}","title":"...","description":"...","input":"...","output":"...","limitsAndHints":"...","sampleExplanations":[{"sampleId":0,"text":"..."}]}. Omit unrequested fields. If description is requested, include the task rules from custom sections there. Use zero-based sampleId and put each requested sample explanation only in sampleExplanations. Do not repeat sample data. Never invent headings, contentSections, metadata or missing rules.\n${data}`;
+  const mapping = Object.fromEntries(
+    plan.fields.filter(id => plan.fragments.has(id)).map(id => [id, plan.fragments.get(id)])
+  );
+  return `Translate the statement into ${plan.locale}, preserving all real rules, math, constraints and sample meaning. Translate only these fields: ${JSON.stringify(requested)}. Return JSON {"locale":"${plan.locale}","title":"...","description":"...","input":"...","output":"...","limitsAndHints":"...","sampleExplanations":[{"sampleId":0,"text":"..."}]}. Omit unrequested fields. The following zero-based contentSections indices belong to each requested field: ${JSON.stringify(mapping)}. Translate all nonempty fragments in each list in their original order, preserving every constraint, note, score table and sample explanation. Keep distinct notes separated by paragraphs. If description is requested, include the task rules from custom sections there. Use zero-based sampleId and put each requested sample explanation only in sampleExplanations.${plan.source.contentSections.some(c => c.sectionTitle === sourceScoreHeading) ? " The AtCoder contest score is rendered separately. Do not repeat it." : ""} Do not repeat sample data. Never invent headings, contentSections, metadata or missing rules.\n${data}`;
 }
 
 function invalid(): never {
@@ -157,6 +199,33 @@ export function translateFragments(plan: Plan, value: unknown) {
     contentSections: target?.contentSections.map(section => ({ ...section })) ?? []
   };
   const changes: Change[] = [];
+  // Render our own linked-grader instructions exactly. Never replace an authored field.
+  if (!review) {
+    for (const id of ["input", "output"] as const) {
+      const indices = plan.fragments.get(id);
+      if (
+        plan.fields.includes(id) &&
+        indices?.length === 1 &&
+        plan.source.contentSections[indices[0]].text === hackDirections[plan.source.locale][id]
+      )
+        texts.set(id, hackDirections[locale][id]);
+    }
+  }
+  // Only seed a new translation or an empty outline. Retain authored score labels.
+  if (
+    (!target || plan.state === "untouched") &&
+    !review &&
+    locale === Locale.zh_CN &&
+    plan.source.contentSections.some(s => s.sectionTitle === sourceScoreHeading)
+  ) {
+    const points = contestPoints(plan.source.contentSections);
+    if (points) {
+      const label = localizedContestPoints(points, locale);
+      if (target && plan.fields.includes("limitsAndHints"))
+        texts.set("limitsAndHints", `${label.text}\n\n${texts.get("limitsAndHints")}`);
+      else if (!target) content.contentSections.push(label);
+    }
+  }
   if (title && title !== content.title) {
     if (plan.title && !review && !content.title.trim()) content.title = title;
     else if (review || content.title.trim()) changes.push({ field: "title", current: content.title, proposed: title });

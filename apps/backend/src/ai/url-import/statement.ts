@@ -1,8 +1,9 @@
 import { aiContractDigest, sampleHeading, standardSectionId, standardSections } from "@libreoj/judge-protocol";
 
 import { clean, incomplete, type PageNode, unsupported } from "./dom";
-import { type UrlMaterial } from "./types";
+import { UrlImportError, type UrlMaterial } from "./types";
 
+import { linkedInterface } from "../ai-judge-detection";
 import { type AiEditorSection, canonicalizeAiEditorStatement } from "../ai-editor-template";
 import { type ImportedStatement } from "../ai-import-extraction";
 import { parseAiImportHints } from "../ai-import-hints";
@@ -111,6 +112,7 @@ function typeOf(title: string, sections: AiEditorSection[]) {
     unsupported("type");
   if (
     problemType === "Interaction" &&
+    !linkedInterface(prose) &&
     !/\b(?:queries|query|reply|replies|responses?|flush|fflush|interactor|ask|judge|jury)\b|询问|提问|回答|答复|裁判|评测机|刷新|交互格式/i.test(
       prose
     )
@@ -172,6 +174,8 @@ export class Statement {
   private numbered?: boolean;
   private readonly labels = { time: "", memory: "" };
   private readonly limits: Pick<ImportedStatement["judgeInfo"], "timeLimit" | "memoryLimit"> = {};
+  readonly review: NonNullable<UrlMaterial["review"]> = {};
+  recoverable = false;
   io = "";
   tags: string[] = [];
 
@@ -250,17 +254,45 @@ export class Statement {
     this.pending = undefined;
   }
 
-  finish(): Pick<UrlMaterial, "resourceLabels" | "statement" | "sourceTags"> {
+  finish(): Pick<UrlMaterial, "resourceLabels" | "statement" | "sourceTags" | "review"> {
     if (this.pending) incomplete("sample_output", this.next);
     if (!this.fields.has("description")) incomplete("description");
-    const type = typeOf(this.title, this.sections);
+    const missing: NonNullable<UrlMaterial["review"]>["missing"] = [];
+    let type: ReturnType<typeof typeOf>;
+    try {
+      type = typeOf(this.title, this.sections);
+    } catch (error) {
+      if (!this.recoverable || !(error instanceof UrlImportError) || error.reason !== "type") throw error;
+      missing.push("type");
+      type = { problemType: "Interaction", communicationMode: undefined };
+    }
+    const text = this.sections.map(section => section.text).join("\n");
+    const linked = type.problemType === "Interaction" && !!linkedInterface(text);
+    if (linked) this.review.linked = true;
     const protocol = this.sections.some(s => /^(?:interaction|communication|交互格式|通信协议)$/i.test(s.sectionTitle));
     const combined = this.sections.some(s => s.sectionTitle === "Input and Output");
     const dialogue = this.sections.some(s => s.sectionTitle === "Sample Input and Output");
     if ((combined || dialogue) && (type.problemType !== "Interaction" || !combined)) unsupported("type");
-    if (!protocol && !combined && !this.fields.has("input")) incomplete("input_format");
-    if (!protocol && !combined && !this.fields.has("output")) incomplete("output_format");
-    if (!this.samples.length && !dialogue) incomplete("samples");
+    if (!protocol && !combined)
+      for (const id of ["input", "output"] as const) {
+        if (this.fields.has(id)) continue;
+        if (!this.recoverable && !linked) incomplete(id === "input" ? "input_format" : "output_format");
+        missing.push(id);
+      }
+    if (!this.samples.length && !dialogue) {
+      if (!this.recoverable && type.problemType === "Traditional") incomplete("samples");
+      missing.push("samples");
+    }
+    if (missing.length) this.review.missing = missing;
+    if (type.problemType !== "Traditional") {
+      this.review.samples = dialogue
+        ? "dialogue"
+        : linked
+          ? "harness"
+          : this.samples.length
+            ? "unclassified"
+            : "absent";
+    }
     if (!this.labels.time) incomplete("time_limit");
     if (!this.labels.memory) incomplete("memory_limit");
     for (const section of this.sections)
@@ -281,6 +313,7 @@ export class Statement {
     }
     return {
       statement,
+      ...(Object.keys(this.review).length && { review: this.review }),
       resourceLabels: this.labels,
       sourceTags: this.tags.filter(tag => tag && tag.length <= 80).slice(0, 30)
     };

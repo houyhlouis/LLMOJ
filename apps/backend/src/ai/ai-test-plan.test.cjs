@@ -626,3 +626,178 @@ test("new coverage rules distinguish published examples from the fresh cases whi
     assert.deepEqual(job.state.plan.subtasks[0].coverage,["Published sample cases"]);
   }
 });
+
+test("zero-pass batches get a single two-program retry with stable targets, solvers, and unrelated builds",()=>{
+  const {job,svc,source,plan}=current();
+  const {pairingIndex,rememberQualification,requireNewPairSource}=require("./ai-challenge-coverage.ts");
+  const {planAttempt}=require("./ai-task-plan.ts");
+  Object.assign(job,{status:"failed",problemId:1,action:"testdata",error:"TESTDATA_QUALITY_GATE_FAILED"});
+  Object.assign(job.state,{dataset:{version:1},testdataSnapshotHash:"snapshot",plan,
+    ...require("./ai-quality.fixture.cjs").qualityState([1,2]),makeCode:"original",stdCode:"solution",validatorCode:"validator",
+    dependencies:{version:1,sources:{std:"ok","quality-small-make":"ab"},builds:{std:"ok","quality-challenge-0":"cd"},qualifications:{old:"stale"}},
+    workflow:{compiled:{std:true},candidates:[{}],blocking:{kind:"qualification_failed",failureKind:"invalid_challenge",role:"quality-challenge-0"}}});
+  const checks=["pass","WA","WA","RE","TLE"].flatMap((outcome,i)=>[
+     {phase:"differential",role:"validator",args:[i?"2":"1"],input:secret+i,outcome:"pass"},
+     {phase:"differential",role:"quality-challenge-0",args:[],input:secret+i,basis:i<3?"candidate_oracle":undefined,outcome},
+  ]);
+  for(let i=0;i<2;i++)rememberQualification(job.state,checks,job.state.qualityArtifacts.challenges,[0]);
+  assert.deepEqual(job.state.challengeCoverage,[
+    {ordinal:1,group:1,passed:1,wrong:0,runtime:0,resource:0},
+    {ordinal:1,group:2,passed:0,wrong:2,runtime:1,resource:1}]);
+  assert(job.state.repeatedZeroPass);
+  assert.equal(pairingIndex(job),0);
+  for (const mode of ["regenerate",undefined]){
+    const state=svc.retryState(job,mode);
+    const next={...job,state};
+    assert.equal(pairingIndex(next),undefined);
+    assert.equal(state.stdCode,"solution");assert.equal(state.makeCode,"original");
+    assert.equal(state.qualityArtifacts.oracleCode,job.state.qualityArtifacts.oracleCode);
+    assert.equal(state.qualityArtifacts.smallMakeCode,undefined);
+    assert(!state.qualityArtifacts.challenges[0]);
+    assert.deepEqual(state.dependencies.builds,{std:"ok"});
+    assert.deepEqual(state.dependencies.qualifications,{});
+    assert.throws(()=>requireNewPairSource(state,"quality-small-make",job.state.qualityArtifacts.smallMakeCode),/AI_UNCHANGED_PATCH/);
+    const estimate=planAttempt({job:next,action:job.action,input:job.input,snapshot:source,mode});
+    assert.deepEqual(estimate.estimate.ordinary,{min:2,max:2});
+    assert(!JSON.stringify(estimate).includes(secret));
+    assert.throws(()=>svc.retryState({...next,error:"AI_UNCHANGED_PATCH"}),/AI_REPAIR_REVIEW_REQUIRED/);
+  }
+  for(const blocked of [{protectedBaseline:true},{testdataManifestId:"sealed"},{generated:{}},{challengeCoverage:[]}])
+    assert.equal(pairingIndex({...job,state:{...job.state,...blocked}}),undefined);
+  const legacy={...job,state:{...job.state,challengeCoverage:[],repair:{review:{role:"quality-challenge-0",reason:"UNCHANGED",kind:"invalid_challenge"}}}};
+  assert.equal(pairingIndex(legacy),0);
+});
+
+test("v2 requires an ordered group policy and converts one-based dependencies exactly once",()=>{
+ const {job,source,plan}=current();
+ const {decideScoring,publishedSubtasks,existingScoring}=require("./ai-judging-contract.ts");
+ const v2=initialContract("Traditional","run-twice",2);
+ assert.equal(v2.output.name,"initial_test_plan_v2");
+ assert(v2.output.schema.properties.subtasks.items.required.includes("dependencies"));
+ const input={...plan,subtasks:["GroupMin","GroupMul","Sum"].map((scoringType,i)=>({
+   ...plan.subtasks[0],id:i+1,points:[10,30,60][i],scoringType,dependencies:i?[i]:[],
+   timeLimitMs:i===0?1000:null,memoryLimitMiB:i===1?64:null}))};
+ const resolve=v=>resolveTestPlan(job,source,v,options);
+ assert.throws(()=>resolve(input),/INVALID_TEST_PLAN/);
+ job.input.scoringPlanVersion=2;
+ const result=resolve(input);
+ assert.deepEqual(resolveTestPlan(job,source,result,{...options,resumed:true}),result);
+ const {decision}=decideScoring(null,result.subtasks,true);
+ const groups=publishedSubtasks(decision,[1,2,3],[{subtask:2}],()=>({inputFile:"2.in",outputFile:"2.out"}));
+ assert.equal(groups[0].scoringType,"GroupMin");
+ assert.equal(groups[0].timeLimit,1000);
+ assert.equal(groups[1].memoryLimit,64);
+ assert.equal(groups[1].scoringType,"GroupMul");
+ assert.deepEqual(groups[1].dependencies,[0]);
+ assert.deepEqual(groups[2].dependencies,[1]);
+ assert.deepEqual(existingScoring({subtasks:groups},true).unsupported,[]);
+ groups[1].testcases[0].timeLimit=17;
+ const existing=existingScoring({subtasks:groups},true);
+ assert.deepEqual(existing.unsupported,[{code:"CASE_LIMITS",subtask:2}]);
+ const {review}=decideScoring(existing,result.subtasks,true);
+ assert.equal(review.proposed.subtasks[0].timeLimit,1000);
+ for(const change of [{id:4},{scoringType:"Invalid"},{dependencies:[1,1]},{dependencies:[3]},{dependencies:[0]},{timeLimitMs:60001},{memoryLimitMiB:0},{unknown:"private"}]){
+   const bad=structuredClone(input);Object.assign(bad.subtasks[1],change);assert.throws(()=>resolve(bad));
+ }
+});
+
+function checkerGoal(mode, text) {
+  const { job, source, plan } = example();
+  Object.assign(job.input, { authoring: 1, scoringPlanVersion: 2 });
+  if (mode === "points") job.input.judgeReview = { checker: mode, confirmed: true };
+  source.statements[0].contentSections.push({ type: "Text", sectionTitle: "Output", text });
+  Object.assign(plan.subtasks[0], { scoringType: "Sum", dependencies: [], timeLimitMs: null, memoryLimitMiB: null });
+  plan.checkerExample = {
+    subtask: 1, input: "2\n", answer: "1\n", wrong: "4\n",
+    alternative: mode === "constructive" ? "2\n" : "1\n",
+    ...(mode === "tolerance" && { alternative: "1.0000099\n", outside: "1.0000101\n" }),
+    ...(mode === "points" && { partial: "3\n", score: 42.5 })
+  };
+  return { job, source, plan };
+}
+
+for (const [mode, text] of [
+  ["constructive", "Print any valid coloring."],
+  ["constructive", "若有多组解，输出任意一组。"],
+  ["special", "This problem uses a special judge."],
+  ["special", "本题采用特殊评测。"],
+  ["tolerance", "Absolute error 1e-5."],
+  ["points", "You may earn partial credit."]
+]) test(`versioned ${mode} judging binds legal, wrong and malformed controls for ${text}`, () => {
+  const { job, source, plan } = checkerGoal(mode, text);
+  const { requiredCheckerTest } = require("./ai-test-plan.ts");
+  const { aiRunProfiles } = require("./ai-run-profiles.ts");
+  const { judgePreview } = require("./ai-judge-review.ts");
+  const { checkerBatch, checkExampleScores } = require("./ai-checker-example.ts");
+  const { controlAuthorized, controlRequest } = require("./verification/controls.ts");
+  const { validControlReport, aiContractDigest } = require("@libreoj/judge-protocol");
+  assert.equal(requiredCheckerTest(job, source), mode);
+  const estimate = judgePreview(job.input, undefined, source);
+  assert.deepEqual(estimate.gaps, []);
+  if (mode !== "points") {
+    assert.equal(estimate.comparison, mode);
+    assert(judgePreview({ judgeReview: { checker: "exact", confirmed: true } }, undefined, source)
+      .gaps.includes("AI_CHECKER_CONFLICT"));
+  }
+  const { checkerExample, ...missing } = plan;
+  assert.throws(() => resolveTestPlan(job, source, missing, options), /INVALID_TEST_PLAN/);
+  const resolved = resolveTestPlan(job, source, plan, options);
+  assert.equal(resolved.needsSpj, true);
+  assert.deepEqual(job.state.checkerExample, checkerExample);
+  assert(!("checkerExample" in resolved));
+  assert.deepEqual(resolveTestPlan(job, source, resolved, { ...options, resumed: true }), resolved);
+  const { profiles } = aiRunProfiles("Traditional", source.judgeInfo, resolved, null);
+  const batch = checkerBatch(job.id, mode, checkerExample, {
+    profiles, validatorCode: "int main(){}", checkerCode: "int main(){ return 1; }"
+  });
+  const request = controlRequest(batch);
+  assert(controlAuthorized(request));
+  assert(!JSON.stringify(request.controls.items).includes("expected"));
+  for (const label of ["legal", "correct", "missing", "excess", "semantic",
+    ...(mode === "points" ? ["partial"] : mode === "tolerance" ? ["absolute","alternative","nonfinite"]
+      : mode === "constructive" ? ["alternative"] : [])])
+    assert(batch.fixtures.some(f => f.label === label), label);
+  const rows = batch.fixtures.map(({ item, expected }, index) => ({
+    index, runs: [{ role: item.kind, timeMs: 1, memoryBytes: 1,
+      ...(item.kind === "validator" ? { verdict: "accept" } : { verdict: "score", score: expected }) }]
+  }));
+  assert(validControlReport(request, { version: 1, rows, basis: aiContractDigest(request.controls) }));
+  checkExampleScores(batch.fixtures, rows);
+  for (const row of rows) {
+    const broken = structuredClone(rows);
+    const run = broken[row.index].runs[0];
+    if (run.verdict === "accept") run.verdict = "reject";
+    else run.score = run.score === 100 ? 0 : 100;
+    assert.throws(() => checkExampleScores(batch.fixtures, broken), /AI_CHECKER_CONTROL_FAILED/);
+  }
+  request.controls.items.reverse();
+  assert(!controlAuthorized(request));
+});
+
+test("comparison review rejects ambiguous labels, conflicting files and duplicate or inverted examples", () => {
+  const { multipleAnswers, specialJudge } = require("./ai-judge-detection.ts");
+  for (const s of ["Print one integer.", "Do not print any valid coloring.", "本题不使用特殊评测。", "No special judge."])
+    assert(!multipleAnswers(s) && !specialJudge(s), s);
+  const { readCheckerExample } = require("./ai-checker-example.ts");
+  const { job, source, plan } = checkerGoal("constructive", "Output any valid coloring.");
+  for (const extra of [{ subtask: 2 }, { wrong: " 1 " }, { alternative: "1\n" }, { hidden: true }])
+    assert.throws(() => readCheckerExample({ ...plan.checkerExample, ...extra }, "constructive", 1));
+  assert.throws(() => readCheckerExample({ ...plan.checkerExample, outside: "1.5\n" }, "tolerance", 1));
+  source.judgeInfo.checker = { type: "tokens", caseSensitive: true };
+  assert.throws(() => resolveTestPlan(job, source, plan, options), /AI_CHECKER_CONFLICT/);
+});
+
+test("a general all-tests rule applies by default and a confirmed local override takes precedence",()=>{
+  const {sourceScoringStyle}=require("./ai-judge-detection.ts");
+  for (const phrase of ["You must pass all tests in a subtask to score.","你需要通过一个子任务内的所有测试点才能取得这个子任务的分数。"]) {
+    const {job,source,plan}=current();
+    job.input.scoringPlanVersion=2;
+    source.statements[0].contentSections.push({type:"Text",sectionTitle:"Scoring",text:phrase});
+    for (const group of plan.subtasks) Object.assign(group,{scoringType:"Sum",dependencies:[],timeLimitMs:null,memoryLimitMiB:null});
+    assert.equal(resolveTestPlan(job,source,plan,options).subtasks[0].scoringType,"GroupMin");
+    job.input.judgeReview={confirmed:true,scoring:"Sum"};
+    assert.equal(resolveTestPlan(job,source,plan,options).subtasks[0].scoringType,"Sum");
+  }
+  for(const s of ["You need not pass all tests in each group.","无需通过每个子任务内所有的测试点。","Pass all tests in subtask 2.","通过子任务 $3$ 的所有测试点。"])
+    assert.equal(sourceScoringStyle(s),undefined);
+});

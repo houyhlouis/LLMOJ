@@ -5,6 +5,7 @@ import { InjectDataSource } from "@nestjs/typeorm";
 
 import { DataSource, EntityManager, In, LessThanOrEqual } from "typeorm";
 
+import { ReferenceReplay, ReviewDecision, reviewScope, verifiedRevision } from "./ai-reviewed-installation";
 import { aiSite } from "./configuration/site";
 import { manifestEnabled } from "./configuration/job";
 import { checkActivation, guardPublication } from "./rollout/publication";
@@ -39,6 +40,8 @@ import {
   currentTestcases,
   publicHeaderSources,
   publicationBase,
+  publicationSections,
+  changedSection,
   publicationMetadata,
   publicationDigest,
   PublicationSource,
@@ -61,6 +64,8 @@ import {
 import { afterPrimary } from "../database/primary-key";
 
 import { registerSealedProblemFiles } from "../problem/problem-file.service";
+import { ProblemActiveDataEntity } from "../problem/problem-active-data.entity";
+import { ProblemDataVersionEntity } from "../problem/problem-data-version.entity";
 import { ProblemEntity } from "../problem/problem.entity";
 import { ProblemFileEntity, ProblemFileType } from "../problem/problem-file.entity";
 import { ProblemJudgeInfoEntity } from "../problem/problem-judge-info.entity";
@@ -118,6 +123,81 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     return manager ? await read(manager) : await this.db.transaction("REPEATABLE READ", read);
   }
 
+  /**
+   * Server-side maintenance only. Run both sources on a trusted isolated judge outside
+   * the transaction. No HTTP input or user-provided verdict may supply the replay.
+   * Check the exact owner, intent, version and files again under lock before recording it.
+   */
+  async reviewInstallation(
+    actor: UserEntity,
+    decision: ReviewDecision,
+    replay: (version: ProblemDataVersionEntity, alternative: string) => Promise<ReferenceReplay[]>
+  ) {
+    const read = async (manager: EntityManager) => {
+      const { problem, rows, snapshot } = await this.current(manager, decision.problemId);
+      const job = await manager.findOne(AiJobEntity, { where: { id: decision.jobId }, lock });
+      await this.owner(manager, actor, job, problem);
+      if (
+        problem.isPublic ||
+        problem.isArchived ||
+        problem.ownerId !== actor.id ||
+        !snapshot.submittable ||
+        !decision.statementRevision ||
+        snapshot.statementRevision !== decision.statementRevision ||
+        !["completed", "failed"].includes(job.status) ||
+        !job.state.testdataManifestId
+      )
+        throw new AiError("PROBLEM_CHANGED_DURING_AI");
+      const manifest = await manager.findOne(AiTestdataManifestEntity, {
+        where: { id: job.state.testdataManifestId },
+        lock
+      });
+      if (!manifest || !manifest.installed || manifest.problemId !== problem.id || manifest.jobId !== job.id)
+        throw new AiError("CANDIDATE_DIGEST_MISMATCH");
+      const active = await manager.findOneBy(ProblemActiveDataEntity, { problemId: problem.id });
+      const current = judgingIdentity(
+        this.types,
+        this.config.config.resourceLimit.problemSamplesToRun,
+        problem,
+        snapshot.judgeInfo,
+        rows,
+        snapshot.samples
+      );
+      if (active?.digest !== decision.proposed || current.dataVersion !== active.digest)
+        throw new AiError("PROBLEM_CHANGED_DURING_AI");
+      const before = await manager.findOneByOrFail(ProblemDataVersionEntity, {
+        problemId: problem.id,
+        digest: decision.original
+      });
+      const after = await manager.findOneByOrFail(ProblemDataVersionEntity, {
+        problemId: problem.id,
+        id: active.versionId
+      });
+      const hashes = await this.files.getContentHashes(
+        after.testData.map(f => f.uuid),
+        manager,
+        true
+      );
+      const alternatives = job.state.qualityArtifacts?.alternatives;
+      return { manifest, after, ...reviewScope(decision, manifest, before, after, hashes, alternatives) };
+    };
+    const first = await this.locked(read);
+    const runs = await replay(first.after, first.alternative);
+    return await this.locked(async manager => {
+      const { manifest, scope, after } = await read(manager);
+      const reviewedInstallation = verifiedRevision(scope, actor.id, runs);
+      await rememberProtectedFiles(
+        manager,
+        manifest.problemId,
+        after.testData.map(f => f.sha256)
+      );
+      await manager.update(AiTestdataManifestEntity, manifest.id, {
+        evidence: { ...manifest.evidence, reviewedInstallation }
+      });
+      return reviewedInstallation;
+    });
+  }
+
   /** Internal only. A separate committed retirement and a new verified generation must precede the read. */
   async independentCase(
     actor: UserEntity,
@@ -167,14 +247,15 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     });
   }
 
-  async baseline(problem: ProblemEntity, snapshot: AiProblemSnapshot, job?: AiJobEntity) {
+  async baseline(problem: ProblemEntity, snapshot: AiProblemSnapshot, job?: AiJobEntity, frozen?: string) {
     if (!enabled()) throw new AiError("AI_MANIFEST_DISABLED");
     if (job) await loadExclusions(this.db.manager, job);
-    return publicationBase(
-      snapshot,
-      await this.db.manager.findBy(ProblemFileEntity, { problemId: problem.id }),
-      problem
-    );
+    const rows = await this.db.manager.findBy(ProblemFileEntity, { problemId: problem.id });
+    // Admission plans saved before v3 have only their versioned digest.
+    const expected = frozen ?? job?.input?.verification?.baseline ?? job?.input?.protocol?.baseline;
+    if (expected && expected === publicationBase(snapshot, rows, problem, 2)) return expected;
+    if (job) job.state.publicationSections = publicationSections(snapshot, rows, problem);
+    return publicationBase(snapshot, rows, problem);
   }
 
   /** Called only by the fenced translation writer, in the same transaction as the statement and job checkpoint. */
@@ -191,18 +272,25 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
       where: { id, ...afterPrimary(manager, { jobId: job.id, problemId: problem.id }), state: "pending" },
       lock
     });
-    if (row?.evidence.baseVersion !== 2 || row.evidence.translation) return;
+    const version = row?.evidence.baseVersion;
+    if ((version !== 2 && version !== 3) || row.evidence.translation) return;
     const statements = [...snapshot.statements];
     const index = statements.findIndex(entry => entry.locale === content.locale);
     if (!preservesAuthoredContent(statements[index], content)) return;
     const rows = await manager.findBy(ProblemFileEntity, { problemId: problem.id });
     const locales = statements.map(entry => entry.locale);
-    const before = publicationBase(snapshot, rows, { ...problem, locales });
+    const before = publicationBase(snapshot, rows, { ...problem, locales }, version);
     if (before !== row.base) return;
     statements[index < 0 ? statements.length : index] = content;
-    const after = publicationBase({ ...snapshot, statements }, rows, problem);
+    const after = publicationBase({ ...snapshot, statements }, rows, problem, version);
     const translation = { jobId: job.id, problemId: problem.id, manifestId: row.id, before, after };
-    await manager.update(AiTestdataManifestEntity, row.id, { evidence: { ...row.evidence, translation } });
+    await manager.update(AiTestdataManifestEntity, row.id, {
+      evidence: {
+        ...row.evidence,
+        translation,
+        ...(version === 3 && { baseSections: publicationSections({ ...snapshot, statements }, rows, problem) })
+      }
+    });
   }
 
   private async locked<T>(work: (manager: EntityManager) => Promise<T>) {
@@ -342,8 +430,12 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     const createdAt = new Date();
     const { superseded, filtered } = await this.locked(async manager => {
       const current = await this.current(manager, problem.id);
-      if (publicationBase(current.snapshot, current.rows, current.problem) !== base)
-        throw new AiError("PROBLEM_CHANGED_DURING_AI");
+      const baseSections = publicationSections(current.snapshot, current.rows, current.problem);
+      const frozen = job.input.verification?.baseline ?? job.input.protocol?.baseline;
+      const baseVersion =
+        frozen === base && publicationBase(current.snapshot, current.rows, current.problem, 2) === base ? 2 : 3;
+      if (publicationBase(current.snapshot, current.rows, current.problem, baseVersion) !== base)
+        throw new AiError("PROBLEM_CHANGED_DURING_AI", changedSection(job.state.publicationSections, baseSections));
       const user = await this.coordinator.assertJob(job, manager, current.problem);
       await verifyPackage(manager, job, base);
       const { keep, proposed, remove } = await manifestLayout(
@@ -391,7 +483,13 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
         invalidate: false,
         state: "staging",
         judgeInfo: settings,
-        evidence: { ...evidence, caseOrigin: "protected_holdout", cases: changes, baseVersion: 2 },
+        evidence: {
+          ...evidence,
+          caseOrigin: "protected_holdout",
+          cases: changes,
+          baseVersion,
+          ...(baseVersion === 3 && { baseSections })
+        },
         createdAt,
         expiresAt: new Date(+createdAt + DAY)
       });
@@ -655,12 +753,18 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
       const activate = async () => {
         if (row.state !== "sealed" || +row.expiresAt <= Date.now()) throw new AiError("CANDIDATE_EXPIRED");
         if (!matchesPublicationBase(row, current.snapshot, current.rows, current.problem))
-          throw new AiError("PROBLEM_CHANGED_DURING_AI");
+          throw new AiError(
+            "PROBLEM_CHANGED_DURING_AI",
+            changedSection(
+              row.evidence.baseSections,
+              publicationSections(current.snapshot, current.rows, current.problem)
+            )
+          );
         if (!(await this.compatible(manager, row, current.snapshot)))
           throw new AiError("CANDIDATE_REGENERATION_REQUIRED");
         // The locked base already verified every judging input. Carry forward concurrent metadata without writing it.
         const expected =
-          row.evidence.baseVersion === 2 ? { ...snapshot, ...publicationMetadata(current.snapshot) } : snapshot;
+          row.evidence.baseVersion !== undefined ? { ...snapshot, ...publicationMetadata(current.snapshot) } : snapshot;
         await this.publisher.authorizeTestdataCommit(job, expected, manager, current.problem);
         await verifyPackage(manager, job, row.base);
         if (row.review || reviewBeforeInstall(job)) {

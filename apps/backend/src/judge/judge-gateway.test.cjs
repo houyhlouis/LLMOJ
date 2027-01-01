@@ -47,6 +47,7 @@ vm.runInNewContext(
     AbortController,
     AbortSignal,
     LEGACY_TASK_TYPES: ["Submission"],
+    linkedSubmission: "ai:linkedCpp:1",
     judgeTaskPriorityTypeOf: Math.round, nextJudgePoll: () => Date.now() + 5000,
     JudgeTaskType: require("@libreoj/judge-protocol").JudgeTaskType,
     judgeWorkClass: require("@libreoj/judge-protocol").judgeWorkClass,

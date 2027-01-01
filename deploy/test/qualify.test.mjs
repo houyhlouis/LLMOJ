@@ -60,6 +60,15 @@ test('portable fixtures agree across both families and cover every rootfs langua
   assert.equal(row('grader').judgeInfo.grader.filename, 'grader.cpp');
   assert.equal(row('run-twice').judgeInfo.manager.interface, 'run-twice');
   assert.equal(row('interactive').judgeInfo.interactor.interface, 'stdio');
+  for (const name of ['linked-interaction', 'two-entry']) {
+    assert.equal(row(name).judgeInfo.grader.filename, 'grader.cpp');
+    assert.equal(row(name).judgeInfo.extraSourceFiles.cpp['api.h'], 'published-header.h');
+    assert(!row(name).submissionContent.code.includes('main'));
+  }
+  assert.deepEqual(checkerCases('constructive'), ['Accepted', 'Accepted', 'WrongAnswer', 'WrongAnswer']);
+  assert.deepEqual(row('two-entry-wrong').expected.runs, ['Accepted', 'WrongAnswer']);
+  assert.deepEqual(row('run-twice-wrong').expected.runs, ['Accepted', 'WrongAnswer']);
+  assert.equal(row('linked-wrong').expected.verdict, 'WrongAnswer');
   assert.equal(row('file-io').judgeInfo.fileIo.inputFilename, 'numbers.in');
   assert.deepEqual(['time-limit', 'memory-limit', 'output-limit', 'compile-error'].map(id => row(id).expected.verdict),
     ['TimeLimitExceeded', 'MemoryLimitExceeded', 'OutputLimitExceeded', 'CompilationError']);

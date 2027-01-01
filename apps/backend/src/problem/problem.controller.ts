@@ -18,8 +18,8 @@ import { ImportTestDataZipRequestDto, ImportTestDataZipResponseDto } from "./dto
 import { lockProblemRow } from "./problem-row-lock";
 import { ProblemFileType } from "./problem-file.entity";
 
-import { publicJudgeSettings } from "./problem-public-settings";
-import { ProblemEntity, ProblemType } from "./problem.entity";
+import { hasLinkedGrader, publicJudgeSettings } from "./problem-public-settings";
+import { ProblemEntity } from "./problem.entity";
 
 import { ProblemLifecycleService } from "./problem-lifecycle.service";
 import { MissingStatementTag, ProblemService } from "./problem.service";
@@ -629,7 +629,7 @@ export class ProblemController {
     if ((request.judgeInfo || request.testData) && !(await this.problemAccess.canReadTestData(currentUser, problem))) {
       if (request.testData) return { error: GetProblemResponseError.PERMISSION_DENIED };
       const headers =
-        result.meta.type === ProblemType.Communication &&
+        hasLinkedGrader(result.meta.type, result.judgeInfo) &&
         (await this.userPrivilegeService.userHasPrivilege(currentUser, UserPrivilegeType.DownloadProblemAttachments))
           ? (await this.problemFiles.listProblemFiles(problem, ProblemFileType.AdditionalFile)).map(
               file => file.filename

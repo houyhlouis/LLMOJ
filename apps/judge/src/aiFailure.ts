@@ -4,6 +4,8 @@
  * the role of the program checked and the case. The runner then keeps it, with its evidence, before it cleans up
  * (see aiEvidence.ts). Pure: the quality checks' tests load it without the judge.
  */
+import { AsyncLocalStorage } from "async_hooks";
+
 import type {
   AiArtifactClassification,
   AiArtifactRole,
@@ -85,9 +87,13 @@ export function reclassify<T extends Error>(error: T, cause: unknown, details: F
 }
 
 /** Runs `work`, adding `details` to its failure. */
+// A batch may run different groups concurrently. Nested checks inherit the outer case
+// even when a comparison adds only the role or expected output to the failure context.
+const currentGroup = new AsyncLocalStorage<number>();
+export const runningSubtask = () => currentGroup.getStore();
 export async function within<T>(details: FailureDetails, work: () => Promise<T>): Promise<T> {
   try {
-    return await work();
+    return await (details.subtask === undefined ? work() : currentGroup.run(details.subtask, work));
   } catch (error) {
     throw describe(error, details);
   }
@@ -103,6 +109,7 @@ const runnerDiagnostics = new Set([
   "Communication manager source is required",
   "Evidence isn't a regular file",
   "Expected 5–1000 test cases",
+  "Generated data exceeds the 32 MiB input, 16 MiB output or 8 GiB job limit",
   "Generated data exceeds the 16 MiB/file or 8 GiB/job limit",
   "Incomplete finite domain",
   "Incomplete protocol session",

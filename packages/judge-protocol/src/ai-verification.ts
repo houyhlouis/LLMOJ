@@ -69,6 +69,7 @@ export type AiCheckPhase =
 export type AiCheckBasis = "official_sample" | "reference_output" | "candidate_oracle" | "checker_probe";
 
 export interface AiCheck {
+  subtask?: number;
   phase: AiCheckPhase;
   trial?: number;
   draw?: { purpose: AiPurpose; ordinal: number; repeat: 0 | 1 };
@@ -179,6 +180,7 @@ const fields = new Set([
   "role",
   "draw",
   "trial",
+  "subtask",
   "phase",
   "input",
   "args",
@@ -209,6 +211,7 @@ export function validVerificationReport(value: AiVerificationReport) {
         item &&
         Object.keys(item).every(key => fields.has(key)) &&
         phases.has(item.phase) &&
+        (item.subtask === undefined || (count(item.subtask, 1000) && item.subtask > 0)) &&
         (item.trial === undefined || (item.phase === "confirmation" && (item.trial === 1 || item.trial === 2))) &&
         (item.draw === undefined ||
           (item.draw &&
@@ -275,7 +278,7 @@ export function executable(item: AiBuildItem | undefined) {
 export function checkSubject(
   request: AiCheckRequest,
   builds: ReadonlyMap<string, AiBuildItem>,
-  item: Pick<AiCheck, "role" | "input" | "size" | "args" | "expected" | "basis" | "output" | "draw">
+  item: Pick<AiCheck, "role" | "input" | "size" | "args" | "expected" | "basis" | "output" | "draw" | "subtask">
 ) {
   if (!request.verification) throw new Error("Missing verification policy");
   const { role, input, size, args, expected, output, basis } = item;
@@ -288,6 +291,7 @@ export function checkSubject(
     kind: basis ? "comparison" : "run",
     role,
     program: executable(builds.get(role)),
+    ...(item.subtask && { subtask: item.subtask, limits: request.profiles?.subtaskLimits?.[item.subtask - 1] }),
     ...(item.draw && { dataset: request.dataset, purpose: item.draw.purpose, ordinal: item.draw.ordinal }),
     input,
     size,

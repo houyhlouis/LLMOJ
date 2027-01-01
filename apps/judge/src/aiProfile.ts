@@ -10,9 +10,14 @@ import {
 
 export { profileRole };
 
-export function roleProfile(profiles: AiExecutionProfiles, name: string): AiRoleProfile {
+export function roleProfile(profiles: AiExecutionProfiles, name: string, subtask?: number): AiRoleProfile {
   const profile = profiles.roles[profileRole(name)];
   if (!profile) throw new Error(`The request has no execution profile for ${profileRole(name)}`);
+  if (profiles.subtaskLimits && subtask && ["std", "alternative", "challenge"].includes(profileRole(name))) {
+    const limits = profiles.subtaskLimits[subtask - 1];
+    if (!limits) throw new Error("Invalid subtask or seed");
+    return { ...profile, ...limits };
+  }
   return profile;
 }
 

@@ -17,6 +17,9 @@ const features = [
   "targetMeanings",
   "protocolExecution",
   "protocolDefaults",
+  "linkedCpp",
+  "groupCost",
+  "groupLimits",
   "holdoutExclusion",
   "protectedSamples",
   "resultBundle"
@@ -26,19 +29,29 @@ type Request = {
   selfEvalProbe?: 1;
   quality?: { smallGeneratorSearch?: 1; searchBatches?: 1 };
   operation?: string;
+  taskContract?: import("@libreoj/judge-protocol").AiTaskContract;
+  problemType?: string;
+  graderCode?: string;
   protocol?: import("@libreoj/judge-protocol").ProtocolPlan;
   controls?: { items?: unknown[] };
   buildReceipts?: unknown;
   verification?: { developmentCases?: number; official?: 1; targetMeanings?: 1 };
   dataset?: unknown;
   replay?: { role?: string; generatorDraw?: { purpose?: string } };
-  profiles?: { roles?: { generator?: { wholeProgram?: true }; validator?: { wholeProgram?: true } } };
+  profiles?: {
+    subtaskLimits?: unknown;
+    roles?: { generator?: { wholeProgram?: true }; validator?: { wholeProgram?: true } };
+  };
   sharedQualification?: unknown;
   holdoutExclusion?: unknown;
   sampleSnapshot?: { protectedInputs?: string[] };
 };
 
-const name = (feature: AiRequiredFeature) => `ai:${feature}:1`;
+const name = (feature: AiRequiredFeature) => (feature === "groupLimits" ? "ai:gl:1" : `ai:${feature}:1`);
+export const linkedSubmission = name("linkedCpp");
+export function submissionRequirements(extra: { problemType?: unknown; judgeInfo?: { grader?: unknown } }) {
+  return extra?.problemType === "Interaction" && extra.judgeInfo?.grader ? [linkedSubmission] : [];
+}
 
 // A fully verified final with exclusions can exceed the 255-byte queue column.
 // Only the queue token is shared. Each worker must announce all three features.
@@ -61,6 +74,10 @@ export function skippedAiRequirements(worker: AiRunnerCapabilities) {
 /** Mandatory semantics are durable. Result packing is optional on each delivery. */
 export function requiredAiFeatures(request: Request = {}) {
   const required: AiRequiredFeature[] = [];
+  if (request.profiles?.subtaskLimits) required.push("groupLimits");
+  if (request.taskContract?.linked || (request.problemType === "Interaction" && request.graderCode))
+    required.push("linkedCpp");
+  if (request.taskContract?.linked?.cost) required.push("groupCost");
   if (request.operation === "protocol") required.push("protocolExecution");
   if (
     request.protocol?.example?.stages?.some(

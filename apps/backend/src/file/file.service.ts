@@ -7,6 +7,8 @@ import { pipeline } from "stream/promises";
 import { BadRequestException, Injectable, OnModuleInit, OnModuleDestroy } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 
+import { generatedFileLimit } from "@libreoj/judge-protocol";
+
 import {
   Repository,
   EntityManager,
@@ -782,7 +784,7 @@ export class FileService implements OnModuleInit, OnModuleDestroy {
       !isAiManifestObject(uuid) ||
       !Number.isSafeInteger(size) ||
       size < 0 ||
-      size > 16 * 1024 * 1024
+      size > generatedFileLimit(filename)
     )
       throw new BadRequestException("INVALID_SANDBOX_FILE");
     const name = `${TEMPORARY_OBJECT_PREFIX}ai-execution/${taskId}/files/${filename}`;

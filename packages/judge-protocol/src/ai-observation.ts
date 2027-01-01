@@ -7,6 +7,7 @@
  */
 import { TextDecoder } from "util";
 
+import { AI_INPUT_BYTES } from "./ai-transfer";
 import { validGeneratorDraw, type AiGeneratorDraw } from "./ai-dataset";
 
 export const AI_FAILURE_KINDS = [
@@ -72,6 +73,7 @@ export const AI_EVIDENCE_LIMITS = Object.freeze({
   // challenges)
   observations: 8,
   // Bytes kept of one artifact, and of all of a run's. A larger artifact keeps its start (`size < originalSize`).
+  inputBytes: AI_INPUT_BYTES,
   artifactBytes: 16 * 1024 * 1024,
   runBytes: 64 * 1024 * 1024,
   // Bytes of an artifact shown as its preview
@@ -401,7 +403,7 @@ function parseArtifact(value: unknown, observation: number): AiArtifactRef {
   const role = required(oneOf(value.role, AI_ARTIFACT_ROLES));
   if (
     value.name !== aiEvidenceFileName(observation, role) ||
-    !isCount(value.size, AI_EVIDENCE_LIMITS.artifactBytes) ||
+    !isCount(value.size, role === "input" ? AI_EVIDENCE_LIMITS.inputBytes : AI_EVIDENCE_LIMITS.artifactBytes) ||
     !isCount(value.originalSize) ||
     value.originalSize < value.size ||
     typeof value.sha256 !== "string" ||

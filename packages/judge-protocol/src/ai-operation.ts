@@ -7,6 +7,7 @@
  * A replay runs one kept failure again: the same check of the same input, a few times, with the job's programs as
  * they are now. Whether it failed the same way each time says whether the failure reproduces.
  */
+import { AI_INPUT_BYTES, AI_OUTPUT_BYTES } from "./ai-transfer";
 import { validGeneratorDraw, type AiGeneratorDraw } from "./ai-dataset";
 import { aiCompilerDiagnostic, type CompilerInputs } from "./ai-compiler";
 import { validVerificationReport, type AiVerificationReport } from "./ai-verification";
@@ -180,8 +181,8 @@ export interface AiCorpusCase {
   output: { sha256: string; size: number };
 }
 
-const isFileHash = (value: unknown): value is { sha256: string; size: number } =>
-  isObject(value) && SHA256.test(String(value.sha256)) && isCount(value.size, 16 * 1024 * 1024);
+const isFileHash = (value: unknown, limit: number): value is { sha256: string; size: number } =>
+  isObject(value) && SHA256.test(String(value.sha256)) && isCount(value.size, limit);
 
 /** A run's cases, one for each of its `count` cases in order; null if they aren't that. */
 export function parseAiCorpus(value: unknown, count: number): AiCorpusCase[] | null {
@@ -196,8 +197,8 @@ export function parseAiCorpus(value: unknown, count: number): AiCorpusCase[] | n
       !["generated", "adversarial"].includes(item.origin as string) ||
       (item.generator !== undefined &&
         (item.origin !== "adversarial" || (item.generator !== "make" && item.generator !== "quality-small-make"))) ||
-      !isFileHash(item.input) ||
-      !isFileHash(item.output)
+      !isFileHash(item.input, AI_INPUT_BYTES) ||
+      !isFileHash(item.output, AI_OUTPUT_BYTES)
     )
       return null;
     cases.push({
