@@ -104,7 +104,10 @@ export function translationPlan(
     source.contentSections.some(section => section.type === Kind.Text && !key(section) && section.text?.trim())
   )
     available.push("description");
-  const missing = available.filter(id => !target?.contentSections[existing.get(id)]?.text?.trim());
+  // A standalone numbered explanation also fills its sample in the reverse direction.
+  // Looking only at the inline slot would duplicate it on the next translation.
+  const filled = target && sourceFragments(target, sampleCount);
+  const missing = available.filter(id => !filled?.has(id));
   const needsTitle = !!source.title.trim() && !target?.title.trim();
   const state = !target
     ? "absent"
@@ -185,15 +188,20 @@ export function translateFragments(plan: Plan, value: unknown) {
     contentSections: target?.contentSections.map(section => ({ ...section })) ?? []
   };
   const changes: Change[] = [];
-  // Only seed a new translation. Never replace or duplicate an author's score label.
+  // Only seed a new translation or an empty outline. Retain authored score labels.
   if (
-    !target &&
+    (!target || plan.state === "untouched") &&
     !review &&
     locale === Locale.zh_CN &&
     plan.source.contentSections.some(s => s.sectionTitle === sourceScoreHeading)
   ) {
     const points = contestPoints(plan.source.contentSections);
-    if (points) content.contentSections.push(localizedContestPoints(points, locale));
+    if (points) {
+      const label = localizedContestPoints(points, locale);
+      if (target && plan.fields.includes("limitsAndHints"))
+        texts.set("limitsAndHints", `${label.text}\n\n${texts.get("limitsAndHints")}`);
+      else if (!target) content.contentSections.push(label);
+    }
   }
   if (title && title !== content.title) {
     if (plan.title && !review && !content.title.trim()) content.title = title;

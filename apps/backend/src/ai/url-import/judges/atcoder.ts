@@ -1,6 +1,6 @@
 import { readLimits, readSection } from "./sections";
 
-import { sourceScoreHeading } from "../../ai-contest-points";
+import { contestPoints, localScoreNote, sourceScoreHeading } from "../../ai-contest-points";
 
 import {
   checkNode,
@@ -29,7 +29,9 @@ function readEnglish(statement: Statement, node: PageNode) {
     return;
   }
   if (node.tag === "p" && /^(?:Score|Points)\s*:/i.test(label(node))) {
-    statement.section(sourceScoreHeading, markdown([node]));
+    const score = markdown([node]);
+    const points = contestPoints([{ sectionTitle: sourceScoreHeading, text: score }]);
+    statement.section(sourceScoreHeading, points ? `${score}\n\n${localScoreNote}` : score);
     return;
   }
   if (node.tag !== "section") {

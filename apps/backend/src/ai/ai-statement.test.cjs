@@ -699,11 +699,32 @@ test("translation requires Luogu hints, combines source notes and binds separate
     assert.equal(content.contentSections[3].text,"Explanation");
     assert.equal(translationPlan([source,content],1,to),undefined);
     assert.deepEqual(source,before);
+    const reverse=translationPlan([source,content],1,from);
+    assert.equal(reverse?.fields.includes("sample:0") ?? false,false);
+    const blank=structuredClone(source);
+    blank.contentSections.find(s=>s.sectionTitle==="Sample Explanation 1").text="";
+    assert.equal(translationPlan([blank,content],1,from).fields.includes("sample:0"),true);
     content.contentSections.at(-1).text="";
     const fill=translationPlan([source,content],1,to);
     assert.deepEqual(fill.fields,["limitsAndHints"]);
     const repaired=translateFragments(fill,{locale:to,limitsAndHints:"Restored"}).content;
     assert.equal(repaired.contentSections.at(-1).text,"Restored");
     assert.deepEqual(repaired.contentSections.slice(0,-1),content.contentSections.slice(0,-1));
+  }
+});
+
+test("AtCoder points and the local maximum are shown once for both new and blank targets",()=>{
+  const {sourceScoreHeading,localizedContestPoints,contestPoints}=require("./ai-contest-points.ts");
+  const score=localizedContestPoints("1100","en_US");
+  assert.equal(score.sectionTitle,sourceScoreHeading);
+  assert.match(score.text,/1100.*\n\n.*100 points/);
+  assert.equal(contestPoints([score]),"1100");
+  for (const target of [undefined,outline("zh_CN",0)]) {
+    const source=localized("en_US",[score,text("Description","Task"),text("Constraints","n <= 9")]);
+    const plan=translationPlan([source,target].filter(Boolean),0,"zh_CN");
+    const {content}=translateFragments(plan,{locale:"zh_CN",title:"标题",description:"题目",limitsAndHints:"n <= 9"});
+    const translated=content.contentSections.map(s=>s.text).join("\n");
+    assert.equal(translated.split("原比赛满分为 1100 分。本站满分为 100 分。").length,2);
+    assert.equal(translationPlan([source,content],0,"zh_CN"),undefined);
   }
 });

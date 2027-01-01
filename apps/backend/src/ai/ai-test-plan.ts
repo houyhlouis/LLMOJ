@@ -331,12 +331,7 @@ export function resolveTestPlan(
   if (job.input.scoringPlanVersion === 2) {
     for (const group of plan.subtasks) {
       if (review?.confirmed && review.scoring && review.scoring !== "source") group.scoringType = review.scoring;
-      else if (
-        group.scoringType === "Sum" &&
-        sourceScoringStyle(text) === "GroupMin" &&
-        /(?:each|every|all) (?:subtask|group)|(?:每个|每一|各个|所有)子任务/i.test(text)
-      )
-        group.scoringType = "GroupMin";
+      else if (group.scoringType === "Sum" && sourceScoringStyle(text) === "GroupMin") group.scoringType = "GroupMin";
       if (review?.confirmed && review.timeLimit) group.timeLimitMs = null;
       if (review?.confirmed && review.memoryLimit) group.memoryLimitMiB = null;
     }

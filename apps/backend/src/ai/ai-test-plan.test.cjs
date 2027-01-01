@@ -786,3 +786,18 @@ test("comparison review rejects ambiguous labels, conflicting files and duplicat
   source.judgeInfo.checker = { type: "tokens", caseSensitive: true };
   assert.throws(() => resolveTestPlan(job, source, plan, options), /AI_CHECKER_CONFLICT/);
 });
+
+test("a general all-tests rule applies by default and a confirmed local override takes precedence",()=>{
+  const {sourceScoringStyle}=require("./ai-judge-detection.ts");
+  for (const phrase of ["You must pass all tests in a subtask to score.","你需要通过一个子任务内的所有测试点才能取得这个子任务的分数。"]) {
+    const {job,source,plan}=current();
+    job.input.scoringPlanVersion=2;
+    source.statements[0].contentSections.push({type:"Text",sectionTitle:"Scoring",text:phrase});
+    for (const group of plan.subtasks) Object.assign(group,{scoringType:"Sum",dependencies:[],timeLimitMs:null,memoryLimitMiB:null});
+    assert.equal(resolveTestPlan(job,source,plan,options).subtasks[0].scoringType,"GroupMin");
+    job.input.judgeReview={confirmed:true,scoring:"Sum"};
+    assert.equal(resolveTestPlan(job,source,plan,options).subtasks[0].scoringType,"Sum");
+  }
+  for(const s of ["You need not pass all tests in each group.","无需通过每个子任务内所有的测试点。","Pass all tests in subtask 2.","通过子任务 $3$ 的所有测试点。"])
+    assert.equal(sourceScoringStyle(s),undefined);
+});

@@ -41,12 +41,21 @@ export function specialJudge(text: string) {
   );
 }
 
+/** Only general rules apply to every proposed group. A single numbered group
+ * or a negated requirement must never turn a whole task into GroupMin. */
 export function sourceScoringStyle(text: string) {
-  if (
-    /(?:pass|solve)[^.。\n]{0,20}all (?:tests?|test ?cases?) (?:in|of) (?:the |a |each )?(?:group|subtask)|(?:each|a) (?:group|subtask)[^.。\n]{0,60}all (?:tests?|test ?cases?)|(?:子任务|测试组|组内)[^。\n]{0,60}(?:全部|所有)[^。\n]{0,15}(?:通过|正确)|(?:通过|答对)[^。\n]{0,16}(?:该组|子任务)[^。\n]{0,15}(?:所有|全部)/i.test(
-      text
+  for (const sentence of text.split(/[.。\n!?！？]/)) {
+    if (/\b(?:not|never|without|needn't|except|unless)\b|不(?:需要|必|用|要求|一定)|无需|除外/i.test(sentence))
+      continue;
+    if (
+      /(?:pass|solve)[^,，]{0,20}all (?:tests?|test ?cases?) (?:in|of) (?:the |a |each |every )?(?:group|subtask)\b(?!\s*[$#\d])|(?:each|every|a) (?:group|subtask)\b(?!\s*[$#\d])[^,，]{0,60}all (?:tests?|test ?cases?)/i.test(
+        sentence
+      ) ||
+      /(?:每个|每一|各个|所有|一个)(?:子任务|测试组)[^，]{0,60}(?:全部|所有)[^，]{0,15}(?:通过|正确)|(?:通过|答对)[^，]{0,16}(?:该组|子任务|测试组)(?!\s*[$#\d])[^，]{0,15}(?:所有|全部)|组内(?:的)?(?:所有|全部)测试点.{0,16}(?:通过|正确)/.test(
+        sentence
+      )
     )
-  )
-    return "GroupMin" as const;
+      return "GroupMin" as const;
+  }
   return undefined;
 }
