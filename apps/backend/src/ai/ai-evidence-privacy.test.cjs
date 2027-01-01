@@ -1063,3 +1063,61 @@ test("contest detail includes verdict and score but no judge payload, diagnostic
   assert.equal(view.subtasks[0].score, 95);
   clean(view);
 });
+
+test("problem readers see declared public headers for both linked modes, even without private test data", async () => {
+  const { ProblemController } = require("../problem/problem.controller.ts");
+  const { UserPrivilegeType } = require("../user/user-privilege.entity.ts");
+  const reader = { id: 3 }, problem = { id: 42, type: "Interaction" };
+  const settings = {
+    timeLimit: 1000,
+    grader: { filename: marker },
+    interactor: { filename: marker },
+    extraSourceFiles: { cpp: { "task.h": marker, "local.hpp": marker } },
+    subtasks: [{ testcases: [{ inputFile: marker }] }]
+  };
+  let allow = true, reads = 0;
+  const controller = Object.assign(Object.create(ProblemController.prototype), {
+    problemAccess: { userHasPermission: async () => true, canReadTestData: async () => false },
+    userPrivilegeService: {
+      userHasPrivilege: async (_, right) => allow && right === UserPrivilegeType.DownloadProblemAttachments
+    },
+    problemFiles: {
+      listProblemFiles: async (_, type) => {
+        assert.equal(type, "AdditionalFile");
+        reads++;
+        return [{ filename: "task.h" }, { filename: "unrelated.h" }];
+      }
+    },
+    problemService: {
+      findProblemById: async () => problem,
+      getProblemMeta: async () => ({ id: problem.id, type: problem.type }),
+      getProblemJudgeSettings: async () => ({
+        type: problem.type, submittable: true, judgeInfoRevision: hiddenHash, judgeInfo: settings
+      })
+    }
+  });
+  const page = () => controller.getProblem(reader, { id: 42, judgeInfo: true, judgeInfoToBePreprocessed: true });
+  for (const type of ["Interaction", "Communication"]) {
+    problem.type = type;
+    allow = true;
+    const before = reads;
+    const shown = await page();
+    clean(shown);
+    assert.deepEqual(shown.judgeInfo.grader, {});
+    assert.deepEqual(shown.judgeInfo.extraSourceFiles.cpp, { "task.h": "task.h" });
+    assert.equal(reads, before + 1);
+    allow = false;
+    const unavailable = await page();
+    clean(unavailable);
+    assert.deepEqual(unavailable.judgeInfo.grader, {});
+    assert.deepEqual(unavailable.judgeInfo.extraSourceFiles.cpp, {});
+    assert.equal(reads, before + 1);
+  }
+  allow = true;
+  problem.type = "Interaction";
+  delete settings.grader;
+  const stream = await page();
+  clean(stream);
+  assert.equal(stream.judgeInfo.extraSourceFiles, undefined);
+  assert.equal(reads, 2);
+});

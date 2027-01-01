@@ -26,7 +26,8 @@ import { UserEntity } from "../user/user.entity";
 import { ProblemService } from "../problem/problem.service";
 import { ProblemAccessService, ProblemPermissionType } from "../problem/problem-access.service";
 import { ProblemFileService } from "../problem/problem-file.service";
-import { ProblemEntity, ProblemType } from "../problem/problem.entity";
+import { ProblemEntity } from "../problem/problem.entity";
+import { hasLinkedGrader } from "../problem/problem-public-settings";
 import { ProblemFileType } from "../problem/problem-file.entity";
 import { SubmissionEntity } from "../submission/submission.entity";
 import { FileService, MinioSignFor } from "../file/file.service";
@@ -200,8 +201,7 @@ export class ContestProblemService {
     explicit: { filename: string; uuid: string; size: number }[],
     onlyName?: string
   ): Promise<{ filename: string; uuid: string; size: number; derived: true }[]> {
-    if ((problem.type !== ProblemType.Communication && problem.type !== ProblemType.Interaction) || !judgeInfo?.grader)
-      return [];
+    if (!hasLinkedGrader(problem.type, judgeInfo)) return [];
     const aliases = Object.entries<unknown>(judgeInfo.extraSourceFiles?.cpp || {})
       .filter(
         ([name, target]) =>
@@ -298,9 +298,7 @@ export class ContestProblemService {
       },
       type: problem.type,
       // Public submission capability only; helper names and judge data stay private.
-      hasGrader:
-        (problem.type === ProblemType.Communication || problem.type === ProblemType.Interaction) &&
-        !!(judgeInfo as Partial<ProblemJudgeInfoCommunication> & Partial<ProblemJudgeInfoTraditional>)?.grader,
+      hasGrader: hasLinkedGrader(problem.type, judgeInfo),
       locales: problem.locales,
       locale: selected,
       title: row.title || (await this.problems.getProblemLocalizedTitle(problem, selected)),

@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { skip, launchChrome } = require("./helpers/chrome.cjs");
 const { JOB_ID, jobDetail, jobRoute, jobStatus, startPhoneSite } = require("./helpers/phone-site.cjs");
-const { fits, openTab } = require("./helpers/site-tab.cjs");
+const { byText, fits, openTab, received, tap } = require("./helpers/site-tab.cjs");
 const options = { skip, timeout: 120000 };
 
 const PAGE = `/ai/jobs/${JOB_ID}`;
@@ -248,5 +248,76 @@ for (const [locale, words] of [
       await tab.resize(width, height);
       fits(await tab.settled(), `${width}x${height}`);
     }
+    assert.deepEqual(await tab.evaluate("pageErrors"), []);
+  });
+
+for (const [type, locale, instructions] of [
+  ["Interaction", "en_US", "Submit the required C++ function without main"],
+  ["Communication", "zh_CN", "请提交同时实现双方通信函数"]
+])
+  test(`${type} readers can get the public header and submit functions (${locale})`, options, async t => {
+    const meta = { id: 1, displayId: 1001, type, isPublic: true, ownerId: 8, locales: [locale] };
+    const statement = {
+      meta,
+      localizedContentsOfLocale: {
+        locale,
+        title: "Callbacks",
+        contentSections: [{ sectionTitle: "API", type: "Text", text: "Use the supplied header." }]
+      },
+      judgeInfo: {
+        timeLimit: 3000,
+        memoryLimit: 1024,
+        grader: {},
+        extraSourceFiles: { cpp: { "api.hpp": "api.hpp" } },
+        subtasks: [{ testcases: [{}] }]
+      },
+      tagsOfLocale: [],
+      samples: [],
+      submittable: true,
+      permissionOfCurrentUser: ["View"],
+      lastSubmission: {}
+    };
+    const { tab, site, sent } = await open(t, {
+      type,
+      locale,
+      page: "/p/1001",
+      answers: {
+        "problem/getProblem": (_state, body) =>
+          body.additionalFiles
+            ? {
+                additionalFiles: ["api.hpp", "notes.h", "example.cpp"].map(filename => ({
+                  filename,
+                  uuid: filename,
+                  size: 42
+                }))
+              }
+            : statement,
+        "problem/downloadProblemFiles": () => ({
+          downloadInfo: [{ filename: "api.hpp", downloadUrl: "/api/example/api.hpp" }]
+        }),
+        "example/api.hpp": () => response => {
+          response.writeHead(200, { "Content-Disposition": 'attachment; filename="api.hpp"' });
+          response.end("int solve();");
+        }
+      }
+    });
+    await tab.sees("api.hpp");
+    assert.doesNotMatch(await tab.evaluate("document.body.innerText"), /notes\.h|example\.cpp/);
+    assert.equal(
+      sent("problem/getProblem").some(body => body.testData),
+      false
+    );
+    await tab.resize(1280, 600, false);
+    await tab.settled();
+    assert.equal(await tab.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth"), 0);
+    await tab.resize(390, 844);
+    fits(await tab.settled(), type);
+    await tab.send("Page.setDownloadBehavior", { behavior: "deny" });
+    await tap(tab, byText("button", "api.hpp"));
+    const { body } = await received(site, request => request.name === "problem/downloadProblemFiles");
+    assert.deepEqual(body, { problemId: 1, type: "AdditionalFile", filenameList: ["api.hpp"] });
+    await received(site, request => request.name === "example/api.hpp");
+    await tap(tab, "document.querySelector('[data-problem-action=\"submit\"]')");
+    await tab.sees(instructions);
     assert.deepEqual(await tab.evaluate("pageErrors"), []);
   });
