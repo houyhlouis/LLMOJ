@@ -427,3 +427,55 @@ test("failed job details expose only safe enumerated reasons, locale and group",
  assert.equal(jobFailureReason("INVALID_AI_TUTORIAL: other reason"),undefined);
  assert.equal(jobFailureReason("UNAUTHORIZED: SCORING_CONTRACT_CONTRADICTION"),undefined);
 });
+
+test("reject stale installed counts in both languages without confusing examples with judge data", () => {
+  const { tutorialFactIssue } = require("./ai-tutorial-facts.ts");
+  const actual = { subtasks: [{ scoringType: "Sum", points: 100, testcases: Array(21).fill({}) }] };
+  const facts = activeTutorialFacts(actual, "active", {});
+  for (const text of [
+    "The active configuration lists subtask 1, with no dependencies and zero listed cases.",
+    "Its recorded case count is 0.",
+    "Subtask 1 has 20 cases including the sample.",
+    "The listed case count is $0$.",
+    "It lists a case count of $0$.",
+    "Subtask 1, with 20 test cases, is worth 100 points.",
+    "当前只有子任务 1，共 20 个测试点、满分 100 分。",
+    "记录中的测试用例数为 0。",
+    "元数据列出的测试用例数为 $0$。"
+  ])
+    assert.deepEqual(tutorialFactIssue(text, facts), { reason: "SCORING_CONTRACT_CONTRADICTION", group: 1 }, text);
+
+  for (const text of [
+    "Subtask 1, with 21 test cases, is worth 100 points.",
+    "当前只有子任务 1，共 21 个测试点、满分 100 分。",
+    "Its recorded case count is 21.",
+    "The sample input contains 20 test cases.",
+    "For subtask 1, try a small input with 2 test cases.",
+    "子任务 1，示例输入共有 2 个测试点。",
+    "The old configuration had zero listed cases.",
+    "The previous recorded case count is 0.",
+    "The sample file has a listed case count of 4.",
+    "The recorded case count is not 0.",
+    "Do not claim the recorded case count is 0.",
+    "```cpp\n// Its recorded case count is 0.\n```"
+  ])
+    assert.equal(tutorialFactIssue(text, facts), null, text);
+  const mixed = activeTutorialFacts(
+    {
+      subtasks: [
+        { scoringType: "Sum", points: 25, testcases: [{}] },
+        { scoringType: "GroupMin", points: 75, testcases: [{}, {}] }
+      ]
+    },
+    "active",
+    {}
+  );
+  assert.deepEqual(tutorialFactIssue("Subtask 2, with 3 test cases.", mixed), {
+    reason: "SCORING_CONTRACT_CONTRADICTION",
+    group: 2
+  });
+  assert.equal(tutorialFactIssue("Subtask 2, with 2 test cases.", mixed), null);
+  assert.equal(tutorialFactIssue("Its recorded case count is 1.", mixed), null);
+  for (const status of ["pending", "replacement_approved", "unconfigured"])
+    assert.equal(tutorialFactIssue("Its recorded case count is 0.", activeTutorialFacts(actual, status, {})), null);
+});

@@ -79,6 +79,50 @@ function groupIn(clause: string) {
   return found ? Number(found[1] || found[2] || found[3]) : undefined;
 }
 
+function exampleCount(clause: string) {
+  return /\b(?:sample|example|illustrative|hypothetical)\s+(?:input|file|run|data)\b|(?:样例|示例)(?:输入|文件|数据)/i.test(
+    clause
+  );
+}
+
+/** A listed count without a group number is unambiguous only for a single installed group.
+ * Never infer the judge's case count from a sample input or an earlier configuration. */
+function installedCountIssue(
+  clause: string,
+  group: number | undefined,
+  facts: ReturnType<typeof activeTutorialFacts>
+): number | undefined {
+  const { status, currentSubtasks } = facts.scoring;
+  if (
+    status !== "active" ||
+    exampleCount(clause) ||
+    !currentSubtasks.length ||
+    (group === undefined && currentSubtasks.length !== 1)
+  )
+    return undefined;
+  if (
+    /\b(?:old|previous|original|formerly|before|if|when|not|never)\b|原先|原题|此前|之前|并非|不是|如果|假设/i.test(
+      clause
+    )
+  )
+    return undefined;
+  const plain = clause.replace(/[$*]/g, "").trim();
+  const listed = plain.match(
+    /\b(?:(?:recorded|listed|active|current) (?:test )?case count (?:is|of)|lists a (?:test )?case count of)\s*(\d+|zero)\b|\b(\d+|zero) listed (?:test )?cases?\b|(?:记录|列出|当前|现有|生效)[^。]{0,12}?(?:测试用例|测试点|用例)(?:数|数量)为\s*(\d+)/i
+  );
+  const attached =
+    group === undefined
+      ? undefined
+      : plain.match(
+          /^(?:(?:subtask|group)\s*#?\s*\d+\s+)?with\s+(\d+)\s+(?:test ?cases?|cases?)\b|^(?:子任务\s*\d+\s*)?共\s*(\d+)\s*个?测试(?:点|用例)/i
+        );
+  const count = (listed ?? attached)?.slice(1).find(Boolean);
+  if (count === undefined) return undefined;
+  const number = group ?? 1;
+  const stated = /^zero$/i.test(count) ? 0 : Number(count);
+  return currentSubtasks[number - 1]?.caseCount === stated ? undefined : number;
+}
+
 function scoringContradiction(
   sentence: string,
   facts: ReturnType<typeof activeTutorialFacts>,
@@ -114,9 +158,11 @@ function scoringContradiction(
       return true;
   }
   if (number !== undefined) {
-    const count = sentence.match(
-      /(?:contains?|has|includes?)\s+(\d+)\s+(?:test ?cases?|cases?)|(?:含|有)\s*(\d+)\s*(?:个)?测试(?:点|用例)/i
-    );
+    const count = exampleCount(sentence)
+      ? null
+      : sentence.match(
+          /(?:contains?|has|includes?)\s+(\d+)\s+(?:test ?cases?|cases?)|(?:含|有)\s*(\d+)\s*(?:个)?测试(?:点|用例)/i
+        );
     const points = sentence.match(
       /(?:worth|awards?|(?:is )?valued at)\s+(\d+(?:\.\d+)?)\s+(?:points?|pts?)|(?:满分|占|分值(?:为)?|值)\s*(\d+(?:\.\d+)?)\s*分/i
     );
@@ -168,11 +214,13 @@ export function tutorialFactIssue(text: string, facts: ReturnType<typeof aiTutor
         )
       )
         continue;
-      if (
-        "status" in facts.scoring &&
-        scoringContradiction(clause, facts as ReturnType<typeof activeTutorialFacts>, group)
-      )
-        return { reason: "SCORING_CONTRACT_CONTRADICTION", ...(group !== undefined && { group }) };
+      if ("status" in facts.scoring) {
+        const active = facts as ReturnType<typeof activeTutorialFacts>;
+        const badCount = installedCountIssue(clause, group, active);
+        if (badCount !== undefined) return { reason: "SCORING_CONTRACT_CONTRADICTION", group: badCount };
+        if (scoringContradiction(clause, active, group))
+          return { reason: "SCORING_CONTRACT_CONTRADICTION", ...(group !== undefined && { group }) };
+      }
       if (
         deniesPartial(clause) &&
         (facts.scoring.futureDataGeneration ||
