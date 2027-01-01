@@ -6,6 +6,7 @@ import { patch } from "jsondiffpatch/with-text-diffs"; // the backend sends text
 
 import style from "./SubmissionPage.module.less";
 import SubmissionJudgingRecord from "./SubmissionJudgingRecord";
+import { displayPoints, partialScoreNote } from "./scoreDisplay";
 
 import { appState } from "@/appState";
 import api from "@/api";
@@ -27,7 +28,7 @@ import HackAction from "@/pages/hack/HackAction";
 import SubmissionReferenceButton from "@/pages/hack/SubmissionReferenceButton";
 import LiveUpdateStatus from "@/components/LiveUpdateStatus";
 import { announce } from "@/utils/announce";
-import { roundedScore, roundPoints } from "@judge-protocol/point-allocation";
+import { roundedScore } from "@judge-protocol/point-allocation";
 import { actsAsButton } from "@/utils/keyboard";
 
 async function fetchData(submissionId: number) {
@@ -380,7 +381,7 @@ let SubmissionPage: React.FC<SubmissionPageProps> = props => {
     }
   });
 
-  const round = (points?: number) => String(roundPoints(points || 0, 1));
+  const scoreNote = partialScoreNote({ ...progressMeta, subtasks, locale: appState.locale });
 
   const hideTimeMemory = props.ProblemTypeSubmissionView?.config?.hideTimeMemory;
 
@@ -428,7 +429,7 @@ let SubmissionPage: React.FC<SubmissionPageProps> = props => {
             testcaseResult && (
               <Grid.Column className={style.testcaseColumnScore} width={width}>
                 <Icon className={style.accordionTitleIcon} name="clipboard check" />
-                {round(testcaseResult.score)} pts
+                {displayPoints(testcaseResult.score)} pts
               </Grid.Column>
             );
 
@@ -637,7 +638,7 @@ let SubmissionPage: React.FC<SubmissionPageProps> = props => {
         const columnScore = (width: SemanticWIDTHS) => (
           <Grid.Column width={width}>
             <Icon className={style.accordionTitleIcon} name="clipboard check" />
-            {round(subtask.score)}/{round(subtask.fullScore)} pts
+            {displayPoints(subtask.score, subtask.fullScore)}/{displayPoints(subtask.fullScore, subtask.fullScore)} pts
           </Grid.Column>
         );
 
@@ -990,6 +991,7 @@ let SubmissionPage: React.FC<SubmissionPageProps> = props => {
   return (
     <>
       <LiveUpdateStatus state={liveUpdates} live={progressMeta.pending} onReload={refreshDetail} />
+      {scoreNote && <Message info content={scoreNote} />}
       {progressMeta.status === "Fake" && <Message negative icon="ban" content={_(".fake_notice")} />}
       {progressMeta.status === "Hacked" && (
         <Message

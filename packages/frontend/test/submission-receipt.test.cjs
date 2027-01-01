@@ -727,3 +727,18 @@ test("after a contest has closed, a receipt can still be looked up, and nothing 
   assert.equal(onSendAsNew, undefined);
   assert.equal(server.submissions.length, 1);
 });
+
+test("linked partial credit stays visible when an integer total rounds to full points", () => {
+  const full = [{score:8,fullScore:8},{score:17,fullScore:17},{score:75,fullScore:75}];
+  const props = {score:100,status:"PartiallyCorrect",subtasks:[...full.slice(0,2),{score:74.99904144,fullScore:75}],locale:"en_US"};
+  const { exports: { displayPoints, partialScoreNote } } = componentHarness("pages/submission/submission/scoreDisplay.ts", {component:"partialScoreNote",props});
+  assert.match(partialScoreNote(props), /Partial credit.*99\.99904.*100/);
+  assert.match(partialScoreNote({...props,locale:"zh_CN"}), /部分得分.*99\.99904.*100/);
+  assert.equal(displayPoints(74.99904144,75),"74.99904");
+  assert.equal(displayPoints(75,75),"75");
+  assert.equal(displayPoints(99.9999999),"<100");
+  assert.equal(displayPoints(12.326,25),"12.3");
+  assert.equal(displayPoints(0.000001,25),"<0.00001");
+  for (const change of [{status:"Accepted"},{status:"Running"},{status:"Hacked"},{subtasks:[]},{subtasks:full},{subtasks:[{score:undefined,fullScore:100}]}])
+    assert.equal(partialScoreNote({...props,...change}),null);
+});
