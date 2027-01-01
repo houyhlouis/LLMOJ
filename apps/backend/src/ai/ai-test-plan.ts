@@ -2,7 +2,14 @@ import { aiContractDigest, type AiOutputComparison } from "@libreoj/judge-protoc
 
 import type { AiProblemSnapshot } from "./ai-artifact-publisher.service";
 import { AuthoringError, recoveryEnabled, type ValidationField } from "./ai-authoring-validation";
-import { initialContract, initialLimits, initialRecord, initialSubtask, initialIo } from "./ai-initial-plan";
+import {
+  initialContract,
+  initialLimits,
+  initialRecord,
+  initialSubtask,
+  initialGroup,
+  initialIo
+} from "./ai-initial-plan";
 import { COVERAGE_SCORE_TOLERANCE } from "./ai-case-allocation";
 import { parseAiImportHints } from "./ai-import-hints";
 import { checkProposalShape } from "./ai-plan-schema";
@@ -16,7 +23,16 @@ import { AiError } from "./ai.types";
 import type { Checker } from "../problem-type/common/checker";
 
 type FileIo = { inputFilename: string; outputFilename: string } | null;
-type Subtask = { id: number; points: number; constraints?: string; coverage?: string[] };
+type Subtask = {
+  id: number;
+  points: number;
+  constraints?: string;
+  coverage?: string[];
+  scoringType?: "Sum" | "GroupMin" | "GroupMul";
+  dependencies?: number[];
+  timeLimitMs?: number | null;
+  memoryLimitMiB?: number | null;
+};
 export type TestPlan = {
   subtasks: Subtask[];
   needsSpj: boolean;
@@ -52,7 +68,7 @@ const fields = [
   "communicationMode"
 ];
 
-function decodeSubtasks(value: unknown, resumed: boolean, coverageMode = false): Subtask[] {
+function decodeSubtasks(value: unknown, resumed: boolean, coverageMode = false, groups = false): Subtask[] {
   if (!Array.isArray(value))
     throw new AuthoringError(value === undefined ? "missing_field" : "type_mismatch", "subtasks");
   if (!value.length || value.length > initialLimits.subtasks)
@@ -60,13 +76,14 @@ function decodeSubtasks(value: unknown, resumed: boolean, coverageMode = false):
   const ids = new Set<number>();
   let score = 0;
   const subtasks = value.map((item, index) => {
-    const { id, points, constraints, coverage } = initialRecord(
+    const value = initialRecord(
       item,
-      initialSubtask.required,
+      (groups ? initialGroup : initialSubtask).required,
       "subtask",
       index,
-      !resumed
+      !resumed || groups
     );
+    const { id, points, constraints, coverage } = value;
     if (!integer(id, initialLimits.id))
       throw new AuthoringError(
         typeof id === "number" ? "out_of_range" : "type_mismatch",
@@ -80,6 +97,28 @@ function decodeSubtasks(value: unknown, resumed: boolean, coverageMode = false):
     ids.add(id);
     score += points;
     const row: Subtask = { id, points };
+    if (groups) {
+      if (id !== index + 1) throw new AuthoringError("out_of_range", "id", index);
+      const { scoringType, dependencies } = value;
+      if (scoringType !== "Sum" && scoringType !== "GroupMin" && scoringType !== "GroupMul")
+        throw new AuthoringError("type_mismatch", "scoringType", index);
+      if (
+        !Array.isArray(dependencies) ||
+        dependencies.length > index ||
+        new Set(dependencies).size !== dependencies.length ||
+        dependencies.some(d => !integer(d, index))
+      )
+        throw new AuthoringError("out_of_range", "dependencies", index);
+      row.scoringType = scoringType;
+      row.dependencies = [...dependencies].sort((a, b) => a - b);
+      for (const key of ["timeLimitMs", "memoryLimitMiB"] as const) {
+        const limit = key === "timeLimitMs" ? initialLimits.time : initialLimits.memory;
+        const resource = value[key];
+        if (resource !== null && !integer(resource, limit))
+          throw new AuthoringError("out_of_range", key, index, limit, "INVALID_AI_RESOURCE_LIMITS");
+        row[key] = resource as number | null;
+      }
+    }
     if (!resumed || constraints !== undefined) {
       if (typeof constraints !== "string") throw new AuthoringError("type_mismatch", "constraints", index);
       if (!constraints.trim()) throw new AuthoringError("empty_text", "constraints", index);
@@ -179,7 +218,7 @@ export function cleanSavedPlan(state: AiJobEntity["state"]) {
   }
   try {
     validateFields(state.plan);
-    decodeSubtasks(state.plan.subtasks, true);
+    decodeSubtasks(state.plan.subtasks, true, false, state.plan.subtasks?.[0]?.scoringType !== undefined);
   } catch (error) {
     delete state.plan;
     throw error;
@@ -238,7 +277,9 @@ export function resolveTestPlan(
   const strict = !options.resumed && recoveryEnabled(job.input, job.state);
   const proposed = validateFields(
     value,
-    strict ? initialContract(options.problemType, options.communicationMode).fields : undefined
+    strict
+      ? initialContract(options.problemType, options.communicationMode, job.input.scoringPlanVersion).fields
+      : undefined
   );
   if (strict && options.problemType === "Communication" && proposed.communicationMode !== options.communicationMode)
     throw new AuthoringError("protocol_conflict", "communicationMode", undefined, undefined, "INVALID_AI_PROTOCOL");
@@ -253,7 +294,12 @@ export function resolveTestPlan(
   if (!integer(time, initialLimits.time) || !integer(memory, initialLimits.memory))
     throw new AiError("INVALID_AI_RESOURCE_LIMITS");
   const plan: TestPlan = {
-    subtasks: decodeSubtasks(proposed.subtasks, options.resumed, job.input.allocationMode === "coverage"),
+    subtasks: decodeSubtasks(
+      proposed.subtasks,
+      options.resumed,
+      job.input.allocationMode === "coverage",
+      job.input.scoringPlanVersion === 2
+    ),
     needsSpj: proposed.needsSpj === true,
     timeLimitMs: time,
     memoryLimitMiB: memory,

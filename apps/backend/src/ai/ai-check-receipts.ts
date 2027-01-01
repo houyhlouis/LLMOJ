@@ -1080,11 +1080,23 @@ export function checkEvidence(
       if (phase === "boundary" || exhausted.some(item => !seen.has(item.output))) throw invalid();
     }
   }
+  const groupLimits = request.profiles?.subtaskLimits;
+  const validatorGroups = new Map(
+    checks.filter(c => c.role === "validator" && !c.basis && c.args?.length).map(c => [c.input, Number(c.args[0])])
+  );
   const phases = replay ? [request.verification.repair ? "repair" : "diagnostic"] : ordinaryPhases;
   for (const [ordinal, item] of checks.entries()) {
     const { role, origin, phase, basis, input, outcome } = item;
     if (
       !phases.includes(phase) ||
+      (item.subtask !== undefined && !groupLimits?.[item.subtask - 1]) ||
+      (groupLimits &&
+        !incomplete &&
+        !replay &&
+        ["independent", "differential", "holdout", "boundary", "exhaustive", "search"].includes(phase) &&
+        /^(?:std|quality-(?:alt|challenge)-\d+)$/.test(role) &&
+        !basis &&
+        (!item.subtask || validatorGroups.get(input) !== item.subtask)) ||
       (phase === "search" && role === "quality-small-make" && request.quality?.smallGeneratorSearch !== 1) ||
       (item.expectedMeaning !== undefined && request.verification.targetMeanings !== 1) ||
       (request.verification.official === 1 && phase === "confirmation") !== (item.trial !== undefined) ||
@@ -1238,7 +1250,11 @@ export function checkEvidence(
     const credit = eligible && !credits.has(obligation) ? aiContractDigest({ observation, obligation }) : null;
     if (credit) credits.add(obligation);
     const profile = basis && builds.has("checker") ? "checker" : aiProfileRole(role);
-    const profileHash = aiContractDigest(request.profiles.roles[profile]);
+    const profileHash = aiContractDigest(
+      item.subtask && ["std", "challenge", "alternative"].includes(profile)
+        ? { ...request.profiles.roles[profile], ...groupLimits[item.subtask - 1] }
+        : request.profiles.roles[profile]
+    );
     rows.push({ subjectDigest, id, item, observation, credit, profileHash });
   }
   if (!incomplete && counters.generatedWitnesses !== execution.work.freshSeeds) throw invalid();

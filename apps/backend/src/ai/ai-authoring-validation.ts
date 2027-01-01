@@ -30,6 +30,8 @@ export const validationFields = [
   "plan",
   "subtasks",
   "subtask",
+  "scoringType",
+  "dependencies",
   "id",
   "points",
   "constraints",

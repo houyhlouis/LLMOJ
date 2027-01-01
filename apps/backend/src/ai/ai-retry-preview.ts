@@ -68,7 +68,7 @@ export function rejectedRequestMatch(job: AiJobEntity, snapshot?: AiProblemSnaps
   if (issue.stage === "initial_plan" && !state.plan) {
     if (pendingCorrection(state, "plan-repair")) return "correction";
     if (snapshot.submittable && !Array.isArray(snapshot.judgeInfo.subtasks)) return "unknown";
-    const contract = enabled ? initialContract("Traditional", "run-twice") : undefined;
+    const contract = enabled ? initialContract("Traditional", "run-twice", input.scoringPlanVersion) : undefined;
     const prompt = initialPrompt(
       input.count,
       fileIo,

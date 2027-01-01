@@ -54,6 +54,7 @@ export class AiJobEntity {
 
   @JsonColumn() input: {
     authoring?: 1;
+    scoringPlanVersion?: 2;
     confirmedSettings?: string;
     confirmedRevision?: string;
     packageImport?: boolean;

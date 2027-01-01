@@ -667,3 +667,36 @@ test("zero-pass batches get a single two-program retry with stable targets, solv
   const legacy={...job,state:{...job.state,challengeCoverage:[],repair:{review:{role:"quality-challenge-0",reason:"UNCHANGED",kind:"invalid_challenge"}}}};
   assert.equal(pairingIndex(legacy),0);
 });
+
+test("v2 requires an ordered group policy and converts one-based dependencies exactly once",()=>{
+ const {job,source,plan}=current();
+ const {decideScoring,publishedSubtasks,existingScoring}=require("./ai-judging-contract.ts");
+ const v2=initialContract("Traditional","run-twice",2);
+ assert.equal(v2.output.name,"initial_test_plan_v2");
+ assert(v2.output.schema.properties.subtasks.items.required.includes("dependencies"));
+ const input={...plan,subtasks:["GroupMin","GroupMul","Sum"].map((scoringType,i)=>({
+   ...plan.subtasks[0],id:i+1,points:[10,30,60][i],scoringType,dependencies:i?[i]:[],
+   timeLimitMs:i===0?1000:null,memoryLimitMiB:i===1?64:null}))};
+ const resolve=v=>resolveTestPlan(job,source,v,options);
+ assert.throws(()=>resolve(input),/INVALID_TEST_PLAN/);
+ job.input.scoringPlanVersion=2;
+ const result=resolve(input);
+ assert.deepEqual(resolveTestPlan(job,source,result,{...options,resumed:true}),result);
+ const {decision}=decideScoring(null,result.subtasks,true);
+ const groups=publishedSubtasks(decision,[1,2,3],[{subtask:2}],()=>({inputFile:"2.in",outputFile:"2.out"}));
+ assert.equal(groups[0].scoringType,"GroupMin");
+ assert.equal(groups[0].timeLimit,1000);
+ assert.equal(groups[1].memoryLimit,64);
+ assert.equal(groups[1].scoringType,"GroupMul");
+ assert.deepEqual(groups[1].dependencies,[0]);
+ assert.deepEqual(groups[2].dependencies,[1]);
+ assert.deepEqual(existingScoring({subtasks:groups},true).unsupported,[]);
+ groups[1].testcases[0].timeLimit=17;
+ const existing=existingScoring({subtasks:groups},true);
+ assert.deepEqual(existing.unsupported,[{code:"CASE_LIMITS",subtask:2}]);
+ const {review}=decideScoring(existing,result.subtasks,true);
+ assert.equal(review.proposed.subtasks[0].timeLimit,1000);
+ for(const change of [{id:4},{scoringType:"Invalid"},{dependencies:[1,1]},{dependencies:[3]},{dependencies:[0]},{timeLimitMs:60001},{memoryLimitMiB:0},{unknown:"private"}]){
+   const bad=structuredClone(input);Object.assign(bad.subtasks[1],change);assert.throws(()=>resolve(bad));
+ }
+});

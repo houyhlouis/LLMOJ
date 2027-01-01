@@ -204,9 +204,16 @@ export function profileDifferences(
   const memory = judgeInfo.memoryLimit;
   if (roles.std && (roles.std.timeLimitMs !== time || roles.std.memoryLimitMiB !== memory))
     differences.push("std limits");
-  for (const subtask of judgeInfo.subtasks || [])
-    if ((subtask.timeLimit && subtask.timeLimit !== time) || (subtask.memoryLimit && subtask.memoryLimit !== memory))
+  if (profiles.subtaskLimits && profiles.subtaskLimits.length !== judgeInfo.subtasks?.length)
+    differences.push("subtask count");
+  for (const [i, subtask] of (judgeInfo.subtasks || []).entries()) {
+    const limits = profiles.subtaskLimits?.[i];
+    if (
+      (subtask.timeLimit || time) !== (limits?.timeLimitMs ?? time) ||
+      (subtask.memoryLimit || memory) !== (limits?.memoryLimitMiB ?? memory)
+    )
       differences.push("subtask limits");
+  }
   if (judgeInfo.checker?.type === "custom") {
     const { checker } = judgeInfo;
     const profile = roles.checker;
@@ -334,7 +341,7 @@ export function scoringDigest(policy: AiScoringPolicy): string {
  * The scoring a problem's judging settings establish: none if they have no subtasks of their own (the judge then makes
  * one from the test data files, and there's no policy to keep).
  */
-export function existingScoring(judgeInfo: any): AiExistingScoring | null {
+export function existingScoring(judgeInfo: any, groupLimits = false): AiExistingScoring | null {
   if (!Array.isArray(judgeInfo?.subtasks) || !judgeInfo.subtasks.length) return null;
   const { timeLimit, memoryLimit } = judgeInfo;
   const error = judgeInfoAllocationError(judgeInfo.subtasks);
@@ -349,7 +356,7 @@ export function existingScoring(judgeInfo: any): AiExistingScoring | null {
         ...(subtask.timeLimit && subtask.timeLimit !== timeLimit ? { timeLimit: subtask.timeLimit } : {}),
         ...(subtask.memoryLimit && subtask.memoryLimit !== memoryLimit ? { memoryLimit: subtask.memoryLimit } : {})
       };
-      if (Object.keys(own).length) unsupported.push({ code: "SUBTASK_LIMITS", subtask: index + 1 });
+      if (!groupLimits && Object.keys(own).length) unsupported.push({ code: "SUBTASK_LIMITS", subtask: index + 1 });
       const cases = subtask.testcases || [];
       if (
         cases.some(
@@ -377,14 +384,24 @@ export function existingScoring(judgeInfo: any): AiExistingScoring | null {
 interface PlanSubtask {
   id: number;
   points: number;
+  scoringType?: AiScoringType;
+  dependencies?: number[];
+  timeLimitMs?: number | null;
+  memoryLimitMiB?: number | null;
 }
 
-/** The policy of subtasks the job planned itself: each worth its planned points, summed over its cases. */
+/** V2 plan dependencies are one-based. Convert only at the judging boundary. */
 export function plannedScoring(subtasks: PlanSubtask[], runSamples: boolean): AiScoringPolicy {
   return {
     version: 1,
     runSamples,
-    subtasks: subtasks.map(subtask => ({ points: subtask.points, scoringType: "Sum", dependencies: [] }))
+    subtasks: subtasks.map(subtask => ({
+      points: subtask.points,
+      scoringType: subtask.scoringType ?? "Sum",
+      dependencies: (subtask.dependencies || []).map(n => n - 1),
+      ...(subtask.timeLimitMs && { timeLimit: subtask.timeLimitMs }),
+      ...(subtask.memoryLimitMiB && { memoryLimit: subtask.memoryLimitMiB })
+    }))
   };
 }
 
@@ -442,7 +459,12 @@ export function decideScoring(
   approval?: { currentDigest: string; proposedDigest: string }
 ): { decision: AiScoringDecision } | { review: AiScoringReview } {
   const planned = plannedScoring(subtasks, defaultRunSamples);
-  const plannedSettings = () => subtasks.map(subtask => ({ points: subtask.points, scoringType: "Sum" }));
+  const plannedSettings = () =>
+    planned.subtasks.map(({ dependencies, ...subtask }) => ({
+      ...subtask,
+      ...(dependencies.length && { dependencies: [...dependencies] })
+    }));
+  const dropGroupLimits = existing?.unsupported.some(reason => reason.code === "SUBTASK_LIMITS");
   if (!existing)
     return {
       decision: {
@@ -469,7 +491,9 @@ export function decideScoring(
     ? planned
     : {
         ...existing.policy,
-        subtasks: existing.policy.subtasks.map(subtask => without(subtask, ["timeLimit", "memoryLimit"]))
+        subtasks: existing.policy.subtasks.map(subtask =>
+          dropGroupLimits ? without(subtask, ["timeLimit", "memoryLimit"]) : subtask
+        )
       };
   const proposedDigest = scoringDigest(proposed);
   if (approval?.currentDigest === existing.digest && approval.proposedDigest === proposedDigest)
@@ -482,7 +506,9 @@ export function decideScoring(
         problemSubtasks: !differences.length,
         settings: differences.length
           ? plannedSettings()
-          : existing.settings.map(subtask => without(subtask, ["timeLimit", "memoryLimit"]))
+          : existing.settings.map(subtask =>
+              dropGroupLimits ? without(subtask, ["timeLimit", "memoryLimit"]) : subtask
+            )
       }
     };
   return {

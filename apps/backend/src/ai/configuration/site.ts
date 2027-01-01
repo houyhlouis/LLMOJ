@@ -134,6 +134,7 @@ export function parseAiEnvironment(env: Environment) {
       dispatch,
       authoringRecovery: version("AUTHORING_RECOVERY", true) && dispatch,
       prompts: version("PROJECT_PROMPTS", true),
+      groupScoring: version("GROUP_SCORING", true) && dispatch,
       tutorialFacts: version("TUTORIAL_SCORING", true),
       tutorialRevision: version("TUTORIAL_REVISION", true) && dispatch,
       compactCalibration: version("COMPACT_CALIBRATION", true),

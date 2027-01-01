@@ -300,3 +300,31 @@ test("the problem's helpers with settings the job can't check them with are refu
   });
   assert.equal(profiles.roles.checker.origin, "ai");
 });
+
+test("v2 group limits survive parsing, concurrent execution and profile matching",async()=>{
+ const {aiRunProfiles}=require("../../backend/src/ai/ai-run-profiles.ts");
+ const {runningSubtask,within}=require("./aiFailure.ts");
+ const plan={timeLimitMs:3000,memoryLimitMiB:256,subtasks:[{id:1,timeLimitMs:1000,memoryLimitMiB:64},{id:2,timeLimitMs:null,memoryLimitMiB:null}]};
+ const {profiles}=aiRunProfiles("Traditional",{},plan,null);
+ assert.deepEqual(protocol.parseAiExecutionProfiles(profiles),profiles);
+ assert.equal(protocol.parseAiExecutionProfiles({...profiles,subtaskLimits:[{timeLimitMs:60001,memoryLimitMiB:128}]}),null);
+ assert.equal(protocol.parseAiExecutionProfiles({...profiles,subtaskLimits:[]}),null);
+ assert.throws(()=>roleProfile(profiles,"std",3),/Invalid subtask/);
+ assert.equal(roleProfile(profiles,"std").timeLimitMs,3000);
+ await Promise.all([1,2,1,2].map(subtask=>within({subtask},async()=>{
+   await new Promise(resolve=>setImmediate(resolve));
+   await within({role:"solution"},async()=>{
+     for(const name of ["std","quality-alt-0","quality-challenge-1"]){
+       const profile=roleProfile(profiles,name,runningSubtask());
+       assert.equal(profile.timeLimitMs,subtask===1?1000:3000);
+       assert.equal(profile.memoryLimitMiB,subtask===1?64:256);
+     }
+     assert.equal(roleProfile(profiles,"quality-oracle",runningSubtask()).timeLimitMs,5000);
+   });
+ })));
+ assert.equal(runningSubtask(),undefined);
+ const info={timeLimit:3000,memoryLimit:256,subtasks:[{timeLimit:1000,memoryLimit:64},{}]};
+ assert.deepEqual(contract.profileDifferences(profiles,info,"Traditional"),[]);
+ info.subtasks[0].timeLimit=3000;
+ assert(contract.profileDifferences(profiles,info,"Traditional").includes("subtask limits"));
+});

@@ -22,7 +22,11 @@ export function initialPrompt(
   disjoint = false
 ) {
   const recovery = !!contract;
-  return `Design a test-data plan following EXACTLY the subtask constraints and scores in this statement. There will be ${count} input/output pairs. Return JSON {"subtasks":[{"id":1,"points":100,"constraints":"precise legal bounds and special properties","coverage":["minimum","maximum","adversarial structures"]}],"needsSpj":false,"spjReason":"...","caseSensitive":true,"outputComparison":"tokens","timeLimitMs":1000,"memoryLimitMiB":256,"fileIo":null}. The effective judging fileIo is already verified as ${JSON.stringify(
+  const groupFields =
+    contract?.output.name === "initial_test_plan_v2"
+      ? ',"scoringType":"Sum","dependencies":[],"timeLimitMs":null,"memoryLimitMiB":null'
+      : "";
+  return `Design a test-data plan following EXACTLY the subtask constraints and scores in this statement. There will be ${count} input/output pairs. Return JSON {"subtasks":[{"id":1,"points":100,"constraints":"precise legal bounds and special properties","coverage":["minimum","maximum","adversarial structures"]${groupFields}}],"needsSpj":false,"spjReason":"...","caseSensitive":true,"outputComparison":"tokens","timeLimitMs":1000,"memoryLimitMiB":256,"fileIo":null}. The effective judging fileIo is already verified as ${JSON.stringify(
     effectiveFileIo
   )}; echo it unchanged. A null value means stdin/stdout. The backend keeps this authoritative setting regardless of your suggestion. Filenames in attachments or sample data are not contestant file-I/O requirements. Never infer file names from an archive, source website, problem title, or generic input-file prose. ${
     establishedScoring

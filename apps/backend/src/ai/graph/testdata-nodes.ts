@@ -710,7 +710,7 @@ export abstract class TestdataNodes extends VerificationNodes {
       scoringJudgeInfo = automatic.judgeInfo;
       job.state.allocationBaseline = automatic.digest;
     }
-    const establishedScoring = existingScoring(scoringJudgeInfo);
+    const establishedScoring = existingScoring(scoringJudgeInfo, job.input.scoringPlanVersion === 2);
     for (const key of ["checkerCode", "interactorCode", "managerCode", "graderCode"])
       if (
         existingHelpers[key] &&
@@ -787,7 +787,9 @@ export abstract class TestdataNodes extends VerificationNodes {
     const planning = steps().plan;
     const resumed = !planning.generate;
     const recovery = recoveryEnabled(job.input, job.state);
-    const contract = recovery ? initialContract(problem.type, communicationMode) : undefined;
+    const contract = recovery
+      ? initialContract(problem.type, communicationMode, job.input.scoringPlanVersion)
+      : undefined;
     const resolve = (value: unknown) =>
       resolveTestPlan(job, snapshot, value, {
         resumed,
@@ -886,7 +888,14 @@ export abstract class TestdataNodes extends VerificationNodes {
     // The cases are shared out by the points the problem keeps
     if (scoringDecision.problemSubtasks)
       plan.subtasks.forEach((item, index) => {
-        item.points = scoringDecision.policy.subtasks[index].points;
+        const group = scoringDecision.policy.subtasks[index];
+        item.points = group.points;
+        if (job.input.scoringPlanVersion === 2) {
+          item.scoringType = group.scoringType;
+          item.dependencies = group.dependencies.map(id => id + 1);
+          item.timeLimitMs = group.timeLimit ?? null;
+          item.memoryLimitMiB = group.memoryLimit ?? null;
+        }
       });
     // Checked before any paid request; the quality plan's targets can add cases (see below)
     let allocation = allocateAiTestcases(plan.subtasks, job.input.count, [], job.input.allocationMode || "score_ratio");

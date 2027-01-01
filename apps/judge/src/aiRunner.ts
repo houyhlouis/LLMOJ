@@ -103,7 +103,7 @@ import {
   qualitySources,
   validateQuality
 } from "./aiQuality";
-import { describe, detailsOf, reclassify, runnerDiagnostic, within } from "./aiFailure";
+import { describe, detailsOf, reclassify, runnerDiagnostic, runningSubtask, within } from "./aiFailure";
 import { LocalOperations, operationDirectory, pruneScratchOutputs } from "./aiLocalOperations";
 import { CancelScope, runInTurn } from "./cancelScope";
 import { CanceledError } from "./error";
@@ -586,6 +586,7 @@ export function validate(request: Request) {
       !Number.isSafeInteger(testcase.subtask) ||
       testcase.subtask < 1 ||
       testcase.subtask > 1000 ||
+      (request.profiles?.subtaskLimits && testcase.subtask > request.profiles.subtaskLimits.length) ||
       !Number.isSafeInteger(testcase.seed) ||
       testcase.seed < 0 ||
       testcase.seed > 2147483647
@@ -886,7 +887,7 @@ async function execute(
   generatorDraw?: AiGeneratorDraw,
   observed?: (score: number, measure?: AiExecutionMeasure) => void
 ): Promise<Buffer> {
-  const profile = roleProfile(request.profiles, name);
+  const profile = roleProfile(request.profiles, name, runningSubtask());
   checkBatch();
   return await runTaskQueued({ memory: profile.memoryLimitMiB, ai: true }, async (taskDirectory, disposer) => {
     const working = path.join(taskDirectory, "working");
@@ -1103,7 +1104,7 @@ async function executeProtocol(
 ) {
   const communication = request.problemType === "Communication";
   const program = communication ? "manager" : "interactor";
-  const solution = roleProfile(request.profiles, "std");
+  const solution = roleProfile(request.profiles, "std", runningSubtask());
   const helper = roleProfile(request.profiles, program);
   const judgeInfo = {
     timeLimit: solution.timeLimitMs,
@@ -1610,7 +1611,7 @@ async function generateWithSamples(
         build: key,
         input: await hashData(input),
         arguments: parameters,
-        profile: roleProfile(request.profiles, name),
+        profile: roleProfile(request.profiles, name, runningSubtask()),
         runtime,
         policy: `execution-v${AI_EXECUTION_PROTOCOL_VERSION}`
       },

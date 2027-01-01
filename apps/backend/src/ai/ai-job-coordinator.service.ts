@@ -389,6 +389,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
         const captured: AiJobEntity["input"] = {
           features,
           authoring: 1,
+          ...(features.groupScoring && features.authoringRecovery && { scoringPlanVersion: 2 as const }),
           confirmedSettings,
           confirmedRevision: request.expectedRevision,
           settings,

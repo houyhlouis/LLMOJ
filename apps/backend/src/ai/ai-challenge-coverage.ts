@@ -11,7 +11,7 @@ type State = AiJobEntity["state"];
 const digest = (code: string) => createHash("sha256").update(code).digest("hex");
 
 // Summarize only receipts that passed the same coverage checks used for admission.
-// Roles in a worker batch are relative to that batch. Keep the plan's stable ordinal in the job.
+// The runner restores plan ordinals even for a batch containing a single repaired target.
 export function qualificationCounts(checks: AiCheck[], candidates: Candidate[], indexes: number[]) {
   const groups = new Map<string, number>();
   const results = new Map<string, Summary>();
@@ -27,7 +27,7 @@ export function qualificationCounts(checks: AiCheck[], candidates: Candidate[], 
       continue;
     const found = check.role.match(/^quality-challenge-(\d+)$/);
     if (!found) continue;
-    const slot = Number(found[1]),
+    const slot = indexes.indexOf(Number(found[1])),
       group = groups.get(check.input);
     if (!candidates[slot]?.subtasks.includes(group) || !Number.isSafeInteger(indexes[slot])) continue;
     const ordinal = indexes[slot] + 1,
@@ -111,7 +111,7 @@ export function revisePair(job: AiJobEntity, state: State, index: number) {
   const artifacts = structuredClone(state.qualityArtifacts);
   const oldSources = [artifacts.smallMakeCode, artifacts.challenges[index].code];
   const previous: Record<string, string> = {};
-  if(job.input.engine==="graph"){
+  if (job.input.engine === "graph") {
     state.graphLinks = { ...state.graphLinks };
     state.graphTurnRevisions = { ...state.graphTurnRevisions };
   }
