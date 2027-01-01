@@ -17,6 +17,7 @@ type Plan = {
   locale: Locale;
   state: TranslationState;
   fields: Key[];
+  fragments: Map<Key, number[]>;
   title: boolean;
   review: boolean;
   sampleCount: number;
@@ -35,6 +36,31 @@ function slots(content: Content) {
     if (id) result.set(id, result.has(id) ? -1 : index);
   });
   return result;
+}
+
+// Source adapters may preserve several labelled sections for a single editor field.
+// Keep their source positions so the prompt cannot silently skip a second limits table.
+function sourceFragments(source: Content, count: number) {
+  const existing = slots(source);
+  const map = new Map<Key, number[]>();
+  source.contentSections.forEach((section, i) => {
+    if (!section.text?.trim()) return;
+    let id = key(section);
+    if (!id && section.type === Kind.Text) {
+      const explanation = /^(?:sample\s+explanation|explanation\s+(?:of\s+)?sample|样例解释|样例说明)\s*#?(\d+)$/i.exec(
+        section.sectionTitle?.normalize("NFKC").trim()
+      );
+      if (explanation) {
+        const index = Number(explanation[1]) - 1;
+        const link = `sample:${index}` as const;
+        // Free-standing prose may only attach to a unique, real sample.
+        if (index >= 0 && index < count && existing.get(link) >= 0) id = link;
+      }
+    }
+    if (!id || (id !== "limitsAndHints" && existing.get(id) === -1)) return;
+    map.set(id, [...(map.get(id) || []), i]);
+  });
+  return map;
 }
 
 function outline(content: Content, count: number) {
@@ -67,10 +93,8 @@ export function translationPlan(
   const locale = source.locale === Locale.zh_CN ? Locale.en_US : Locale.zh_CN;
   const target = contents.find(content => content.locale === locale);
   const existing = slots(target);
-  const available = [...slots(source)]
-    .filter(([, index]) => index >= 0 && source.contentSections[index].text?.trim())
-    .map(([id]) => id)
-    .filter(id => existing.get(id) !== -1);
+  const fragments = sourceFragments(source, sampleCount);
+  const available = [...fragments.keys()].filter(id => existing.get(id) !== -1);
   // A new outline has a description slot for free-form rules. Never guess
   // which authored custom section on the other side would correspond to them.
   if (
@@ -92,12 +116,13 @@ export function translationPlan(
   const fields = review ? available : missing;
   const title = review ? !!source.title.trim() : needsTitle;
   if (!fields.length && !title) return undefined;
-  return { source, target, locale, state, fields, title, review, sampleCount };
+  return { source, target, locale, state, fields, fragments, title, review, sampleCount };
 }
 
 export function translationPrompt(plan: Plan, data: string) {
   const requested = [...(plan.title ? ["title"] : []), ...plan.fields];
-  return `Translate the statement into ${plan.locale}, preserving all real rules, math, constraints and sample meaning. Translate only these fields: ${JSON.stringify(requested)}. Return JSON {"locale":"${plan.locale}","title":"...","description":"...","input":"...","output":"...","limitsAndHints":"...","sampleExplanations":[{"sampleId":0,"text":"..."}]}. Omit unrequested fields. If description is requested, include the task rules from custom sections there. Use zero-based sampleId and put each requested sample explanation only in sampleExplanations. Do not repeat sample data. Never invent headings, contentSections, metadata or missing rules.\n${data}`;
+  const mapping = Object.fromEntries(plan.fields.filter(id => plan.fragments.has(id)).map(id => [id,plan.fragments.get(id)]));
+  return `Translate the statement into ${plan.locale}, preserving all real rules, math, constraints and sample meaning. Translate only these fields: ${JSON.stringify(requested)}. Return JSON {"locale":"${plan.locale}","title":"...","description":"...","input":"...","output":"...","limitsAndHints":"...","sampleExplanations":[{"sampleId":0,"text":"..."}]}. Omit unrequested fields. The following zero-based contentSections indices belong to each requested field: ${JSON.stringify(mapping)}. Translate all nonempty fragments in each list in their original order, preserving every constraint, note, score table and sample explanation. Keep distinct notes separated by paragraphs. If description is requested, include the task rules from custom sections there. Use zero-based sampleId and put each requested sample explanation only in sampleExplanations. Do not repeat sample data. Never invent headings, contentSections, metadata or missing rules.\n${data}`;
 }
 
 function invalid(): never {

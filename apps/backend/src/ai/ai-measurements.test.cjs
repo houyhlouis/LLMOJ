@@ -917,7 +917,7 @@ for (const fault of ["stalled", "failing"])
       state: "pending",
       jobId: job.id,
       problemId: job.problemId,
-      evidence: { baseVersion: 2 },
+      evidence: { baseVersion: 3 },
       createdAt: new Date(),
       expiresAt: new Date(Date.now() + 20000),
       base: require("./ai-testdata-plan.ts").publicationBase(snapshot, [], problem),

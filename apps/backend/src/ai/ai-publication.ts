@@ -139,7 +139,7 @@ export async function readPublications(
   });
   const live = manifests.filter(row => row.state === "pending" || (row.state === "approved" && row.installed));
   const problemIds = [...new Set(live.map(row => row.problemId))];
-  const pending = live.filter(row => row.state === "pending" && row.evidence.baseVersion === 2);
+  const pending = live.filter(row => row.state === "pending" && row.evidence.baseVersion !== undefined);
   const legacy = live.filter(row => row.state === "pending" && row.evidence.baseVersion === undefined);
   const staged = legacy.length
     ? await manager.findBy(AiManifestFileEntity, { manifestId: In(legacy.map(row => row.id)) })
@@ -176,7 +176,7 @@ export async function readPublications(
         identity = judgingIdentity(types, sampleLimit, problem, info.judgeInfo as Manifest["judgeInfo"], rows, sample);
       if (row.state === "pending" && byJob.get(row.jobId).status !== "cancelled") {
         const snapshot: AiProblemSnapshot =
-          row.evidence.baseVersion === 2
+          row.evidence.baseVersion !== undefined
             ? {
                 id: problem.id,
                 type: problem.type,

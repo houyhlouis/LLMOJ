@@ -226,8 +226,10 @@ function compileBranch(task: AiTask, attempt: Attempt, state: TaskState, type: s
       case "tutorial": {
         const { step } = tutorialStep(state, attempt.snapshotHash, attempt.factsDigest);
         branch.add(step);
-        if (input.authoring === 1 && step.generate && step.role === "tutorial")
+        if (input.authoring === 1 && step.generate && step.role === "tutorial") {
           branch.add(generation("tutorial.translate"));
+          if (input.features?.tutorialRevision === 1) branch.add(generation("tutorial.correct", 0, 1, true), "optional");
+        }
         if (!step.generate) branch.local(name, "finish_publication");
         tutorialFirst = true;
         break;

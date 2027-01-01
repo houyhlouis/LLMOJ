@@ -371,3 +371,59 @@ test("metadata requests omit persistence fields and do not grow with generated f
   }
   assert.deepEqual(lengths[0], lengths[1]);
 });
+
+test("single predicates and zero-credit outcomes do not mask a separate false claim", () => {
+  const { tutorialFactIssue, tutorialJudgingNotes } = require("./ai-tutorial-facts.ts");
+  const facts = activeTutorialFacts(
+    {
+      subtasks: [
+        { scoringType: "Sum", points: 40, testcases: [{}, {}] },
+        { scoringType: "GroupMin", points: 60, testcases: [{}] }
+      ]
+    },
+    "active",
+    {}
+  );
+  for (const sentence of [
+    "A submission failing every test gets no credit.",
+    "Do not claim that this problem has no partial scores.",
+    "Subtask 2 does not depend on subtask 1 and is worth 60 points.",
+    "A wrong output receives no credit.",
+    "若未通过任何测试，则得不到部分分。"
+  ])
+    assert.equal(tutorialFactIssue(sentence, facts), null, sentence);
+  for (const sentence of [
+    "Subtask 2 does not depend on subtask 1 and is worth 99 points.",
+    "Subtask 2 is not worth 60 points.",
+    "子任务2不依赖子任务1，但是占99分。",
+    "Subtask 2 uses Sum scoring."
+  ]) {
+    assert.deepEqual(
+      tutorialFactIssue(sentence, facts),
+      { reason: "SCORING_CONTRACT_CONTRADICTION", group: 2 },
+      sentence
+    );
+  }
+  assert.equal(
+    aiTutorialFactViolation("This task does not allow partial credit.", facts),
+    "UNSUPPORTED_NO_PARTIAL_SCORE_CLAIM"
+  );
+  for (const locale of ["zh_CN", "en_US"]) {
+    const table = tutorialJudgingNotes(facts, locale, { inputFilename: "a.in", outputFilename: "a.out" }, "stdio");
+    assert.match(table, /a\.in/);
+    assert.match(table, /\| 2 \| 60 \| 1 \|/);
+    assert.equal(aiTutorialFactViolation(table, facts), null);
+  }
+});
+
+test("failed job details expose only safe enumerated reasons, locale and group",()=>{
+ const {jobFailureReason}=require("./ai-error-code.ts");
+ for(const reason of ["SCORING_CONTRACT_CONTRADICTION","UNSUPPORTED_NO_PARTIAL_SCORE_CLAIM"]){
+ const error="INVALID_AI_TUTORIAL: "+reason;
+ assert.deepEqual(jobFailureReason(error,null,{reason,locale:"zh_CN",group:3,private:"data"}),{reason,locale:"zh_CN",group:3});
+ assert.deepEqual(jobFailureReason(error,null,{reason,locale:"other",group:-1}),{reason});
+ }
+ assert.deepEqual(jobFailureReason("TESTDATA_QUALITY_GATE_FAILED: private","invalid_challenge"),{reason:"invalid_challenge"});
+ assert.equal(jobFailureReason("INVALID_AI_TUTORIAL: other reason"),undefined);
+ assert.equal(jobFailureReason("UNAUTHORIZED: SCORING_CONTRACT_CONTRADICTION"),undefined);
+});

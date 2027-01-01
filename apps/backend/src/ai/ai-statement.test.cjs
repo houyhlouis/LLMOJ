@@ -680,3 +680,30 @@ test("each requested translation fragment must be present before a write, review
     }
   }
 });
+
+test("translation requires Luogu hints, combines source notes and binds separate sample explanations",()=>{
+  const {translationPrompt}=require("./ai-translation.ts");
+  const sample={type:"Sample",sectionTitle:"Sample 1",sampleId:0,text:""};
+  for(const [from,to,hints] of [["zh_CN","en_US",["说明/提示"]],["en_US","zh_CN",["Notes","Constraints"]]]) {
+    const source=localized(from,[text("Description","Task"),...hints.map((title,i)=>text(title,"Table "+i)),
+      sample,text("Sample Explanation 1","Example"),text("Sample Explanation 2","Orphan")]);
+    const before=structuredClone(source);
+    const plan=translationPlan([source],1,to);
+    assert.deepEqual(plan.fields,["description","limitsAndHints","sample:0"]);
+    assert.deepEqual(plan.fragments.get("limitsAndHints"),hints.map((_,i)=>1+i));
+    assert.ok(translationPrompt(plan,"{}").includes(JSON.stringify({"limitsAndHints":[1]}).slice(1,-1)) || hints.length===2);
+    const reply={locale:to,title:"Title",description:"Task",sampleExplanations:[{sampleId:0,text:"Explanation"}]};
+    assert.throws(()=>translateFragments(plan,reply),/MODEL_OUTPUT_INCOMPLETE/);
+    const {content}=translateFragments(plan,{...reply,limitsAndHints:"All bounds"});
+    assert.equal(content.contentSections.at(-1).text,"All bounds");
+    assert.equal(content.contentSections[3].text,"Explanation");
+    assert.equal(translationPlan([source,content],1,to),undefined);
+    assert.deepEqual(source,before);
+    content.contentSections.at(-1).text="";
+    const fill=translationPlan([source,content],1,to);
+    assert.deepEqual(fill.fields,["limitsAndHints"]);
+    const repaired=translateFragments(fill,{locale:to,limitsAndHints:"Restored"}).content;
+    assert.equal(repaired.contentSections.at(-1).text,"Restored");
+    assert.deepEqual(repaired.contentSections.slice(0,-1),content.contentSections.slice(0,-1));
+  }
+});

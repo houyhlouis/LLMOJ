@@ -202,3 +202,36 @@ export function jobErrorCode(error?: string): string | null {
   const code = typeof error === "string" && error.split(":", 1)[0];
   return !error ? null : JOB_ERROR_CODES.has(code) ? code : "UNCLASSIFIED_ERROR";
 }
+
+// These exact values are public. Stored suffixes, provider messages and traces are never forwarded.
+export function jobFailureReason(
+  error?: string,
+  failureKind?: string,
+  issue?: { reason: string; locale: string; group?: number }
+) {
+  const [code, reason] = (error || "").split(": ");
+  if (
+    code === "INVALID_AI_TUTORIAL" &&
+    [
+      "SCORING_CONTRACT_CONTRADICTION",
+      "UNSUPPORTED_NO_PARTIAL_SCORE_CLAIM",
+      "UNVERIFIED_SOURCE_PROVENANCE_CLAIM",
+      "CODE_NOT_REFERENCE"
+    ].includes(reason)
+  ) {
+    const trusted = issue?.reason === reason;
+    return {
+      reason,
+      ...(trusted && ["zh_CN", "en_US"].includes(issue.locale) && { locale: issue.locale }),
+      ...(trusted &&
+        Number.isSafeInteger(issue.group) &&
+        issue.group > 0 &&
+        issue.group <= 1000 && { group: issue.group })
+    };
+  }
+  if (code === "TESTDATA_QUALITY_GATE_FAILED" && failureKind === "invalid_challenge")
+    return { reason: "invalid_challenge" };
+  if (code === "PROBLEM_CHANGED_DURING_AI" && ["files", "judging", "statement", "access"].includes(reason))
+    return { reason };
+  return undefined;
+}

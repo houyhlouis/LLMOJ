@@ -1367,3 +1367,57 @@ for (const engine of ["legacy", "graph"]) {
     assert.equal(f.documents.length, 0);
   });
 }
+
+test("one fact revision is shared by both languages, preserves the accepted text and never copies the rejected proposal", async () => {
+  const { activeTutorialFacts } = require("./ai-tutorial-facts.ts");
+  const facts = activeTutorialFacts(
+    { subtasks: [{ scoringType: "Sum", points: 100, testcases: [{}, {}] }] },
+    "active",
+    {}
+  );
+  for (const failures of [[1], [2], [1, 2], [1, 3]]) {
+    const roles = [],
+      issues = [];
+    const source = "int main(){return 0;}";
+    const result = explainReference(
+      source,
+      false,
+      "zh_CN",
+      "",
+      facts,
+      null,
+      async (role, prompt) => {
+        roles.push(role);
+        assert(!prompt.includes("rejected draft"));
+        if (role === "tutorial.translate") assert(prompt.includes("已通过的解释"));
+        return {
+          text:
+            (failures.includes(roles.length)
+              ? "rejected draft. Subtask 1 is worth 92 points."
+              : role === "tutorial"
+                ? "已通过的解释"
+                : "Accepted explanation.") + "\n<!-- REFERENCE SOLUTION -->",
+          algorithm: "test",
+          complexity: "constant"
+        };
+      },
+      false,
+      { revision: true, failed: issue => issues.push(issue) }
+    );
+    if (failures.length === 1) {
+      const { contents } = await result;
+      assert.equal(roles.length, 3);
+      for (const text of Object.values(contents)) {
+        assert(text.includes(source));
+        assert(text.includes("| 1 | 100 | 2 |"));
+      }
+      assert.equal(issues.length, 0);
+    } else {
+      await assert.rejects(result, /SCORING_CONTRACT_CONTRADICTION/);
+      assert.deepEqual(issues, [
+        { locale: failures[1] === 2 ? "zh_CN" : "en_US", group: 1, reason: "SCORING_CONTRACT_CONTRADICTION" }
+      ]);
+      assert.equal(roles.length, failures[1]);
+    }
+  }
+});

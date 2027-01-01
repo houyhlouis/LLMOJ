@@ -668,6 +668,11 @@ export function aiError(value: string) {
       "The corrected tutorial didn't show exactly the reference solution, so the tutorial wasn't changed. Retry."
     );
   if (code === "INVALID_AI_TUTORIAL") {
+    if (detail === "SCORING_CONTRACT_CONTRADICTION")
+      return aiText(
+        "题解中的计分说明与当前评测设置不一致。请核对各子任务的分值、计分方式和依赖。",
+        "A tutorial claim conflicts with the judge settings. Check the points, scoring method and dependencies for each subtask."
+      );
     if (detail === "UNSUPPORTED_NO_PARTIAL_SCORE_CLAIM")
       return aiText(
         "题解中的部分分说明缺少依据，请重试生成。",
@@ -1602,6 +1607,18 @@ export interface AiJobDetail {
   blockingReason: (AiAttention & { kind?: string; data?: AiBlockingReason }) | null;
   warnings: string[];
   errorCode: string | null;
+  failureDetail?: { reason: string; locale?: string; group?: number };
+  challengeCoverage?: Array<{
+    ordinal: number;
+    group: number;
+    passed: number;
+    wrong: number;
+    resource: number;
+    runtime: number;
+  }>;
+  repeatedZeroPass?: boolean;
+  activeCases?: number;
+  missingTutorials?: string[];
   requestFailures: Array<{
     id: string;
     purpose: string | null;

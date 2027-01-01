@@ -22,7 +22,7 @@ import { AiEvidenceService } from "./ai-evidence.service";
 import { AiError } from "./ai.types";
 import { evidenceOrigin, protectedOrigin, protectedStatus, safeRepairResult, safeRole } from "./ai-evidence-policy";
 import { developmentProposal } from "./ai-plan-schema";
-import { jobErrorCode } from "./ai-error-code";
+import { jobErrorCode, jobFailureReason } from "./ai-error-code";
 import { AiJobCoordinator } from "./ai-job-coordinator.service";
 import { AiWorkflowService } from "./ai-workflow.service";
 import { AiUsageService } from "./ai-usage.service";
@@ -539,6 +539,17 @@ export class AiJobViewService {
     const withheld = !mayRead || !(await this.coordinator.canReadEvidence(user));
     if (exportProvenance && withheld) throw new AiError("PERMISSION_DENIED");
     if (withheld) blockingReason = attention({ ...job, projection });
+    // Current judge readiness and this attempt's activation are distinct. An editor may have installed data later.
+    const showRecovery = !withheld && !progressOnly && job.status === "failed" && !exportProvenance;
+    const settings =
+      showRecovery &&
+      job.action === "import" &&
+      job.problemId &&
+      problems.get(job.problemId)?.title &&
+      publication.state === "none"
+        ? await this.problems.getProblemJudgeSettings(job.problemId, true)
+        : null;
+    const groups = settings && (settings.judgeInfo as { subtasks?: { testcases?: unknown[] }[] })?.subtasks;
     if (progressOnly && blockingReason) blockingReason.retryable = false;
     if (progressOnly) {
       legacyJob.retryOptions = [];
@@ -563,6 +574,24 @@ export class AiJobViewService {
       metrics: withheld ? null : (workflowProjection.metrics ?? null),
       measurements: withheld ? null : measurements,
       errorCode: jobErrorCode(job.error),
+      ...(showRecovery && {
+        failureDetail: jobFailureReason(job.error, latest?.kind ?? state.repair?.review?.kind, state.tutorialIssue),
+        ...(state.challengeCoverage?.length && {
+          challengeCoverage: state.challengeCoverage.map(({ ordinal, group, passed, wrong, resource, runtime }) => ({
+            ordinal,
+            group,
+            passed,
+            wrong,
+            resource,
+            runtime
+          })),
+          repeatedZeroPass: !!state.repeatedZeroPass
+        }),
+        ...(settings && { activeCases: (groups || []).reduce((n, s) => n + (s.testcases?.length || 0), 0) }),
+        ...(job.error?.startsWith("INVALID_AI_TUTORIAL") && {
+          missingTutorials: ["zh_CN", "en_US"].filter(key => !state.discussionIds?.[key])
+        })
+      }),
       requestFailures: withheld ? [] : requestFailures,
       warnings: withheld ? [] : state.warnings || [],
       summary: {

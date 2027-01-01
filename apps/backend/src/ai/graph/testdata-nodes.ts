@@ -23,6 +23,7 @@ import { CompilerRejection } from "./preflight-repair";
 
 import { VerificationNodes } from "./verification-nodes";
 
+import { requireNewPairSource, revisedProbe, variedBatches } from "../ai-challenge-coverage";
 import { assessSelection } from "../verification/assessment";
 
 import {
@@ -1279,7 +1280,7 @@ export abstract class TestdataNodes extends VerificationNodes {
           field: "smallMakeCode",
           role: "quality-small-make",
           step: programs.smallMake,
-          prompt: `Generate ONLY small-make.cpp, an independently designed small-case input generator for differential testing. argv[1]=subtask id, argv[2]=positive case index, also provided on stdin. Output ONE legal complete original input to stdout. Obey that subtask and all global constraints; never shrink below required minimum sizes, weaken fixed-size/permutation/graph properties or invent bounds. Implement the smallInputStrategy; first indices must exercise minimum, empty-if-legal, ties, extreme values and distinct exhaustive tiny configurations, later indices cover varied random families. These are SMALL differential cases, never full-size test data (make.cpp writes those, and the oracle never sees them): every input must be solved by the exact oracleMethod within 5 seconds and 512 MiB, and is at most 1 MiB. Derive a size cap from the oracle's complexity (for example at most 8 to 10 elements for an exponential search, a few hundred for a cubic one), write it as a named constant, and never draw a size, count or length above the smaller of that cap and the subtask's bound; never use a subtask's maximum sizes. "Extreme values" here means numeric values (include large legal values to catch overflow), not sizes. An input outside the oracle's domain is rejected as this generator's fault. If no legal tiny instance exists follow the plan's exact independent oracle at minimum legal size. ${job.state.dataset ? deterministicGenerator : "Random choices must initialize std::random_device rd; const auto seed=rd(); std::mt19937_64 rnd(seed); once; no deterministic fallback, time-based seed or entropy readiness check."} Ensure each subtask can produce at least one legal instance. ${diverseDifferential(job) ? `${differentialDraw} ` : ""}${independentContext("small-make")}`
+          prompt: `Generate ONLY small-make.cpp, independent differential input generator. argv[1]=subtask id, argv[2]=positive case index, also on stdin. Print ONE legal complete input to stdout (at most 1 MiB). Obey all global and group bounds, minima, fixed sizes, permutation and graph properties. Follow smallInputStrategy: minimum, empty-if-legal, ties, extreme numeric values for overflow, distinct exhaustive tiny configurations first, varied random families later. Every complete file must fit exact oracleMethod in 5 seconds and 512 MiB. Derive a named size cap from oracle complexity. Bound every count by both it and the subtask bound. For fixed large sizes use the planned minimum-size exact method. ${job.state.dataset ? deterministicGenerator : "Random choices must initialize std::random_device rd; const auto seed=rd(); std::mt19937_64 rnd(seed); once; no deterministic fallback, time-based seed or entropy readiness check."} Ensure each subtask can produce at least one legal instance. ${diverseDifferential(job) ? `${differentialDraw} ` : ""}${variedBatches} ${job.state.pairRevision ? "Design a fresh mix within the unchanged oracle bounds. " : ""}${independentContext("small-make")}`
         },
         {
           field: "oracleCode",
@@ -1304,6 +1305,7 @@ export abstract class TestdataNodes extends VerificationNodes {
                 )
               )
             : artifacts[artifact.field];
+          if (artifact.step.generate) requireNewPairSource(job.state, artifact.role, source);
           await admit(artifact.role, source, async () => {
             artifacts[artifact.field] = source;
             await this.coordinator.checkpoint(job, artifact.step.role, base + share * 0.443);
@@ -1352,11 +1354,13 @@ export abstract class TestdataNodes extends VerificationNodes {
                 job,
                 ordinal,
                 target,
-                challengePrompt(target, independentContext("challenge")),
+                challengePrompt(target, independentContext("challenge")) +
+                  (job.state.pairRevision?.index === ordinal ? revisedProbe : ""),
                 (stage, prompt) => generateRoleText(stage, config.llm, programSystem, prompt),
                 () => graph?.rejectProposal(`quality-challenge-${ordinal}`),
                 saveValidation
               );
+              requireNewPairSource(job.state, `quality-challenge-${ordinal}`, challengeCode);
               if (graph && job.state.graphRejectedTurns)
                 delete job.state.graphRejectedTurns[`quality-challenge-${ordinal}`];
               const candidate = {

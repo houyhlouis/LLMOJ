@@ -87,6 +87,7 @@ import { validSourceReceipt, verifiedIndependentSources, clearDependentEvidence 
 
 import { executionCapabilityGaps } from "./ai-execution-receipts";
 import { sharedQualification } from "./ai-qualification";
+import { pairingIndex, revisePair } from "./ai-challenge-coverage";
 import { canRedesignGenerator, canRedesignDifferential } from "./ai-authoring-validation";
 import { differentialBasis } from "./ai-differential-plan";
 import { canReplace, reserveReplacement } from "./ai-target-recovery";
@@ -287,7 +288,10 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
           const user = await this.coordinator.assertJob(job);
           const problem = await this.coordinator.editable(user, job.problemId);
           const snapshot = await this.publisher.snapshot(problem);
-          if ((await this.manifests.baseline(problem, snapshot)) !== job.input.protocol.baseline)
+          if (
+            (await this.manifests.baseline(problem, snapshot, undefined, job.input.protocol.baseline)) !==
+            job.input.protocol.baseline
+          )
             throw new AiError("PROBLEM_CHANGED_DURING_AI");
           try {
             const authorizeModel = async () => {
@@ -649,7 +653,7 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
     bindPreview: boolean
   ) {
     if (job.action === "solve" || job.action === "verify") throw new AiError("INVALID_RETRY_MODE");
-    const focused = retryFrom === "regenerate" && rejectedRoles(job).length > 0;
+    const focused = retryFrom === "regenerate" && (rejectedRoles(job).length > 0 || pairingIndex(job) !== undefined);
     if (
       job.state.pinnedReference &&
       (retryFrom === "std" || (retryFrom === "regenerate" && !focused) || role === "std")
@@ -866,6 +870,15 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
       }
       return state;
     }
+    const pair = pairingIndex(job);
+    if ((!retryFrom || retryFrom === "regenerate") && pair !== undefined) return revisePair(job, state, pair);
+    if (
+      !retryFrom &&
+      state.pairRevision &&
+      (job.error?.startsWith("AI_UNCHANGED_PATCH") ||
+        (job.error?.startsWith("TESTDATA_QUALITY_GATE_FAILED") && job.state.repair?.review?.reason === "UNCHANGED"))
+    )
+      throw new AiError("AI_REPAIR_REVIEW_REQUIRED");
     if (retryFrom === "regenerate" && (canRedesignGenerator(job) || canRedesignDifferential(job))) {
       // The owner requests one redesign. Retain the unrelated sources, never old qualification results.
       if (canRedesignDifferential(job)) {
@@ -1002,7 +1015,11 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
     const options: AiRetryFrom[] = [];
     if (this.repairRoles(job).length) options.push("repair");
     if (this.canRetrySamples(job)) options.push("validate-samples", "std");
-    const focused = rejectedRoles(job).length > 0 || canRedesignGenerator(job) || canRedesignDifferential(job);
+    const focused =
+      rejectedRoles(job).length > 0 ||
+      pairingIndex(job) !== undefined ||
+      canRedesignGenerator(job) ||
+      canRedesignDifferential(job);
     // A focused retry never replaces a pinned solution.
     if (
       job.state.plan &&
@@ -1686,8 +1703,16 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
       facts,
       installedIo,
       (role, prompt) => this.roleModel(role, config, prompt),
-      binding.dataTested
+      binding.dataTested,
+      {
+        revision: job.input?.features?.tutorialRevision === 1,
+        interactive: snapshot.type === ProblemType.Interaction,
+        failed: issue => {
+          job.state.tutorialIssue = issue;
+        }
+      }
     );
+    delete job.state.tutorialIssue;
     job.state.tutorialReference = binding;
     job.state.algorithmFacts = algorithmFacts;
     return contents;
@@ -2019,7 +2044,8 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
     const work = () => this.runDataPath(job, user, problem, config, snapshot, base, share);
     if (
       job.input.verification &&
-      (await this.manifests.baseline(problem, snapshot)) !== job.input.verification.baseline
+      (await this.manifests.baseline(problem, snapshot, undefined, job.input.verification.baseline)) !==
+        job.input.verification.baseline
     )
       throw new AiError("PROBLEM_CHANGED_DURING_AI");
     if (job.input.verification)

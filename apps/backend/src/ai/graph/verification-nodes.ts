@@ -24,6 +24,7 @@ import { drain } from "./programs";
 
 import { SYSTEM, generateRoleText } from "./text-port";
 
+import { rememberQualification } from "../ai-challenge-coverage";
 import { rejectAuthoring } from "../ai-authoring-validation";
 import { canReplace, flagTarget } from "../ai-target-recovery";
 import { admitDataset, redrawAfterSearch } from "../ai-dataset";
@@ -528,6 +529,7 @@ export abstract class VerificationNodes {
           receipt.rejected.some(id => !receipt.candidates.includes(id) || receipt.baselines.some(b => b.id === id)))
       )
         throw new AiError("INVALID_SANDBOX_RESPONSE");
+      rememberQualification(job.state, result.execution?.verification?.checks, candidates, indexes);
       const allBaseline = candidates.every(item => receipt.baselines.some(b => b.id === item.id));
       if (
         !Number.isSafeInteger(receipt.fuzzPassed) ||

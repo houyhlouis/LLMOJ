@@ -626,3 +626,44 @@ test("new coverage rules distinguish published examples from the fresh cases whi
     assert.deepEqual(job.state.plan.subtasks[0].coverage,["Published sample cases"]);
   }
 });
+
+test("zero-pass batches get a single two-program retry with stable targets, solvers, and unrelated builds",()=>{
+  const {job,svc,source,plan}=current();
+  const {pairingIndex,rememberQualification,requireNewPairSource}=require("./ai-challenge-coverage.ts");
+  const {planAttempt}=require("./ai-task-plan.ts");
+  Object.assign(job,{status:"failed",problemId:1,action:"testdata",error:"TESTDATA_QUALITY_GATE_FAILED"});
+  Object.assign(job.state,{dataset:{version:1},testdataSnapshotHash:"snapshot",plan,
+    ...require("./ai-quality.fixture.cjs").qualityState([1,2]),makeCode:"original",stdCode:"solution",validatorCode:"validator",
+    dependencies:{version:1,sources:{std:"ok","quality-small-make":"ab"},builds:{std:"ok","quality-challenge-0":"cd"},qualifications:{old:"stale"}},
+    workflow:{compiled:{std:true},candidates:[{}],blocking:{kind:"qualification_failed",failureKind:"invalid_challenge",role:"quality-challenge-0"}}});
+  const checks=["pass","WA","WA","RE","TLE"].flatMap((outcome,i)=>[
+     {phase:"differential",role:"validator",args:[i?"2":"1"],input:secret+i,outcome:"pass"},
+     {phase:"differential",role:"quality-challenge-0",args:[],input:secret+i,basis:i<3?"candidate_oracle":undefined,outcome},
+  ]);
+  for(let i=0;i<2;i++)rememberQualification(job.state,checks,job.state.qualityArtifacts.challenges,[0]);
+  assert.deepEqual(job.state.challengeCoverage,[
+    {ordinal:1,group:1,passed:1,wrong:0,runtime:0,resource:0},
+    {ordinal:1,group:2,passed:0,wrong:2,runtime:1,resource:1}]);
+  assert(job.state.repeatedZeroPass);
+  assert.equal(pairingIndex(job),0);
+  for (const mode of ["regenerate",undefined]){
+    const state=svc.retryState(job,mode);
+    const next={...job,state};
+    assert.equal(pairingIndex(next),undefined);
+    assert.equal(state.stdCode,"solution");assert.equal(state.makeCode,"original");
+    assert.equal(state.qualityArtifacts.oracleCode,job.state.qualityArtifacts.oracleCode);
+    assert.equal(state.qualityArtifacts.smallMakeCode,undefined);
+    assert(!state.qualityArtifacts.challenges[0]);
+    assert.deepEqual(state.dependencies.builds,{std:"ok"});
+    assert.deepEqual(state.dependencies.qualifications,{});
+    assert.throws(()=>requireNewPairSource(state,"quality-small-make",job.state.qualityArtifacts.smallMakeCode),/AI_UNCHANGED_PATCH/);
+    const estimate=planAttempt({job:next,action:job.action,input:job.input,snapshot:source,mode});
+    assert.deepEqual(estimate.estimate.ordinary,{min:2,max:2});
+    assert(!JSON.stringify(estimate).includes(secret));
+    assert.throws(()=>svc.retryState({...next,error:"AI_UNCHANGED_PATCH"}),/AI_REPAIR_REVIEW_REQUIRED/);
+  }
+  for(const blocked of [{protectedBaseline:true},{testdataManifestId:"sealed"},{generated:{}},{challengeCoverage:[]}])
+    assert.equal(pairingIndex({...job,state:{...job.state,...blocked}}),undefined);
+  const legacy={...job,state:{...job.state,challengeCoverage:[],repair:{review:{role:"quality-challenge-0",reason:"UNCHANGED",kind:"invalid_challenge"}}}};
+  assert.equal(pairingIndex(legacy),0);
+});

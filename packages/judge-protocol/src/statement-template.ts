@@ -41,7 +41,7 @@ export const standardSections: readonly StandardSection[] = [
       ...["limit", "limits", "constraint", "constraints", "hint", "hints", "note", "notes", "explanation", "datarange"],
       ...["数据范围", "数据范围和提示", "数据规模", "数据规模与约定", "限制", "限制与提示", "范围与提示"],
       ...["limitandhint", "limitandhints", "limitsandhint"],
-      ...["提示", "说明", "备注"]
+      ...["提示", "说明", "说明提示", "备注"]
     ]
   }
 ];

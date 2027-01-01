@@ -72,15 +72,24 @@ export function activeTutorialFacts(
   };
 }
 
-function scoringContradiction(sentence: string, facts: ReturnType<typeof activeTutorialFacts>): boolean {
-  const { currentSubtasks: groups, futureDataGeneration } = facts.scoring;
-  const groupNumber = sentence.match(
+function groupIn(clause: string) {
+  const found = clause.match(
     /(?:subtask|group)\s*#?\s*(\d+)|(?:第\s*)?(\d+)\s*(?:个)?(?:子任务|组)|(?:子任务|测试组)\s*(\d+)/i
   );
-  const number = groupNumber && Number(groupNumber[1] || groupNumber[2] || groupNumber[3]);
-  const selected = number ? groups.filter(g => g.subtask === number) : groups;
-  const mentionsScoring = /scor|points?|credit|aggregat|subtask|group|计分|得分|分数|子任务|测试组/i.test(sentence);
+  return found ? Number(found[1] || found[2] || found[3]) : undefined;
+}
+
+function scoringContradiction(
+  sentence: string,
+  facts: ReturnType<typeof activeTutorialFacts>,
+  number?: number
+): boolean {
+  const { currentSubtasks: groups, futureDataGeneration } = facts.scoring;
+  const selected = number !== undefined ? groups.filter(g => g.subtask === number) : groups;
+  const mentionsScoring =
+    number !== undefined || /scor|points?|credit|aggregat|subtask|group|计分|得分|分数|子任务|测试组/i.test(sentence);
   if (!mentionsScoring) return false;
+  const denied = /(?:不(?:采用|使用|是|依赖|含)|并非|不是|\b(?:not|never|doesn\x27t)\b)/i.test(sentence);
   const methods = [
     [
       /\bGroupMin\b|(?:minimum|lowest) (?:test(?:case)? |case )?score|(?:最低|最小)(?:测试点)?(?:得分|分数)|取(?:最小值|最低分)/i,
@@ -97,68 +106,142 @@ function scoringContradiction(sentence: string, facts: ReturnType<typeof activeT
   );
   for (const [pattern, method] of methods) {
     if (!pattern.test(sentence)) continue;
-    if ((future && futureDataGeneration) || !selected.length || selected.some(group => group.scoringType !== method))
+    if (
+      (future && futureDataGeneration) ||
+      !selected.length ||
+      selected.some(group => (group.scoringType !== method) !== denied)
+    )
       return true;
   }
-  if (number && !future) {
+  if (number !== undefined) {
     const count = sentence.match(
       /(?:contains?|has|includes?)\s+(\d+)\s+(?:test ?cases?|cases?)|(?:含|有)\s*(\d+)\s*(?:个)?测试(?:点|用例)/i
     );
-    const points = sentence.match(/(?:worth|awards?)\s+(\d+(?:\.\d+)?)\s+points?|(?:满分|占)\s*(\d+(?:\.\d+)?)\s*分/i);
-    const dependency = sentence.match(/depends on (?:subtask|group)\s*(\d+)|依赖(?:于)?子任务\s*(\d+)/i);
-    if (count && selected[0]?.caseCount !== Number(count[1] || count[2])) return true;
-    if (points && selected[0]?.points !== Number(points[1] || points[2])) return true;
-    if (dependency && !selected[0]?.dependencies.includes(Number(dependency[1] || dependency[2]))) return true;
+    const points = sentence.match(
+      /(?:worth|awards?|(?:is )?valued at)\s+(\d+(?:\.\d+)?)\s+(?:points?|pts?)|(?:满分|占|分值(?:为)?|值)\s*(\d+(?:\.\d+)?)\s*分/i
+    );
+    const dependency = sentence.match(
+      /depends? on (?:subtask|group)\s*#?\s*(\d+)|依赖(?:于)?(?:子任务|测试组)\s*(\d+)/i
+    );
+    if ((count || points || dependency) && (!selected.length || (future && futureDataGeneration))) return true;
+    if (count && (selected[0].caseCount !== Number(count[1] || count[2])) !== denied) return true;
+    if (points && (selected[0].points !== Number(points[1] || points[2])) !== denied) return true;
+    if (dependency && selected[0].dependencies.includes(Number(dependency[1] || dependency[2])) === denied) return true;
   }
   return false;
 }
 
-/** Reject specific known contradictions; this is not a general factuality proof. */
-export function aiTutorialFactViolation(text: string, facts: ReturnType<typeof aiTutorialFacts>): string | null {
-  const prose = text.replace(/```[\s\S]*?```/g, "");
-  const assertions = prose
-    .split(/(?:[。；;\n!?]|\.(?=\s|$))+/)
-    .filter(
-      sentence =>
-        !/(?:不能|不应|不要|不可|并非|并未|不是|尚未|未核实|无法确认|not |never |cannot |can\x27t |do not |does not )/i.test(
-          sentence
-        )
-    );
+export type TutorialFactIssue = {
+  reason:
+    "SCORING_CONTRACT_CONTRADICTION" | "UNSUPPORTED_NO_PARTIAL_SCORE_CLAIM" | "UNVERIFIED_SOURCE_PROVENANCE_CLAIM";
+  group?: number;
+};
+
+function deniesPartial(sentence: string) {
+  // A zero score for an individual submission, test or all-or-nothing group can be entirely correct.
   if (
-    "status" in facts.scoring &&
-    assertions.some(sentence =>
+    /(?:if |when |fails? |failing |invalid |wrong |incorrect |submission |this case|this (?:subtask|group)|若|如果|未通过|错误|该组|本组|该子任务)/i.test(
       sentence
-        .split(
-          /(?:,?\s+(?:and|while|whereas)\s+(?:the\s+)?|,\s*|，(?:而)?|而)(?=(?:subtask|group)\s*#?\s*\d|(?:第\s*)?\d+\s*(?:个)?子任务|子任务\s*\d)/i
-        )
-        .some(clause => scoringContradiction(clause, facts as ReturnType<typeof activeTutorialFacts>))
-    )
+    ) &&
+    !/(?:this|the) (?:task|problem)|overall|本题|全题/i.test(sentence)
   )
-    return "SCORING_CONTRACT_CONTRADICTION";
-  const deniesPartial = assertions.some(sentence =>
-    /(?:没有|无|不设|不提供|不支持)[^。\n]{0,16}部分分|no\s+(?:(?:subtasks?\s+(?:or|and)\s+)|(?:partial\s+))?(?:partial\s+)?(?:scores?|credit)|no\s+subtasks?\s+or\s+partial\s+scores?/i.test(
-      sentence
-    )
+    return false;
+  return /(?:没有|无|不设|不提供|不支持)[^。\n]{0,16}部分分|no\s+(?:subtasks?\s+(?:or|and)\s+)?partial\s+(?:scores?|credit|points?)|(?:does not|doesn\x27t|never)\s+(?:offer|award|allow|give|support)\s+partial\s+(?:scores?|credit|points?)|(?:the|this) (?:task|problem)[^.!?\n]{0,24}\bno (?:credit|scores?)\b/i.test(
+    sentence
   );
-  if (
-    deniesPartial &&
-    (facts.scoring.futureDataGeneration ||
-      facts.scoring.currentPartialScoring === "possible" ||
-      !facts.scoring.currentSubtasks.length)
-  )
-    return "UNSUPPORTED_NO_PARTIAL_SCORE_CLAIM";
-  if (
-    facts.source.relatedReferenceUrl &&
-    assertions.some(
-      sentence =>
-        /(?:题面|样例)[^。\n]{0,30}(?:原始出处|原始来源)|原题(?:面)?[^。\n]{0,30}(?:来自|来源于|出自|参考链接)|(?:引用|参考|来源|原题)(?:页面|网页|链接)[^。\n]{0,35}(?:题面|样例)/.test(
-          sentence
-        ) ||
-        /original\s+source\s+of\s+(?:the\s+)?statement\s+and\s+samples?|(?:original\s+(?:problem\s+)?statement|(?:original|provided)\s+samples?)[^.!\n]{0,100}(?:source|found|available|from|reference|https?:)|(?:source|reference|linked\s+page)[^.!\n]{0,100}(?:original\s+(?:problem\s+)?statement|(?:original|provided)\s+samples?)/i.test(
-          sentence
+}
+
+/** Reject specific known contradictions, scoped to individual claims. */
+export function tutorialFactIssue(text: string, facts: ReturnType<typeof aiTutorialFacts>): TutorialFactIssue | null {
+  const prose = text.replace(/```[\s\S]*?```/g, "");
+  for (const sentence of prose.split(/(?:[。；;\n!?]|\.(?=\s|$))+/)) {
+    let group: number | undefined;
+    // Keep the subject across coordinated predicates, including after a negated predicate.
+    for (const clause of sentence.split(
+      /(?:,?\s+(?:and|but|while|whereas)\s+(?:the\s+)?|,\s*|[，、](?:而)?|而|但是?|且)(?!(?:partial\s+(?:scores?|points?|credit)|samples?\b|部分分))/i
+    )) {
+      const number = groupIn(clause);
+      if (number !== undefined && !/^\s*(?:does (?:not )?depend|depends?|(?:不)?依赖)/i.test(clause)) group = number;
+      if (
+        /(?:不能|不应|不要|不可|并未|尚未|未核实|无法确认|(?:not|never|cannot|can\x27t)\s+(?:say|claim|assume|infer|assert|verify|conclude|tell|establish))/i.test(
+          clause
         )
-    )
-  )
-    return "UNVERIFIED_SOURCE_PROVENANCE_CLAIM";
+      )
+        continue;
+      if (
+        "status" in facts.scoring &&
+        scoringContradiction(clause, facts as ReturnType<typeof activeTutorialFacts>, group)
+      )
+        return { reason: "SCORING_CONTRACT_CONTRADICTION", ...(group !== undefined && { group }) };
+      if (
+        deniesPartial(clause) &&
+        (facts.scoring.futureDataGeneration ||
+          facts.scoring.currentPartialScoring === "possible" ||
+          !facts.scoring.currentSubtasks.length)
+      )
+        return { reason: "UNSUPPORTED_NO_PARTIAL_SCORE_CLAIM" };
+      if (
+        facts.source.relatedReferenceUrl &&
+        !/(?:不是|并非|未|不能|not |never |cannot |can\x27t )/i.test(clause) &&
+        (/(?:题面|样例)[^。\n]{0,30}(?:原始出处|原始来源)|原题(?:面)?[^。\n]{0,30}(?:来自|来源于|出自|参考链接)|(?:引用|参考|来源|原题)(?:页面|网页|链接)[^。\n]{0,35}(?:题面|样例)/.test(
+          clause
+        ) ||
+          /original\s+source\s+of\s+(?:the\s+)?statement\s+and\s+samples?|(?:original\s+(?:problem\s+)?statement|(?:original|provided)\s+samples?)[^.!\n]{0,100}(?:source|found|available|from|reference|https?:)|(?:source|reference|linked\s+page)[^.!\n]{0,100}(?:original\s+(?:problem\s+)?statement|(?:original|provided)\s+samples?)/i.test(
+            clause
+          ))
+      )
+        return { reason: "UNVERIFIED_SOURCE_PROVENANCE_CLAIM" };
+    }
+  }
   return null;
+}
+
+export function aiTutorialFactViolation(text: string, facts: ReturnType<typeof aiTutorialFacts>): string | null {
+  return tutorialFactIssue(text, facts)?.reason ?? null;
+}
+
+/** Public facts only. No test filenames, private data or model text enter this section. */
+export function tutorialJudgingNotes(
+  facts: ReturnType<typeof aiTutorialFacts>,
+  locale: string,
+  fileIo: { inputFilename: string; outputFilename: string } | null,
+  mode: string
+) {
+  if (!("status" in facts.scoring) || facts.scoring.status !== "active") return "";
+  const { currentSubtasks } = (facts as ReturnType<typeof activeTutorialFacts>).scoring;
+  const zh = locale === "zh_CN";
+  const io =
+    mode === "linked"
+      ? zh
+        ? "按题面给出的函数接口提交。"
+        : "Submit the functions specified in the statement."
+      : mode === "interactive"
+        ? zh
+          ? "按题面规定的交互协议通信，每次输出后刷新。"
+          : "Follow the interaction protocol and flush after each message."
+        : fileIo
+          ? zh
+            ? `从 \`${fileIo.inputFilename}\` 读取，向 \`${fileIo.outputFilename}\` 写入。`
+            : `Read from \`${fileIo.inputFilename}\` and write to \`${fileIo.outputFilename}\`.`
+          : zh
+            ? "使用标准输入和标准输出。"
+            : "Use standard input and standard output.";
+  const rows = [zh ? "### 评测方式" : "### Judging", "", io];
+  if (currentSubtasks.length) {
+    const method = {
+      Sum: zh ? "测试点加权求和" : "Weighted sum",
+      GroupMin: zh ? "组内最低分" : "Minimum",
+      GroupMul: zh ? "归一化得分的乘积" : "Product of normalized scores"
+    };
+    rows.push(
+      "",
+      zh ? "| 子任务 | 分值 | 测试点数 | 计分方式 | 依赖 |" : "| Subtask | Points | Cases | Scoring | Depends on |",
+      "| --- | --- | --- | --- | --- |"
+    );
+    for (const g of currentSubtasks)
+      rows.push(
+        `| ${g.subtask} | ${g.points} | ${g.caseCount} | ${method[g.scoringType]} | ${g.dependencies.join(", ") || "—"} |`
+      );
+  }
+  return "\n\n" + rows.join("\n");
 }
