@@ -26,6 +26,7 @@ test("callback selection requires an explicit ABI and preserves signed scalar en
   const { recognizeLinked } = require("./adapters/linked.ts");
   const { judgePreview } = require("./ai-judge-review.ts");
   assert.equal(recognizeLinked(source).kind, "apio-hack");
+  assert.equal(recognizeLinked(source + " Each call to `hack()` can make a call to `collisions()`.").kind, "apio-hack");
   const text =
     "This is an interactive problem. Do not write main. Public header api.h. You must implement int solve(int n). You may call long long ask(int i, long long x).";
   const a = recognizeLinked(text);
@@ -280,4 +281,85 @@ test("confirmed linked previews preserve provenance and normalize only the known
   assert.equal(edit.statement.localizedContents[0].contentSections[2].text,"Keep this local note.");
   const unrelated=[{...contents[0],contentSections:[text("题目描述","A different task"),text("说明/提示",row)]}];
   assert.deepEqual(linkedStatement(unrelated),unrelated);
+});
+
+test("review the complete C++ interface before converting it, including unsupported result and argument types", () => {
+  const { recognizeLinked } = require("./adapters/linked.ts");
+  const { judgePreview } = require("./ai-judge-review.ts");
+  const { resolveAiImportType } = require("./ai-import-type.ts");
+  const plain = "No main. Public header api.h. You must implement int solve(int n). You may call int ask(int i).";
+  for (const markdown of [
+    ...[
+      "unsigned int",
+      "unsigned long long",
+      "short int",
+      "long int",
+      "uint64_t",
+      "std::int64_t",
+      "size_t",
+      "int *",
+      "int &",
+      "const int"
+    ].map(type => plain.replace("int solve", type + " solve")),
+    plain.replace("int ask", "unsigned int ask"),
+    plain.replace("int i", "int unsigned"),
+    plain + " You may call int64_t ask_long().",
+    plain + " You may call std::optional<int> get(int i).",
+    plain + " You may call Reply extra(int i);",
+    plain + " You may call int **extra(int i);",
+    plain.replace("int ask(int i)", "void ask(int (*fn)(int))"),
+    source.replace("int hack", "unsigned int hack"),
+    source.replace("long long collisions", "unsigned long long collisions"),
+    source.replace("long> x", "long> &x"),
+    source.replace("long> x", "long> x, int other")
+  ]) {
+    assert.equal(resolveAiImportType(markdown), "Interaction", markdown);
+    assert.equal(recognizeLinked(markdown), undefined, markdown);
+    assert(judgePreview({ markdown }).gaps.includes("AI_LINKED_INTERFACE_REVIEW_REQUIRED"), markdown);
+  }
+});
+
+test("a bilingual scalar grader compiles and relays multiple signed results, parameters and a void callback", t => {
+  const { recognizeLinked } = require("./adapters/linked.ts");
+  const en =
+    "Do not write main. Public header api.hpp. You must implement signed long long int solve(int i). " +
+    "You can call long long get(int i, long long int value) and void note(int x).";
+  const zh =
+    "无需编写 main。头文件 api.hpp。你需要实现 long long solve(int n)。你可以调用 long long get(int n, long long x) 和 void note(int x)。";
+  const adapter = recognizeLinked(en);
+  assert.equal(adapter?.kind, "linked-cpp");
+  assert.deepEqual(recognizeLinked(zh), adapter);
+  assert.deepEqual(
+    recognizeLinked(zh.replace("无需编写 main。", "").replace("你需要", "请").replace("你可以", "可以")),
+    adapter
+  );
+  const { resolveAiImportType } = require("./ai-import-type.ts");
+  const split = {
+    description: "Public header api.hpp.",
+    input: "You must implement long long solve(int n).",
+    output: "You can call long long get(int n, long long x) and void note(int x)."
+  };
+  assert.equal(resolveAiImportType("", { problemType: "Traditional", localizedContents: [split] }), "Interaction");
+  assert.deepEqual(recognizeLinked(Object.values(split).join("\n")), adapter);
+  assert.deepEqual(recognizeLinked(en + "\n" + zh), adapter);
+  assert.equal(
+    adapter.header,
+    "#pragma once\nlong long solve(int);\nlong long get(int, long long);\nvoid note(int);\n"
+  );
+  if (spawnSync("g++", ["--version"]).error) return t.skip("C++ compiler unavailable");
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "llmoj-callback-"));
+  t.after(() => fs.rmSync(cwd, { force: true, recursive: true }));
+  fs.writeFileSync(path.join(cwd, "api.hpp"), adapter.header);
+  fs.writeFileSync(path.join(cwd, "grader.cpp"), adapter.grader);
+  fs.writeFileSync(
+    path.join(cwd, "entry.cpp"),
+    '#include "api.hpp"\nsigned long long int solve(int i) { auto v = get(i, 5000000000LL); note(i); return v; }\n'
+  );
+  execFileSync("g++", ["-std=c++17", "grader.cpp", "entry.cpp", "-o", "test"], { cwd, timeout: 30000 });
+  const run = input => execFileSync("./test", { cwd, input, encoding: "utf8", timeout: 2000 });
+  assert.equal(
+    run("1 -2\n-6000000000\n1\n1 7\n9000000000\n1\n0\n"),
+    "1 -2 5000000000\n2 -2\n0 -6000000000\n1 7 5000000000\n2 7\n0 9000000000\n"
+  );
+  assert.equal(run("1 6\n12\n0\n"), "1 6 5000000000\n2 6\n");
 });

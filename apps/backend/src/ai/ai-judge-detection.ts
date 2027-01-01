@@ -1,21 +1,54 @@
+/** Keep pointer syntax intact, even when removing Markdown code spans. */
+export function cppInterfaceText(text: string) {
+  return text.replace(/\x60/g, "").replace(/\\_/g, "_");
+}
+
+/** Recognize a wider set of declarations than we can adapt. Never read just the
+ * "int" suffix of a different result type, or omit one callback from an API. */
+export function cppDeclarations(text: string) {
+  const declarations: { index: number; name: string; result: string; args?: string }[] = [];
+  const pattern =
+    /\b((?:(?:const|volatile|static|inline|constexpr|signed|unsigned|short|long)\s+){0,6}[A-Za-z_][\w:]{0,95}(?:[ \t]*<[^(){};\n]{1,160}>)?)(\s*[*&]{1,4}\s*|\s+)([A-Za-z_]\w{0,95})\s*\(/g;
+  for (const m of text.matchAll(pattern)) {
+    const result = m[1].replace(/\s+/g, " ");
+    if (/^(?:to|the|a|your|function|calls?|returns?|using|of|from|for|by|with|then|cpp)$/.test(result)) continue;
+    const start = m.index + m[0].length;
+    const args = /^([^()\n]{0,320})\)/.exec(text.slice(start, start + 321))?.[1]?.trim();
+    // A reference such as "calls solve()" is prose. Allow user-defined types
+    // in declarations, but never emit their names in an automatic grader.
+    if (
+      !/^(?:auto|bool|char|const|double|float|int|long|short|signed|unsigned|void|volatile|static|inline|constexpr|string|ll|i64|u64)\b|::|<|_t$/.test(
+        result
+      ) &&
+      !/(?:implement|write|call|callback|实现|编写|调用|提供)\s*[:：]?\s*$/i.test(
+        text.slice(Math.max(0, m.index - 48), m.index)
+      ) &&
+      !/^[^()\n]{0,320}\)\s*;/.test(text.slice(start, start + 342))
+    )
+      continue;
+    declarations.push({ index: m.index, name: m[3], result: result + m[2].trim(), args });
+  }
+  return declarations;
+}
+
 /** Classify an explicit C++ callback interface before prose heuristics.
  * Two-role graders and output-only tasks are classified separately. */
 export function linkedInterface(text: string) {
-  const compact = text.replace(/[\x60*]/g, "").replace(/\\_/g, "_");
-  const named =
-    /\bint\s+hack\s*\(\s*\)/.test(compact) &&
-    /\blong\s+long\s+collisions\s*\(\s*(?:std\s*::\s*)?vector\s*<\s*long\s+long\s*>/i.test(compact);
-  if (named) return "apio-hack" as const;
+  const compact = cppInterfaceText(text);
+  const named = /\bhack\s*\(/.test(compact) && /\bcollisions\s*\([^()\n]{0,120}vector\s*</.test(compact);
   if (
+    !named &&
+    !/(?:public header|头文件|#include\s*"[A-Za-z_]\w{0,64}\.h(?:pp)?")/i.test(compact) &&
     !/(?:do not|must not|should not|no)\s+(?:write |implement |define |include )?(?:a\s+)?(?:int\s+)?main\b|(?:不应|不要|无需|不需要|不能)[^。\n]{0,24}main\b|(?:grader|评测程序).{0,45}(?:calls?|调用)/i.test(
       compact
     )
   )
     return null;
-  const signatures = compact.match(
-    /\b(?:int|void|bool|double|long long|(?:std::)?(?:string|vector<[^>\n]+>))\s+(?!main\b)\w+\s*\([^()\n]{0,320}\)/g
-  );
-  return signatures?.length >= 2 && /callback|may call|can call|回调|可以调用|交互库|交互函数/i.test(compact)
+  const signatures = cppDeclarations(compact).filter(f => f.name !== "main");
+  if (named && signatures.some(f => f.name === "hack") && signatures.some(f => f.name === "collisions"))
+    return "apio-hack" as const;
+  return signatures.length >= 2 &&
+    /callback|may call|can call|回调|可(?:以)?调用|交互库|交互函数|(?:评测程序|评测库)提供/i.test(compact)
     ? ("linked" as const)
     : null;
 }
