@@ -5,6 +5,7 @@ import { InjectDataSource } from "@nestjs/typeorm";
 
 import { DataSource, EntityManager, In, LessThanOrEqual } from "typeorm";
 
+import { ReferenceReplay, ReviewDecision, reviewScope, verifiedRevision } from "./ai-reviewed-installation";
 import { aiSite } from "./configuration/site";
 import { manifestEnabled } from "./configuration/job";
 import { checkActivation, guardPublication } from "./rollout/publication";
@@ -63,6 +64,8 @@ import {
 import { afterPrimary } from "../database/primary-key";
 
 import { registerSealedProblemFiles } from "../problem/problem-file.service";
+import { ProblemActiveDataEntity } from "../problem/problem-active-data.entity";
+import { ProblemDataVersionEntity } from "../problem/problem-data-version.entity";
 import { ProblemEntity } from "../problem/problem.entity";
 import { ProblemFileEntity, ProblemFileType } from "../problem/problem-file.entity";
 import { ProblemJudgeInfoEntity } from "../problem/problem-judge-info.entity";
@@ -118,6 +121,81 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     const read = (tx: EntityManager) =>
       readPublications(tx, jobs, this.types, this.config.config.resourceLimit.problemSamplesToRun, this.publisher);
     return manager ? await read(manager) : await this.db.transaction("REPEATABLE READ", read);
+  }
+
+  /**
+   * Server-side maintenance only. Run both sources on a trusted isolated judge outside
+   * the transaction. No HTTP input or user-provided verdict may supply the replay.
+   * Check the exact owner, intent, version and files again under lock before recording it.
+   */
+  async reviewInstallation(
+    actor: UserEntity,
+    decision: ReviewDecision,
+    replay: (version: ProblemDataVersionEntity, alternative: string) => Promise<ReferenceReplay[]>
+  ) {
+    const read = async (manager: EntityManager) => {
+      const { problem, rows, snapshot } = await this.current(manager, decision.problemId);
+      const job = await manager.findOne(AiJobEntity, { where: { id: decision.jobId }, lock });
+      await this.owner(manager, actor, job, problem);
+      if (
+        problem.isPublic ||
+        problem.isArchived ||
+        problem.ownerId !== actor.id ||
+        !snapshot.submittable ||
+        !decision.statementRevision ||
+        snapshot.statementRevision !== decision.statementRevision ||
+        !["completed", "failed"].includes(job.status) ||
+        !job.state.testdataManifestId
+      )
+        throw new AiError("PROBLEM_CHANGED_DURING_AI");
+      const manifest = await manager.findOne(AiTestdataManifestEntity, {
+        where: { id: job.state.testdataManifestId },
+        lock
+      });
+      if (!manifest || !manifest.installed || manifest.problemId !== problem.id || manifest.jobId !== job.id)
+        throw new AiError("CANDIDATE_DIGEST_MISMATCH");
+      const active = await manager.findOneBy(ProblemActiveDataEntity, { problemId: problem.id });
+      const current = judgingIdentity(
+        this.types,
+        this.config.config.resourceLimit.problemSamplesToRun,
+        problem,
+        snapshot.judgeInfo,
+        rows,
+        snapshot.samples
+      );
+      if (active?.digest !== decision.proposed || current.dataVersion !== active.digest)
+        throw new AiError("PROBLEM_CHANGED_DURING_AI");
+      const before = await manager.findOneByOrFail(ProblemDataVersionEntity, {
+        problemId: problem.id,
+        digest: decision.original
+      });
+      const after = await manager.findOneByOrFail(ProblemDataVersionEntity, {
+        problemId: problem.id,
+        id: active.versionId
+      });
+      const hashes = await this.files.getContentHashes(
+        after.testData.map(f => f.uuid),
+        manager,
+        true
+      );
+      const alternatives = job.state.qualityArtifacts?.alternatives;
+      return { manifest, after, ...reviewScope(decision, manifest, before, after, hashes, alternatives) };
+    };
+    const first = await this.locked(read);
+    const runs = await replay(first.after, first.alternative);
+    return await this.locked(async manager => {
+      const { manifest, scope, after } = await read(manager);
+      const reviewedInstallation = verifiedRevision(scope, actor.id, runs);
+      await rememberProtectedFiles(
+        manager,
+        manifest.problemId,
+        after.testData.map(f => f.sha256)
+      );
+      await manager.update(AiTestdataManifestEntity, manifest.id, {
+        evidence: { ...manifest.evidence, reviewedInstallation }
+      });
+      return reviewedInstallation;
+    });
   }
 
   /** Internal only. A separate committed retirement and a new verified generation must precede the read. */

@@ -6,6 +6,7 @@ import {
   AiManifestFileEntity,
   ManifestFile
 } from "./ai-testdata-manifest.entity";
+import { reviewedCount } from "./ai-reviewed-installation";
 import { compatibleLegacyJudging, matchesPublicationBase } from "./ai-testdata-plan";
 import type { AiJobEntity } from "./ai.entity";
 
@@ -96,8 +97,10 @@ export function manifestPublication(
       proof.count < 0
     )
       return inactive("unknown");
-    if (!current || current.dataVersion !== proof.dataVersion) return inactive("superseded");
-    if (current.count !== proof.count) return inactive("unknown");
+    if (!current) return inactive("superseded");
+    const count = current.dataVersion === proof.dataVersion ? proof.count : reviewedCount(row, current.dataVersion);
+    if (count === null) return inactive("superseded");
+    if (current.count !== count) return inactive("unknown");
     return { publication: { state: "active", activated: current.count }, reference: proof.reference };
   }
   if (row.installed) return inactive("unknown");

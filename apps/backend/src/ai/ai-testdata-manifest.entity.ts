@@ -42,6 +42,7 @@ export interface ComparisonWaiver {
 
 /** Internal proof. Never return it with the candidate's public evidence. */
 interface StoredManifestEvidence extends ManifestEvidence {
+  reviewedInstallation?: import("./ai-reviewed-installation").ReviewedInstallation;
   baseVersion?: 2 | 3;
   baseSections?: ReturnType<typeof import("./ai-testdata-plan").publicationSections>;
   regenerationRequired?: true;

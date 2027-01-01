@@ -61,7 +61,7 @@ import { siteDefaults } from "../ai/configuration/site";
 import { ProofOfWork } from "../proof-of-work/proof-of-work.decorator";
 import { ProofOfWorkAction } from "../proof-of-work/proof-of-work-action.enum";
 
-import { appGitRepoInfo } from "../main";
+import { appGitRepoInfo } from "../common/server-revision";
 import { ConfigService } from "../config/config.service";
 import { RegistrationSettingsService } from "../settings/registration-settings.service";
 import { UserService } from "../user/user.service";
