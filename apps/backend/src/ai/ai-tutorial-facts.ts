@@ -73,9 +73,10 @@ export function activeTutorialFacts(
 }
 
 function groupIn(clause: string) {
-  const found = clause.match(
-    /(?:subtask|group)\s*#?\s*(\d+)|(?:第\s*)?(\d+)\s*(?:个)?(?:子任务|组)|(?:子任务|测试组)\s*(\d+)/i
-  );
+  // “2 个子任务” counts subtasks. Only “第 2 个子任务” or “子任务 2” identifies the second one.
+  const found = clause
+    .replace(/\$(\d+)\$/g, "$1")
+    .match(/(?:subtask|group)\s*#?\s*(\d+)|第\s*(\d+)\s*(?:个)?(?:子任务|组)|(?:子任务|测试组)\s*(\d+)/i);
   return found ? Number(found[1] || found[2] || found[3]) : undefined;
 }
 

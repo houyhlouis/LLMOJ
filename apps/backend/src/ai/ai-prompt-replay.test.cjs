@@ -475,6 +475,14 @@ test("reject stale installed counts in both languages without confusing examples
     group: 2
   });
   assert.equal(tutorialFactIssue("Subtask 2, with 2 test cases.", mixed), null);
+  assert.equal(tutorialFactIssue("有 2 个子任务，共 3 个测试点。", mixed), null);
+  assert.equal(tutorialFactIssue("第 2 个子任务，共 2 个测试点。", mixed), null);
+  assert.equal(tutorialFactIssue("The 2 subtasks contain 3 test cases.", mixed), null);
+  for (const label of ["第 2 个子任务", "子任务 $2$", "测试组 2"])
+    assert.deepEqual(tutorialFactIssue(label + "，共 3 个测试点。", mixed), {
+      reason: "SCORING_CONTRACT_CONTRADICTION",
+      group: 2
+    });
   assert.equal(tutorialFactIssue("Its recorded case count is 1.", mixed), null);
   for (const status of ["pending", "replacement_approved", "unconfigured"])
     assert.equal(tutorialFactIssue("Its recorded case count is 0.", activeTutorialFacts(actual, status, {})), null);
