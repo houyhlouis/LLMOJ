@@ -40,7 +40,7 @@ import { discoverProblemSource } from "./ai-source-search";
 import { resolveAiFileIo } from "./ai-file-io";
 import { translationPrompt, translateFragments, TranslationReview } from "./ai-translation";
 
-import { cleanSavedPlan } from "./ai-test-plan";
+import { cleanSavedPlan, requiredCheckerTest } from "./ai-test-plan";
 
 import { AiExecutionService } from "./ai-execution.service";
 import { currentGeneratorDiversity, dataRequirements } from "./ai-job-options";
@@ -529,14 +529,18 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
     const contract =
       verified ??
       input?.task?.contract ??
+      (saved?.linked ? parseTaskContract(saved) : undefined) ??
       (traditional && input?.engine === "legacy" ? batchTaskContract() : undefined);
-    const needs =
+    const baseline =
       protocolRequirements ??
       (input?.verification
         ? admittedRequirements(input)
         : input?.engine && (input.authoring || job.action === "testdata") && job.state.dataset !== null
           ? dataRequirements(input.features, !!job.state.pinnedReference, traditional)
           : undefined);
+    const needs: readonly AiRequiredFeature[] | undefined = requiredCheckerTest(job, snapshot)
+      ? [...new Set<AiRequiredFeature>([...(baseline ?? []), "semanticControls", "buildReceipts"])]
+      : baseline;
     const available = (await this.runnerService?.availableCapabilities(job, contract, needs)) || [];
     if (!state.contract?.value || state.contract.snapshot !== fingerprint) {
       state.contract = { status: "unverified", snapshot: fingerprint, available, checkedAt: new Date().toISOString() };
@@ -558,6 +562,13 @@ export class AiWorkflowService extends ImportNodes implements AiWorkflowRunner {
           !["sequential_communication", "persistent_duplex"].includes(value.mode))
       )
         throw new AiError("INVALID_AI_TASK_CONTRACT");
+      if (
+        problem.type === ProblemType.Interaction &&
+        value.interface.functions.length &&
+        !snapshot.judgeInfo.grader &&
+        !value.linked
+      )
+        throw new AiError("AI_LINKED_INTERFACE_REVIEW_REQUIRED");
       state.contract.value = value;
     }
     delete job.state.pendingTaskContract;

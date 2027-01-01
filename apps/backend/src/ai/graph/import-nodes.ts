@@ -353,8 +353,8 @@ export abstract class ImportNodes extends TestdataNodes {
           : await this.resolveImportedFileIo(job, config, statement, result)
         : null;
     // A dialogue or a sample harness is documentation. Executable hidden fixtures require an author decision.
-    const reviewed = job.input.scoringPlanVersion === 2 || job.input.judgeReview;
-    const indices = reviewed || urlMaterial ? [] : result?.protocolSampleIndices || [];
+    const reviewFixtures = job.input.scoringPlanVersion === 2 || job.input.judgeReview;
+    const indices = reviewFixtures || urlMaterial ? [] : result?.protocolSampleIndices || [];
     if (
       !Array.isArray(indices) ||
       indices.length > 100 ||
@@ -364,7 +364,7 @@ export abstract class ImportNodes extends TestdataNodes {
     job.state.protocolSamples =
       importedType === "Traditional"
         ? []
-        : reviewed
+        : reviewFixtures
           ? approvedFixtures(job.input.judgeReview, statement)
           : [...new Set<number>(indices)].map(index => ({ input: statement.samples[index].inputData }));
     if (importedType === "Communication") job.state.communicationMode = communicationMode;

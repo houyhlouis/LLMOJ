@@ -5,6 +5,7 @@ import style from "./Ai.module.less";
 
 const adapters: Record<string, [string, string]> = {
   "apio-hack": ["单函数交互，保留 hack() 和 collisions()", "Linked C++ interface using hack() and collisions()"],
+  "linked-cpp": ["单进程 C++ 函数与回调", "Linked C++ entry point and callbacks"],
   linked: ["单函数交互，需要核对接口", "Linked grader requiring interface review"],
   stdio: ["标准输入输出交互", "Interactive standard streams"],
   "run-twice": ["通信题，两次独立运行", "Two separate communication runs"],
@@ -16,6 +17,8 @@ const choices: Record<string, [string, string]> = {
   auto: ["自动判断", "Detect automatically"],
   exact: ["精确匹配", "Exact answer"],
   tolerance: ["按题面误差判定", "Stated numeric tolerance"],
+  points: ["按题面打分的特殊评测", "Partial-credit special judge"],
+  special: ["特殊评测", "Special judge"],
   constructive: ["特殊评测，多种正确答案", "Special judge for multiple valid answers"],
   existing: ["保留现有检查器", "Use existing checker"],
   source: ["按原题规则", "Source scoring"],
@@ -35,6 +38,7 @@ export default function AiJudgeReview({ authoring, disabled }: { authoring: Auth
   const { judging, urlReview } = view;
   if (!judging) return null;
   const meta = urlReview?.review;
+  const saved = judging.saved;
   const defaults = urlReview?.statement.judgeInfo;
   const mixed = !!meta?.limits?.length;
   const options = edits || {};
@@ -55,6 +59,7 @@ export default function AiJudgeReview({ authoring, disabled }: { authoring: Auth
       <label>
         {label}
         <select
+          name={`judge-${field}`}
           value={String(options[field] ?? fallback)}
           onChange={event =>
             change({ [field]: event.target.value === "auto" && field === "type" ? undefined : event.target.value })
@@ -72,6 +77,7 @@ export default function AiJudgeReview({ authoring, disabled }: { authoring: Auth
   const traditional = judging.type === "Traditional";
   const needsConfirmation = !!(
     mixed ||
+    judging.decimalInput?.possible ||
     meta?.attachments?.length ||
     meta?.missing?.length ||
     options.samples === "fixture" ||
@@ -87,6 +93,69 @@ export default function AiJudgeReview({ authoring, disabled }: { authoring: Auth
       <p>
         <strong>{aiText(...(adapters[judging.adapter] || adapters.unresolved))}</strong>
       </p>
+      {judging.sourcePoints && (
+        <p>
+          {aiText("原比赛满分", "Contest points")} · {judging.sourcePoints}　{aiText("本站满分", "Local maximum")} · 100
+        </p>
+      )}
+      {judging.decimalInput && (
+        <p>
+          {aiText("最大十进制输入至少需要", "A maximum decimal input can require at least")}{" "}
+          {judging.decimalInput.bytes.toLocaleString()} {aiText("字节", "bytes")}.{" "}
+          {aiText("每个输入文件上限", "Input file limit")} · {judging.decimalInput.limit / 1048576} MiB
+        </p>
+      )}
+      {saved && (
+        <>
+          <p>
+            {aiText("当前设置", "Saved settings")} · {saved.timeLimit} ms · {saved.memoryLimit} MiB{" "}
+            {saved.checker ? ` · ${saved.checker}` : ""}
+          </p>
+          {!!saved.groups?.length && (
+            <details>
+              <summary>{aiText("查看当前的计分和限制", "View current scoring and limits")}</summary>
+              <ol>
+                {saved.groups.map((g, i) => (
+                  <li key={i}>
+                    {g.points ?? aiText("自动分配", "Automatic")} · {g.scoringType} · {g.timeLimit || saved.timeLimit}{" "}
+                    ms · {g.memoryLimit || saved.memoryLimit} MiB
+                    {!!g.dependencies?.length && (
+                      <>
+                        {" "}
+                        · {aiText("依赖", "Requires")} {g.dependencies.map(n => n + 1).join(", ")}
+                      </>
+                    )}
+                  </li>
+                ))}
+              </ol>
+            </details>
+          )}
+        </>
+      )}
+      {judging.publicInterface && (
+        <div>
+          <p>
+            {aiText("公开头文件", "Public header")}{" "}
+            <code>{judging.publicInterface.headers.map(h => h.name).join(", ")}</code>
+          </p>
+          {judging.publicInterface.functions.map(fn => (
+            <p key={fn.signature}>
+              {fn.owner === "contestant"
+                ? aiText("选手实现", "Implement")
+                : aiText("评测程序提供", "Provided by the grader")}{" "}
+              <code>{fn.signature}</code>
+            </p>
+          ))}
+          {judging.cost && (
+            <p>
+              {aiText(
+                "每次调用的查询元素总数上限为 1,000,000。三组分值为 8、17、75，按组内最差结果计分。最后一组的最大花费不超过 110,000 时获得满分。",
+                "Each invocation allows 1,000,000 query elements. Groups worth 8, 17 and 75 points use their lowest case score. The last group earns full credit at a maximum cost of 110,000 or less."
+              )}
+            </p>
+          )}
+        </div>
+      )}
       {meta?.attachments?.length > 0 && (
         <p>
           {aiText("原题附件未下载或执行。", "Source files were left on the original site.")}{" "}
@@ -137,6 +206,7 @@ export default function AiJudgeReview({ authoring, disabled }: { authoring: Auth
                   : aiText("本地内存限制（MiB）", "Local memory (MiB)")}
                 <input
                   type="number"
+                  name={`judge-${key}`}
                   min="1"
                   max={max}
                   step="1"
@@ -173,7 +243,7 @@ export default function AiJudgeReview({ authoring, disabled }: { authoring: Auth
           {select(
             "checker",
             aiText("答案检查方式", "Output checker"),
-            ["auto", "exact", "tolerance", "constructive", ...(view.sources ? [] : ["existing"])],
+            ["auto", "exact", "tolerance", "constructive", "points", ...(saved?.checker ? ["existing"] : [])],
             "auto"
           )}
           {choices[judging.comparison] && judging.comparison !== "auto" && (
@@ -181,7 +251,8 @@ export default function AiJudgeReview({ authoring, disabled }: { authoring: Auth
               {aiText("根据题面建议使用", "The statement suggests")} {aiText(...choices[judging.comparison])}
             </small>
           )}
-          {select("scoring", aiText("分组计分方式", "Group scoring"), ["source", "Sum", "GroupMin"], "source")}
+          {!saved?.groups?.length &&
+            select("scoring", aiText("分组计分方式", "Group scoring"), ["source", "Sum", "GroupMin"], "source")}
           {judging.scoring === "GroupMin" && (
             <small>
               {aiText("原题要求组内所有测试点通过。", "The source requires every case in a group to pass.")}
@@ -193,7 +264,7 @@ export default function AiJudgeReview({ authoring, disabled }: { authoring: Auth
           {select(
             "samples",
             aiText("样例用途", "Examples"),
-            hasDialogue ? ["transcript", "none"] : ["transcript", "harness", "none", "fixture"],
+            hasDialogue ? ["transcript", "none","fixture"] : ["transcript", "harness", "none", "fixture"],
             hasDialogue
               ? "transcript"
               : judging.samples === "harness"
@@ -204,11 +275,12 @@ export default function AiJudgeReview({ authoring, disabled }: { authoring: Auth
           )}
           {options.samples === "fixture" && (
             <label>
-              {aiText(
+              {hasDialogue?aiText("请单独提供评测机输入。交互记录仅用于展示。","Enter separate simulator input. Dialogue is for display only."):aiText(
                 "评测机输入。留空表示使用所有成对样例的输入。",
                 "Simulator input. Leave empty to approve all paired sample inputs."
               )}
               <textarea
+                name="judge-fixture"
                 rows={3}
                 value={options.fixture || ""}
                 maxLength={500000}
@@ -222,6 +294,7 @@ export default function AiJudgeReview({ authoring, disabled }: { authoring: Auth
         <label>
           <input
             type="checkbox"
+            name="judge-confirmed"
             checked={!!options.confirmed}
             onChange={e => change({ confirmed: e.target.checked })}
           />{" "}

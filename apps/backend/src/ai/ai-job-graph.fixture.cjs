@@ -353,7 +353,8 @@ async function dataFixture(t, options = {}) {
     baseline: async () => hash("baseline"),
     stage: async (_job, _p, _s, _b, info, sources, _evidence, _progress, describe) => {
       if (!legacy) assert.equal(activeNode.getStore().operation.kind, "seal");
-      assert.equal(info.subtasks[0].testcases.length, 10);
+      if(options.inspectInstallation)options.inspectInstallation(info,sources);
+      else assert.equal(info.subtasks[0].testcases.length, 10);
       assert.equal(sources.filter(s => s.filename.endsWith(".in")).length, 10);
       sealed++;
       const id = randomUUID();

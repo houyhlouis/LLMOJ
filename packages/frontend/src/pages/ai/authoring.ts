@@ -43,13 +43,36 @@ export interface JudgeReviewOptions {
   memoryLimit?: number;
   input?: string;
   output?: string;
-  checker?: "auto" | "exact" | "tolerance" | "constructive" | "existing";
+  checker?: "auto" | "exact" | "tolerance" | "constructive" | "points" | "existing";
   scoring?: "source" | "Sum" | "GroupMin";
   samples?: "transcript" | "fixture" | "harness" | "none";
   fixture?: string;
 }
 export interface AuthoringPlan {
-  judging?: { type: string; comparison: string; adapter: string; scoring: string; samples: string; gaps: string[] };
+  judging?: {
+    saved?: {
+      timeLimit?: number;
+      memoryLimit?: number;
+      checker?: string;
+      groups?: {
+        points?: number;
+        scoringType: string;
+        timeLimit?: number;
+        memoryLimit?: number;
+        dependencies?: number[];
+      }[];
+    };
+    publicInterface?: { headers: { name: string }[]; functions: { signature: string; owner: string }[] };
+    cost?: { maximum: number; invocations: number };
+    type: string;
+    decimalInput?: { bytes: number; limit: number; possible: boolean };
+    sourcePoints?: string;
+    comparison: string;
+    adapter: string;
+    scoring: string;
+    samples: string;
+    gaps: string[];
+  };
   engine: string;
   phases: { action: string; purpose: string; model?: string; optional: boolean }[];
   sources?: { kind: "photo" | "markdown" | "text" | "package" | "url"; attachment: boolean };
@@ -128,6 +151,14 @@ const REFERENCE: Text = ["请先验证并启用兼容的参考程序。", "Verif
 const LIMIT: Text = ["已达到使用上限，请调整范围或稍后重试。", "Usage limit reached. Reduce the scope or try later."];
 const UNSAFE: Text = ["已拦截不安全的回复，请检查服务设置。", "Unsafe response blocked. Check provider settings."];
 const conditions: Record<string, Text> = {
+  AI_LARGE_INPUT_CONFIRMATION_REQUIRED: [
+    "原题含超大输入，请确认使用大文件评测。",
+    "Confirm large-file judging for the source bounds."
+  ],
+  AI_DECIMAL_INPUT_TOO_LARGE: [
+    "所需输入超出 32 MiB，请先创建私有草稿并人工设置测试数据。",
+    "The input can exceed 32 MiB. Create a private draft and configure its data manually."
+  ],
   AI_JUDGE_CONFIRMATION_REQUIRED: ["请确认对评测设置的修改。", "Confirm the changes to judging settings."],
   AI_CHECKER_CONFLICT: [
     "所选检查方式与题面或现有检查器冲突。请核对允许的答案与误差范围。",
@@ -150,6 +181,14 @@ const conditions: Record<string, Text> = {
   AI_FIXTURE_APPROVAL_REQUIRED: [
     "请提供并明确确认评测机输入。交互记录不能作为隐藏数据。",
     "Provide and approve simulator input. A dialogue cannot act as hidden data."
+  ],
+  AI_PROTOCOL_HELPER_MISSING: [
+    "找不到已配置的评测文件，请先上传并保存。",
+    "A configured judge file is missing. Upload the file and save the settings first."
+  ],
+  AI_HELPER_SETTINGS_UNSUPPORTED: [
+    "请核对辅助程序的编译参数和资源限制。",
+    "Check the helper program’s compiler options, time and memory limits."
   ],
   AI_PROTOCOL_HELPER_UNSUPPORTED: ["当前接口需要手动配置评测程序。", "This interface requires manual judge setup."],
   AI_SCOPE_CHANGED: CHANGED,

@@ -116,7 +116,7 @@ for (const [judge, page] of Object.entries(pages)) {
       judge,
       problemKey: page.key,
       canonicalUrl: page.url,
-      parserVersion: judge + "/1",
+      parserVersion: judge + "/2",
       retrievedAt: now.toISOString(),
       resourceLabels: { time: page.time, memory: page.memory },
       sourceTags: page.tags || [],
@@ -619,4 +619,40 @@ test("UOJ-family sample explanations are tied to the exact example and downloads
     "type"
   );
   bad(qoj, qoj.html.replace("<h3>Output", "<h3>Implementation Details</h3><p>Submit two files.</p><h3>Output"), "type");
+});
+
+test("A large decimal boundary requires review before billing and never silently shrinks", () => {
+  const { judgePreview } = require("./ai-judge-review.ts");
+  const { decimalInputSize } = require("./ai-input-range.ts");
+  for (const text of ["$10^{16777214}$", "10^9", "10.0", "n=30000000"])
+    assert.equal(decimalInputSize(text), undefined);
+  const limit = 32 * 1024 * 1024;
+  for (const markdown of ["$10^{30000000}$", "n ≤ 10^30,000,000", "n <= 10^{30\\,000\\,000}", "30000001 digits"]) {
+    const preview = judgePreview({ markdown });
+    assert.deepEqual(preview.decimalInput, { bytes: 30000002, limit, possible: true });
+    assert.deepEqual(preview.gaps, ["AI_LARGE_INPUT_CONFIRMATION_REQUIRED"]);
+    assert.deepEqual(judgePreview({ markdown, judgeReview: { confirmed: true } }).gaps, []);
+  }
+  assert(decimalInputSize("10^16777215").possible);
+  assert(decimalInputSize("10^33554430").possible);
+  const markdown = "10^33554431";
+  assert.deepEqual(judgePreview({ markdown, judgeReview: { confirmed: true } }).gaps, ["AI_DECIMAL_INPUT_TOO_LARGE"]);
+  assert.deepEqual(judgePreview({ markdown, workflow: "draft_only" }).gaps, []);
+});
+
+test("AtCoder contest points remain distinct from the local maximum in both locales", () => {
+  const { judgePreview } = require("./ai-judge-review.ts");
+  const { translationPlan, translateFragments } = require("./ai-translation.ts");
+  const { statement } = parse(atcoder, atcoder.html);
+  assert.equal(judgePreview({}, statement).sourcePoints, "40");
+  const source = statement.localizedContents[0];
+  const plan = translationPlan([source], statement.samples.length);
+  const text = { locale: "zh_CN", title: "题名", sampleExplanations: [] };
+  for (const key of plan.fields) {
+    if (key.startsWith("sample:")) text.sampleExplanations.push({ sampleId: Number(key.split(":")[1]), text:"说明" });
+    else text[key]="译文";
+  }
+  const target = translateFragments(plan, text).content;
+  assert.match(target.contentSections.find(s=>s.sectionTitle.includes("AtCoder")).text, /40 分。本站满分为 100 分/);
+  assert.equal(translationPlan([source, target], statement.samples.length, "zh_CN"), undefined);
 });

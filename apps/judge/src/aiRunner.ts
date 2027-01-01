@@ -54,7 +54,9 @@ import {
   type AiFailureKind,
   type AiOutputComparison,
   type AiReplayRequest,
-  type AiReplayRun
+  type AiReplayRun,
+  AI_INPUT_BYTES,
+  generatedFileLimit
 } from "@libreoj/judge-protocol";
 
 import winston from "winston";
@@ -485,7 +487,14 @@ export function validate(request: Request) {
       validating)
   )
     throw new Error("Unsupported shared qualification request");
-  if (request.graderCode && request.problemType !== "Communication") throw new Error("A grader requires Communication");
+  if (request.graderCode && !protocol) throw new Error("A grader requires a protocol task");
+  if (
+    request.problemType === "Interaction" &&
+    request.graderCode &&
+    (!request.taskContract?.interface?.functions?.some(f => f.owner === "contestant") ||
+      request.taskContract.mode !== "interactive_stdio")
+  )
+    throw new Error("A linked interactor requires a contestant entry point");
   const validName = (name: string) => typeof name === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(name);
   if (
     request.extraSourceFiles != null &&
@@ -1034,7 +1043,10 @@ async function execute(
           outputMeasures.set(outputFile, measure);
           return Buffer.alloc(0);
         }
-        const bytes = await readRegular(path.join(working, fileIo?.outputFilename || "stdout"));
+        const bytes = await readRegular(
+          path.join(working, fileIo?.outputFilename || "stdout"),
+          name === "make" ? AI_INPUT_BYTES : MAX_FILE
+        );
         outputMeasures.set(bytes, measure);
         return bytes;
       } catch (error) {
@@ -1640,8 +1652,8 @@ async function generateWithSamples(
   async function publish(filename: string, contents: Buffer | string) {
     if (validating || request.operation === "qualify") return;
     totalBytes += Buffer.byteLength(contents);
-    if (Buffer.byteLength(contents) > MAX_FILE || totalBytes > MAX_TOTAL)
-      throw new Error("Generated data exceeds the 16 MiB/file or 8 GiB/job limit");
+    if (Buffer.byteLength(contents) > generatedFileLimit(filename) || totalBytes > MAX_TOTAL)
+      throw new Error("Generated data exceeds the 32 MiB input, 16 MiB output or 8 GiB job limit");
     const space = await (
       fs.promises as unknown as { statfs: (filename: string) => Promise<{ bavail: number; bsize: number }> }
     ).statfs(layout.outputRoot);
@@ -1659,7 +1671,7 @@ async function generateWithSamples(
     const replacementBytes = input.length + answer.length;
     const replacedBytes = old[0].size + old[1].size;
     if (
-      input.length > MAX_FILE ||
+      input.length > AI_INPUT_BYTES ||
       answer.length > MAX_FILE ||
       totalBytes - replacedBytes + replacementBytes > MAX_TOTAL
     )

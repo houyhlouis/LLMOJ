@@ -109,10 +109,10 @@ test("evidence is bounded: a large artifact keeps its start, and the run's budge
   const failure = await keepFailure(error, "generate", o);
   const sizes = failure.observations[0].artifacts.map(artifact => [artifact.size, artifact.originalSize]);
   assert.deepEqual(sizes, [
+    [big.length, big.length],
     [AI_EVIDENCE_LIMITS.artifactBytes, big.length],
     [AI_EVIDENCE_LIMITS.artifactBytes, big.length],
-    [AI_EVIDENCE_LIMITS.artifactBytes, big.length],
-    [AI_EVIDENCE_LIMITS.runBytes - 3 * AI_EVIDENCE_LIMITS.artifactBytes, big.length]
+    [AI_EVIDENCE_LIMITS.runBytes - big.length - 2 * AI_EVIDENCE_LIMITS.artifactBytes, big.length]
   ]);
   assert.match(failure.observations[0].evidenceError, /Only the start/);
   assert.notEqual(parseAiRunFailure(JSON.parse(JSON.stringify(failure))), null);
@@ -290,7 +290,7 @@ test("the backend accepts only well-formed failures within the limits", () => {
   const variants = [
     v => (v.observations[0].artifacts[0].name = "../etc/passwd"),
     v => (v.observations[0].artifacts[0].name = "1.input"),
-    v => (v.observations[0].artifacts[0].size = AI_EVIDENCE_LIMITS.artifactBytes + 1),
+    v => (v.observations[0].artifacts[0].size = AI_EVIDENCE_LIMITS.inputBytes + 1),
     v => (v.observations[0].artifacts[0].originalSize = 0),
     v => (v.observations[0].kind = "fine"),
     v => (v.observations[0].fatal = false),

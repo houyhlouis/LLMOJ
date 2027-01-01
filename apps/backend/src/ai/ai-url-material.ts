@@ -121,7 +121,7 @@ export function checkedSnapshot(value: unknown): UrlMaterial {
       canonical.port ||
       canonical.hash ||
       hosts.get(canonical.hostname) !== judge ||
-      parserVersion !== `${judge}/1` ||
+      (parserVersion !== `${judge}/1` && parserVersion !== `${judge}/2`) ||
       (statement.problemType === "Communication") !== !!statement.communicationMode ||
       (statement.problemType !== "Traditional" && statement.judgeInfo.fileIo) ||
       statementDigest(statement) !== material.statementDigest

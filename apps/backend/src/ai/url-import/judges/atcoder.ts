@@ -1,4 +1,5 @@
 import { readLimits, readSection } from "./sections";
+import { sourceScoreHeading } from "../../ai-contest-points";
 
 import {
   checkNode,
@@ -27,7 +28,7 @@ function readEnglish(statement: Statement, node: PageNode) {
     return;
   }
   if (node.tag === "p" && /^(?:Score|Points)\s*:/i.test(label(node))) {
-    statement.section("Score", markdown([node]));
+    statement.section(sourceScoreHeading, markdown([node]));
     return;
   }
   if (node.tag !== "section") {

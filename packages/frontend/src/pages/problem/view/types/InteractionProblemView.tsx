@@ -1,8 +1,9 @@
-import React from "react";
-import { Icon, Label } from "semantic-ui-react";
+import React, { useEffect } from "react";
+import { Icon, Label, Message } from "semantic-ui-react";
 import { observer } from "mobx-react";
 
-import { CodeLanguage } from "@/interfaces/CodeLanguage";
+import { useLocalizer } from "@/utils/hooks";
+import { CodeLanguage, getPreferredCompileAndRunOptions } from "@/interfaces/CodeLanguage";
 import SourceEditor from "@/components/SourceEditor";
 
 import { JudgeInfoInteraction } from "../../judge-settings/types/InteractionProblemEditor";
@@ -45,8 +46,17 @@ interface SubmissionContent {
 type InteractionProblemSubmitViewProps = ProblemTypeSubmitViewProps<JudgeInfoInteraction, SubmissionContent>;
 
 let InteractionProblemSubmitView: React.FC<InteractionProblemSubmitViewProps> = props => {
+  const _ = useLocalizer("problem_judge_settings");
+  const hasGrader = !!props.judgeInfo.grader;
+  useEffect(() => {
+    if (hasGrader && props.submissionContent.language !== CodeLanguage.Cpp) {
+      props.onUpdateSubmissionContent("language", CodeLanguage.Cpp);
+      props.onUpdateSubmissionContent("compileAndRunOptions", getPreferredCompileAndRunOptions(CodeLanguage.Cpp));
+    }
+  }, [hasGrader, props.submissionContent.language]);
   return (
     <>
+      {hasGrader && <Message info content={_(".interactor.submission_grader")} />}
       <SubmitViewFrame
         {...props}
         showSkipSamples={props.judgeInfo.runSamples}
@@ -61,10 +71,16 @@ let InteractionProblemSubmitView: React.FC<InteractionProblemSubmitViewProps> = 
         }
         sidebarContent={
           <>
-            <CodeLanguageAndOptions objectPath="" {...props} />
+            <CodeLanguageAndOptions
+              objectPath=""
+              {...props}
+              allowedLanguages={hasGrader ? [CodeLanguage.Cpp] : undefined}
+            />
           </>
         }
-        submitDisabled={!props.submissionContent.code}
+        submitDisabled={
+          !props.submissionContent.code || (hasGrader && props.submissionContent.language !== CodeLanguage.Cpp)
+        }
       />
     </>
   );

@@ -75,10 +75,7 @@ export async function tutorialReference(
     dataset: row.digest,
     source: file.sha256,
     ...(dataTested && { dataTested: true }),
-    ...(type === ProblemType.Communication &&
-      row.judgeInfo &&
-      "grader" in row.judgeInfo &&
-      row.judgeInfo.grader && { grader: true })
+    ...(protocol && row.judgeInfo && "grader" in row.judgeInfo && row.judgeInfo.grader && { grader: true })
   };
   const prior: ReferenceBinding = job.state.tutorialReference;
   if (
@@ -131,7 +128,7 @@ export async function explainReference(
     const issue = tutorialFactIssue(normalizeAiMarkdown(answer.text), facts);
     if (!issue) return answer;
     revisionAvailable = false;
-    return model(
+    return await model(
       role,
       `${prompt}\nRevision for ${language}. Omit the unsupported claim (${JSON.stringify(issue)}). Keep the implementation placeholder and all required fields.`
     );

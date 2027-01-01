@@ -243,5 +243,5 @@ export function tutorialJudgingNotes(
         `| ${g.subtask} | ${g.points} | ${g.caseCount} | ${method[g.scoringType]} | ${g.dependencies.join(", ") || "—"} |`
       );
   }
-  return "\n\n" + rows.join("\n");
+  return `\n\n${rows.join("\n")}`;
 }

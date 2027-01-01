@@ -1,3 +1,4 @@
+import { plannedAdapter } from "./adapters/linked";
 import type { AiJobEntity } from "./ai.entity";
 import { AiError, type AiConfiguration, type AiRetryFrom } from "./ai.types";
 import type { AiProblemSnapshot } from "./ai-artifact-publisher.service";
@@ -178,10 +179,10 @@ function compileBranch(task: AiTask, attempt: Attempt, state: TaskState, type: s
         branch.add(
           job && snapshot
             ? contractInputs(job, snapshot, type).step
-            : generation("testdata.contract", state.pendingTaskContract ? 0 : 1)
+            : generation("testdata.contract", state.pendingTaskContract || plannedAdapter(input, snapshot) ? 0 : 1)
         );
       contractChecked = true;
-    } else if (contract && translationMayChangeContract && !traditional) {
+    } else if (contract && translationMayChangeContract && !traditional && !plannedAdapter(input, snapshot)) {
       branch.add(generation("testdata.contract", 0, 1, true), "optional");
       translationMayChangeContract = false;
     }

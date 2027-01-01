@@ -44,7 +44,7 @@ const material = {
       memoryLimit: optional(integer(1, 4096)),
       input: optional(string(10000)),
       output: optional(string(10000)),
-      checker: optional(choice("auto", "exact", "tolerance", "constructive", "existing")),
+      checker: optional(choice("auto", "exact", "tolerance", "constructive", "points", "existing")),
       scoring: optional(choice("source", "Sum", "GroupMin")),
       samples: optional(choice("transcript", "fixture", "harness", "none")),
       fixture: optional(string(500000))
@@ -190,7 +190,8 @@ export function scopeDigest(
   config: AiConfiguration,
   policy: AiPolicy,
   route?: Pick<AdmittedSettings, "engine" | "revision" | "review">,
-  detected?: Pick<StartAiJobDto, "problemType" | "communicationMode">
+  detected?: Pick<StartAiJobDto, "problemType" | "communicationMode">,
+  judging?: unknown
 ) {
   const engine = route?.engine ?? engineAtAdmission(input.action);
   const task = compileAiTask(input.action, { ...input, engine, authoring: 1 }, config);
@@ -210,6 +211,7 @@ export function scopeDigest(
     revision: input.expectedRevision,
     material: input.materialHandle,
     judgeReview: input.judgeReview,
+    ...(task.testdata && input.problemId && judging && { savedJudging: aiContractDigest(judging) }),
     release: input.attachmentSelection,
     workflow: input.workflow,
     problemType: detected?.problemType ?? input.problemType,

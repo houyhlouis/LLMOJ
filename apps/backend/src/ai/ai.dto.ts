@@ -95,8 +95,8 @@ export class AiJudgeReviewDto {
   @IsOptional() @IsInt() @Min(1) @Max(4096) memoryLimit?: number;
   @IsOptional() @IsString() @Length(1, 10000) input?: string;
   @IsOptional() @IsString() @Length(1, 10000) output?: string;
-  @IsOptional() @IsIn(["auto", "exact", "tolerance", "constructive", "existing"]) checker?:
-    "auto" | "exact" | "tolerance" | "constructive" | "existing";
+  @IsOptional() @IsIn(["auto", "exact", "tolerance", "constructive", "points", "existing"]) checker?:
+    "auto" | "exact" | "tolerance" | "constructive" | "points" | "existing";
   @IsOptional() @IsIn(["source", "Sum", "GroupMin"]) scoring?: "source" | "Sum" | "GroupMin";
   @IsOptional() @IsIn(["transcript", "fixture", "harness", "none"]) samples?:
     "transcript" | "fixture" | "harness" | "none";

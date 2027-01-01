@@ -11,6 +11,7 @@ import { compileRequest } from "./proposal-build";
 
 import { replayOperation } from "./execution-port";
 
+import { verifyCheckerExamples } from "./checker-controls";
 import { currentGraph } from "./context";
 import { compactState } from "./state";
 
@@ -51,7 +52,7 @@ import { checkReferenceIo, resolveAiFileIo } from "../ai-file-io";
 import { generatedPublicHeaders, releasedHeaders } from "../ai-attachment-review";
 
 import { inlineReferenceSamples } from "../ai-reference";
-import { configuredChecker, runnerChecker } from "../ai-test-plan";
+import { configuredChecker, runnerChecker, requiredCheckerTest } from "../ai-test-plan";
 
 import { AiExecutionService } from "../ai-execution.service";
 import { acquireSamples, type SampleLease } from "../ai-sample-snapshot";
@@ -760,6 +761,13 @@ export abstract class VerificationNodes {
       if (!job.state.dataset && job.state.datasetRevision) await this.prepareDataset(job);
       if (currentGraph()) await this.recheckChanged(job, problem, snapshot, config);
       syncRequestPrograms(request, job.state);
+      const exampleMode = requiredCheckerTest(job, snapshot);
+      if (exampleMode) {
+        // eslint-disable-next-line no-await-in-loop -- A checker repair must pass the same independent fixtures.
+        await verifyCheckerExamples(job, exampleMode, request, this.runnerService, this.db, () =>
+          this.coordinator.assertJob(job)
+        );
+      }
       if (currentGraph() && dependencyReceipts(job))
         request.buildDependencies = aiContractDigest(job.state.dependencies.builds);
       // The repair whose program this run runs first, if one does (see ai-session.ts)
@@ -1017,7 +1025,7 @@ export abstract class VerificationNodes {
     const { plan } = job.state;
     const quality = job.state.qualityPlan;
     const candidate = /^quality-(alt|challenge)-(\d+)$/.exec(role);
-    const grader = problem.type === ProblemType.Communication && !!job.state.graderCode && role === "std";
+    const grader = problem.type !== ProblemType.Traditional && !!job.state.graderCode && role === "std";
     const missing = "admission" in row && observation.kind === "invalid_challenge";
     const extras = [
       missing ? missingPass : "",
@@ -1109,7 +1117,7 @@ export abstract class VerificationNodes {
           workflowState(job.state).contract?.value?.interface || { headers: [], functions: [] }
         ).accepted) ||
       Buffer.byteLength(proposal) > 256 * 1024 ||
-      (role === "checker" && /\bquitp\s*\(|\b_pc\b/.test(proposal))
+      (role === "checker" && job.input?.judgeReview?.checker !== "points" && /\bquitp\s*\(|\b_pc\b/.test(proposal))
         ? "INVALID"
         : revision.to === revision.from || job.state.rejectedPrograms?.[role]?.includes(revision.to)
           ? "IDENTICAL"
@@ -1390,7 +1398,7 @@ export abstract class VerificationNodes {
         jobId: job.id,
         problemType: problem.type,
         extraSourceFiles: job.state.protocolExtraSourceFiles || {},
-        ...(problem.type === ProblemType.Communication && programs.std && job.state.graderCode
+        ...(problem.type !== ProblemType.Traditional && programs.std && job.state.graderCode
           ? { graderCode: job.state.graderCode }
           : {}),
         stdFileIo: job.state.stdFileIo || null,

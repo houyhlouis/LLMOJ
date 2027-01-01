@@ -538,6 +538,25 @@ export class AiService {
       task.testdata
     );
     const snapshot = problem && (await this.workflow.problemSnapshot(problem));
+    const judging = snapshot && task.testdata ? judgePreview(input, undefined, snapshot) : undefined;
+    if (judging) {
+      if (!preview && judging.gaps.length) throw new AiError(judging.gaps[0]);
+      const info = snapshot.judgeInfo;
+      if (
+        info &&
+        (info.checker?.type === "custom" || info.interactor || info.manager || info.grader || info.extraSourceFiles)
+      ) {
+        const allowed = await this.coordinator.previewScope(user, input);
+        if (!allowed.unavailable.length) {
+          try {
+            await this.workflow.preflightHelpers(problem, snapshot);
+          } catch (error) {
+            if (!preview || !(error instanceof AiError)) throw error;
+            judging.gaps.push(error.code);
+          }
+        }
+      }
+    }
     const plan = planAttempt({
       action: input.action,
       pendingUrl,
@@ -549,7 +568,7 @@ export class AiService {
     const run = authoringBudget(input.action, plan.task, plan.estimate, pendingUrl);
     const limits = policy ?? (await this.coordinator.policy());
     run(() => checkWorkflowBudget(input.action, task.testdata, limits, config.workflowLimits));
-    return { config, route, snapshot, plan, run };
+    return { config, route, snapshot, plan, run, judging };
   }
 
   async estimateAuthoring(user: UserEntity, input: AuthoringInput, signal?: AbortSignal) {
@@ -575,14 +594,14 @@ export class AiService {
         )
       };
     }
-    const { config, route, snapshot, plan } = await this.validateStart(user, input, true, limits);
+    const { config, route, snapshot, plan, judging } = await this.validateStart(user, input, true, limits);
     const { engine } = route;
     const expectedRevision = snapshot.statementRevision;
     if (input.expectedRevision && input.expectedRevision !== expectedRevision)
       throw new AiError("PROBLEM_CHANGED_DURING_AI");
     const { task, estimate, phases } = plan;
     const summary = await this.coordinator.previewScope(user, input);
-    const gaps: string[] = [];
+    const gaps: string[] = [...(judging?.gaps || [])];
     if (engine === "graph" && task.testdata && snapshot.type !== "Traditional")
       gaps.push("UNSUPPORTED_AI_TASK_CONTRACT");
     const optionalUnavailable = task.searchPolicy === "off" ? ["source"] : [];
@@ -603,11 +622,20 @@ export class AiService {
       engine,
       limits,
       expectedRevision,
+      ...(judging && { judging }),
       phases,
       estimatedGenerations: estimate,
       searchPolicy: task.searchPolicy,
       expectedCases: task.testdata ? task.count : 0,
-      scopeDigest: scopeDigest(user.id, { ...input, expectedRevision }, config, limits, route)
+      scopeDigest: scopeDigest(
+        user.id,
+        { ...input, expectedRevision },
+        config,
+        limits,
+        route,
+        undefined,
+        snapshot.judgeInfo
+      )
     };
   }
 

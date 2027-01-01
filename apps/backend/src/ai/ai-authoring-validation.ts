@@ -38,6 +38,7 @@ export const validationFields = [
   "coverage",
   "needsSpj",
   "spjReason",
+  "checkerExample",
   "caseSensitive",
   "outputComparison",
   "timeLimitMs",

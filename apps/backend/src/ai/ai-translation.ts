@@ -1,5 +1,6 @@
 import { standardSectionId, statementTemplate, StandardSectionId } from "@libreoj/judge-protocol";
 
+import { contestPoints, localizedContestPoints, sourceScoreHeading } from "./ai-contest-points";
 import { normalizeAiMarkdown } from "./ai-content";
 import { AiError } from "./ai.types";
 
@@ -121,8 +122,10 @@ export function translationPlan(
 
 export function translationPrompt(plan: Plan, data: string) {
   const requested = [...(plan.title ? ["title"] : []), ...plan.fields];
-  const mapping = Object.fromEntries(plan.fields.filter(id => plan.fragments.has(id)).map(id => [id,plan.fragments.get(id)]));
-  return `Translate the statement into ${plan.locale}, preserving all real rules, math, constraints and sample meaning. Translate only these fields: ${JSON.stringify(requested)}. Return JSON {"locale":"${plan.locale}","title":"...","description":"...","input":"...","output":"...","limitsAndHints":"...","sampleExplanations":[{"sampleId":0,"text":"..."}]}. Omit unrequested fields. The following zero-based contentSections indices belong to each requested field: ${JSON.stringify(mapping)}. Translate all nonempty fragments in each list in their original order, preserving every constraint, note, score table and sample explanation. Keep distinct notes separated by paragraphs. If description is requested, include the task rules from custom sections there. Use zero-based sampleId and put each requested sample explanation only in sampleExplanations. Do not repeat sample data. Never invent headings, contentSections, metadata or missing rules.\n${data}`;
+  const mapping = Object.fromEntries(
+    plan.fields.filter(id => plan.fragments.has(id)).map(id => [id, plan.fragments.get(id)])
+  );
+  return `Translate the statement into ${plan.locale}, preserving all real rules, math, constraints and sample meaning. Translate only these fields: ${JSON.stringify(requested)}. Return JSON {"locale":"${plan.locale}","title":"...","description":"...","input":"...","output":"...","limitsAndHints":"...","sampleExplanations":[{"sampleId":0,"text":"..."}]}. Omit unrequested fields. The following zero-based contentSections indices belong to each requested field: ${JSON.stringify(mapping)}. Translate all nonempty fragments in each list in their original order, preserving every constraint, note, score table and sample explanation. Keep distinct notes separated by paragraphs. If description is requested, include the task rules from custom sections there. Use zero-based sampleId and put each requested sample explanation only in sampleExplanations.${plan.source.contentSections.some(c => c.sectionTitle === sourceScoreHeading) ? " The AtCoder contest score is rendered separately. Do not repeat it." : ""} Do not repeat sample data. Never invent headings, contentSections, metadata or missing rules.\n${data}`;
 }
 
 function invalid(): never {
@@ -182,6 +185,16 @@ export function translateFragments(plan: Plan, value: unknown) {
     contentSections: target?.contentSections.map(section => ({ ...section })) ?? []
   };
   const changes: Change[] = [];
+  // Only seed a new translation. Never replace or duplicate an author's score label.
+  if (
+    !target &&
+    !review &&
+    locale === Locale.zh_CN &&
+    plan.source.contentSections.some(s => s.sectionTitle === sourceScoreHeading)
+  ) {
+    const points = contestPoints(plan.source.contentSections);
+    if (points) content.contentSections.push(localizedContestPoints(points, locale));
+  }
   if (title && title !== content.title) {
     if (plan.title && !review && !content.title.trim()) content.title = title;
     else if (review || content.title.trim()) changes.push({ field: "title", current: content.title, proposed: title });

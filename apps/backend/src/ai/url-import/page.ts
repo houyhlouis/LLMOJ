@@ -107,7 +107,7 @@ export function readProblemPage(target: AdmittedUrl, html: string, retrievedAt: 
       problemKey: target.problemKey,
       canonicalUrl: target.canonicalUrl,
       retrievedAt: retrievedAt.toISOString(),
-      parserVersion: `${target.judge}/1`,
+      parserVersion: `${target.judge}/2`,
       ...page,
       statementDigest: statementDigest(page.statement)
     };

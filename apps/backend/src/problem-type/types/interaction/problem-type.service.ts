@@ -123,6 +123,19 @@ export class ProblemTypeInteractionService implements ProblemTypeServiceInterfac
     ]);
 
     validateExtraSourceFiles(judgeInfo, testData);
+    if (judgeInfo.grader != null) {
+      const { filename } = judgeInfo.grader;
+      if (
+        interactor.interface !== "stdio" ||
+        typeof filename !== "string" ||
+        !/^[a-zA-Z0-9][a-zA-Z0-9._-]*\.cpp$/.test(filename) ||
+        ["main.cpp", interactor.filename].includes(filename) ||
+        Object.prototype.hasOwnProperty.call(judgeInfo.extraSourceFiles?.cpp || {}, filename)
+      )
+        throw ["INVALID_COMMUNICATION_GRADER"];
+      if (!testData.some(file => file.filename === filename)) throw ["NO_SUCH_GRADER_FILE", filename];
+      restrictProperties(judgeInfo.grader, ["filename"]);
+    }
 
     restrictProperties(judgeInfo, [
       "timeLimit",
@@ -130,6 +143,7 @@ export class ProblemTypeInteractionService implements ProblemTypeServiceInterfac
       "runSamples",
       "subtasks",
       "interactor",
+      "grader",
       "extraSourceFiles"
     ]);
   }

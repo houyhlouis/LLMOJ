@@ -145,7 +145,10 @@ export function describeJudgeData(
   if (type === ProblemType.Traditional || type === ProblemType.SubmitAnswer) {
     if (judgeInfo.checker?.type === "custom") reference("checker", judgeInfo.checker.filename);
   }
-  if (type === ProblemType.Interaction) reference("interactor", judgeInfo.interactor?.filename);
+  if (type === ProblemType.Interaction) {
+    reference("interactor", judgeInfo.interactor?.filename);
+    if (judgeInfo.grader) reference("grader", judgeInfo.grader.filename);
+  }
   if (type === ProblemType.Communication) {
     reference("manager", judgeInfo.manager?.filename);
     reference("grader", judgeInfo.grader?.filename);

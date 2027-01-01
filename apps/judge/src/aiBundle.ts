@@ -5,6 +5,7 @@ import path from "path";
 import {
   AI_BUNDLE,
   AI_BUNDLE_LIMIT,
+  generatedFileLimit,
   bundleMembers,
   bundleTrailer,
   type AiResultFile,
@@ -26,7 +27,7 @@ export async function uploadResults(
     check();
     // eslint-disable-next-line no-await-in-loop -- Bound metadata operations.
     const stat = await fs.promises.lstat(path.join(directory, name));
-    if (!stat.isFile() || stat.size > AI_BUNDLE_LIMIT) throw new Error("Unexpected generated file");
+    if (!stat.isFile() || stat.size > generatedFileLimit(name)) throw new Error("Unexpected generated file");
     files.push({ name, size: stat.size, sha256: "0".repeat(64) });
   }
   const { names: packed, bytes } = bundleMembers(files);

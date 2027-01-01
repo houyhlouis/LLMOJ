@@ -42,7 +42,7 @@ LLMOJ 在 64 位 ARM（arm64，也称 AArch64）服务器上的运行方式与 a
 
 沙箱的工作方式相同：命名空间、cgroup v2 限制、只读文件系统和 seccomp 过滤器（见[评测机配置](Judge-Configuration.zh-CN.md#沙箱系统调用过滤器与自检)）。过滤器检查 AArch64 自己的系统调用表。镜像中无法编译 32 位 ARM（AArch32）程序，仍然启动这类程序的进程会在第一次系统调用时被终止。
 
-[自检](Judge-Configuration.zh-CN.md#沙箱系统调用过滤器与自检)与 amd64 一样检查每种语言；在 arm64 上，C 与 C++ 只检查 64 位。运行 `sudo bash /opt/LLMOJ/deploy/qualify.sh --prefix /opt/LLMOJ` 可执行完整的 68 用例原生判题语料检查（64 个通用用例加 4 个 x86 32 位架构处理用例；见[安装](Installation.zh-CN.md#安装完成后)）。
+[自检](Judge-Configuration.zh-CN.md#沙箱系统调用过滤器与自检)与 amd64 一样检查每种语言；在 arm64 上，C 与 C++ 只检查 64 位。运行 `sudo bash /opt/LLMOJ/deploy/qualify.sh --prefix /opt/LLMOJ` 可执行完整的 78 用例原生判题语料检查（74 个通用用例加 4 个 x86 32 位架构处理用例；见[安装](Installation.zh-CN.md#安装完成后)）。
 
 `doctor.sh` 在 **本服务器** 下显示服务器的架构；已安装的沙箱镜像如果是为其他架构构建的（例如从 amd64 服务器复制而来），会报告失败。
 

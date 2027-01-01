@@ -312,6 +312,14 @@ const errors: Record<string, [string, string]> = {
     "交互题和通信题使用协议验证；当前独立对拍和错误算法拦截仅适用于传统题。",
     "Interactive and communication problems use protocol validation. Independent differential and adversarial checks currently apply to traditional problems."
   ],
+  AI_CHECKER_CONTROL_FAILED: [
+    "检查器未通过独立样例校验，请核对合法解、错解和分值，重新生成或在草稿中配置检查器。",
+    "The checker failed a separate test. Review valid alternatives, wrong answers and scores, then regenerate or configure the checker on the draft."
+  ],
+  AI_CHECKER_CONFLICT: [
+    "评测方式与题目要求不一致，请检查评测设置。",
+    "The selected checker conflicts with the statement or saved judge settings."
+  ],
   PARTIAL_SCORE_CHECKER_NOT_ALLOWED: [
     "SPJ 必须采用通过或失败的二元评分。",
     "The SPJ must use binary pass/fail scoring."

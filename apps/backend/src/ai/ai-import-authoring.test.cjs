@@ -280,7 +280,7 @@ test("URL snapshots reject mixed, unknown or stale variants without a model fall
   const { deterministicStatement } = require("./ai-import-extraction.ts");
   for (const extra of [
     { version: 2 },
-    { parserVersion: "atcoder/2" },
+    { parserVersion: "atcoder/3" },
     { judge: "custom" },
     { canonicalUrl: "https://example.invalid/problems/different" },
     { html: "raw" },

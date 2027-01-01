@@ -1,5 +1,7 @@
 import { aiContractDigest } from "@libreoj/judge-protocol";
 
+import { plannedAdapter } from "./adapters/linked";
+
 import type { AiJobEntity } from "./ai.entity";
 import type { AiProblemSnapshot } from "./ai-artifact-publisher.service";
 import { releasedHeaders } from "./ai-attachment-review";
@@ -14,7 +16,7 @@ import { hasFloatingOutputTolerance, inlineReferenceSamples } from "./ai-referen
 import { AI_REPAIR_LIMITS, repairState } from "./ai-repair";
 import { importSourceCandidates, sourceReviewBudget } from "./ai-source-search";
 import type { TaskInput, TaskState } from "./ai-task-definition";
-import { multipleAnswers } from "./ai-judge-detection";
+import { multipleAnswers, specialJudge } from "./ai-judge-detection";
 import { configuredChecker } from "./ai-test-plan";
 import { translationPlan } from "./ai-translation";
 import { sha256Of, tutorialBindingsOf } from "./ai-tutorial-binding";
@@ -75,7 +77,7 @@ export function contractInputs(job: AiJobEntity, snapshot: AiProblemSnapshot, ty
   const references = source ? publicPromptHeaders(source, releasedHeaders(job)) : releasedHeaders(job);
   const fingerprint = aiContractDigest(source ? { source, references, type } : mathematicalContext(snapshot));
   const current = job.state.workflow?.contract;
-  const saved = job.state.pendingTaskContract;
+  const saved = plannedAdapter(job.input, snapshot)?.contract ?? job.state.pendingTaskContract;
   const reuse = current?.value && current.snapshot === fingerprint;
   return {
     source,
@@ -162,13 +164,14 @@ export function checkerStep(state: TaskState, configured: boolean, snapshot?: Ai
     snapshot?.statements ??
     input?.urlMaterial?.statement.localizedContents ??
     input?.nativeStatement?.localizedContents;
+  const text = statements?.flatMap(s => s.contentSections?.map(c => c.text) || []).join("\n") || input?.markdown || "";
   const tolerance =
     selected === "constructive" ||
+    selected === "points" ||
     selected === "tolerance" ||
     (statements && hasFloatingOutputTolerance(statements)) ||
-    multipleAnswers(
-      statements?.flatMap(s => s.contentSections?.map(c => c.text) || []).join("\n") || input?.markdown || ""
-    );
+    multipleAnswers(text) ||
+    specialJudge(text);
   if (state.plan || tolerance) return generation("testdata.checker", Number(!!state.plan?.needsSpj || !!tolerance));
   return conditional("testdata.checker");
 }
@@ -210,6 +213,8 @@ export function programSteps(
 ) {
   const traditional = type === "Traditional";
   const info = snapshot?.judgeInfo;
+  const adapter = type === "Interaction" ? plannedAdapter(input, snapshot) : undefined;
+  const builtIn = adapter?.kind === "apio-hack";
   const known = traditional && job && snapshot && configuredChecker(job, snapshot);
   const artifacts =
     traditional && state.qualityPlan && state.qualityArtifacts?.version === 1 ? state.qualityArtifacts : undefined;
@@ -217,13 +222,13 @@ export function programSteps(
   const retained = info?.[helper]?.filename && info[helper].language;
   const { quality, fieldRepair } = qualitySteps(state);
   return {
-    plan: missing("testdata.plan", state.plan),
+    plan: missing("testdata.plan", state.plan || builtIn),
     quality: traditional && quality,
     fieldRepair: traditional && fieldRepair,
-    make: missing("testdata.make", (!traditional || state.qualityPlan) && state.makeCode),
+    make: missing("testdata.make", builtIn || ((!traditional || state.qualityPlan) && state.makeCode)),
     checker: traditional && checkerStep(state, !!known, snapshot, input),
-    validator: missing("testdata.validator", state.validatorCode),
-    helper: missing(`testdata.${helper}`, state[`${helper}Code`] || retained),
+    validator: missing("testdata.validator", state.validatorCode || builtIn),
+    helper: missing(`testdata.${helper}`, builtIn || state[`${helper}Code`] || retained),
     grader:
       type === "Communication" &&
       mode === "grader" &&

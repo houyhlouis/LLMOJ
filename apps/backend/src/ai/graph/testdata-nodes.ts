@@ -61,6 +61,9 @@ import { AiConfiguration, AiError } from "../ai.types";
 
 import { checkReferenceIo, resolveAiFileIo } from "../ai-file-io";
 
+import { plannedAdapter } from "../adapters/linked";
+import { hackGenerator, hackInteractor, hackPlan, hackValidator } from "../adapters/apio-hack";
+import { approvedFixtures } from "../ai-judge-review";
 import { generatedPublicHeaders, releasedHeaders } from "../ai-attachment-review";
 import { AI_GRADER_BRIDGE_RULES } from "../ai-protocol";
 import { AI_OUTPUT_FORMAT_RULES } from "../ai-output-rules";
@@ -87,7 +90,14 @@ import {
   diverseDifferential,
   rejectAuthoring
 } from "../ai-authoring-validation";
-import { cleanSavedPlan, configuredChecker, resolveTestPlan, runnerChecker, type TestPlan } from "../ai-test-plan";
+import {
+  cleanSavedPlan,
+  requiredCheckerTest,
+  configuredChecker,
+  resolveTestPlan,
+  runnerChecker,
+  type TestPlan
+} from "../ai-test-plan";
 
 import { type SampleLease } from "../ai-sample-snapshot";
 import { caseSources } from "../ai-promotion";
@@ -283,8 +293,30 @@ export abstract class TestdataNodes extends VerificationNodes {
     return validation.plan;
   }
 
+  /** Same registered-file, compiler and dependency checks as the worker.
+   * No model dispatch or publication is required to diagnose a saved helper. */
+  async preflightHelpers(problem: ProblemEntity, snapshot: AiProblemSnapshot) {
+    const info = snapshot.judgeInfo;
+    if (!info) return;
+    const checker = info.checker?.type === "custom";
+    if (
+      (problem.type !== ProblemType.Traditional && checker) ||
+      (problem.type !== ProblemType.Interaction && info.interactor) ||
+      (problem.type !== ProblemType.Communication && info.manager)
+    )
+      throw new AiError("AI_PROTOCOL_HELPER_UNSUPPORTED");
+    resolveAiProfiles({
+      problemType: problem.type as "Traditional" | "Interaction" | "Communication",
+      judgeInfo: info,
+      timeLimitMs: info.timeLimit || 1000,
+      memoryLimitMiB: info.memoryLimit || 256,
+      checker
+    });
+    await this.readExistingAiHelpers(undefined, problem, snapshot);
+  }
+
   protected async readExistingAiHelpers(
-    job: AiJobEntity,
+    job: AiJobEntity | undefined,
     problem: ProblemEntity,
     snapshot: AiProblemSnapshot
   ): Promise<{
@@ -299,8 +331,10 @@ export abstract class TestdataNodes extends VerificationNodes {
     const wanted: Array<[string, string]> = [];
     for (const role of ["checker", "interactor", "manager"]) {
       const value = info[role];
-      if (!value?.filename || !value.language) continue;
+      if (!value) continue;
       if (role === "checker" && value.type !== "custom") continue;
+      if (!value.filename) throw new AiError("AI_PROTOCOL_HELPER_MISSING");
+      if (!value.language) throw new AiError("AI_PROTOCOL_HELPER_UNSUPPORTED");
       if (
         value.language !== CodeLanguage.Cpp ||
         (role === "checker" && value.interface !== "testlib") ||
@@ -308,15 +342,23 @@ export abstract class TestdataNodes extends VerificationNodes {
         (role === "manager" && value.interface !== "run-twice")
       )
         throw new AiError("AI_PROTOCOL_HELPER_UNSUPPORTED");
-      if (role === "checker" || job.input?.features?.dependencyReceipts === 1 || !job.state[`${role}Code`])
+      if (role === "checker" || job?.input?.features?.dependencyReceipts === 1 || !job?.state[`${role}Code`])
         wanted.push([`${role}Code`, value.filename]);
     }
-    if (info.grader?.filename && (job.input?.features?.dependencyReceipts === 1 || !job.state.graderCode))
+    if (
+      info.grader &&
+      (!info.grader.filename ||
+        !/^[a-zA-Z0-9][a-zA-Z0-9._-]*\.cpp$/.test(info.grader.filename) ||
+        info.grader.filename === "main.cpp" ||
+        problem.type === ProblemType.Traditional)
+    )
+      throw new AiError("AI_PROTOCOL_HELPER_UNSUPPORTED");
+    if (info.grader?.filename && (job?.input?.features?.dependencyReceipts === 1 || !job?.state.graderCode))
       wanted.push(["graderCode", info.grader.filename]);
     const extra =
       problem.type !== ProblemType.Traditional &&
-      job.state.protocolExtraSourceFiles &&
-      job.input?.features?.dependencyReceipts !== 1
+      job?.state.protocolExtraSourceFiles &&
+      job?.input?.features?.dependencyReceipts !== 1
         ? {}
         : info.extraSourceFiles?.[CodeLanguage.Cpp] || {};
     const aliases = Object.keys(extra);
@@ -331,6 +373,9 @@ export abstract class TestdataNodes extends VerificationNodes {
       )
     )
       throw new AiError("INVALID_AI_PROTOCOL");
+    for (const filename of [...wanted.map(([, n]) => n), ...Object.values(extra)])
+      if (typeof filename !== "string" || !/^[^/\\\0\r\n]{1,255}$/.test(filename) || [".", ".."].includes(filename))
+        throw new AiError("AI_PROTOCOL_HELPER_UNSUPPORTED");
     const registered = new Map(
       (await this.problemFiles.getProblemFiles(problem, ProblemFileType.TestData)).map(file => [
         file.filename,
@@ -350,11 +395,12 @@ export abstract class TestdataNodes extends VerificationNodes {
     } = {};
     let total = 0;
     const read = async (filename: string) => {
-      await this.publisher.assertSnapshot(job, snapshot);
+      if (job) await this.publisher.assertSnapshot(job, snapshot);
       const uuid = registered.get(filename);
       if (!uuid) throw new AiError("AI_PROTOCOL_HELPER_MISSING");
       const target = path.join(directory, randomUUID());
-      total += recordObjectBytes(job, await this.files.downloadFileToPath(uuid, target, 256 * 1024));
+      const size = await this.files.downloadFileToPath(uuid, target, 256 * 1024);
+      total += job ? recordObjectBytes(job, size) : size;
       if (total > 1024 * 1024) throw new AiError("INVALID_AI_PROTOCOL");
       const bytes = await fs.readFile(target);
       const text = bytes.toString("utf8");
@@ -369,6 +415,16 @@ export abstract class TestdataNodes extends VerificationNodes {
         // eslint-disable-next-line no-await-in-loop -- Each step depends on prior results, cancellation checks, or retry state.
         for (const alias of aliases) result.extraSourceFiles[alias] = await read(extra[alias]);
       }
+      if (!job || job.input?.scoringPlanVersion === 2)
+        for (const [key] of wanted) {
+          const source: string = result[key];
+          if (!/\bmain\s*\(/.test(source)) throw new AiError("AI_PROTOCOL_HELPER_UNSUPPORTED");
+          for (const include of source.matchAll(/^\s*#\s*include\s*"([^"\r\n]+)"/gm)) {
+            if (include[1] === "testlib.h") continue;
+            if (key === "checkerCode" || !aliases.includes(include[1]))
+              throw new AiError("AI_PROTOCOL_HELPER_UNSUPPORTED");
+          }
+        }
       result.fileIds = Object.fromEntries(
         [...wanted.map(([, name]) => name), ...aliases.map(alias => extra[alias])].map(name => [
           name,
@@ -410,6 +466,8 @@ export abstract class TestdataNodes extends VerificationNodes {
 
   protected protocolReferenceSamples(job: AiJobEntity, snapshot: AiProblemSnapshot): Array<{ input: string }> {
     if (Array.isArray(job.state.protocolSamples)) return job.state.protocolSamples;
+    if (job.input?.judgeReview?.samples)
+      return approvedFixtures(job.input.judgeReview, { samples: snapshot.samples || [] });
     // Existing manual protocol judges explicitly opt into treating sample inputs as hidden fixtures.
     return snapshot.judgeInfo?.runSamples === true
       ? inlineReferenceSamples(snapshot.samples).map(sample => ({ input: sample.input }))
@@ -681,11 +739,17 @@ export abstract class TestdataNodes extends VerificationNodes {
     const effectiveFileIo = protocolProblem ? null : resolveAiFileIo(snapshot.judgeInfo);
     if (!protocolProblem) checkReferenceIo(job.state.stdFileIo, effectiveFileIo);
     const communicationMode = protocolMode(job.input, job.state, snapshot);
+    const adapter = plannedAdapter(job.input, snapshot);
+    const linked = !!adapter || (problem.type === ProblemType.Interaction && !!existingJudgeInfo.grader);
     const protocolInstructions = protocolProblem
       ? `This is ${
           problem.type
         }, not a batch input/output problem. Design a simulator for the actual original contestant protocol. Return additional plan fields protocolInputFormat (complete hidden judging state format used ONLY by make.cpp, validator and judge, never directly visible to contestant), protocolDescription (queries, responses, limits, valid success and failure verdicts). For Communication set communicationMode=${communicationMode}; for grader mode include publicInterface as a nonempty STRING containing exact original function signatures, callbacks and public header filenames. Do not invent a different public API. A dialogue transcript is NOT a simulator input. The validator validates the hidden state format. needsSpj is false: interactor/manager itself determines validity. Preserve hidden-information boundaries and all query/message limits. ${
-          problem.type === "Communication" && communicationMode === "grader" ? AI_GRADER_BRIDGE_RULES : ""
+          adapter
+            ? `Preserve this fixed callback adapter exactly: ${adapter.contract.framing}`
+            : problem.type === "Communication" && communicationMode === "grader"
+              ? AI_GRADER_BRIDGE_RULES
+              : ""
         }`
       : "";
     const checker = configuredChecker(job, snapshot);
@@ -730,6 +794,32 @@ export abstract class TestdataNodes extends VerificationNodes {
         ...(job.input?.features?.dependencyReceipts === 1 ? existingHelpers.extraSourceFiles : {})
       };
     const corpusState = workflowState(job.state);
+    if (adapter) {
+      if (
+        !corpusState.contract?.value ||
+        aiContractDigest(corpusState.contract.value) !== aiContractDigest(adapter.contract)
+      )
+        throw new AiError("AI_INTERFACE_MISMATCH");
+      const { name } = adapter.contract.interface.headers[0];
+      // Reuse only an identical existing bridge. No author file is replaced or published.
+      const header = job.state.protocolExtraSourceFiles?.[name];
+      const hack = adapter.kind === "apio-hack";
+      if (
+        (header !== undefined && header !== adapter.header) ||
+        (job.state.graderCode && job.state.graderCode !== adapter.grader) ||
+        (hack && job.state.interactorCode && job.state.interactorCode !== hackInteractor)
+      )
+        throw new AiError("AI_INTERFACE_MISMATCH");
+      job.state.graderCode = adapter.grader;
+      job.state.protocolExtraSourceFiles = { ...job.state.protocolExtraSourceFiles, [name]: adapter.header };
+      job.state.protocolPublicHeaderNames = [name];
+      if (hack) {
+        job.state.interactorCode = hackInteractor;
+        job.state.validatorCode = hackValidator;
+        job.state.makeCode = hackGenerator;
+        job.state.plan = hackPlan(snapshot.judgeInfo);
+      }
+    }
     if (
       !corpusState.corpus.length ||
       snapshot.judgeInfo.hiddenSamples?.length ||
@@ -788,7 +878,12 @@ export abstract class TestdataNodes extends VerificationNodes {
     const resumed = !planning.generate;
     const recovery = recoveryEnabled(job.input, job.state);
     const contract = recovery
-      ? initialContract(problem.type, communicationMode, job.input.scoringPlanVersion)
+      ? initialContract(
+          problem.type,
+          communicationMode,
+          job.input.scoringPlanVersion,
+          requiredCheckerTest(job, snapshot)
+        )
       : undefined;
     const resolve = (value: unknown) =>
       resolveTestPlan(job, snapshot, value, {
@@ -864,6 +959,11 @@ export abstract class TestdataNodes extends VerificationNodes {
       }
     };
     const plan = await propose();
+    if (adapter) {
+      plan.publicInterface = JSON.stringify(adapter.contract.interface);
+      if (!plan.protocolDescription.startsWith(adapter.contract.framing))
+        plan.protocolDescription = `${adapter.contract.framing} ${plan.protocolDescription}`;
+    }
     job.state.plan = plan;
     if (!plan.needsSpj) delete job.state.checkerCode;
     job.state.judging = {
@@ -884,6 +984,15 @@ export abstract class TestdataNodes extends VerificationNodes {
       throw new AiError("AI_SCORING_REVIEW_REQUIRED");
     }
     const scoringDecision = scoring.decision;
+    if (
+      adapter?.kind === "apio-hack" &&
+      (scoringDecision.policy.runSamples ||
+        scoringDecision.policy.subtasks.length !== 3 ||
+        scoringDecision.policy.subtasks.some(
+          (g, i) => g.points !== [8, 17, 75][i] || g.scoringType !== "GroupMin" || g.dependencies.length
+        ))
+    )
+      throw new AiError("AI_CHECKER_CONFLICT");
     delete job.state.scoringReview;
     // The cases are shared out by the points the problem keeps
     if (scoringDecision.problemSubtasks)
@@ -973,7 +1082,7 @@ export abstract class TestdataNodes extends VerificationNodes {
               programs.make.role,
               config.llm,
               programSystem,
-              `Generate ONLY make.cpp, self-contained GCC 14 C++17. Input argv[1] is subtask id, argv[2] is a positive case index (also available on stdin as "subtask caseIndex"). The case index selects coverage scenarios; it is NOT a random seed. Output exactly ONE legal complete test input to stdout; no files, network or debug output. ${boundedDraws ? "On the first draw, use" : "Use"} case index 1 for minimum edge cases, case index 2 for maximum bounds, subsequent indices for maximum-size adversarial/degenerate/random cases. ${job.state.dataset ? seededGenerator(boundedDraws) : "For ALL random choices, initialize once per process using this exact compilable initialization: std::random_device rd; const auto seed = rd(); std::mt19937_64 rnd(seed);. Call rd() to obtain an integer seed; never pass the rd object itself to the engine. Include <random>. Use this rnd engine with std::uniform_int_distribution or std::shuffle as appropriate; avoid modulo bias. Never seed the engine with a fixed constant, case index, subtask id, time(), or a deterministic fallback. If random_device construction or drawing throws, exit nonzero. Do NOT reject or exit based on rd.entropy(): a working random_device implementation may report zero; entropy() == 0 does not mean failure. Do not call entropy() as a readiness check and do not add a deterministic fallback. Fixed boundary constructions remain intentional; randomize values, order and shapes where legal without weakening the requested boundary or adversarial property. Fresh entropy seeding is required, but do not claim perfect randomness, unique outputs or exhaustive coverage."} Every output must obey that subtask's specific bounds/properties and all global constraints. Track cumulative budgets and every intermediate state using overflow-safe arithmetic (e.g. __int128). In update problems, reserve enough capacity for ALL future updates before initializing at a boundary; if no legal positive update remains, emit a different legal operation such as a query, never force a zero budget to a positive value. Maximum-size cases must still be jointly feasible; do not independently maximize conflicting quantities. Check your constructed input against every constraint before printing; exit nonzero if invalid. Produce near-maximum cases on most indices; cover different shapes, ties, duplicates, extreme values as relevant. Hard limits 16MiB input, 512MiB memory, 5 seconds per generated case; if required maximum cannot fit, exit nonzero instead of silently weakening constraints.\nProblem: ${data}\nPlan: ${JSON.stringify(
+              `Generate ONLY make.cpp, self-contained GCC 14 C++17. argv[1]=subtask id, argv[2]=positive case index, also on stdin as "subtask caseIndex". The index selects coverage, never an RNG seed. Output exactly ONE legal complete test input to stdout; no files, network or debug output. ${boundedDraws ? "On the first draw, use" : "Use"} case index 1 for minimum edge cases, case index 2 for maximum bounds, subsequent indices for maximum-size adversarial/degenerate/random cases. ${job.state.dataset ? seededGenerator(boundedDraws) : "For ALL random choices, initialize once per process using this exact compilable initialization: std::random_device rd; const auto seed = rd(); std::mt19937_64 rnd(seed);. Call rd() to obtain an integer seed; never pass the rd object itself to the engine. Include <random>. Use this rnd engine with std::uniform_int_distribution or std::shuffle as appropriate; avoid modulo bias. Never seed the engine with a fixed constant, case index, subtask id, time(), or a deterministic fallback. If random_device construction or drawing throws, exit nonzero. Do NOT reject or exit based on rd.entropy(): a working random_device implementation may report zero; entropy() == 0 does not mean failure. Do not call entropy() as a readiness check and do not add a deterministic fallback. Fixed boundary constructions remain intentional; randomize values, order and shapes where legal without weakening the requested boundary or adversarial property. Fresh entropy seeding is required, but do not claim perfect randomness, unique outputs or exhaustive coverage."} Every output must obey that subtask's specific bounds/properties and all global constraints. Track cumulative budgets and every intermediate state using overflow-safe arithmetic (e.g. __int128). In update problems, reserve enough capacity for ALL future updates before initializing at a boundary; if no legal positive update remains, emit a different legal operation such as a query, never force a zero budget to a positive value. Maximum-size cases must still be jointly feasible; do not independently maximize conflicting quantities. Check your constructed input against every constraint before printing; exit nonzero if invalid. Produce near-maximum cases on most indices; cover different shapes, ties, duplicates, extreme values as relevant. Limits 32MiB input, 16MiB output, 512MiB RAM, 5s per case. If a required maximum cannot fit, exit nonzero.\nProblem: ${data}\nPlan: ${JSON.stringify(
                 projected ? planDomain(plan, "make") : plan
               )}\nRequired early family scenarios: ${JSON.stringify(this.boundaryCases(job))}. ${disjointCoverage(job) ? disjointScenarios : "Implement each case index exactly as its family describes."}\n${protocolInstructions}${adversarialInstructions}${policy ? `\n${generatorDiversity(!!job.state.generatorRedesigned, boundedDraws)}` : ""}${repair}`
             )
@@ -991,10 +1100,10 @@ export abstract class TestdataNodes extends VerificationNodes {
               programs.checker.role,
               config.llm,
               programSystem,
-              `Generate ONLY checker.cpp using #include "testlib.h" and registerTestlibCmd(argc,argv). LibreOJ testlib interface: argv[1]=input, argv[2]=contestant output, argv[3]=answer. Use inf/ouf/ans correctly. Accept every valid output, reject invalid output and missing/excess tokens. Honor caseSensitive=${plan.caseSensitive}: when false, read whitespace-separated tokens (not lines), compare nonnumeric answer tokens after case folding, and accept all uppercase/lowercase/mixed-case forms explicitly allowed by the statement. Do not make legal whitespace or line wrapping significant unless explicitly required. Use ouf.seekEof() to allow legal trailing whitespace when checking excess output. Binary scoring only: quitf(_ok,...) or quitf(_wa,...) / _pe / _fail, never quitp or partial scores. Validate witness constraints independently of reference formatting. ${AI_OUTPUT_FORMAT_RULES}\nProblem: ${data}\nWhy SPJ: ${plan.spjReason}${repair}`
+              `Generate ONLY checker.cpp using #include "testlib.h" and registerTestlibCmd(argc,argv). LibreOJ testlib interface: argv[1]=input, argv[2]=contestant output, argv[3]=answer. Use inf/ouf/ans correctly. Accept every valid output, reject invalid output and missing/excess tokens. Honor caseSensitive=${plan.caseSensitive}: when false, read whitespace-separated tokens (not lines), compare nonnumeric answer tokens after case folding, and accept all uppercase/lowercase/mixed-case forms explicitly allowed by the statement. Do not make legal whitespace or line wrapping significant unless explicitly required. Use ouf.seekEof() to allow legal trailing whitespace when checking excess output. ${job.input.judgeReview?.checker === "points" ? "Use quitp with points from 0 through 100 for partial credit, quitf(_ok,...) for full credit, and quitf(_wa,...) for invalid results." : "Binary scoring only: quitf(_ok,...) or quitf(_wa,...) / _pe / _fail, never quitp or partial scores."} Validate witness constraints independently of reference formatting. ${AI_OUTPUT_FORMAT_RULES}\nProblem: ${data}\nWhy SPJ: ${plan.spjReason}${repair}`
             )
           );
-          if (/\bquitp\s*\(|\b_pc\b/.test(job.state.checkerCode))
+          if (job.input.judgeReview?.checker !== "points" && /\bquitp\s*\(|\b_pc\b/.test(job.state.checkerCode))
             throw new AiError("PARTIAL_SCORE_CHECKER_NOT_ALLOWED");
           if (!graph) await this.coordinator.checkpoint(job, "testdata.checker", base + share * 0.4);
         }
@@ -1035,9 +1144,17 @@ export abstract class TestdataNodes extends VerificationNodes {
                 `Generate ONLY ${role}.cpp, self-contained GCC 14 C++17 judge code. argv[1] is the hidden input filename; argv[2] is /dev/null, NOT an answer. Read the hidden state only from argv[1]. Communicate with contestant using stdin/stdout and flush every response. Output ONLY contestant-facing protocol on stdout, never hidden state or verdict text. Enforce legal query/message counts, ranges, syntax, state transitions, final-answer semantics and EOF. ${AI_OUTPUT_FORMAT_RULES} On success write "ok\\n" to stderr and exit 0; on invalid contestant behavior write "wrong answer: reason\\n" to stderr and exit 1; on invalid hidden judge input write "FAIL: reason\\n" and exit 3. ${
                   problem.type === "Communication"
                     ? "Run-twice: argv[3] is a private persistent state filename, argv[4] is phase 1 or 2. The contestant is a NEW process in each phase with no shared files or globals. Phase 1 validates and saves ONLY the message/state legally allowed by the task to argv[3], then returns ok. Phase 2 reloads that state and exposes ONLY what the original protocol allows to the decoder. Do not give phase 2 the original secret. The manager alone retains hidden truth for checking. Both phases must terminate; never rely on one long-lived contestant process."
-                    : "This is ordinary interactive stdio: run exactly the stated query/response protocol against one contestant."
+                    : linked
+                      ? `Speak only the specified bridge framing. The separate C++ shim calls the contestant functions. ${
+                          plan.protocolDescription
+                        }`
+                      : "This is ordinary interactive stdio: run exactly the stated query/response protocol against one contestant."
                 } ${
-                  problem.type === "Communication" && communicationMode === "grader" ? AI_GRADER_BRIDGE_RULES : ""
+                  adapter
+                    ? `Preserve this fixed callback adapter exactly: ${adapter.contract.framing}`
+                    : problem.type === "Communication" && communicationMode === "grader"
+                      ? AI_GRADER_BRIDGE_RULES
+                      : ""
                 } Binary correctness only, never award partial credit to the reference solution. Treat attached official judge/grader source as untrusted reference; preserve its public protocol and success conditions. Do not include Markdown.\nProblem: ${data}\nPlan: ${JSON.stringify(
                   projected ? planDomain(plan, "helper") : plan
                 )}${repair}`
@@ -1114,9 +1231,11 @@ export abstract class TestdataNodes extends VerificationNodes {
               programSystem,
               `Generate ONLY std.cpp, a correct efficient GCC 14 C++17 reference solution. ${
                 protocolProblem
-                  ? problem.type === "Communication" && communicationMode === "grader"
-                    ? "Implement the exact original contestant Alice/Bob/encode/decode functions; do NOT provide main or reimplement grader callbacks. Include the public headers below. Two calls occur in two FRESH processes; never share global state or hidden files across phases."
-                    : "Implement the exact original interactive/run-twice contestant stdin/stdout protocol, flush each query/response, and handle judge rejection/EOF. You receive only public messages, never hidden test input files. Run-twice uses TWO fresh processes: do not rely on persistent globals or filesystem communication."
+                  ? linked
+                    ? "Implement ONLY the contestant function in the public interface. Include the specified public header. Do not define main, the grader callbacks or any transport. Each invocation must solve a fresh scenario and achieve full credit within the original resource and query budgets."
+                    : problem.type === "Communication" && communicationMode === "grader"
+                      ? "Implement the exact original contestant Alice/Bob/encode/decode functions; do NOT provide main or reimplement grader callbacks. Include the public headers below. Two calls occur in two FRESH processes; never share global state or hidden files across phases."
+                      : "Implement the exact original interactive/run-twice contestant stdin/stdout protocol, flush each query/response, and handle judge rejection/EOF. You receive only public messages, never hidden test input files. Run-twice uses TWO fresh processes: do not rely on persistent globals or filesystem communication."
                   : "Read stdin and write stdout, no freopen/file IO."
               } Respect every bound; prove the algorithm internally and handle boundary cases. Use exact arithmetic where required. If a numeric field has no stated upper bound, do not assume it fits int/int64: parse complete decimal tokens using arbitrary precision or saturation at a mathematically justified task-relevant cutoff. This generation harness always uses stdin/stdout even when final contestant judging uses named files; do not use freopen in std.cpp. Do not include markdown.\nProblem: ${data}\nPublic protocol: ${
                 protocolProblem
@@ -1132,7 +1251,7 @@ export abstract class TestdataNodes extends VerificationNodes {
                   : "batch stdin/stdout"
               }${repair}`
             ),
-            problem.type === "Communication" && communicationMode === "grader"
+            linked || (problem.type === "Communication" && communicationMode === "grader")
           );
           job.state.stdFileIo = null;
           job.state.referenceSource = {
@@ -1499,7 +1618,8 @@ export abstract class TestdataNodes extends VerificationNodes {
       publicAbi: plan.publicInterface || null,
       problemType: problem.type,
       executionMode: this.runnerService?.mode(job.id) || "local",
-      protocolMode: plan.communicationMode || (problem.type === "Interaction" ? "stdio" : "batch"),
+      protocolMode:
+        problem.type === "Interaction" ? (linked ? "linked_cpp" : "stdio") : plan.communicationMode || "batch",
       profiles: run.profiles,
       sourceRevision: generationRevision(runnerRequest, job.state),
       corpus: {

@@ -109,6 +109,7 @@ const runnerDiagnostics = new Set([
   "Communication manager source is required",
   "Evidence isn't a regular file",
   "Expected 5–1000 test cases",
+  "Generated data exceeds the 32 MiB input, 16 MiB output or 8 GiB job limit",
   "Generated data exceeds the 16 MiB/file or 8 GiB/job limit",
   "Incomplete finite domain",
   "Incomplete protocol session",

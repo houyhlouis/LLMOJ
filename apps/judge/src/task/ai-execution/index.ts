@@ -1,7 +1,7 @@
 import fs from "fs";
 import path from "path";
 
-import { parseAiExecutionRecord, parseAiReceiptCounts } from "@libreoj/judge-protocol";
+import { AI_INPUT_BYTES, parseAiExecutionRecord, parseAiReceiptCounts } from "@libreoj/judge-protocol";
 
 import winston from "winston";
 import type { AiExecutionProgress, AiRunFailure } from "@libreoj/judge-protocol";
@@ -155,7 +155,7 @@ async function executeTask(task: Task<AiExecutionExtraInfo, AiExecutionProgress>
         !kept.includes(transfer.name) ||
         !Number.isSafeInteger(transfer.size) ||
         transfer.size < 0 ||
-        transfer.size > MAX_TRANSFER ||
+        transfer.size > (transfer.name === request.replay.files.input ? AI_INPUT_BYTES : MAX_TRANSFER) ||
         typeof transfer.sha256 !== "string" ||
         !/^[0-9a-f]{64}$/.test(transfer.sha256) ||
         typeof transfer.url !== "string"

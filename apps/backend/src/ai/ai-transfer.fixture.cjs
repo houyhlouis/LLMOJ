@@ -53,7 +53,7 @@ async function transferFixture({ pairs = 5, bytes = 32, remote = true, minio, po
       ["output", "out"]
     ]) {
       const name = index + "." + extension;
-      const data = Buffer.alloc(large && name==="1.in" ? 1048577 : bytes, (2 * index + (side === "output" ? 1 : 0)) % 251);
+      const data = Buffer.isBuffer(large) && name==="1.in" ? large : Buffer.alloc(large && name==="1.in" ? 1048577 : bytes, (2 * index + (side === "output" ? 1 : 0)) % 251);
       const metadata = { size: data.length, sha256: hash(data) };
       contents.set(name, data);
       files.push({ name, ...metadata });

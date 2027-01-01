@@ -700,3 +700,89 @@ test("v2 requires an ordered group policy and converts one-based dependencies ex
    const bad=structuredClone(input);Object.assign(bad.subtasks[1],change);assert.throws(()=>resolve(bad));
  }
 });
+
+function checkerGoal(mode, text) {
+  const { job, source, plan } = example();
+  Object.assign(job.input, { authoring: 1, scoringPlanVersion: 2 });
+  if (mode === "points") job.input.judgeReview = { checker: mode, confirmed: true };
+  source.statements[0].contentSections.push({ type: "Text", sectionTitle: "Output", text });
+  Object.assign(plan.subtasks[0], { scoringType: "Sum", dependencies: [], timeLimitMs: null, memoryLimitMiB: null });
+  plan.checkerExample = {
+    subtask: 1, input: "2\n", answer: "1\n", wrong: "4\n",
+    alternative: mode === "constructive" ? "2\n" : "1\n",
+    ...(mode === "tolerance" && { alternative: "1.0000099\n", outside: "1.0000101\n" }),
+    ...(mode === "points" && { partial: "3\n", score: 42.5 })
+  };
+  return { job, source, plan };
+}
+
+for (const [mode, text] of [
+  ["constructive", "Print any valid coloring."],
+  ["constructive", "若有多组解，输出任意一组。"],
+  ["special", "This problem uses a special judge."],
+  ["special", "本题采用特殊评测。"],
+  ["tolerance", "Absolute error 1e-5."],
+  ["points", "You may earn partial credit."]
+]) test(`versioned ${mode} judging binds legal, wrong and malformed controls for ${text}`, () => {
+  const { job, source, plan } = checkerGoal(mode, text);
+  const { requiredCheckerTest } = require("./ai-test-plan.ts");
+  const { aiRunProfiles } = require("./ai-run-profiles.ts");
+  const { judgePreview } = require("./ai-judge-review.ts");
+  const { checkerBatch, checkExampleScores } = require("./ai-checker-example.ts");
+  const { controlAuthorized, controlRequest } = require("./verification/controls.ts");
+  const { validControlReport, aiContractDigest } = require("@libreoj/judge-protocol");
+  assert.equal(requiredCheckerTest(job, source), mode);
+  const estimate = judgePreview(job.input, undefined, source);
+  assert.deepEqual(estimate.gaps, []);
+  if (mode !== "points") {
+    assert.equal(estimate.comparison, mode);
+    assert(judgePreview({ judgeReview: { checker: "exact", confirmed: true } }, undefined, source)
+      .gaps.includes("AI_CHECKER_CONFLICT"));
+  }
+  const { checkerExample, ...missing } = plan;
+  assert.throws(() => resolveTestPlan(job, source, missing, options), /INVALID_TEST_PLAN/);
+  const resolved = resolveTestPlan(job, source, plan, options);
+  assert.equal(resolved.needsSpj, true);
+  assert.deepEqual(job.state.checkerExample, checkerExample);
+  assert(!("checkerExample" in resolved));
+  assert.deepEqual(resolveTestPlan(job, source, resolved, { ...options, resumed: true }), resolved);
+  const { profiles } = aiRunProfiles("Traditional", source.judgeInfo, resolved, null);
+  const batch = checkerBatch(job.id, mode, checkerExample, {
+    profiles, validatorCode: "int main(){}", checkerCode: "int main(){ return 1; }"
+  });
+  const request = controlRequest(batch);
+  assert(controlAuthorized(request));
+  assert(!JSON.stringify(request.controls.items).includes("expected"));
+  for (const label of ["legal", "correct", "missing", "excess", "semantic",
+    ...(mode === "points" ? ["partial"] : mode === "tolerance" ? ["absolute","alternative","nonfinite"]
+      : mode === "constructive" ? ["alternative"] : [])])
+    assert(batch.fixtures.some(f => f.label === label), label);
+  const rows = batch.fixtures.map(({ item, expected }, index) => ({
+    index, runs: [{ role: item.kind, timeMs: 1, memoryBytes: 1,
+      ...(item.kind === "validator" ? { verdict: "accept" } : { verdict: "score", score: expected }) }]
+  }));
+  assert(validControlReport(request, { version: 1, rows, basis: aiContractDigest(request.controls) }));
+  checkExampleScores(batch.fixtures, rows);
+  for (const row of rows) {
+    const broken = structuredClone(rows);
+    const run = broken[row.index].runs[0];
+    if (run.verdict === "accept") run.verdict = "reject";
+    else run.score = run.score === 100 ? 0 : 100;
+    assert.throws(() => checkExampleScores(batch.fixtures, broken), /AI_CHECKER_CONTROL_FAILED/);
+  }
+  request.controls.items.reverse();
+  assert(!controlAuthorized(request));
+});
+
+test("comparison review rejects ambiguous labels, conflicting files and duplicate or inverted examples", () => {
+  const { multipleAnswers, specialJudge } = require("./ai-judge-detection.ts");
+  for (const s of ["Print one integer.", "Do not print any valid coloring.", "本题不使用特殊评测。", "No special judge."])
+    assert(!multipleAnswers(s) && !specialJudge(s), s);
+  const { readCheckerExample } = require("./ai-checker-example.ts");
+  const { job, source, plan } = checkerGoal("constructive", "Output any valid coloring.");
+  for (const extra of [{ subtask: 2 }, { wrong: " 1 " }, { alternative: "1\n" }, { hidden: true }])
+    assert.throws(() => readCheckerExample({ ...plan.checkerExample, ...extra }, "constructive", 1));
+  assert.throws(() => readCheckerExample({ ...plan.checkerExample, outside: "1.5\n" }, "tolerance", 1));
+  source.judgeInfo.checker = { type: "tokens", caseSensitive: true };
+  assert.throws(() => resolveTestPlan(job, source, plan, options), /AI_CHECKER_CONFLICT/);
+});

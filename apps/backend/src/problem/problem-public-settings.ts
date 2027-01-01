@@ -19,7 +19,7 @@ export function publicJudgeSettings(settings: unknown, headers: Set<string>, typ
       info.fileIo && {
         fileIo: { inputFilename: info.fileIo.inputFilename, outputFilename: info.fileIo.outputFilename }
       }),
-    ...(type === ProblemType.Communication &&
+    ...((type === ProblemType.Communication || type === ProblemType.Interaction) &&
       info.grader && {
         grader: {},
         extraSourceFiles: {

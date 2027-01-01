@@ -55,6 +55,9 @@ export interface ProblemJudgeInfoInteraction extends ProblemJudgeInfo {
     dependencies?: number[];
   }[];
 
+  /** C++ translation unit linked only into the contestant process. The separate interactor owns all private state. */
+  grader?: { filename: string };
+
   // The program to send command and data to user's program and outputs user's score
   interactor: {
     // stdio: The interactor and user's program's stdin and stdout are connected with two pipes

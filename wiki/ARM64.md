@@ -42,7 +42,7 @@ Other languages behave the same on both.
 
 The sandbox works the same way: namespaces, cgroup v2 limits, a read-only file system and the seccomp filter (see [Judge configuration](Judge-Configuration.md#sandbox-syscall-filter-and-self-test)). The filter checks AArch64's own system call table. 32-bit ARM programs (AArch32) can't be built in the image, and a program that starts one anyway is killed at its first system call.
 
-The [self-test](Judge-Configuration.md#sandbox-syscall-filter-and-self-test) checks every language as on amd64; on arm64 it checks C and C++ at 64 bits only. `sudo bash /opt/LLMOJ/deploy/qualify.sh --prefix /opt/LLMOJ` runs the full 68-case verdict corpus (64 portable cases plus the 4 x86 32-bit architecture-handling cases; see [Installation](Installation.md#after-installing)).
+The [self-test](Judge-Configuration.md#sandbox-syscall-filter-and-self-test) checks every language as on amd64; on arm64 it checks C and C++ at 64 bits only. `sudo bash /opt/LLMOJ/deploy/qualify.sh --prefix /opt/LLMOJ` runs the full 78-case verdict corpus (74 portable cases plus the 4 x86 32-bit architecture-handling cases; see [Installation](Installation.md#after-installing)).
 
 `doctor.sh` shows the server's architecture under **This server**, and reports a failure if the installed sandbox image was built for another architecture (for example, copied from an amd64 server).
 

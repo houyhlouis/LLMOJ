@@ -21,8 +21,23 @@ export function linkedInterface(text: string) {
 }
 
 export function multipleAnswers(text: string) {
-  return /(?:\b(?:print|output|return|provide|construct|give)\s+(?:any|one)\s+(?:one\s+)?(?:of (?:them|the (?:answers|solutions))|(?:valid |possible |optimal |such |suitable |correct )+(?:answer|solution|sequence|array|permutation|construction|order|one|path|pair|string|tree|assignment|matrix|graph|plan))\b|\b(?:multiple|several|many) (?:valid |correct |optimal |possible )?(?:answers?|solutions?)\b[^.\n]{0,100}\bany\b|(?:输出|给出|构造)(?:其中)?(?:任意|任一|随便)(?:一个|一组|一种|一条|一份|一个合法的|一|满足|合法|解|方案)|(?:多解|多个(?:答案|解)|多种(?:方案|答案))[^。\n]{0,40}(?:任意|任一|均可|都可|任何))/i.test(
-    text
+  const cleaned = text.replace(
+    /(?:\b(?:not|never|no|cannot|can't|mustn't)\s+(?:use |be |print |output )?|(?:不是|不允许|不可|无需|不能)(?:任意|输出|使用)?)(?:any\b|SPJ\b|special judge\b|特判|特殊评测|任意|任一)/gi,
+    ""
+  );
+  return /(?:\b(?:print|output|return|provide|construct|give)\s+any\s+(?:valid|possible|optimal|suitable|correct)\s+[a-z]|\b(?:print|output|return|provide|construct|give)\s+(?:any|one)\s+(?:one\s+)?(?:of (?:them|the (?:answers|solutions))|(?:valid |possible |optimal |such |suitable |correct )+(?:answer|solution|sequence|array|permutation|construction|order|one|path|pair|string|tree|assignment|matrix|graph|plan))\b|\b(?:multiple|several|many) (?:valid |correct |optimal |possible )?(?:answers?|solutions?)\b[^.\n]{0,100}\bany\b|(?:输出|给出|构造)(?:其中)?(?:任意|任一|随便)(?:一个|一组|一种|一条|一份|一个合法的|一|满足|合法|解|方案)|(?:多解|多组(?:答案|解)|多个(?:答案|解)|多种(?:方案|答案))[^。\n]{0,40}(?:任意|任一|均可|都可|任何))/i.test(
+    cleaned
+  );
+}
+
+/** A judge label alone gives no evidence that two distinct solutions exist. */
+export function specialJudge(text: string) {
+  const cleaned = text.replace(
+    /(?:\b(?:no|without|not|does not|do not|never)\s+(?:a |an |use |require )*|(?:不使用|不用|不是|不需要|无需|无|未开)(?:开启)?\s*)(?:SPJ\b|special[ -]judge\b|特判|特殊评测)/gi,
+    ""
+  );
+  return /\b(?:SPJ|special[ -]judge)\b|(?:开启|使用|本题为|本题有|采用)(?:了)?(?:特判|特殊评测)|^\s*(?:特判|特殊评测)\s*$/im.test(
+    cleaned
   );
 }
 

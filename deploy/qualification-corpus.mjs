@@ -170,12 +170,56 @@ function partnerCase(id, { communication = false, grader = false, reject = false
     files['grader.cpp'] = driver;
     judgeInfo.grader = { filename: 'grader.cpp' };
   }
-  const code = (grader ? '' : driver) + `int twice(int x) { return ${reject ? 'x == 42 ? 0 : ' : ''}2*x; }\n`;
+  const code = (grader ? '' : driver) + `int twice(int x) { return ${reject ? (communication ? 'x == 42 ? 0 : ' : '0 * ') : ''}2*x; }\n`;
   const expected = { ...(reject ? wrong : accepted) };
   if (communication) expected.runs = ['Accepted', expected.verdict];
   return submission(id, code, expected, {
     files, judgeInfo, problemType: communication ? 'Communication' : 'Interaction', language: 'cpp', options: cpp
   });
+}
+
+// These use the submission ABI. In particular, neither linked contestant has a main
+// function or access to the interactor input, and headers have separate stored names.
+function conversionCases() {
+  const settings = custom('testlib');
+  settings.files['checker.cpp'] = `#include "testlib.h"
+int main(int argc, char **argv) {
+  registerTestlibCmd(argc, argv);
+  int a = inf.readInt(), b = inf.readInt(), x = ouf.readInt(), y = ouf.readInt();
+  if (!ouf.seekEof() || x < 0 || y < 0 || (long long)x + y != a + b) quitf(_wa, "invalid pair");
+  quitf(_ok, "valid pair");
+}
+`;
+  settings.files['sum.ans'] = '20 22\n';
+  const linked = (id, two, fail) => {
+    const row = partnerCase(id, { communication: two, grader: true, reject: fail });
+    row.judgeInfo.extraSourceFiles = { cpp: { 'api.h': 'published-header.h' } };
+    row.files['published-header.h'] = two ? 'int first(int); int second(int);\n' : 'int query(); int solve();\n';
+    row.files['grader.cpp'] = `#include "api.h"
+#include <cstdio>
+int query() { int n; return scanf("%d",&n) == 1 ? n : -1; }
+int main() {
+  ${two ? 'int n=query(); int ans=n==21 ? first(n) : second(n);' : 'int ans=solve();'}
+  printf("%d\\n",ans);
+}
+`;
+    row.submissionContent.code = '#include "api.h"\n' + (two
+      ? `int first(int n){return n*2;} int second(int n){return n*${fail ? 1 : 2};}`
+      : `int solve(){return query()*${fail ? 1 : 2};}`);
+    return row;
+  };
+  return [
+    submission('constructive-answer', constant('20 22'), accepted, settings),
+    submission('constructive-alternative', constant('1 41'), accepted, settings),
+    submission('constructive-infeasible', constant('-1 43'), wrong, settings),
+    submission('constructive-excess', constant('21 21 0'), wrong, settings),
+    linked('linked-interaction', false, false),
+    linked('linked-wrong', false, true),
+    linked('two-entry', true, false),
+    linked('two-entry-wrong', true, true),
+    partnerCase('run-twice-wrong', { communication: true, reject: true }),
+    partnerCase('interactive-wrong', { reject: true })
+  ];
 }
 
 // One stored ZIP entry sum.txt with bytes "42\n". A data URI exercises the judge's regular download,
@@ -233,6 +277,7 @@ export function qualificationCases(architecture) {
     }),
     ...checkerCases(),
     ...scoringCases(),
+    ...conversionCases(),
     ...specialCases()
   ];
 }

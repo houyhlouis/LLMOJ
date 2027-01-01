@@ -418,7 +418,8 @@ test("a job's programs run on a judge machine and give the same result as the lo
   // Upload forms only for generated test data, each for its exact size
   for (const refused of [
     [{ name: "../escape", size: 1 }],
-    [{ name: "1.in", size: 16 * 1024 * 1024 + 1 }],
+    [{ name: "1.in", size: 32 * 1024 * 1024 + 1 }],
+    [{ name: "1.out", size: 16 * 1024 * 1024 + 1 }],
     [
       { name: "1.in", size: 1 },
       { name: "1.in", size: 1 }

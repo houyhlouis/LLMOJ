@@ -85,7 +85,10 @@ import { AuditService, AuditLogObjectType } from "../audit/audit.service";
 
 /** Runs a job's steps; the workflow service registers itself. */
 export interface AiWorkflowRunner {
-  problemSnapshot(problem: ProblemEntity, manager?: EntityManager): Promise<{ statementRevision: string }>;
+  problemSnapshot(
+    problem: ProblemEntity,
+    manager?: EntityManager
+  ): Promise<{ statementRevision: string; judgeInfo?: unknown }>;
   canDiscuss(owner: UserEntity, manager?: EntityManager): Promise<boolean>;
   execute(job: AiJobEntity): Promise<void>;
   beforeGeneration(job: AiJobEntity): Promise<void>;
@@ -338,19 +341,17 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
             !!(task.testdata && (problem?.type ?? input.problemType ?? "Traditional") !== "Traditional")
         )
           throw new AiError("AI_SCOPE_CHANGED");
+        const reviewed =
+          problem && request.expectedRevision ? await this.workflow.problemSnapshot(problem, manager) : undefined;
+        if (reviewed && reviewed.statementRevision !== request.expectedRevision)
+          throw new AiError("PROBLEM_CHANGED_DURING_AI");
         if (request.scopeDigest) {
           if (
             request.scopeDigest !==
-            scopeDigest(owner.id, request, config, limits, settings, input.urlMaterial?.statement)
+            scopeDigest(owner.id, request, config, limits, settings, input.urlMaterial?.statement, reviewed?.judgeInfo)
           )
             throw new AiError("AI_SCOPE_CHANGED");
         }
-        if (
-          problem &&
-          request.expectedRevision &&
-          (await this.workflow.problemSnapshot(problem, manager)).statementRevision !== request.expectedRevision
-        )
-          throw new AiError("PROBLEM_CHANGED_DURING_AI");
         const repository = manager.getRepository(AiJobEntity);
         if (projected) await repository.update(projected.id, { clientOperationId: null, requestDigest: null });
         if (input.problemId) {

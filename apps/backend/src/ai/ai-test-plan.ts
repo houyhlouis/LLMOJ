@@ -3,6 +3,7 @@ import { aiContractDigest, type AiOutputComparison } from "@libreoj/judge-protoc
 import type { AiProblemSnapshot } from "./ai-artifact-publisher.service";
 import { AuthoringError, recoveryEnabled, type ValidationField } from "./ai-authoring-validation";
 import {
+  type CheckerMode,
   initialContract,
   initialLimits,
   initialRecord,
@@ -11,7 +12,8 @@ import {
   initialIo
 } from "./ai-initial-plan";
 import { COVERAGE_SCORE_TOLERANCE } from "./ai-case-allocation";
-import { multipleAnswers, sourceScoringStyle } from "./ai-judge-detection";
+import { readCheckerExample } from "./ai-checker-example";
+import { multipleAnswers, specialJudge, sourceScoringStyle } from "./ai-judge-detection";
 import { parseAiImportHints } from "./ai-import-hints";
 import { checkProposalShape } from "./ai-plan-schema";
 import { outputCaseRule } from "./ai-output-rules";
@@ -69,14 +71,14 @@ const fields = [
   "communicationMode"
 ];
 
-function decodeSubtasks(value: unknown, resumed: boolean, coverageMode = false, groups = false): Subtask[] {
-  if (!Array.isArray(value))
-    throw new AuthoringError(value === undefined ? "missing_field" : "type_mismatch", "subtasks");
-  if (!value.length || value.length > initialLimits.subtasks)
+function decodeSubtasks(items: unknown, resumed: boolean, coverageMode = false, groups = false): Subtask[] {
+  if (!Array.isArray(items))
+    throw new AuthoringError(items === undefined ? "missing_field" : "type_mismatch", "subtasks");
+  if (!items.length || items.length > initialLimits.subtasks)
     throw new AuthoringError("out_of_range", "subtasks", undefined, initialLimits.subtasks);
   const ids = new Set<number>();
   let score = 0;
-  const subtasks = value.map((item, index) => {
+  const subtasks = items.map((item, index) => {
     const value = initialRecord(
       item,
       (groups ? initialGroup : initialSubtask).required,
@@ -269,6 +271,21 @@ export function configuredChecker(
 }
 
 /** Resolve the model's proposal before persisting anything. Only the server supplies the effective I/O and checker. */
+export function requiredCheckerTest(
+  job: Pick<AiJobEntity, "input">,
+  snapshot: AiProblemSnapshot
+): CheckerMode | undefined {
+  if (job.input?.scoringPlanVersion !== 2 || job.input?.verification || snapshot.type !== "Traditional")
+    return undefined;
+  const mode = job.input.judgeReview?.checker;
+  if (mode === "points") return "points";
+  const text = snapshot.statements?.flatMap(s => s.contentSections?.map(c => c.text) || []).join("\n") || "";
+  if (mode === "constructive" || multipleAnswers(text)) return "constructive";
+  if (mode === "tolerance" || hasFloatingOutputTolerance(snapshot.statements)) return "tolerance";
+  if (specialJudge(text) || (mode === "existing" && snapshot.judgeInfo?.checker?.type === "custom")) return "special";
+  return undefined;
+}
+
 export function resolveTestPlan(
   job: AiJobEntity,
   snapshot: AiProblemSnapshot,
@@ -276,10 +293,11 @@ export function resolveTestPlan(
   options: { resumed: boolean; fileIo: FileIo; problemType: string; communicationMode: "grader" | "run-twice" }
 ): TestPlan {
   const strict = !options.resumed && recoveryEnabled(job.input, job.state);
+  const check = requiredCheckerTest(job, snapshot);
   const proposed = validateFields(
     value,
     strict
-      ? initialContract(options.problemType, options.communicationMode, job.input.scoringPlanVersion).fields
+      ? initialContract(options.problemType, options.communicationMode, job.input.scoringPlanVersion, check).fields
       : undefined
   );
   if (strict && options.problemType === "Communication" && proposed.communicationMode !== options.communicationMode)
@@ -340,17 +358,26 @@ export function resolveTestPlan(
       (options.problemType === "Communication" && options.communicationMode === "grader")
     )
       plan.publicInterface = decodeInterface(proposed.publicInterface);
-    plan.communicationMode = options.communicationMode;
+    if (options.problemType === "Communication") plan.communicationMode = options.communicationMode;
     plan.needsSpj = false;
     return plan;
   }
   const selection = review?.checker ?? "auto";
+  if (check) {
+    const example = readCheckerExample(
+      options.resumed ? job.state.checkerExample : proposed.checkerExample,
+      check,
+      plan.subtasks.length
+    );
+    job.state.checkerExample = example;
+    plan.needsSpj = true;
+  }
   const constructive = multipleAnswers(text);
   const tolerance = hasFloatingOutputTolerance(snapshot.statements);
   const current = configuredChecker(job, snapshot);
   if (
     (selection === "existing" && !current) ||
-    (selection === "exact" && (constructive || tolerance)) ||
+    (selection === "exact" && (constructive || tolerance || check)) ||
     (selection === "tolerance" && (!tolerance || constructive)) ||
     (current &&
       selection !== "auto" &&
@@ -363,12 +390,21 @@ export function resolveTestPlan(
   )
     throw new AiError("AI_CHECKER_CONFLICT");
   if (current) {
+    if (check && current.type !== "custom" && !(check === "tolerance" && current.type === "floats"))
+      throw new AiError("AI_CHECKER_CONFLICT");
     plan.needsSpj = current.type === "custom";
     if (current.type === "tokens" || current.type === "lines") {
       plan.outputComparison = current.type;
       plan.caseSensitive = current.caseSensitive;
     }
     return plan;
+  }
+  if (selection === "points") {
+    plan.needsSpj = true;
+    const instruction =
+      "Score each output on the published continuous or partial scale. Return testlib points from 0 through 100. Full credit is exactly 100 and malformed or invalid output earns zero.";
+    if (!plan.spjReason?.includes(instruction))
+      plan.spjReason = [plan.spjReason, instruction].filter(Boolean).join(" ");
   }
   if (selection === "exact") plan.needsSpj = false;
   if (selection === "constructive" || constructive) {

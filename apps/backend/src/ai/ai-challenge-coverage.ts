@@ -1,4 +1,5 @@
 import { createHash } from "crypto";
+
 import { type AiCheck, aiContractDigest } from "@libreoj/judge-protocol";
 
 import type { AiJobEntity } from "./ai.entity";
@@ -27,11 +28,11 @@ export function qualificationCounts(checks: AiCheck[], candidates: Candidate[], 
       continue;
     const found = check.role.match(/^quality-challenge-(\d+)$/);
     if (!found) continue;
-    const slot = indexes.indexOf(Number(found[1])),
-      group = groups.get(check.input);
+    const slot = indexes.indexOf(Number(found[1]));
+    const group = groups.get(check.input);
     if (!candidates[slot]?.subtasks.includes(group) || !Number.isSafeInteger(indexes[slot])) continue;
-    const ordinal = indexes[slot] + 1,
-      key = `${ordinal}:${group}`;
+    const ordinal = indexes[slot] + 1;
+    const key = `${ordinal}:${group}`;
     const evidence = `${key}:${check.input}`;
     if (counted.has(evidence)) continue;
     counted.add(evidence);
@@ -78,7 +79,7 @@ export function pairingIndex(job: AiJobEntity): number | undefined {
     !state.qualityPlan ||
     !job.error?.startsWith("TESTDATA_QUALITY_GATE_FAILED")
   )
-    return;
+    return undefined;
   const review = state.repair?.review;
   const blocked = state.workflow?.blocking;
   const role =
@@ -88,7 +89,7 @@ export function pairingIndex(job: AiJobEntity): number | undefined {
         ? blocked.role
         : undefined;
   const match = role?.match(/^quality-challenge-([0-3])$/);
-  if (!match) return;
+  if (!match) return undefined;
   const index = Number(match[1]);
   const target = state.qualityPlan.targets[index];
   const artifacts = state.qualityArtifacts;
@@ -98,10 +99,11 @@ export function pairingIndex(job: AiJobEntity): number | undefined {
     !(artifacts.smallMakeCode || state.graphLinks?.["src.quality-small-make"]) ||
     !(artifacts.oracleCode || state.graphLinks?.["src.quality-oracle"])
   )
-    return;
+    return undefined;
   const zero = state.challengeCoverage?.some((row: Summary) => row.ordinal === index + 1 && !row.passed);
   // Old jobs recorded only the missing-pass review. Never use a baseline or a different class of failure.
   if (zero || (review?.reason === "UNCHANGED" && review.kind === "invalid_challenge")) return index;
+  return undefined;
 }
 
 // One paired revision, previewed as two ordinary programs. The oracle, alternative,

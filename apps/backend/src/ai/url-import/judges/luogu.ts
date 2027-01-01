@@ -214,7 +214,7 @@ export function luogu({ doc, identify }: Page): Statement {
     statement.review.attachments = problem.attachments.map((item, i) => {
       const record = object(item);
       const name = record.filename ?? record.name;
-      return typeof name === "string" && /^[\p{L}\p{N}_. ()\[\]-]{1,140}$/u.test(name) ? name : `File ${i + 1}`;
+      return typeof name === "string" && /^[\p{L}\p{N}_. ()[\]-]{1,140}$/u.test(name) ? name : `File ${i + 1}`;
     });
   const limits = problem.limits == null ? {} : object(problem.limits);
   const times = limit(limits.time, "time");
