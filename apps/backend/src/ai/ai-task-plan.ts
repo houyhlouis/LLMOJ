@@ -76,7 +76,7 @@ function dataSteps(
   const canReuse = snapshot
     ? !!referenceSamples(state, snapshot, traditional)
     : tutorialFirst || attempt.action !== "import";
-  const steps = programSteps(state, type, mode, canReuse, snapshot, job);
+  const steps = programSteps(state, type, mode, canReuse, snapshot, job, attempt.input);
   const reason =
     attempt.mode === "regenerate"
       ? "owner_requested"
@@ -228,7 +228,8 @@ function compileBranch(task: AiTask, attempt: Attempt, state: TaskState, type: s
         branch.add(step);
         if (input.authoring === 1 && step.generate && step.role === "tutorial") {
           branch.add(generation("tutorial.translate"));
-          if (input.features?.tutorialRevision === 1) branch.add(generation("tutorial.correct", 0, 1, true), "optional");
+          if (input.features?.tutorialRevision === 1)
+            branch.add(generation("tutorial.correct", 0, 1, true), "optional");
         }
         if (!step.generate) branch.local(name, "finish_publication");
         tutorialFirst = true;

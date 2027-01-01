@@ -2,7 +2,7 @@ import { AiError } from "./ai.types";
 import { siteDefaults } from "./configuration/site";
 import { statementDigest } from "./url-import/statement";
 import { URL_JUDGES, UrlImportError, type UrlJudge, type UrlMaterial, type UrlReview } from "./url-import/types";
-import { choice, digest, instant, integer, list, nullable, object, optional, string, version } from "./v2/schema";
+import { choice, digest, flag, instant, integer, list, nullable, object, optional, string, version } from "./v2/schema";
 
 import { Locale } from "../common/locale.type";
 import { ProblemContentSectionType } from "../problem/problem-content.interface";
@@ -24,6 +24,18 @@ const reviewFields = {
   ...originFields,
   resourceLabels: object({ time: string(2048), memory: string(2048) }),
   statementDigest: digest,
+  review: optional(
+    object({
+      attachments: optional(list(string(140), 100)),
+      limits: optional(
+        list(object({ timeMs: integer(1, 60000), memoryMiB: integer(1, 4096), count: integer(1, 10000) }), 1000)
+      ),
+      missing: optional(list(choice("input", "output", "samples", "type"), 4)),
+      samples: optional(choice("dialogue", "unclassified", "absent", "harness")),
+      linked: optional(flag),
+      sourceDigest: optional(digest)
+    })
+  ),
   sourceTags: optional(list(string(500000, undefined, undefined, 0), 4096)),
   statement: object({
     localizedContents: list(
@@ -60,7 +72,14 @@ export function importOrigin(material: UrlMaterial): ImportOrigin {
 
 export function urlReview(material: UrlMaterial): UrlReview {
   const { statement, resourceLabels, statementDigest: hash, sourceTags } = material;
-  return { ...originView(material), statement, resourceLabels, statementDigest: hash, sourceTags: sourceTags ?? [] };
+  return {
+    ...originView(material),
+    statement,
+    resourceLabels,
+    statementDigest: hash,
+    sourceTags: sourceTags ?? [],
+    ...(material.review && { review: material.review })
+  };
 }
 
 export function requireEnabledJudge(judge: UrlJudge) {

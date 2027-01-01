@@ -371,6 +371,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
                   ) &&
                   (existing.input.workflow || "default") === (input.workflow || "default") &&
                   !!existing.input.skipTutorial === !!input.skipTutorial &&
+                  JSON.stringify(existing.input.judgeReview) === JSON.stringify(input.judgeReview) &&
                   JSON.stringify(existing.input.metadataSteps) === JSON.stringify(input.metadataSteps) &&
                   (input.action !== "translate" ||
                     (existing.input.translationTarget === input.translationTarget &&
@@ -395,6 +396,7 @@ export class AiJobCoordinator implements OnModuleInit, OnModuleDestroy {
           settings,
           candidatePreview: review || (task.testdata && settings.review),
           candidateSubmissionIds: input.candidateSubmissionIds,
+          ...(input.judgeReview && { judgeReview: input.judgeReview }),
           ...(input.action === "translate"
             ? { translationTarget: input.translationTarget, translationMode: input.translationMode }
             : {}),

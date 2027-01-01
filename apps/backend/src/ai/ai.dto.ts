@@ -85,7 +85,26 @@ export class AiAttachmentSelectionDto {
   @IsArray() @ArrayMaxSize(4096) @IsString({ each: true }) publicFileIds: string[];
 }
 
+export class AiJudgeReviewDto {
+  @IsOptional() @IsString() @Matches(/^[a-f0-9]{64}$/) sourceDigest?: string;
+  @IsOptional() @IsBoolean() confirmed?: boolean;
+  @IsOptional() @IsIn(["Traditional", "Interaction", "Communication"]) type?:
+    "Traditional" | "Interaction" | "Communication";
+  @IsOptional() @IsIn(["grader", "run-twice"]) mode?: "grader" | "run-twice";
+  @IsOptional() @IsInt() @Min(1) @Max(60000) timeLimit?: number;
+  @IsOptional() @IsInt() @Min(1) @Max(4096) memoryLimit?: number;
+  @IsOptional() @IsString() @Length(1, 10000) input?: string;
+  @IsOptional() @IsString() @Length(1, 10000) output?: string;
+  @IsOptional() @IsIn(["auto", "exact", "tolerance", "constructive", "existing"]) checker?:
+    "auto" | "exact" | "tolerance" | "constructive" | "existing";
+  @IsOptional() @IsIn(["source", "Sum", "GroupMin"]) scoring?: "source" | "Sum" | "GroupMin";
+  @IsOptional() @IsIn(["transcript", "fixture", "harness", "none"]) samples?:
+    "transcript" | "fixture" | "harness" | "none";
+  @IsOptional() @IsString() @Length(1, 500000) fixture?: string;
+}
+
 export class StartAiJobDto extends CreateRequestDto {
+  @IsOptional() @ValidateNested() @Type(() => AiJudgeReviewDto) judgeReview?: AiJudgeReviewDto;
   @IsOptional() @IsIn(Object.values(Locale)) translationTarget?: Locale;
   @IsOptional() @IsIn(["fill_missing", "review"]) translationMode?: "fill_missing" | "review";
   @IsOptional() @IsBoolean() candidatePreview?: boolean;

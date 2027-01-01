@@ -104,6 +104,9 @@ const AiStartErrorV2Dto = dto(
 
 const AiUrlReviewDto = dto("AiUrlReviewDto", urlReviewView);
 class AiAuthoringEstimateV2Dto extends AiImportPreflightResponseDto {
+  @ApiProperty({ type: Object, required: false }) judging?: ReturnType<
+    typeof import("../ai-judge-review").judgePreview
+  >;
   @ApiProperty({ enum: Object.keys(authoringEstimates) }) goal: keyof typeof authoringEstimates;
   @ApiProperty({ type: AiUrlReviewDto, required: false }) urlReview?: InstanceType<typeof AiUrlReviewDto>;
 }

@@ -193,7 +193,7 @@ test("sample pairing is checked before the editor can fill holes", () => {
     1
   );
   bad(luogu, structured({ samples: [["1", "2"], ["3"]] }), "sample_output", 2);
-  bad(luogu, structured({ samples: [] }), "samples");
+  assert.deepEqual(parse(luogu, structured({ samples: [] })).review.missing,["samples"]);
   bad(luogu, structured({ samples: [[null, "2"]] }), "sample_input", 1);
   bad(luogu, structured({ samples: Array.from({ length: 101 }, () => ["1", "2"]) }), "size");
   bad(luogu, structured({ samples: [["a".repeat(1000000), "2"]] }), "size");
@@ -215,8 +215,9 @@ test("resource labels retain their original spelling and never default or round 
   bad(atcoder, atcoder.html.replace("2 sec", "1.2345 seconds"), "limits");
   bad(atcoder, atcoder.html.replace("2 sec", "2 sec / Time Limit: 1 sec"), "limits");
   bad(qoj, qoj.html.replace("1 GiB", "5 GiB"), "limits");
-  bad(luogu, structured({ limits: { time: [400, 500], memory: [2048, 2048] } }), "limits");
-  bad(luogu, structured({ limits: { time: [500, 500], memory: [2048, 4096] } }), "limits");
+  assert.deepEqual(parse(luogu, structured({limits:{time:[400,500],memory:[2048,2048]}})).review.limits.map(x=>x.timeMs),[400,500]);
+  assert.deepEqual(parse(luogu, structured({limits:{time:[500,500],memory:[2048,4096]}})).review.limits.map(x=>x.memoryMiB),[2,4]);
+  bad(luogu, structured({limits:{time:[500,99999],memory:[2048,2048]}}),"limits");
   bad(luogu, structured({ limits: { time: [500] } }), "memory_limit");
 });
 test("named files need consistent, explicit labels", () => {
@@ -273,7 +274,7 @@ test("unrepresentable formulae, tables, diagrams and required downloads stop pre
   bad(qoj, qoj.html.replace('rowspan="2"', 'rowspan="3"'), "table");
   bad(qoj, qoj.html.replace('rowspan="2"', 'colspan="70"'), "table");
   bad(uoj, uoj.html.replace("样例数据下载", "评测库下载"), "attachment");
-  bad(luogu, structured({ attachments: [{ name: "archive" }] }), "attachment");
+  assert.deepEqual(parse(luogu,structured({attachments:[{name:"archive",url:"https://private.invalid"}]})).review,{attachments:["archive"]});
   bad(luogu, structured({ contenu: { ...original, description: "![图](https://private.invalid/)" } }), "image");
   bad(luogu, structured({ contenu: { ...original, hint: undefined } }), "truncated");
 });
@@ -334,7 +335,7 @@ test("a compiler example and a general warning are independent of genuine intera
   const result = parse(luogu, page);
   assert.equal(result.statement.problemType, "Traditional");
   assert.equal(result.statement.localizedContents[0].contentSections.at(-1).text, hint);
-  bad(luogu, page.replace("当评测机故障时请等待。", "向评测机询问。"), "type");
+  assert.deepEqual(parse(luogu,page.replace("当评测机故障时请等待。", "向评测机询问。")).review.missing,["type"]);
   bad(atcoder, atcoder.html.replace("Print the count.", "This is an interactive problem."), "type");
 });
 test("complete display formulas and code survive markdown conversion, malformed TeX is refused", () => {

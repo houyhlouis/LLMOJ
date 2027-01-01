@@ -14,6 +14,7 @@ import { hasFloatingOutputTolerance, inlineReferenceSamples } from "./ai-referen
 import { AI_REPAIR_LIMITS, repairState } from "./ai-repair";
 import { importSourceCandidates, sourceReviewBudget } from "./ai-source-search";
 import type { TaskInput, TaskState } from "./ai-task-definition";
+import { multipleAnswers } from "./ai-judge-detection";
 import { configuredChecker } from "./ai-test-plan";
 import { translationPlan } from "./ai-translation";
 import { sha256Of, tutorialBindingsOf } from "./ai-tutorial-binding";
@@ -153,9 +154,21 @@ export function protocolMode(input: TaskInput, state: TaskState, snapshot?: AiPr
   );
 }
 
-export function checkerStep(state: TaskState, configured: boolean, snapshot?: AiProblemSnapshot) {
+export function checkerStep(state: TaskState, configured: boolean, snapshot?: AiProblemSnapshot, input?: TaskInput) {
   if (configured || state.checkerCode) return generation("testdata.checker", 0);
-  const tolerance = snapshot && hasFloatingOutputTolerance(snapshot.statements);
+  const selected = input?.judgeReview?.checker;
+  if (selected === "exact") return generation("testdata.checker", 0);
+  const statements =
+    snapshot?.statements ??
+    input?.urlMaterial?.statement.localizedContents ??
+    input?.nativeStatement?.localizedContents;
+  const tolerance =
+    selected === "constructive" ||
+    selected === "tolerance" ||
+    (statements && hasFloatingOutputTolerance(statements)) ||
+    multipleAnswers(
+      statements?.flatMap(s => s.contentSections?.map(c => c.text) || []).join("\n") || input?.markdown || ""
+    );
   if (state.plan || tolerance) return generation("testdata.checker", Number(!!state.plan?.needsSpj || !!tolerance));
   return conditional("testdata.checker");
 }
@@ -192,7 +205,8 @@ export function programSteps(
   mode: string,
   fallback: boolean,
   snapshot?: AiProblemSnapshot,
-  job?: AiJobEntity
+  job?: AiJobEntity,
+  input: TaskInput = job?.input
 ) {
   const traditional = type === "Traditional";
   const info = snapshot?.judgeInfo;
@@ -207,7 +221,7 @@ export function programSteps(
     quality: traditional && quality,
     fieldRepair: traditional && fieldRepair,
     make: missing("testdata.make", (!traditional || state.qualityPlan) && state.makeCode),
-    checker: traditional && checkerStep(state, !!known, snapshot),
+    checker: traditional && checkerStep(state, !!known, snapshot, input),
     validator: missing("testdata.validator", state.validatorCode),
     helper: missing(`testdata.${helper}`, state[`${helper}Code`] || retained),
     grader:

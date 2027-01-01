@@ -7,6 +7,7 @@ import { aiText, stepText } from "./api";
 import { AiAttachmentReviewList } from "./AiAttachmentReview";
 import { stepNames } from "./AiAuthoringFields";
 import { AiEstimateView } from "./AiEstimate";
+import AiJudgeReview from "./AiJudgeReview";
 import AiUrlReview from "./AiUrlReview";
 import { Authoring, AuthoringGoal, AuthoringPlan, conditionText, METADATA_STEPS, permissionNames } from "./authoring";
 import { offersManualEntry } from "./urlImport";
@@ -151,6 +152,7 @@ export default function AiAuthoringReview({
         {(!isCurrent || phase === "checking") && aiText("正在检查…", "Checking…")}
       </p>
       {urlReview && <AiUrlReview review={urlReview} />}
+      {view.judging && <AiJudgeReview authoring={authoring} disabled={busy} />}
       {extraction && !urlReview && (
         <p>
           {extraction === "structured"

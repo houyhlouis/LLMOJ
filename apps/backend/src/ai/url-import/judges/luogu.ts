@@ -95,13 +95,30 @@ function checkArticle(article: PageNode, source: RecordValue) {
     seen.add(field);
     for (const node of body) {
       checkNode(node);
-      if ((node.tag !== "div" && node.tag !== "#text") || node.children.some(child => child.tag !== "#text"))
+      const emptyFormat = (field === "formatI" || field === "formatO") && source[field] === null;
+      if (
+        (node.tag !== "div" && node.tag !== "#text") ||
+        node.children.some(child => {
+          if (child.tag === "#text") return false;
+          checkNode(child);
+          return (
+            !emptyFormat ||
+            child.tag !== "i" ||
+            child.children.some(n => n.tag !== "#text") ||
+            !/^(?:无|None)$/i.test(text(child).trim())
+          );
+        })
+      )
         incomplete("unknown_content");
     }
     const shown = comparable(body.map(text).join("\n"));
     const raw = source[field];
     const full = typeof raw === "string" ? comparable(raw) : "";
     if (full === shown) continue;
+    if ((field === "formatI" || field === "formatO") && raw === null && /^(?:无|None)$/i.test(shown)) continue;
+    // Luogu renders a stripped article beside the original Markdown. Verify the entire
+    // code-bearing section including every other byte, then retain the original headers.
+    if (full.includes("```") && visibleHint(full) === shown) continue;
     if (
       field === "hint" &&
       shown &&
@@ -115,7 +132,16 @@ function checkArticle(article: PageNode, source: RecordValue) {
 
 function limit(values: unknown, kind: "time" | "memory") {
   if (!Array.isArray(values) || values.length === 0) incomplete(kind === "time" ? "time_limit" : "memory_limit");
-  if (values.some(value => !Number.isSafeInteger(value) || value <= 0 || value !== values[0])) unsupported("limits");
+  if (
+    values.length > 10000 ||
+    values.some(
+      value =>
+        !Number.isSafeInteger(value) ||
+        value <= 0 ||
+        (kind === "time" ? value > 60000 : value > 4096 * 1024 || value % 1024 !== 0)
+    )
+  )
+    unsupported("limits");
   return values;
 }
 
@@ -133,7 +159,7 @@ export function luogu({ doc, identify }: Page): Statement {
   const displayed = /^(\S+)\s+(.+)$/.exec(label(header));
   if (!displayed) incomplete("title");
   identify(displayed[1]);
-  if (Array.isArray(problem.attachments) ? problem.attachments.length : problem.attachments != null)
+  if (problem.attachments != null && (!Array.isArray(problem.attachments) || problem.attachments.length > 100))
     unsupported("attachment");
   if ((Array.isArray(problem.acceptLanguages) && !problem.acceptLanguages.length) || problem.type === "SubmitAnswer")
     unsupported("answer_only");
@@ -183,12 +209,30 @@ export function luogu({ doc, identify }: Page): Statement {
   const locale = language(String(source.locale));
   if (typeof source.name !== "string") incomplete("title");
   const statement = new Statement(locale, clean(source.name));
+  statement.recoverable = true;
+  if (Array.isArray(problem.attachments) && problem.attachments.length)
+    statement.review.attachments = problem.attachments.map((item, i) => {
+      const record = object(item);
+      const name = record.filename ?? record.name;
+      return typeof name === "string" && /^[\p{L}\p{N}_. ()\[\]-]{1,140}$/u.test(name) ? name : `File ${i + 1}`;
+    });
   const limits = problem.limits == null ? {} : object(problem.limits);
   const times = limit(limits.time, "time");
   const memories = limit(limits.memory, "memory");
   if (times.length !== memories.length) unsupported("limits");
-  statement.limit("time", `${times[0]} ms`);
-  statement.limit("memory", `${memories[0]} KiB`);
+  // Maxima are preview defaults only. A mixed profile always requires an explicit reviewed policy.
+  statement.limit("time", `${Math.max(...times)} ms`);
+  statement.limit("memory", `${Math.max(...memories)} KiB`);
+  const limitsByPair = new Map<string, { timeMs: number; memoryMiB: number; count: number }>();
+  for (const [index, timeMs] of times.entries()) {
+    const memoryMiB = memories[index] / 1024;
+    const key = `${timeMs}-${memoryMiB}`;
+    const row = limitsByPair.get(key) ?? { timeMs, memoryMiB, count: 0 };
+    row.count++;
+    limitsByPair.set(key, row);
+    if (limitsByPair.size > 1000) unsupported("limits");
+  }
+  if (limitsByPair.size > 1) statement.review.limits = [...limitsByPair.values()];
   function field(key: string, title: string, required = false) {
     const value = source[key];
     if (value != null && typeof value !== "string") incomplete("unknown_content");
@@ -197,8 +241,11 @@ export function luogu({ doc, identify }: Page): Statement {
   }
   field("background", locale === "zh_CN" ? "题目背景" : "Background");
   field("description", "Description", true);
-  field("formatI", "Input", true);
-  field("formatO", "Output", true);
+  if (!Object.prototype.hasOwnProperty.call(source, "formatI")) incomplete("input_format");
+  if (!Object.prototype.hasOwnProperty.call(source, "formatO")) incomplete("output_format");
+  field("formatI", "Input");
+  field("formatO", "Output");
+  if (problem.samples === null) problem.samples = [];
   if (!Array.isArray(problem.samples)) incomplete("samples");
   for (const pair of problem.samples) {
     if (!Array.isArray(pair) || pair.length > 2) incomplete("sample_pairing", statement.next);

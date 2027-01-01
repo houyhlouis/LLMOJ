@@ -174,7 +174,8 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     if (job) await loadExclusions(this.db.manager, job);
     const rows = await this.db.manager.findBy(ProblemFileEntity, { problemId: problem.id });
     // Admission plans saved before v3 have only their versioned digest.
-    if (frozen && frozen === publicationBase(snapshot, rows, problem, 2)) return frozen;
+    const expected = frozen ?? job?.input?.verification?.baseline ?? job?.input?.protocol?.baseline;
+    if (expected && expected === publicationBase(snapshot, rows, problem, 2)) return expected;
     if (job) job.state.publicationSections = publicationSections(snapshot, rows, problem);
     return publicationBase(snapshot, rows, problem);
   }
@@ -352,7 +353,10 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
     const { superseded, filtered } = await this.locked(async manager => {
       const current = await this.current(manager, problem.id);
       const baseSections = publicationSections(current.snapshot, current.rows, current.problem);
-      if (publicationBase(current.snapshot, current.rows, current.problem) !== base)
+      const frozen = job.input.verification?.baseline ?? job.input.protocol?.baseline;
+      const baseVersion =
+        frozen === base && publicationBase(current.snapshot, current.rows, current.problem, 2) === base ? 2 : 3;
+      if (publicationBase(current.snapshot, current.rows, current.problem, baseVersion) !== base)
         throw new AiError("PROBLEM_CHANGED_DURING_AI", changedSection(job.state.publicationSections, baseSections));
       const user = await this.coordinator.assertJob(job, manager, current.problem);
       await verifyPackage(manager, job, base);
@@ -401,7 +405,13 @@ export class AiTestdataManifestService implements OnModuleInit, OnModuleDestroy 
         invalidate: false,
         state: "staging",
         judgeInfo: settings,
-        evidence: { ...evidence, caseOrigin: "protected_holdout", cases: changes, baseVersion: 3, baseSections },
+        evidence: {
+          ...evidence,
+          caseOrigin: "protected_holdout",
+          cases: changes,
+          baseVersion,
+          ...(baseVersion === 3 && { baseSections })
+        },
         createdAt,
         expiresAt: new Date(+createdAt + DAY)
       });

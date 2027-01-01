@@ -382,6 +382,46 @@ test("URL budget checks the unavoidable work before the read and the detected pr
   assert.deepEqual([state.reads, state.jobs.length], [2, 1]);
 });
 
+test("a staged URL review preserves source identity and requires explicit approval of overrides", async t => {
+  const { state, estimate, start, confirm } = urlAuthoring(t);
+  state.config.llm = { ...state.config.llm, model: "model", apiKey: randomUUID() };
+  state.page.review = {
+    limits: [{timeMs:1000,memoryMiB:256,count:3},{timeMs:3000,memoryMiB:256,count:2}],
+    attachments:["author.zip"]
+  };
+  const view = await estimate({problemUrl},"complete");
+  assert(view.scope.gaps.includes("AI_LIMIT_MAPPING_REQUIRED"));
+  await refusal(start(confirm(view)),"AI_ATTACHMENT_CONFIRMATION_REQUIRED");
+  const {materialHandle}=view;
+  const judgeReview={sourceDigest:view.urlReview.statementDigest,timeLimit:3000,memoryLimit:256,scoring:"GroupMin",confirmed:true};
+  const changed=await estimate({materialHandle,judgeReview},"complete");
+  assert.deepEqual(changed.scope.gaps,[]);
+  assert.equal(changed.urlReview.statement.judgeInfo.timeLimit,3000);
+  assert.equal(changed.urlReview.review.sourceDigest,view.urlReview.statementDigest);
+  assert.notEqual(changed.scopeDigest,view.scopeDigest);
+  await refusal(estimate({materialHandle,judgeReview:{...judgeReview,sourceDigest:"0".repeat(64)}},"complete"),"AI_SCOPE_CHANGED");
+  await refusal(start({...confirm(changed),judgeReview:{...judgeReview,timeLimit:4000}}),"AI_SCOPE_CHANGED");
+  assert.equal((await estimate({materialHandle},"complete")).urlReview.statementDigest,view.urlReview.statementDigest);
+  await start({...confirm(changed),judgeReview});
+  assert.equal(state.reads,1);
+  assert.equal(state.jobs[0].input.judgeReview.scoring,"GroupMin");
+  assert.equal(state.jobs[0].input.urlMaterial.statement.judgeInfo.timeLimit,3000);
+});
+
+test("a multiple-answer URL selects a special judge and rejects exact comparison before dispatch", async t => {
+  const { state, estimate, start, confirm } = urlAuthoring(t);
+  state.config.llm = { ...state.config.llm, model: "model", apiKey: randomUUID() };
+  state.page.statement.localizedContents[0].contentSections[0].text+=" Output any valid solution.";
+  state.page.statementDigest=statementDigest(state.page.statement);
+  const initial=await estimate({problemUrl},"complete");
+  assert.equal(initial.judging.comparison,"constructive");
+  const judgeReview={sourceDigest:initial.urlReview.statementDigest,checker:"exact",confirmed:true};
+  const review=await estimate({materialHandle:initial.materialHandle,judgeReview},"complete");
+  assert(review.scope.gaps.includes("AI_CHECKER_CONFLICT"));
+  await refusal(start({...confirm(review),judgeReview}),"AI_CHECKER_CONFLICT");
+  assert.equal(state.jobs.length,0);
+});
+
 test("a detected communication mode selects the same protocol plan at preview and admission", async t => {
   const { state, start, estimate, confirm } = urlAuthoring(t, "graph");
   const { statement } = state.page;

@@ -30,6 +30,7 @@ import { planAttempt } from "./ai-task-plan";
 import { aiJobFeatures } from "./ai-job-options";
 import { stageMaterial, openMaterial } from "./ai-import-material";
 import { packageStatement, deterministicStatement, type StructuredImport } from "./ai-import-extraction";
+import { judgePreview, reviewedUrl } from "./ai-judge-review";
 import { checkedSnapshot, enabledUrlJudge, requireEnabledJudge, urlReview } from "./ai-url-material";
 import { UrlImportService } from "./url-import/url-import.service";
 import { UrlImportError } from "./url-import/types";
@@ -446,6 +447,7 @@ export class AiService {
         if (!authoring) throw new AiError("AI_SCOPE_CONFIRMATION_REQUIRED");
         checkUrlSource(input, true);
         requireEnabledJudge(material.urlMaterial.judge);
+        material.urlMaterial = reviewedUrl(material.urlMaterial, input.judgeReview);
         result.problemType = material.urlMaterial.statement.problemType;
         result.communicationMode = material.urlMaterial.statement.communicationMode;
       }
@@ -515,6 +517,10 @@ export class AiService {
       if (input.problemType || input.communicationMode) throw new AiError("INVALID_AI_PROTOCOL");
       if (!input.problemId) throw new AiError("NO_SUCH_PROBLEM");
       problem = await this.coordinator.editable(user, input.problemId);
+    }
+    if (input.action === "import" && !pendingUrl && !input.problemType && input.markdown) {
+      const detected = resolveAiImportType(input.markdown);
+      if (detected !== "Traditional") input.problemType = detected;
     }
     const config = await this.configuration.config(user.id, undefined, true);
     const task = compileAiTask(input.action, input, config);
@@ -640,7 +646,8 @@ export class AiService {
       input.stageMaterial || input.materialHandle ? await this.coordinator.previewScope(user, result) : undefined;
     const { task } = plan;
     const proposed = deterministicStatement(result);
-    const gaps: string[] = [];
+    const judging = judgePreview(result, proposed);
+    const gaps: string[] = [...judging.gaps];
     if (
       task.testdata &&
       route.engine === "graph" &&
@@ -667,6 +674,7 @@ export class AiService {
       ...preview,
       ...stage,
       ...(result.urlMaterial && { urlReview: urlReview(result.urlMaterial) }),
+      judging,
       ...(Number.isFinite(deadline) && { materialExpiresAt: new Date(deadline).toISOString() }),
       attachmentReview,
       scope: scope && {
@@ -687,6 +695,7 @@ export class AiService {
 
   async start(user: UserEntity, input: StartAiJobDto, confirmation?: "v2") {
     if ("problemUrl" in input) throw new AiError("INVALID_IMPORT_MATERIAL");
+    if (input.judgeReview && confirmation !== "v2") throw new AiError("AI_SCOPE_CONFIRMATION_REQUIRED");
     // Old browser tabs must not re-enable the removed automatic-on-save workflow.
     if (input.automatic) return { skipped: true };
     const retry = input.action === "import" && input.operationId;
@@ -704,6 +713,10 @@ export class AiService {
         });
         if (result.urlMaterial && (!input.scopeDigest || !input.operationId || input.expectedOwnerId !== user.id))
           throw new AiError("AI_SCOPE_CONFIRMATION_REQUIRED");
+        if (result.action === "import") {
+          const gap = judgePreview(result, deterministicStatement(result)).gaps[0];
+          if (gap) throw new AiError(gap);
+        }
         const { run } = await this.validateStart(user, result);
         const attachment = result.action === "import" && result.attachmentToken && !result.nativeStatement;
         if (attachment) {

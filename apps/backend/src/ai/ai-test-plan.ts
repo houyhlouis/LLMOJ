@@ -11,6 +11,7 @@ import {
   initialIo
 } from "./ai-initial-plan";
 import { COVERAGE_SCORE_TOLERANCE } from "./ai-case-allocation";
+import { multipleAnswers, sourceScoringStyle } from "./ai-judge-detection";
 import { parseAiImportHints } from "./ai-import-hints";
 import { checkProposalShape } from "./ai-plan-schema";
 import { outputCaseRule } from "./ai-output-rules";
@@ -307,6 +308,21 @@ export function resolveTestPlan(
     outputComparison: proposed.outputComparison === "lines" ? "lines" : "tokens",
     caseSensitive: proposed.caseSensitive !== false
   };
+  const review = job.input.judgeReview;
+  const text = snapshot.statements?.flatMap(s => s.contentSections?.map(c => c.text) || []).join("\n") || "";
+  if (job.input.scoringPlanVersion === 2) {
+    for (const group of plan.subtasks) {
+      if (review?.confirmed && review.scoring && review.scoring !== "source") group.scoringType = review.scoring;
+      else if (
+        group.scoringType === "Sum" &&
+        sourceScoringStyle(text) === "GroupMin" &&
+        /(?:each|every|all) (?:subtask|group)|(?:每个|每一|各个|所有)子任务/i.test(text)
+      )
+        group.scoringType = "GroupMin";
+      if (review?.confirmed && review.timeLimit) group.timeLimitMs = null;
+      if (review?.confirmed && review.memoryLimit) group.memoryLimitMiB = null;
+    }
+  }
   if (typeof proposed.spjReason === "string") plan.spjReason = proposed.spjReason;
   if (options.problemType !== "Traditional") {
     const { protocolInputFormat, protocolDescription } = proposed;
@@ -328,7 +344,24 @@ export function resolveTestPlan(
     plan.needsSpj = false;
     return plan;
   }
+  const selection = review?.checker ?? "auto";
+  const constructive = multipleAnswers(text);
+  const tolerance = hasFloatingOutputTolerance(snapshot.statements);
   const current = configuredChecker(job, snapshot);
+  if (
+    (selection === "existing" && !current) ||
+    (selection === "exact" && (constructive || tolerance)) ||
+    (selection === "tolerance" && (!tolerance || constructive)) ||
+    (current &&
+      selection !== "auto" &&
+      selection !== "existing" &&
+      (selection === "exact"
+        ? ["custom", "floats"].includes(current.type)
+        : selection === "tolerance"
+          ? !["custom", "floats"].includes(current.type)
+          : current.type !== "custom"))
+  )
+    throw new AiError("AI_CHECKER_CONFLICT");
   if (current) {
     plan.needsSpj = current.type === "custom";
     if (current.type === "tokens" || current.type === "lines") {
@@ -336,6 +369,14 @@ export function resolveTestPlan(
       plan.caseSensitive = current.caseSensitive;
     }
     return plan;
+  }
+  if (selection === "exact") plan.needsSpj = false;
+  if (selection === "constructive" || constructive) {
+    plan.needsSpj = true;
+    const instruction =
+      "Validate the contestant's complete construction and objective independently. Accept every valid alternative, even if different from the reference. Reject infeasible, malformed, excess or suboptimal answers.";
+    if (!plan.spjReason?.includes(instruction))
+      plan.spjReason = [plan.spjReason, instruction].filter(Boolean).join(" ");
   }
   const rule = outputCaseRule(snapshot.statements);
   if (rule.caseSensitive != null) plan.caseSensitive = rule.caseSensitive;

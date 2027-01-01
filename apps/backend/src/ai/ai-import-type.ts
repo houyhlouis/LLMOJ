@@ -1,3 +1,4 @@
+import { linkedInterface } from "./ai-judge-detection";
 import { AiError, AiStatementText } from "./ai.types";
 
 export type AiImportProblemType = "Traditional" | "Interaction" | "Communication";
@@ -83,6 +84,11 @@ export function resolveAiImportType(
   if (requested && original && requested !== original) throw new AiError("AI_PROBLEM_TYPE_MISMATCH");
   if (requested === "Traditional" && (extractedDeclaration || (classified && classified !== "Traditional")))
     throw new AiError("AI_PROBLEM_TYPE_MISMATCH");
+  const linked = linkedInterface(markdown) || parts.some(text => typeof text === "string" && linkedInterface(text));
+  if (linked && !original && !extractedDeclaration && classified !== "Communication") {
+    if (requested && requested !== "Interaction") throw new AiError("AI_PROBLEM_TYPE_MISMATCH");
+    return "Interaction";
+  }
   return requested || original || extractedDeclaration || classified || "Traditional";
 }
 

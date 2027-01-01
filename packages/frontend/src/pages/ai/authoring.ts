@@ -34,7 +34,22 @@ export interface AuthoringOptions {
   translationMode?: "fill_missing" | "review";
 }
 
+export interface JudgeReviewOptions {
+  sourceDigest?: string;
+  confirmed?: boolean;
+  type?: "Traditional" | "Interaction" | "Communication";
+  mode?: "grader" | "run-twice";
+  timeLimit?: number;
+  memoryLimit?: number;
+  input?: string;
+  output?: string;
+  checker?: "auto" | "exact" | "tolerance" | "constructive" | "existing";
+  scoring?: "source" | "Sum" | "GroupMin";
+  samples?: "transcript" | "fixture" | "harness" | "none";
+  fixture?: string;
+}
 export interface AuthoringPlan {
+  judging?: { type: string; comparison: string; adapter: string; scoring: string; samples: string; gaps: string[] };
   engine: string;
   phases: { action: string; purpose: string; model?: string; optional: boolean }[];
   sources?: { kind: "photo" | "markdown" | "text" | "package" | "url"; attachment: boolean };
@@ -113,6 +128,30 @@ const REFERENCE: Text = ["请先验证并启用兼容的参考程序。", "Verif
 const LIMIT: Text = ["已达到使用上限，请调整范围或稍后重试。", "Usage limit reached. Reduce the scope or try later."];
 const UNSAFE: Text = ["已拦截不安全的回复，请检查服务设置。", "Unsafe response blocked. Check provider settings."];
 const conditions: Record<string, Text> = {
+  AI_JUDGE_CONFIRMATION_REQUIRED: ["请确认对评测设置的修改。", "Confirm the changes to judging settings."],
+  AI_CHECKER_CONFLICT: [
+    "所选检查方式与题面或现有检查器冲突。请核对允许的答案与误差范围。",
+    "The checker conflicts with the statement or the existing checker. Review accepted answers and the tolerance rule."
+  ],
+  AI_ATTACHMENT_CONFIRMATION_REQUIRED: [
+    "题目列出了外部附件。请确认可脱离附件评测，或先创建私有草稿并添加评测文件。",
+    "The source lists external files. Confirm judging can proceed without them or create a draft and add the required files first."
+  ],
+  AI_LIMIT_MAPPING_REQUIRED: [
+    "原测试点限制不一致。请确认新测试点的统一限制，或在草稿中配置分组限制。",
+    "Source cases have different limits. Confirm uniform limits for new cases or set group limits in a private draft."
+  ],
+  AI_IMPORT_TYPE_REVIEW_REQUIRED: ["请确认交互方式和题目类型。", "Choose the intended problem type and interface."],
+  AI_MISSING_IO_REQUIRED: ["请填写缺失的输入输出格式。", "Fill in the missing input and output formats."],
+  AI_LINKED_INTERFACE_REVIEW_REQUIRED: [
+    "此函数接口需要配置适配器。请先创建私有草稿，并手动核对函数签名与评分规则。",
+    "This function interface requires a compatible adapter. Save a private draft to review its signatures and scoring rules."
+  ],
+  AI_FIXTURE_APPROVAL_REQUIRED: [
+    "请提供并明确确认评测机输入。交互记录不能作为隐藏数据。",
+    "Provide and approve simulator input. A dialogue cannot act as hidden data."
+  ],
+  AI_PROTOCOL_HELPER_UNSUPPORTED: ["当前接口需要手动配置评测程序。", "This interface requires manual judge setup."],
   AI_SCOPE_CHANGED: CHANGED,
   AI_SCOPE_CONFIRMATION_REQUIRED: CHANGED,
   PROBLEM_CHANGED_DURING_AI: STALE,
@@ -196,6 +235,7 @@ export function useAuthoring(
   }
 ) {
   const [plan, setPlan] = useState<{ of: string; view: AuthoringPlan }>(null),
+    [judgeReview, setJudgeReview] = useState<JudgeReviewOptions>(null),
     [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set()),
     [phase, setPhase] = useState<"" | "checking" | "starting" | "lost">(""),
     [error, setError] = useState<{ text: string; code?: string; retryAt?: number }>(null);
@@ -210,9 +250,12 @@ export function useAuthoring(
 
   const review = plan?.view.attachmentReview;
   const published = review ? review.entries.filter(({ id, selectable }) => selectable && selected.has(id)) : [];
-  const selection = published.length
-    ? { attachmentSelection: { digest: review.digest, publicFileIds: published.map(({ id }) => id) } }
-    : {};
+  const selection = {
+    ...(published.length && {
+      attachmentSelection: { digest: review.digest, publicFileIds: published.map(({ id }) => id) }
+    }),
+    ...(judgeReview && { judgeReview })
+  };
   const asked = JSON.stringify({ ...fields, ...selection });
 
   function stop() {
@@ -224,6 +267,7 @@ export function useAuthoring(
     material.current = null;
     attempt.current = null;
     setExpiresAt(null);
+    setJudgeReview(null);
     setPlan(null);
     setSelected(new Set());
     setPhase("");
@@ -352,6 +396,8 @@ export function useAuthoring(
 
   return {
     view: plan?.view ?? null,
+    judgeReview,
+    setJudgeReview,
     isCurrent,
     phase,
     error,

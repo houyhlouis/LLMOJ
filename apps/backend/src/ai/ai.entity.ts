@@ -55,6 +55,7 @@ export class AiJobEntity {
   @JsonColumn() input: {
     authoring?: 1;
     scoringPlanVersion?: 2;
+    judgeReview?: import("./ai.dto").AiJudgeReviewDto;
     confirmedSettings?: string;
     confirmedRevision?: string;
     packageImport?: boolean;
