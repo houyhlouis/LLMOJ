@@ -5,6 +5,7 @@ import { currentGraph } from "./context";
 import { use } from "./dependencies";
 import { TestdataNodes } from "./testdata-nodes";
 
+import { linkedStatement } from "../adapters/linked-statement";
 import { installImportFiles } from "../ai-attachment-install";
 import { checkedSelection, withAttachment } from "../ai-attachment-review";
 import type { AiConfigurationService } from "../ai-configuration.service";
@@ -346,6 +347,14 @@ export abstract class ImportNodes extends TestdataNodes {
     )
       throw new AiError("INVALID_AI_PROTOCOL");
     const statement = this.normalizeStatement(structured ? result : canonicalizeAiEditorStatement(result), true);
+    if (
+      !urlMaterial &&
+      !job.state.importStatement &&
+      importedType === "Interaction" &&
+      job.input.scoringPlanVersion === 2 &&
+      job.input.features?.groupScoring
+    )
+      statement.localizedContents = linkedStatement(statement.localizedContents);
     const importedFileIo =
       importedType === "Traditional"
         ? structured

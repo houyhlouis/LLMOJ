@@ -241,3 +241,43 @@ test(
     assert.equal(Math.min(worst, await run(1, 110001)), worst);
   }
 );
+
+test("confirmed linked previews preserve provenance and normalize only the known scoring expression", () => {
+  const { reviewedUrl } = require("./ai-judge-review.ts");
+  const { statementDigest } = require("./url-import/statement.ts");
+  const { linkedStatement } = require("./adapters/linked-statement.ts");
+  const { translationPlan, translateFragments } = require("./ai-translation.ts");
+  const row = "| $110\\,000 < q \\leq 1\\,000\\,000$ | $75 \\cdot \\log_{50} \\left( \\frac{10^6}{x - 90000} \\right)$ |";
+  const text = (sectionTitle, text) => ({type:"Text",sectionTitle,text});
+  const statement = {problemType:"Interaction",samples:[],judgeInfo:{timeLimit:3000,memoryLimit:1024},localizedContents:[{
+    locale:"zh_CN",title:"Hack!",contentSections:[
+      text("题目背景","只允许 C++。"),text("题目描述",source),text("说明/提示",row+"\n\n```\n"+row+"\n```\n\n$x - 90000$")
+    ]
+  }]};
+  const original = structuredClone(statement);
+  const material = {statement,statementDigest:statementDigest(statement),review:{missing:["input","output"]}};
+  const change = {confirmed:true,sourceDigest:material.statementDigest};
+  assert.deepEqual(reviewedUrl(material,{...change,confirmed:false}).statement,original);
+  const revised = reviewedUrl(material,change);
+  assert.deepEqual(material.statement,original);
+  assert.equal(revised.review.sourceDigest,material.statementDigest);
+  assert.equal(revised.statementDigest,statementDigest(revised.statement));
+  assert.notEqual(revised.statementDigest,material.statementDigest);
+  const contents = revised.statement.localizedContents;
+  assert.deepEqual(linkedStatement(contents),contents);
+  const sections=contents[0].contentSections;
+  assert.deepEqual(sections.map(s=>s.sectionTitle),["题目背景","题目描述","输入格式","输出格式","说明/提示"]);
+  assert.match(sections[2].text,/hack\.h/);
+  assert.match(sections[3].text,/hack\(\)/);
+  assert.equal(sections[4].text,row.replace("{x -","{q -")+"\n\n```\n"+row+"\n```\n\n$x - 90000$");
+  const plan=translationPlan(contents,0,"en_US");
+  assert.deepEqual(plan.fragments.get("description"),[0,1]);
+  const reply={locale:"en_US",title:"Hack!",description:source,input:"wrong",output:"wrong",limitsAndHints:row.replace("{x -","{q -")};
+  const {content}=translateFragments(plan,reply);
+  assert.match(content.contentSections[1].text,/C\+\+.*main.*hack\.h/);
+  assert.match(content.contentSections[2].text,/Return the hidden bucket count/);
+  const edit=reviewedUrl(material,{...change,input:"Keep this local note."});
+  assert.equal(edit.statement.localizedContents[0].contentSections[2].text,"Keep this local note.");
+  const unrelated=[{...contents[0],contentSections:[text("题目描述","A different task"),text("说明/提示",row)]}];
+  assert.deepEqual(linkedStatement(unrelated),unrelated);
+});

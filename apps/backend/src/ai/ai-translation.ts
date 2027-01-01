@@ -1,5 +1,6 @@
-import { standardSectionId, statementTemplate, StandardSectionId } from "@libreoj/judge-protocol";
+import { headingKey, standardSectionId, statementTemplate, StandardSectionId } from "@libreoj/judge-protocol";
 
+import { hackDirections } from "./adapters/linked-statement";
 import { contestPoints, localizedContestPoints, sourceScoreHeading } from "./ai-contest-points";
 import { normalizeAiMarkdown } from "./ai-content";
 import { AiError } from "./ai.types";
@@ -48,6 +49,14 @@ function sourceFragments(source: Content, count: number) {
     if (!section.text?.trim()) return;
     let id = key(section);
     if (!id && section.type === Kind.Text) {
+      // Some adapters place required submission instructions in the background.
+      // Retain both parts in source order even when a description is already present.
+      if (
+        /^(?:problembackground|background|题目背景|背景|implementationdetails|实现细节|提交说明|submissioninstructions)$/.test(
+          headingKey(section.sectionTitle || "")
+        )
+      )
+        id = "description";
       const explanation = /^(?:sample\s+explanation|explanation\s+(?:of\s+)?sample|样例解释|样例说明)\s*#?(\d+)$/i.exec(
         section.sectionTitle?.normalize("NFKC").trim()
       );
@@ -107,7 +116,9 @@ export function translationPlan(
   // A standalone numbered explanation also fills its sample in the reverse direction.
   // Looking only at the inline slot would duplicate it on the next translation.
   const filled = target && sourceFragments(target, sampleCount);
-  const missing = available.filter(id => !filled?.has(id));
+  const missing = available.filter(id =>
+    id.startsWith("sample:") ? !filled?.has(id) : !target?.contentSections[existing.get(id)]?.text?.trim()
+  );
   const needsTitle = !!source.title.trim() && !target?.title.trim();
   const state = !target
     ? "absent"
@@ -188,6 +199,18 @@ export function translateFragments(plan: Plan, value: unknown) {
     contentSections: target?.contentSections.map(section => ({ ...section })) ?? []
   };
   const changes: Change[] = [];
+  // Render our own linked-grader instructions exactly. Never replace an authored field.
+  if (!review) {
+    for (const id of ["input", "output"] as const) {
+      const indices = plan.fragments.get(id);
+      if (
+        plan.fields.includes(id) &&
+        indices?.length === 1 &&
+        plan.source.contentSections[indices[0]].text === hackDirections[plan.source.locale][id]
+      )
+        texts.set(id, hackDirections[locale][id]);
+    }
+  }
   // Only seed a new translation or an empty outline. Retain authored score labels.
   if (
     (!target || plan.state === "untouched") &&

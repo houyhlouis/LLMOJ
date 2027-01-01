@@ -4,6 +4,7 @@ import type { AiProblemSnapshot } from "./ai-artifact-publisher.service";
 import { contestPoints } from "./ai-contest-points";
 import { decimalInputSize } from "./ai-input-range";
 import { recognizeLinked } from "./adapters/linked";
+import { linkedStatement } from "./adapters/linked-statement";
 
 import type { AiJudgeReviewDto, StartAiJobDto } from "./ai.dto";
 import { AiError } from "./ai.types";
@@ -52,6 +53,8 @@ export function reviewedUrl(material: UrlMaterial, edit?: AiJudgeReviewDto): Url
       text: value.trim()
     });
   }
+  if (statement.problemType === "Interaction" && edit.confirmed)
+    statement.localizedContents = linkedStatement(statement.localizedContents);
   result.statementDigest = statementDigest(statement);
   return result;
 }

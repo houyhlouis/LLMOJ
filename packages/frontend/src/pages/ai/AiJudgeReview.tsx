@@ -149,8 +149,8 @@ export default function AiJudgeReview({ authoring, disabled }: { authoring: Auth
           {judging.cost && (
             <p>
               {aiText(
-                "每次调用的查询元素总数上限为 1,000,000。三组分值为 8、17、75，按组内最差结果计分。最后一组的最大花费不超过 110,000 时获得满分。",
-                "Each invocation allows 1,000,000 query elements. Groups worth 8, 17 and 75 points use their lowest case score. The last group earns full credit at a maximum cost of 110,000 or less."
+                "每次调用的查询元素总数上限为 1,000,000。三组分值为 8、17、75，按组内最差结果计分。最后一组的最大花费 q 不超过 110,000 时获得满分。超过该阈值时，按原赛题公式使用 q − 90,000 作为分母。",
+                "Each invocation allows 1,000,000 query elements. Groups worth 8, 17 and 75 points use their lowest case score. The last group earns full credit up to a maximum cost q of 110,000. Above that threshold the original formula uses q − 90,000 as the denominator."
               )}
             </p>
           )}
